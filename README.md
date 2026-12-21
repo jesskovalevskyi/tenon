@@ -186,7 +186,7 @@ Startup migrations are additive and idempotent. Existing databases get `action_i
 
 ## Run it
 
-Requirements: Node 24 (built-in `node:sqlite`), no npm dependencies.
+Requirements: Node 24 (built-in `node:sqlite`). SQLite mode needs no npm dependencies; Firestore mode uses `@google-cloud/firestore` (`npm install`).
 
 ### Local
 
@@ -227,6 +227,47 @@ node --test
 ```
 
 Coverage includes kind validation/derivation, option normalization, answer validation by kind, the task transition transaction and events, done-evidence enforcement, one-open-item/deferred/409 and dedupe/blocking_event_id/cross-task-key behavior, stale threshold default and override, UI form POSTs/redirects/flashes, return-path allowlisting, same-origin checks, defer/drop, coherent goal counts (8+1+1=10, deferred excluded from `closed_items`, 25 closed items capped at 20), the progress line and Closed group labels, start-signal defaults/rejection, `last_checked_at`/`Working now` freshness, per-task state lines, `next_steps` validation/derivation/freshness, legacy migration/backfill (including `last_checked_at`), and an AGENTS.md quickstart smoke test.
+
+## Multi-tenant storage adapter (Phase 0)
+
+`TENON_STORE=sqlite` (default) keeps the existing single-tenant SQLite behavior. `TENON_STORE=firestore` selects the Firestore adapter in `lib/store-firestore.mjs`; the SQLite adapter is in `lib/store-sqlite.mjs` and shared validation/mappers/count helpers are in `lib/core.mjs`.
+
+Firestore mode requires `TENON_FIRESTORE_PROJECT` and Application Default Credentials (or an injected client in tests). No service-account JSON keys. The Admin SDK (`@google-cloud/firestore`) is loaded lazily only in Firestore mode, so SQLite mode stays dependency-free.
+
+Environment:
+
+- `TENON_STORE` - `sqlite` (default) or `firestore`.
+- `TENON_FIRESTORE_PROJECT` - GCP project id for Firestore mode.
+- `TENON_DEFAULT_WORKSPACE` - workspace id/slug used when `TENON_AUTH=off`. Default: `ws_default`.
+- `X-Tenon-Workspace` - optional request header in auth-off mode selecting a workspace id or slug (unknown -> 404).
+
+Firestore layout (spec v2 §5): all tenant data lives under `workspaces/{workspaceId}/...` (`goals`, `tasks`, `action_items`, `task_events`, `goal_events`, `heartbeats`, `members`, `invites`, `state/summary`). Deterministic lock documents replace SQLite uniqueness: `slugs/{slug}`, `user_emails/{email}`, `workspaces/{wid}/invite_locks/{emailHash}`, `workspaces/{wid}/action_item_locks/{dedupeKeyHash}`, and `workspaces/{wid}/task_open_locks/{taskId}`. `workspaces/{wid}/state/summary` is the denormalized read model (queue capped at 50, goals capped at 100) updated in the same transaction as each mutation; `version` increments on every summary write. Mutations that carry invariants (answer/create/defer/drop action item, task transition, heartbeat, invite claim, last-owner guard, workspace create) run in Firestore transactions. `reconcileSummary` recomputes goal counts and the summary from data and logs `summary_reconciled` when it repairs drift.
+
+Composite indexes and deny-all rules live in `firestore.indexes.json` and `firestore.rules` (deploy in Phase 2). `GET /api/export` adds a top-level `workspace` object; all other response shapes are unchanged.
+
+### Migration dry-run
+
+`scripts/migrate-sqlite-to-firestore.mjs` validates an export JSON (or a live SQLite file), reports counts/locks/duplicate warnings with `--dry-run`, and applies idempotently (existing ids skipped, events deduped by `legacy_id`, locks and summary rebuilt, marker written to `meta/migrations/sqlite_v2`):
+
+```bash
+node scripts/migrate-sqlite-to-firestore.mjs --input export.json --dry-run
+node scripts/migrate-sqlite-to-firestore.mjs --sqlite ./tasks.sqlite --dry-run
+node scripts/migrate-sqlite-to-firestore.mjs --input export.json --project gen-lang-client-0666974601
+```
+
+### Workspace bootstrap CLI
+
+Works on both stores (`TENON_STORE`, `TASKS_DB`, `TENON_FIRESTORE_PROJECT`):
+
+```bash
+node scripts/admin.mjs create-workspace --name "Acme" --slug acme --owner-email owner@example.com
+```
+
+Creates the workspace, slug lock, and pending owner invite in one transaction.
+
+### Firestore tests
+
+The main Firestore suite uses an injectable client and an in-memory fake (`tests/helpers/fake-firestore.mjs`) because the Firestore emulator needs Java, which is not available in this environment. `tests/firestore-emulator.test.mjs` is skipped unless `FIRESTORE_EMULATOR_HOST` is set; with the emulator and `npm install` available in CI it exercises the same adapter through the real Admin SDK.
 
 ## Current status
 
