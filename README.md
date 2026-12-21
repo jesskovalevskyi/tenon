@@ -4,7 +4,7 @@
 
 Tenon is a joint agent/human task list. Agents advance the work; when a task needs a human decision, it lands in one queue with the question, options, recommendation, and deadline. The human answers once. The task resumes.
 
-> **Status:** self-hosted, single-user, no auth in this build. Hosted auth is a planned phase.
+> **Status:** two modes. Default self-hosted/SQLite runs with `TENON_AUTH=off` (single-user, no auth, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds invite-only Google OIDC login, sessions, CSRF, workspace invites/members, and API keys on both SQLite and Firestore.
 
 ## What it is
 
@@ -12,7 +12,7 @@ A small tasks service for an agent workforce:
 
 - State lives in the tasks service (SQL), not in the OpenClaw workspace.
 - The heartbeat stays in OpenClaw: an OpenClaw cron job calls the service API.
-- The service is one simple Docker container: small HTTP JSON API, SQLite file in a mounted volume, no auth, designed for the secure local VPC.
+- The service is one simple Docker container: small HTTP JSON API, SQLite file in a mounted volume; auth-off by default for the secure local VPC, or Google OIDC hosted mode.
 - It serves its own status UI on the same port, with answer/defer/drop controls for action items.
 - Google Tasks list **"Blocked on owner"** is the phone queue projection. Google Tasks is never the source of truth.
 - The UI is for status, triage, and resolving action items (answer, defer, drop). Every other edit stays in chat/API.
@@ -126,6 +126,8 @@ The UI leads with long-running goals. A goal is the high-level outcome the owner
 - The `Next: ...` line renders under `status_note` on the goal card and goal page, and is hidden when source is `none`. When the value is explicit and the goal's `updated_at` is older than 24h, the line gets a muted `· set Nd ago` suffix.
 - Existing databases migrate additively on startup: the `goals` and `goal_events` tables are created, `tasks.goal_id` and `goals.next_steps` are added with NULL for existing rows, and legacy blocked-state rows and event payloads are renamed to `blocked_on_owner`.
 
+In hosted mode (`TENON_AUTH=google`) every workspace lives under `/w/<slug>/` and the old unscoped UI routes return 404; see "Hosted auth" below.
+
 The status page shows active goal cards first (title, target date, owner, status note, next steps, the shared progress line, blocked count, and the open action items inline), then the **Blocked on owner** queue, then **All tasks** inside a collapsed `<details>` element. A goal card is clickable across its whole surface via a stretched title link (`::after` overlay), while blocked headline links sit above it and still jump to `/#item-<id>`. Queue cards are not clickable because they contain forms.
 
 The goal detail page at `/goals/<goal_id>` leads with the goal header (title, target date, owner, state, full `status_note`, `Next:` line, progress line), then **In progress (N)** tasks ordered `blocked_on_owner` → `scheduled` → `waiting_on_condition`. Each row has a state-specific meta line: scheduled `owner: … · starts in 2d (Dec 23 09:00 UTC) · due Dec 24`, `start overdue 2h`, or `start not scheduled` (red); blocked `owner: … · waiting on owner: <headline> (by Dec 24)`; waiting `owner: … · waiting on: <condition> · check Dec 23 · due Dec 24`. `needs_by` is labeled `due`, never `starts`; an unassigned owner is rendered in warning style. Liveness is appended on the same line: `Working now` only when `last_checked_at` is within 15 minutes and the latest heartbeat is fresh, otherwise muted `last checked <age> ago`; null shows nothing for blocked/waiting and `not started` for scheduled. A blocked task row carries its open action item inline; deferred items also stay inline on their blocked task row as `Deferred until <time>` with controls. **Closed** is one collapsed `<details>` with summary `Closed: N tasks · M items` (zero units omitted, hidden when both are zero) containing `Closed tasks (N)` (done/dropped) and `Closed items (M)` (answered/dropped, newest first, latest 20 with `Showing latest 20 of N.` when capped); **All tasks (N)** is a second collapsed `<details>` with the full audit table (title, state, owner, needs_by, next_check_at, updated_at). A goal with no tasks shows only "No tasks in this goal yet."; an all-terminal goal shows "Nothing in progress. N tasks closed." Unknown goal ids return a simple HTML 404 page. The page refreshes every 60 seconds unless an input/textarea is focused or dirty.
@@ -148,7 +150,7 @@ The included `docker-compose.yml` runs the service as the `tenon` service.
 
 ## API overview
 
-No auth in v1. Bind to the secure local VPC; no public ingress.
+With `TENON_AUTH=off` there is no auth: bind to the secure local VPC; no public ingress. With `TENON_AUTH=google` the API is bearer-only (`Authorization: Bearer tnn_...`) and the UI uses the `__Host-tenon_session` cookie; see "Hosted auth".
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -186,7 +188,7 @@ Startup migrations are additive and idempotent. Existing databases get `action_i
 
 ## Run it
 
-Requirements: Node 24 (built-in `node:sqlite`). SQLite mode needs no npm dependencies; Firestore mode uses `@google-cloud/firestore` (`npm install`).
+Requirements: Node 24 (built-in `node:sqlite`). Auth-off SQLite mode needs no npm dependencies (the NAS dogfood compose shape). Firestore mode uses `@google-cloud/firestore` and hosted auth uses `openid-client` (exact-pinned), both loaded lazily — run `npm ci` for either of those modes.
 
 ### Local
 
@@ -228,9 +230,37 @@ node --test
 
 Coverage includes kind validation/derivation, option normalization, answer validation by kind, the task transition transaction and events, done-evidence enforcement, one-open-item/deferred/409 and dedupe/blocking_event_id/cross-task-key behavior, stale threshold default and override, UI form POSTs/redirects/flashes, return-path allowlisting, same-origin checks, defer/drop, coherent goal counts (8+1+1=10, deferred excluded from `closed_items`, 25 closed items capped at 20), the progress line and Closed group labels, start-signal defaults/rejection, `last_checked_at`/`Working now` freshness, per-task state lines, `next_steps` validation/derivation/freshness, legacy migration/backfill (including `last_checked_at`), and an AGENTS.md quickstart smoke test.
 
+## Hosted auth (Phase 1)
+
+Set `TENON_AUTH=google` for invite-only Google OIDC login. Required env vars:
+
+- `TENON_GOOGLE_CLIENT_ID`, `TENON_GOOGLE_CLIENT_SECRET` — Google OAuth client (authorized redirect URI: `${TENON_PUBLIC_URL}/auth/google/callback`).
+- `TENON_SESSION_SECRET` — HMAC secret for signing session cookies (long random string).
+- `TENON_PUBLIC_URL` — public origin, e.g. `https://tenon.example.com` (no trailing slash).
+- `TENON_ALLOWED_EMAILS` — optional comma-separated allowlist; if set, only these emails may sign in.
+- `TENON_OIDC_ISSUER` — OIDC issuer URL. Default `https://accounts.google.com` (override only for testing).
+- `TENON_SURFACE` — `all` (default), `api` (only `/api/*` + `/health`), or `ui` (UI routes only; `/api/*` 404).
+
+Auth flow: `/login` → `/auth/google/start` (PKCE + state + nonce, state single-use, 10-minute TTL) → `/auth/google/callback` (requires `email_verified === true`, stores only `sub`/`email`/`name`). Non-invited emails get 403. Sessions are hashed in the store, use the `__Host-tenon_session` cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, 7-day expiry), and UI POSTs require a `_csrf` hidden field plus same-origin checks; expired-session POSTs return a 401 page. Logout revokes the session.
+
+Onboarding:
+
+```bash
+# bootstrap a workspace with a pending owner invite (or --owner-user-id for an existing/known user id)
+node scripts/admin.mjs create-workspace --name "Acme" --slug acme --owner-email owner@example.com
+# add a member invite
+node scripts/admin.mjs create-invite --workspace acme --email member@example.com --role member
+```
+
+Owners manage invites, members/roles (last-owner guard returns 409), and API keys in the workspace UI at `/w/<slug>/invites`, `/w/<slug>/settings/members`, `/w/<slug>/settings/keys`. A user in two workspaces gets a chooser at `/`; non-members get 404; anonymous requests are redirected to `/login` (including unknown slugs, so slugs are not enumerable).
+
+API keys (`tnn_<8>_<32>`) are shown once, stored as SHA-256 hashes, bound to one workspace, and revoked from the UI. Send `Authorization: Bearer <key>` to `/api/*`; an optional `X-Tenon-Workspace` header must match the key's workspace (otherwise 403 `workspace_mismatch`). Every tenant read/write is scoped by workspace on both SQLite (`workspace_id` columns) and Firestore (`workspaces/{workspaceId}/...`); cross-workspace task/goal/action-item access returns 404. Rate limits are in-memory token buckets per key/IP: 600 API reads/minute, 60 API writes/minute, 20 login attempts/minute. `last_used_at` (keys) and `last_seen_at` (sessions) are throttled. **Ops caveat (spec §3.5):** limiters are per process; with Cloud Run `max-instances = 2` the effective limit is ~2x nominal. Pilot accepts this.
+
+The NAS dogfood deployment stays on `TENON_AUTH=off` + SQLite, which still starts without `node_modules`; hosted auth (and Firestore) requires `npm ci`.
+
 ## Multi-tenant storage adapter (Phase 0)
 
-`TENON_STORE=sqlite` (default) keeps the existing single-tenant SQLite behavior. `TENON_STORE=firestore` selects the Firestore adapter in `lib/store-firestore.mjs`; the SQLite adapter is in `lib/store-sqlite.mjs` and shared validation/mappers/count helpers are in `lib/core.mjs`.
+`TENON_STORE=sqlite` (default) keeps SQLite; in auth-off mode it serves the default workspace (or `X-Tenon-Workspace`), and in auth mode tenant tables are scoped by `workspace_id`. `TENON_STORE=firestore` selects the Firestore adapter in `lib/store-firestore.mjs`; the SQLite adapter is in `lib/store-sqlite.mjs` and shared validation/mappers/count helpers are in `lib/core.mjs`.
 
 Firestore mode requires `TENON_FIRESTORE_PROJECT` and Application Default Credentials (or an injected client in tests). No service-account JSON keys. The Admin SDK (`@google-cloud/firestore`) is loaded lazily only in Firestore mode, so SQLite mode stays dependency-free.
 
@@ -239,7 +269,12 @@ Environment:
 - `TENON_STORE` - `sqlite` (default) or `firestore`.
 - `TENON_FIRESTORE_PROJECT` - GCP project id for Firestore mode.
 - `TENON_DEFAULT_WORKSPACE` - workspace id/slug used when `TENON_AUTH=off`. Default: `ws_default`.
-- `X-Tenon-Workspace` - optional request header in auth-off mode selecting a workspace id or slug (unknown -> 404).
+- `TENON_AUTH` - `off` (default) or `google`.
+- `TENON_GOOGLE_CLIENT_ID`, `TENON_GOOGLE_CLIENT_SECRET`, `TENON_SESSION_SECRET`, `TENON_PUBLIC_URL` - required when `TENON_AUTH=google` (startup fails if missing).
+- `TENON_ALLOWED_EMAILS` - optional comma-separated login allowlist.
+- `TENON_OIDC_ISSUER` - OIDC issuer; default `https://accounts.google.com`.
+- `TENON_SURFACE` - `all` (default), `api`, or `ui`.
+- `X-Tenon-Workspace` - optional request header in auth-off mode selecting a workspace id or slug (unknown -> 404); in auth mode it must match the API key's workspace (mismatch -> 403).
 
 Firestore layout (spec v2 §5): all tenant data lives under `workspaces/{workspaceId}/...` (`goals`, `tasks`, `action_items`, `task_events`, `goal_events`, `heartbeats`, `members`, `invites`, `state/summary`). Deterministic lock documents replace SQLite uniqueness: `slugs/{slug}`, `user_emails/{email}`, `workspaces/{wid}/invite_locks/{emailHash}`, `workspaces/{wid}/action_item_locks/{dedupeKeyHash}`, and `workspaces/{wid}/task_open_locks/{taskId}`. `workspaces/{wid}/state/summary` is the denormalized read model (queue capped at 50, goals capped at 100) updated in the same transaction as each mutation; `version` increments on every summary write. Mutations that carry invariants (answer/create/defer/drop action item, task transition, heartbeat, invite claim, last-owner guard, workspace create) run in Firestore transactions. `reconcileSummary` recomputes goal counts and the summary from data and logs `summary_reconciled` when it repairs drift.
 
@@ -296,4 +331,4 @@ The current M0 service is a skeleton. M1 enforces the full rules; M2 wires the h
 
 - [AGENTS.md](./AGENTS.md) — customer-facing agent onboarding (API working loop + quickstart)
 
-Self-hosted, single-user, no auth in this build. Hosted auth is a planned phase.
+Self-hosted default runs `TENON_AUTH=off` (single-user, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds invite-only Google OIDC auth, sessions/CSRF, invites, and workspace-scoped API keys on SQLite or Firestore.

@@ -1,9 +1,15 @@
 #!/usr/bin/env node
 // Tasks service — joint agent/human task list.
-// Node 24, built-in node:sqlite, no npm dependencies for local/SQLite mode.
+// Node 24, built-in node:sqlite. Auth-off SQLite mode needs no npm dependencies;
+// Firestore mode loads @google-cloud/firestore lazily and TENON_AUTH=google loads
+// openid-client lazily (both require `npm ci`).
 // Env: PORT (default 8080), TASKS_DB (default /data/tasks.sqlite),
 //      TENON_STORE=sqlite|firestore (default sqlite), TENON_FIRESTORE_PROJECT,
-//      TENON_DEFAULT_WORKSPACE (default ws_default).
+//      TENON_DEFAULT_WORKSPACE (default ws_default),
+//      TENON_AUTH=off|google, TENON_GOOGLE_CLIENT_ID, TENON_GOOGLE_CLIENT_SECRET,
+//      TENON_SESSION_SECRET, TENON_PUBLIC_URL, TENON_ALLOWED_EMAILS,
+//      TENON_OIDC_ISSUER (default https://accounts.google.com),
+//      TENON_SURFACE=all|api|ui (default all).
 
 import http from 'node:http';
 import { createSqliteStore } from './lib/store-sqlite.mjs';
@@ -29,7 +35,7 @@ import {
   validateRedirectTo,
   safeHostedReturnPath,
   clientIp,
-  FixedWindowLimiter,
+  TokenBucketLimiter,
 } from './lib/auth.mjs';
 import {
   createOidcProvider,
@@ -1630,9 +1636,9 @@ async function handleExport(ws, workspace) {
 // ---------------------------------------------------------------------------
 
 const TRUST_PROXY = AUTH_ON && STORE_KIND === 'firestore';
-const loginLimiter = new FixedWindowLimiter({ windowMs: 60_000, max: 20 });
-const apiRequestLimiter = new FixedWindowLimiter({ windowMs: 60_000, max: 600 });
-const apiWriteLimiter = new FixedWindowLimiter({ windowMs: 60_000, max: 60 });
+const loginLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
+const apiRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 600 });
+const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
 
 let oidcProviderPromise = null;
@@ -1939,8 +1945,8 @@ async function handleGoogleStart(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
   rateLimitLogin(req);
   const provider = await getOidcProvider();
-  const state = newOidcState();
-  const nonce = newOidcNonce();
+  const state = await newOidcState();
+  const nonce = await newOidcNonce();
   const { codeVerifier, codeChallenge } = await newPkce();
   const redirectTo = validateRedirectTo(
     url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/'
@@ -2098,12 +2104,9 @@ async function handleHostedActionForm(req, res, form, action, id, ws, ctx, auth)
 }
 
 async function handleHostedUi(req, res, url, seg, method, auth) {
-  const slug = seg[1];
-  const workspace = await store.resolveWorkspace(slug);
-  if (!workspace) {
-    sendHtml(res, 404, renderMessagePage('Not found', 'That workspace does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
-    return;
-  }
+  // Anonymous callers always get the login redirect (or session-expired page on POST)
+  // before the workspace is resolved, so an anonymous request cannot distinguish an
+  // existing slug from a nonexistent one.
   if (!auth) {
     if (method === 'POST') {
       sendHtml(res, 401, renderSessionExpiredPage());
@@ -2111,6 +2114,12 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     }
     const next = validateRedirectTo(url.pathname);
     sendRedirect(res, `/login?redirect_to=${encodeURIComponent(next)}`, 303);
+    return;
+  }
+  const slug = seg[1];
+  const workspace = await store.resolveWorkspace(slug);
+  if (!workspace) {
+    sendHtml(res, 404, renderMessagePage('Not found', 'That workspace does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
     return;
   }
   const member = await store.getMembership(workspace.id, auth.user.id);

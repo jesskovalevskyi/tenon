@@ -5,7 +5,13 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
 import { clearEmulator } from './helpers/firestore-emulator.mjs';
-import { SESSION_COOKIE, hashApiKey } from '../lib/auth.mjs';
+import {
+  SESSION_COOKIE,
+  hashApiKey,
+  hashSessionId,
+  buildSessionCookieValue,
+} from '../lib/auth.mjs';
+import { sha256Hex } from '../lib/core.mjs';
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST;
 const skip = emulator ? false : 'FIRESTORE_EMULATOR_HOST not set';
@@ -20,7 +26,7 @@ process.env.TENON_GOOGLE_CLIENT_ID = 'test-client-id';
 process.env.TENON_GOOGLE_CLIENT_SECRET = 'test-client-secret';
 process.env.TENON_SESSION_SECRET = 'test-session-secret-0123456789abcdef0123456789abcdef';
 process.env.TENON_PUBLIC_URL = 'http://tenon.test';
-process.env.TENON_ALLOWED_EMAILS = 'alice@example.com';
+process.env.TENON_ALLOWED_EMAILS = 'alice@example.com,pending@example.com';
 process.env.PORT = '0';
 process.env.HOST = '127.0.0.1';
 
@@ -28,6 +34,10 @@ let server;
 let store;
 let base;
 let fakeProviderSet = false;
+let aliceCookie = null;
+let aliceUser = null;
+let acmeKey = null;
+let betaKey = null;
 
 async function ensureServer() {
   if (server) return;
@@ -167,10 +177,11 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   // Alice has two pending invites across workspaces; collection-group lookup claims both.
   const aliceLogin = await login('alice@example.com', { sub: 'sub_alice', name: 'Alice', redirectTo: '/' });
   assert.equal(aliceLogin.status, 303, aliceLogin.text);
-  const aliceCookie = cookiePairFrom(aliceLogin);
+  aliceCookie = cookiePairFrom(aliceLogin);
   assert.ok(aliceCookie);
   const alice = await store.getUserByEmail('alice@example.com');
   assert.ok(alice);
+  aliceUser = alice;
   const memberships = await store.listUserWorkspaces(alice.id);
   assert.equal(memberships.length, 2);
   assert.ok(memberships.every((m) => m.role === 'owner'));
@@ -265,4 +276,291 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
     headers: { 'x-forwarded-for': '198.51.100.8' },
   });
   assert.equal(otherIp.status, 302);
+});
+
+test('Firestore auth: anonymous unknown slug, expired-session POST, logout revocation', { skip }, async () => {
+  await ensureServer();
+
+  // Anonymous callers cannot distinguish an existing slug from a nonexistent one.
+  const anonKnown = await req('GET', '/w/acme/');
+  const anonUnknown = await req('GET', '/w/nosuch/');
+  assert.equal(anonKnown.status, 303);
+  assert.equal(anonUnknown.status, 303);
+  assert.match(anonKnown.location, /^\/login\?redirect_to=/);
+  assert.match(anonUnknown.location, /^\/login\?redirect_to=/);
+  const anonPost = await req('POST', '/w/nosuch/ui/action-items/x/answer', {
+    form: { option: 'fast' },
+  });
+  assert.equal(anonPost.status, 401);
+  assert.match(anonPost.text, /Session expired/i);
+
+  // Expired session POST returns the 401 session-expired page.
+  const secret = process.env.TENON_SESSION_SECRET;
+  const expiredId = 'emulator-expired-session';
+  await store.createSession({
+    idHash: hashSessionId(expiredId),
+    userId: aliceUser.id,
+    csrfToken: 'csrf-expired',
+    createdAt: new Date(Date.now() - 7200_000).toISOString(),
+    expiresAt: new Date(Date.now() - 3600_000).toISOString(),
+  });
+  const expiredCookie = `${SESSION_COOKIE}=${buildSessionCookieValue(expiredId, secret)}`;
+  const expiredPost = await req('POST', '/w/acme/ui/action-items/act_acme2/answer', {
+    cookie: expiredCookie,
+    form: { option: 'fast', return: '/w/acme/', _csrf: 'csrf-expired' },
+  });
+  assert.equal(expiredPost.status, 401);
+  assert.match(expiredPost.text, /Session expired/i);
+
+  // Logout revokes the session and clears the cookie.
+  const page = await req('GET', '/w/acme/', { cookie: aliceCookie });
+  const csrf = csrfFrom(page.text);
+  const logout = await req('POST', '/logout', { cookie: aliceCookie, form: { _csrf: csrf } });
+  assert.equal(logout.status, 303);
+  assert.equal(logout.location, '/login');
+  const cleared = logout.setCookies.find((c) => c.startsWith(`${SESSION_COOKIE}=`));
+  assert.ok(cleared);
+  assert.match(cleared, /Max-Age=0/);
+  const afterLogout = await req('GET', '/w/acme/', { cookie: aliceCookie });
+  assert.equal(afterLogout.status, 303);
+  assert.match(afterLogout.location, /^\/login/);
+
+  const relogin = await login('alice@example.com', { sub: 'sub_alice', name: 'Alice' });
+  assert.equal(relogin.status, 303, relogin.text);
+  aliceCookie = cookiePairFrom(relogin);
+  assert.ok(aliceCookie);
+});
+
+test('Firestore auth: invite UI, CSRF on all forms, member roles, last-owner guard', { skip }, async () => {
+  await ensureServer();
+
+  // Invite create/revoke via UI; missing CSRF is rejected.
+  const invitesPage = await req('GET', '/w/acme/invites', { cookie: aliceCookie });
+  assert.equal(invitesPage.status, 200, invitesPage.text);
+  const csrfInv = csrfFrom(invitesPage.text);
+  const noCsrfInvite = await req('POST', '/w/acme/invites', {
+    cookie: aliceCookie, form: { email: 'carol@example.com', role: 'member' },
+  });
+  assert.equal(noCsrfInvite.status, 403);
+  const invite = await req('POST', '/w/acme/invites', {
+    cookie: aliceCookie, form: { email: 'carol@example.com', role: 'member', _csrf: csrfInv },
+  });
+  assert.equal(invite.status, 303, invite.text);
+  const pending = (await store.listInvites('ws_acme')).find((i) => i.email === 'carol@example.com');
+  assert.ok(pending && !pending.accepted_at && !pending.revoked_at);
+  const duplicate = await req('POST', '/w/acme/invites', {
+    cookie: aliceCookie, form: { email: 'carol@example.com', role: 'member', _csrf: csrfInv },
+  });
+  assert.equal(duplicate.status, 409);
+  const revokeInvite = await req('POST', `/w/acme/invites/${pending.id}/revoke`, {
+    cookie: aliceCookie, form: { _csrf: csrfInv },
+  });
+  assert.equal(revokeInvite.status, 303);
+
+  // Add Bob as a member of Acme and give him a session directly (he is not allowlisted).
+  const now = new Date().toISOString();
+  const bob = await store.upsertUser({ googleSub: 'sub_bob_member', email: 'bob@example.com', name: 'Bob', now });
+  await store.createInvite('ws_acme', {
+    id: 'inv_bob_acme', email: 'bob@example.com', role: 'member', invitedBy: 'alice@example.com', now,
+  });
+  await store.claimInvite('ws_acme', 'inv_bob_acme', { userId: bob.id, email: 'bob@example.com', now });
+  const bobSessionId = 'emulator-bob-session';
+  await store.createSession({
+    idHash: hashSessionId(bobSessionId),
+    userId: bob.id,
+    csrfToken: 'bob-csrf-token',
+    createdAt: now,
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  const bobCookie = `${SESSION_COOKIE}=${buildSessionCookieValue(bobSessionId, process.env.TENON_SESSION_SECRET)}`;
+
+  // Non-owner gets 403 on invites and members.
+  assert.equal((await req('GET', '/w/acme/invites', { cookie: bobCookie })).status, 403);
+  assert.equal((await req('GET', '/w/acme/settings/members', { cookie: bobCookie })).status, 403);
+  const bobInvitePost = await req('POST', '/w/acme/invites', {
+    cookie: bobCookie, form: { email: 'dave@example.com', role: 'member', _csrf: 'bob-csrf-token' },
+  });
+  assert.equal(bobInvitePost.status, 403);
+
+  // Keys: CSRF required; members can create/revoke their own keys, not others'.
+  const keysPage = await req('GET', '/w/acme/settings/keys', { cookie: aliceCookie });
+  assert.equal(keysPage.status, 200, keysPage.text);
+  const csrfKeys = csrfFrom(keysPage.text);
+  const noCsrfKey = await req('POST', '/w/acme/settings/keys', {
+    cookie: aliceCookie, form: { label: 'no-csrf' },
+  });
+  assert.equal(noCsrfKey.status, 403);
+  const aliceKeyRes = await req('POST', '/w/acme/settings/keys', {
+    cookie: aliceCookie, form: { label: 'alice-key', _csrf: csrfKeys },
+  });
+  assert.equal(aliceKeyRes.status, 201, aliceKeyRes.text);
+  const aliceKeyId = (await store.listApiKeys('ws_acme')).find((k) => k.label === 'alice-key').id;
+
+  const bobKeysPage = await req('GET', '/w/acme/settings/keys', { cookie: bobCookie });
+  assert.equal(bobKeysPage.status, 200, bobKeysPage.text);
+  const csrfBobKeys = csrfFrom(bobKeysPage.text);
+  const bobKeyRes = await req('POST', '/w/acme/settings/keys', {
+    cookie: bobCookie, form: { label: 'bob-key', _csrf: csrfBobKeys },
+  });
+  assert.equal(bobKeyRes.status, 201, bobKeyRes.text);
+  const bobKeyId = (await store.listApiKeys('ws_acme')).find((k) => k.label === 'bob-key').id;
+  const bobRevokeAlice = await req('POST', `/w/acme/settings/keys/${aliceKeyId}/revoke`, {
+    cookie: bobCookie, form: { _csrf: csrfBobKeys },
+  });
+  assert.equal(bobRevokeAlice.status, 403);
+  const bobRevokeOwn = await req('POST', `/w/acme/settings/keys/${bobKeyId}/revoke`, {
+    cookie: bobCookie, form: { _csrf: csrfBobKeys },
+  });
+  assert.equal(bobRevokeOwn.status, 303);
+
+  // Member role UI: CSRF required, promote/demote, last-owner guard via UI.
+  const membersPage = await req('GET', '/w/acme/settings/members', { cookie: aliceCookie });
+  assert.equal(membersPage.status, 200, membersPage.text);
+  const csrfMembers = csrfFrom(membersPage.text);
+  const noCsrfRole = await req('POST', `/w/acme/settings/members/${bob.id}/role`, {
+    cookie: aliceCookie, form: { role: 'owner' },
+  });
+  assert.equal(noCsrfRole.status, 403);
+  const promote = await req('POST', `/w/acme/settings/members/${bob.id}/role`, {
+    cookie: aliceCookie, form: { role: 'owner', _csrf: csrfMembers },
+  });
+  assert.equal(promote.status, 303, promote.text);
+  assert.equal((await store.getMembership('ws_acme', bob.id)).role, 'owner');
+  const demoteBob = await req('POST', `/w/acme/settings/members/${bob.id}/role`, {
+    cookie: aliceCookie, form: { role: 'member', _csrf: csrfMembers },
+  });
+  assert.equal(demoteBob.status, 303, demoteBob.text);
+  assert.equal((await store.getMembership('ws_acme', bob.id)).role, 'member');
+  const demoteAlice = await req('POST', `/w/acme/settings/members/${aliceUser.id}/role`, {
+    cookie: aliceCookie, form: { role: 'member', _csrf: csrfMembers },
+  });
+  assert.equal(demoteAlice.status, 409);
+  const removeAlice = await req('POST', `/w/acme/settings/members/${aliceUser.id}/remove`, {
+    cookie: aliceCookie, form: { _csrf: csrfMembers },
+  });
+  assert.equal(removeAlice.status, 409);
+  const removeBob = await req('POST', `/w/acme/settings/members/${bob.id}/remove`, {
+    cookie: aliceCookie, form: { _csrf: csrfMembers },
+  });
+  assert.equal(removeBob.status, 303);
+  assert.equal(await store.getMembership('ws_acme', bob.id), null);
+});
+
+test('Firestore auth: cross-workspace GET/PATCH/answer 404 and export isolation', { skip }, async () => {
+  await ensureServer();
+
+  const acmeKeysPage = await req('GET', '/w/acme/settings/keys', { cookie: aliceCookie });
+  const csrfAcme = csrfFrom(acmeKeysPage.text);
+  const acmeKeyRes = await req('POST', '/w/acme/settings/keys', {
+    cookie: aliceCookie, form: { label: 'acme-isolation', _csrf: csrfAcme },
+  });
+  assert.equal(acmeKeyRes.status, 201, acmeKeyRes.text);
+  acmeKey = /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/.exec(acmeKeyRes.text)[0];
+
+  const betaKeysPage = await req('GET', '/w/beta/settings/keys', { cookie: aliceCookie });
+  const csrfBeta = csrfFrom(betaKeysPage.text);
+  const betaKeyRes = await req('POST', '/w/beta/settings/keys', {
+    cookie: aliceCookie, form: { label: 'beta-isolation', _csrf: csrfBeta },
+  });
+  assert.equal(betaKeyRes.status, 201, betaKeyRes.text);
+  betaKey = /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/.exec(betaKeyRes.text)[0];
+
+  const acmeAuth = { authorization: `Bearer ${acmeKey}` };
+  const betaAuth = { authorization: `Bearer ${betaKey}` };
+
+  const getCross = await req('GET', '/api/tasks/tsk_beta', { headers: acmeAuth });
+  assert.equal(getCross.status, 404, getCross.text);
+  const patchCross = await req('PATCH', '/api/tasks/tsk_beta', {
+    headers: acmeAuth, json: { title: 'overwritten' },
+  });
+  assert.equal(patchCross.status, 404, patchCross.text);
+  const answerCross = await req('POST', '/api/action-items/act_beta/answer', {
+    headers: acmeAuth, json: { option: 'fast' },
+  });
+  assert.equal(answerCross.status, 404, answerCross.text);
+  const betaTask = await store.forWorkspace('ws_beta').getTaskRow('tsk_beta');
+  assert.equal(betaTask.title, 'Beta');
+  assert.equal((await store.forWorkspace('ws_beta').getActionItemRow('act_beta')).status, 'open');
+
+  const getCrossOther = await req('GET', '/api/tasks/tsk_acme2', { headers: betaAuth });
+  assert.equal(getCrossOther.status, 404, getCrossOther.text);
+
+  const exp = await req('GET', '/api/export', { headers: acmeAuth });
+  assert.equal(exp.status, 200, exp.text);
+  assert.ok(exp.json.tasks.every((t) => t.id !== 'tsk_beta'));
+  assert.ok(exp.json.tasks.some((t) => t.id === 'tsk_acme2'));
+
+  const unknownHeader = await req('GET', '/api/queue', {
+    headers: { ...acmeAuth, 'x-tenon-workspace': 'nosuch' },
+  });
+  assert.equal(unknownHeader.status, 403);
+  assert.equal(unknownHeader.json.error, 'workspace_mismatch');
+});
+
+test('Firestore auth: read rate limit 600/min, key and session touch throttling', { skip }, async () => {
+  await ensureServer();
+
+  const keysPage = await req('GET', '/w/acme/settings/keys', { cookie: aliceCookie });
+  const csrf = csrfFrom(keysPage.text);
+  const created = await req('POST', '/w/acme/settings/keys', {
+    cookie: aliceCookie, form: { label: 'read-limit', _csrf: csrf },
+  });
+  assert.equal(created.status, 201, created.text);
+  const key = /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/.exec(created.text)[0];
+  const auth = { authorization: `Bearer ${key}` };
+  const prefix = key.slice(0, 12);
+
+  // Key last_used_at is written once and throttled for API_KEY_TOUCH_MS (60s).
+  const first = await req('GET', '/api/queue', { headers: auth });
+  assert.equal(first.status, 200, first.text);
+  const used1 = (await store.findApiKeysByPrefix(prefix))[0].last_used_at;
+  assert.ok(used1);
+  await req('GET', '/api/queue', { headers: auth });
+  const used2 = (await store.findApiKeysByPrefix(prefix))[0].last_used_at;
+  assert.equal(used2, used1);
+
+  // Session last_seen_at is also throttled (SESSION_TOUCH_MS = 1h).
+  const rawCookie = aliceCookie.slice(`${SESSION_COOKIE}=`.length);
+  const sessionId = rawCookie.slice(0, rawCookie.indexOf('.'));
+  const idHash = hashSessionId(sessionId);
+  assert.equal((await req('GET', '/w/acme/', { cookie: aliceCookie })).status, 200);
+  const seen1 = (await store.getSession(idHash)).last_seen_at;
+  assert.ok(seen1);
+  await req('GET', '/w/acme/', { cookie: aliceCookie });
+  assert.equal((await store.getSession(idHash)).last_seen_at, seen1);
+
+  // Read rate limit: 600 requests/minute, then 429 with Retry-After.
+  let allowed = 0;
+  let limited = null;
+  for (let i = 0; i < 700; i += 1) {
+    const res = await req('GET', '/api/queue', { headers: auth });
+    if (res.status === 429) { limited = res; break; }
+    assert.equal(res.status, 200, res.text);
+    allowed += 1;
+  }
+  assert.ok(limited, 'expected 429 after the read budget is spent');
+  assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+  assert.ok(allowed >= 595, `expected ~600 allowed, got ${allowed}`);
+});
+
+test('Firestore auth: create-workspace --owner-user-id resolves on first login', { skip }, async () => {
+  await ensureServer();
+
+  const uid = `usr_${sha256Hex('sub_pending_owner').slice(0, 12)}`;
+  await store.createWorkspace({
+    id: 'ws_pending', name: 'Pending Co', slug: 'pending', ownerUserId: uid,
+    createdBy: 'cli', now: new Date().toISOString(),
+  });
+  const res = await login('pending@example.com', { sub: 'sub_pending_owner', name: 'Pending' });
+  assert.equal(res.status, 303, res.text);
+  const cookie = cookiePairFrom(res);
+  assert.ok(cookie);
+  const root = await req('GET', '/', { cookie });
+  assert.equal(root.status, 303);
+  assert.equal(root.location, '/w/pending/');
+  const user = await store.getUser(uid);
+  assert.ok(user);
+  assert.ok(Array.isArray(user.workspace_ids) && user.workspace_ids.includes('ws_pending'));
+  const memberships = await store.listUserWorkspaces(uid);
+  assert.ok(memberships.some((m) => m.workspace_id === 'ws_pending' && m.role === 'owner'));
 });

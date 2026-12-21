@@ -17,7 +17,7 @@ import {
   parseBearerToken,
   validateRedirectTo,
   safeHostedReturnPath,
-  FixedWindowLimiter,
+  TokenBucketLimiter,
   hashSessionId,
 } from '../lib/auth.mjs';
 
@@ -90,17 +90,22 @@ test('redirect and hosted return allowlists reject external and traversal target
   assert.equal(safeHostedReturnPath('/w/acme/settings/keys', '/w/acme/'), '/w/acme/');
 });
 
-test('fixed window limiter blocks after max and reports Retry-After seconds', () => {
+test('token bucket limiter allows max burst, refills continuously, reports Retry-After', () => {
   let now = 1_000_000;
-  const limiter = new FixedWindowLimiter({ windowMs: 60_000, max: 3, now: () => now });
+  const limiter = new TokenBucketLimiter({ windowMs: 60_000, max: 3, now: () => now });
   assert.equal(limiter.hit('a').allowed, true);
   assert.equal(limiter.hit('a').allowed, true);
   assert.equal(limiter.hit('a').allowed, true);
   const blocked = limiter.hit('a');
   assert.equal(blocked.allowed, false);
-  assert.ok(blocked.retryAfter >= 1 && blocked.retryAfter <= 60);
+  // 3 tokens per 60s = one token every 20s.
+  assert.ok(blocked.retryAfter >= 1 && blocked.retryAfter <= 20);
   assert.equal(limiter.hit('b').allowed, true);
-  now += 60_001;
+  // Continuous refill: one token after 20s, not a full window reset.
+  now += 20_000;
+  assert.equal(limiter.hit('a').allowed, true);
+  assert.equal(limiter.hit('a').allowed, false);
+  now += 60_000;
   assert.equal(limiter.hit('a').allowed, true);
 });
 

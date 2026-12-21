@@ -161,6 +161,16 @@ test('anonymous requests: hosted health, login page, redirects, API 401', async 
   assert.equal(wsPage.status, 303);
   assert.match(wsPage.location, /^\/login\?redirect_to=/);
 
+  // Unknown slugs get the same login redirect as known ones (no slug oracle).
+  const unknownWs = await req('GET', '/w/nosuch/');
+  assert.equal(unknownWs.status, 303);
+  assert.match(unknownWs.location, /^\/login\?redirect_to=/);
+  const anonPost = await req('POST', '/w/nosuch/ui/action-items/x/answer', {
+    form: { option: 'fast' },
+  });
+  assert.equal(anonPost.status, 401);
+  assert.match(anonPost.text, /Session expired/i);
+
   const loginPage = await req('GET', '/login');
   assert.equal(loginPage.status, 200);
   assert.match(loginPage.text, /\/auth\/google\/start/);
@@ -263,6 +273,53 @@ test('single-workspace user redirects from /; non-member gets 404', async () => 
   // Bob's session cannot be used on the API either.
   const apiWithCookie = await req('GET', '/api/queue', { cookie: bobCookie });
   assert.equal(apiWithCookie.status, 401);
+});
+
+test('SQLite auth: keys are workspace-scoped (cross-workspace 404, queue/export isolated)', async () => {
+  const acme = store.forWorkspace('ws_acme');
+  const gamma = store.forWorkspace('ws_gamma');
+  seedTaskAndItem(acme, { taskId: 'tsk_secret', itemId: 'act_secret', title: 'Acme secret task' });
+  seedTaskAndItem(gamma, { taskId: 'tsk_gamma', itemId: 'act_gamma', title: 'Gamma task' });
+
+  const keysPage = await req('GET', '/w/gamma/settings/keys', { cookie: bobCookie });
+  assert.equal(keysPage.status, 200, keysPage.text);
+  const csrf = csrfFrom(keysPage.text);
+  const created = await req('POST', '/w/gamma/settings/keys', {
+    cookie: bobCookie,
+    form: { label: 'gamma-agent', _csrf: csrf },
+  });
+  assert.equal(created.status, 201, created.text);
+  const gammaKey = /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/.exec(created.text)[0];
+  const auth = { authorization: `Bearer ${gammaKey}` };
+
+  const get = await req('GET', '/api/tasks/tsk_secret', { headers: auth });
+  assert.equal(get.status, 404, get.text);
+  const patch = await req('PATCH', '/api/tasks/tsk_secret', {
+    headers: auth,
+    json: { title: 'overwritten by gamma key' },
+  });
+  assert.equal(patch.status, 404, patch.text);
+  const answer = await req('POST', '/api/action-items/act_secret/answer', {
+    headers: auth,
+    json: { option: 'fast' },
+  });
+  assert.equal(answer.status, 404, answer.text);
+  assert.equal(acme.getTaskRow('tsk_secret').title, 'Acme secret task');
+  assert.equal(acme.getActionItemRow('act_secret').status, 'open');
+
+  const queue = await req('GET', '/api/queue', { headers: auth });
+  assert.equal(queue.status, 200, queue.text);
+  assert.ok(queue.json.items.every((it) => it.task_id !== 'tsk_secret'));
+  assert.ok(queue.json.items.some((it) => it.task_id === 'tsk_gamma'));
+
+  const exp = await req('GET', '/api/export', { headers: auth });
+  assert.equal(exp.status, 200);
+  assert.ok(exp.json.tasks.every((t) => t.id !== 'tsk_secret'));
+  assert.ok(exp.json.tasks.some((t) => t.id === 'tsk_gamma'));
+  assert.ok(exp.json.action_items.every((it) => it.id !== 'act_secret'));
+
+  const own = await req('GET', '/api/tasks/tsk_gamma', { headers: auth });
+  assert.equal(own.status, 200, own.text);
 });
 
 test('CSRF on UI forms; answer attributes actor from session email', async () => {
@@ -379,12 +436,12 @@ test('API key mint (shown once), list, bearer auth, actor attribution, revoke', 
   assert.ok(createdEvent);
   assert.equal(createdEvent.actor, 'chief-of-staff', 'key label wins over body actor');
 
-  // Per-key write rate limit: 60 writes/minute, then 429 with Retry-After.
+  // Per-key write rate limit: 60 writes/minute (token bucket), then 429 with Retry-After.
   let limitedWrite = null;
-  for (let i = 0; i < 65; i += 1) {
-    const res = await req('POST', '/api/goals', {
+  for (let i = 0; i < 80; i += 1) {
+    const res = await req('POST', '/api/heartbeat', {
       headers: { authorization: `Bearer ${apiKey}` },
-      json: { title: `Rate goal ${i}`, outcome: 'Rate limit check' },
+      json: { tasks_checked: 0, transitions: 0, items_created: 0, errors: 0 },
     });
     if (res.status === 429) { limitedWrite = res; break; }
     assert.equal(res.status, 201, res.text);
@@ -403,8 +460,8 @@ test('API key mint (shown once), list, bearer auth, actor attribution, revoke', 
   });
   assert.equal(match.status, 200);
 
-  // SQLite task tables are single-tenant by design (Phase 0); cross-workspace data
-  // isolation for keys is covered by the Firestore emulator auth suite.
+  // Cross-workspace data isolation is covered by the dedicated test above (SQLite)
+  // and by the Firestore emulator auth suite.
 
   // Revoke via UI; old key stops working.
   const listedPage = await req('GET', '/w/acme/settings/keys', { cookie: aliceCookie });
@@ -500,6 +557,26 @@ test('owner invites, member roles, non-owner 403, last-owner guard', async () =>
   });
   assert.equal(removeBob.status, 303);
   assert.equal(await store.getMembership('ws_acme', bob.id), null);
+});
+
+test('SQLite auth: create-workspace --owner-user-id resolves on first login', async () => {
+  const { sha256Hex } = await import('../lib/core.mjs');
+  const ownerUid = `usr_${sha256Hex('sub_pending_owner').slice(0, 12)}`;
+  await store.createWorkspace({
+    id: 'ws_pending', name: 'Pending Co', slug: 'pending', ownerUserId: ownerUid,
+    createdBy: 'cli', now: new Date().toISOString(),
+  });
+  const { res } = await login('pending@example.com', { sub: 'sub_pending_owner', name: 'Pending' });
+  assert.equal(res.status, 303, res.text);
+  const cookie = cookiePairFrom(res);
+  assert.ok(cookie);
+  const root = await req('GET', '/', { cookie });
+  assert.equal(root.status, 303);
+  assert.equal(root.location, '/w/pending/');
+  const user = await store.getUserByGoogleSub('sub_pending_owner');
+  assert.equal(user.id, ownerUid);
+  const memberships = await store.listUserWorkspaces(user.id);
+  assert.ok(memberships.some((m) => m.workspace_id === 'ws_pending' && m.role === 'owner'));
 });
 
 test('login endpoints rate limit per IP with 429 and Retry-After', async () => {
