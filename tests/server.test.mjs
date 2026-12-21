@@ -1,0 +1,702 @@
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-server-test-'));
+process.env.TASKS_DB = path.join(tmpDir, 'tasks.sqlite');
+process.env.PORT = '0';
+process.env.HOST = '127.0.0.1';
+
+const { server, db } = await import('../server.mjs');
+if (!server.listening) await once(server, 'listening');
+const base = `http://127.0.0.1:${server.address().port}`;
+
+after(async () => {
+  server.closeAllConnections?.();
+  await new Promise((resolve) => server.close(resolve));
+  try {
+    db.close();
+  } catch {
+    // ignore
+  }
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+let seq = 0;
+function uniq(prefix) {
+  seq += 1;
+  return `${prefix}-${seq}-${Date.now()}`;
+}
+
+async function api(method, pathname, body, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  let payload;
+  if (body !== undefined) {
+    headers['content-type'] = headers['content-type'] ?? 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const res = await fetch(base + pathname, {
+    method,
+    headers,
+    body: payload,
+    redirect: 'manual',
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // not JSON
+  }
+  return { status: res.status, headers: res.headers, json, text };
+}
+
+async function formPost(pathname, fields, opts = {}) {
+  const res = await fetch(base + pathname, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/x-www-form-urlencoded',
+      ...(opts.headers || {}),
+    },
+    body: new URLSearchParams(fields).toString(),
+    redirect: 'manual',
+  });
+  return { status: res.status, headers: res.headers, text: await res.text() };
+}
+
+async function makeTask(extra = {}) {
+  const r = await api('POST', '/api/tasks', { title: uniq('Task'), ...extra });
+  assert.equal(r.status, 201, r.text);
+  return r.json.task;
+}
+
+async function makeItem(taskId, body) {
+  return api('POST', `/api/tasks/${taskId}/action-items`, {
+    headline: uniq('Headline'),
+    question: 'What should happen?',
+    ...body,
+  });
+}
+
+function eventTypes(events) {
+  return events.map((e) => e.type);
+}
+
+test('kind derivation, validation, and option normalization', async () => {
+  const t1 = await makeTask();
+  const r1 = await makeItem(t1.id, { options: ['Alpha', 'Beta'] });
+  assert.equal(r1.status, 201, r1.text);
+  assert.equal(r1.json.action_item.kind, 'decision');
+  assert.deepEqual(r1.json.action_item.options, [
+    { key: 'Alpha', label: 'Alpha' },
+    { key: 'Beta', label: 'Beta' },
+  ]);
+
+  const t2 = await makeTask();
+  const r2 = await makeItem(t2.id, {});
+  assert.equal(r2.status, 201, r2.text);
+  assert.equal(r2.json.action_item.kind, 'info');
+  assert.deepEqual(r2.json.action_item.options, []);
+
+  const t3 = await makeTask();
+  const r3 = await makeItem(t3.id, { kind: 'action' });
+  assert.equal(r3.status, 201, r3.text);
+  assert.equal(r3.json.action_item.kind, 'action');
+
+  const t4 = await makeTask();
+  const r4 = await makeItem(t4.id, {
+    kind: 'decision',
+    options: [
+      { key: 'yes', label: 'Yes', consequence: 'Ship it', recommended: true },
+      'No',
+    ],
+  });
+  assert.equal(r4.status, 201, r4.text);
+  assert.deepEqual(r4.json.action_item.options, [
+    { key: 'yes', label: 'Yes', consequence: 'Ship it', recommended: true },
+    { key: 'No', label: 'No' },
+  ]);
+
+  const t5 = await makeTask();
+  assert.equal((await makeItem(t5.id, { kind: 'bogus' })).status, 400);
+  assert.equal((await makeItem(t5.id, { kind: 'decision' })).status, 400);
+  assert.equal((await makeItem(t5.id, { kind: 'decision', options: [] })).status, 400);
+  assert.equal(
+    (await makeItem(t5.id, { kind: 'decision', options: ['1', '2', '3', '4', '5'] })).status,
+    400
+  );
+  assert.equal((await makeItem(t5.id, { kind: 'action', options: ['x'] })).status, 400);
+  assert.equal((await makeItem(t5.id, { kind: 'info', options: ['x'] })).status, 400);
+  assert.equal(
+    (await makeItem(t5.id, {
+      kind: 'decision',
+      options: [
+        { key: 'dup', label: 'One' },
+        { key: 'dup', label: 'Two' },
+      ],
+    })).status,
+    400
+  );
+});
+
+test('decision answer by option moves task to scheduled and logs both events', async () => {
+  const task = await makeTask();
+  const created = await makeItem(task.id, {
+    kind: 'decision',
+    options: [
+      { key: 'yes', label: 'Yes, ship it', recommended: true },
+      { key: 'no', label: 'No, wait' },
+    ],
+  });
+  const item = created.json.action_item;
+
+  const answered = await api('POST', `/api/action-items/${item.id}/answer`, { option: 'yes' });
+  assert.equal(answered.status, 200, answered.text);
+  assert.equal(answered.json.action_item.status, 'answered');
+  assert.equal(answered.json.action_item.answer_option, 'yes');
+  assert.equal(answered.json.action_item.answer, 'option: yes');
+  assert.equal(answered.json.action_item.answered_by, 'owner');
+  assert.ok(answered.json.action_item.answered_at);
+
+  assert.equal(answered.json.task.state, 'scheduled');
+  assert.equal(answered.json.task.action_item_id, null);
+  assert.ok(answered.json.task.next_check_at);
+  assert.notEqual(answered.json.task.state, 'done');
+
+  const detail = await api('GET', `/api/tasks/${task.id}`);
+  const answeredEvent = detail.json.history.find((e) => e.type === 'action_item_answered');
+  assert.deepEqual(answeredEvent.data, {
+    kind: 'decision',
+    option: 'yes',
+    answer: 'option: yes',
+  });
+  const transitioned = detail.json.history.find(
+    (e) => e.type === 'task_transitioned' && e.data && e.data.reason === 'action item answered'
+  );
+  assert.ok(transitioned);
+  assert.equal(transitioned.data.from, 'blocked_on_owner');
+  assert.equal(transitioned.data.to, 'scheduled');
+  assert.equal(transitioned.data.action_item_id, item.id);
+
+  // Submitting a label for a legacy-style option normalizes to its key.
+  const task2 = await makeTask();
+  const created2 = await makeItem(task2.id, {
+    kind: 'decision',
+    options: [{ key: 'k1', label: 'Friendly label' }],
+  });
+  const labelAnswer = await api('POST', `/api/action-items/${created2.json.action_item.id}/answer`, {
+    option: 'Friendly label',
+  });
+  assert.equal(labelAnswer.status, 200, labelAnswer.text);
+  assert.equal(labelAnswer.json.action_item.answer_option, 'k1');
+});
+
+test('decision Other free text, action I did it, info text answer', async () => {
+  const t1 = await makeTask();
+  const d = await makeItem(t1.id, { kind: 'decision', options: ['A', 'B'] });
+  const dAns = await api('POST', `/api/action-items/${d.json.action_item.id}/answer`, {
+    answer: '  Something else  ',
+  });
+  assert.equal(dAns.status, 200, dAns.text);
+  assert.equal(dAns.json.action_item.answer, 'Something else');
+  assert.equal(dAns.json.action_item.answer_option, null);
+  assert.equal(dAns.json.action_item.status, 'answered');
+  assert.equal(dAns.json.task.state, 'scheduled');
+
+  const t2 = await makeTask();
+  const a = await makeItem(t2.id, { kind: 'action' });
+  const aAns = await api('POST', `/api/action-items/${a.json.action_item.id}/answer`, {
+    note: 'did it in chat',
+  });
+  assert.equal(aAns.status, 200, aAns.text);
+  assert.equal(aAns.json.action_item.answer, 'done');
+  assert.equal(aAns.json.action_item.answer_note, 'did it in chat');
+  assert.equal(aAns.json.action_item.answered_by, 'owner');
+  assert.equal(aAns.json.task.state, 'scheduled');
+
+  const t3 = await makeTask();
+  const i = await makeItem(t3.id, { kind: 'info' });
+  const iAns = await api('POST', `/api/action-items/${i.json.action_item.id}/answer`, {
+    answer: 'the info you asked for',
+  });
+  assert.equal(iAns.status, 200, iAns.text);
+  assert.equal(iAns.json.action_item.answer, 'the info you asked for');
+  assert.equal(iAns.json.action_item.answer_option, null);
+  assert.equal(iAns.json.task.state, 'scheduled');
+});
+
+test('answer validation: empty, unknown option, info option, too long, double answer', async () => {
+  const task = await makeTask();
+  const item = (await makeItem(task.id, { kind: 'decision', options: ['A', 'B'] })).json.action_item;
+
+  assert.equal(
+    (await api('POST', `/api/action-items/${item.id}/answer`, { answer: '   ' })).status,
+    400
+  );
+  assert.equal(
+    (await api('POST', `/api/action-items/${item.id}/answer`, {})).status,
+    400
+  );
+  assert.equal(
+    (await api('POST', `/api/action-items/${item.id}/answer`, { option: 'C' })).status,
+    400
+  );
+  assert.equal(
+    (await api('POST', `/api/action-items/${item.id}/answer`, {
+      option: 'A',
+      answer: 'both',
+    })).status,
+    400
+  );
+  assert.equal(
+    (await api('POST', `/api/action-items/${item.id}/answer`, { answer: 'x'.repeat(4001) })).status,
+    400
+  );
+
+  const infoTask = await makeTask();
+  const info = (await makeItem(infoTask.id, { kind: 'info' })).json.action_item;
+  assert.equal(
+    (await api('POST', `/api/action-items/${info.id}/answer`, { option: 'A' })).status,
+    400
+  );
+  assert.equal(
+    (await api('POST', `/api/action-items/${info.id}/answer`, { answer: '' })).status,
+    400
+  );
+
+  const actionTask = await makeTask();
+  const action = (await makeItem(actionTask.id, { kind: 'action' })).json.action_item;
+  assert.equal(
+    (await api('POST', `/api/action-items/${action.id}/answer`, { option: 'A' })).status,
+    400
+  );
+
+  // Failed validation leaves the item open and the task blocked.
+  const still = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(still.json.action_items[0].status, 'open');
+  assert.equal(still.json.task.state, 'blocked_on_owner');
+
+  const ok = await api('POST', `/api/action-items/${item.id}/answer`, { option: 'A' });
+  assert.equal(ok.status, 200, ok.text);
+  const again = await api('POST', `/api/action-items/${item.id}/answer`, { option: 'B' });
+  assert.equal(again.status, 409, again.text);
+  assert.equal(again.json.error, 'Action item is already answered');
+});
+
+test('answering an item whose task already left blocked_on_owner only records the answer', async () => {
+  const task = await makeTask();
+  const item = (await makeItem(task.id, { kind: 'info' })).json.action_item;
+  const before = (await api('GET', `/api/tasks/${task.id}`)).json.task;
+  const nextCheck = before.next_check_at;
+  db.prepare("UPDATE tasks SET state = 'scheduled' WHERE id = ?").run(task.id);
+
+  const res = await api('POST', `/api/action-items/${item.id}/answer`, { answer: 'late answer' });
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.action_item.status, 'answered');
+  assert.equal(res.json.task.state, 'scheduled');
+  assert.equal(res.json.task.next_check_at, nextCheck);
+
+  const detail = await api('GET', `/api/tasks/${task.id}`);
+  assert.ok(detail.json.history.some((e) => e.type === 'action_item_answered'));
+  assert.equal(
+    detail.json.history.some(
+      (e) => e.type === 'task_transitioned' && e.data && e.data.reason === 'action item answered'
+    ),
+    false
+  );
+});
+
+test('UI defer and drop: presets, hidden from queue, reason required', async () => {
+  const task = await makeTask();
+  const item = (await makeItem(task.id, { kind: 'decision', options: ['A', 'B'] })).json.action_item;
+
+  const badDefer = await formPost(`/ui/action-items/${item.id}/defer`, {
+    defer_hours: '0',
+    return: '/',
+  });
+  assert.equal(badDefer.status, 303);
+  assert.match(badDefer.headers.get('location'), /flash=bad_defer/);
+
+  const deferred = await formPost(`/ui/action-items/${item.id}/defer`, {
+    defer_hours: '24',
+    return: '/',
+  });
+  assert.equal(deferred.status, 303);
+  assert.equal(deferred.headers.get('location'), `/?flash=deferred&item=${item.id}`);
+
+  const afterDefer = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(afterDefer.json.action_items[0].status, 'deferred');
+  assert.ok(afterDefer.json.action_items[0].deferred_until);
+  const hours = (Date.parse(afterDefer.json.action_items[0].deferred_until) - Date.now()) / 3600000;
+  assert.ok(hours > 23.5 && hours <= 24.1, `deferred_until ~24h, got ${hours}`);
+  assert.equal(afterDefer.json.task.state, 'blocked_on_owner');
+
+  const queue = await api('GET', '/api/queue');
+  assert.equal(queue.json.items.some((i) => i.id === item.id), false);
+
+  const dropEmpty = await formPost(`/ui/action-items/${item.id}/drop`, {
+    reason: '   ',
+    return: '/',
+  });
+  assert.equal(dropEmpty.status, 303);
+  assert.match(dropEmpty.headers.get('location'), /flash=reason_required/);
+  const stillDeferred = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(stillDeferred.json.action_items[0].status, 'deferred');
+  assert.equal(stillDeferred.json.task.state, 'blocked_on_owner');
+
+  const drop = await formPost(`/ui/action-items/${item.id}/drop`, {
+    reason: 'Not needed anymore',
+    return: '/',
+  });
+  assert.equal(drop.status, 303);
+  assert.match(drop.headers.get('location'), /flash=dropped/);
+  const afterDrop = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(afterDrop.json.action_items[0].status, 'dropped');
+  assert.equal(afterDrop.json.action_items[0].drop_reason, 'Not needed anymore');
+  assert.equal(afterDrop.json.task.state, 'dropped');
+  assert.equal(afterDrop.json.task.action_item_id, null);
+
+  // JSON drop still requires a reason.
+  const t2 = await makeTask();
+  const item2 = (await makeItem(t2.id, { kind: 'info' })).json.action_item;
+  const jsonDrop = await api('POST', `/api/action-items/${item2.id}/drop`, {});
+  assert.equal(jsonDrop.status, 400);
+  assert.equal(jsonDrop.json.error, 'reason is required and must be a non-empty string');
+});
+
+test('UI HTML forms: controls render, 303 + flash, return allowlist, same-origin, actor ignored, GET no mutation', async () => {
+  const goalRes = await api('POST', '/api/goals', {
+    title: uniq('Goal'),
+    outcome: 'Test the UI resolution path',
+  });
+  assert.equal(goalRes.status, 201, goalRes.text);
+  const goal = goalRes.json.goal;
+  const task = await makeTask({ goal_id: goal.id, title: uniq('UI task') });
+  const created = await makeItem(task.id, {
+    kind: 'decision',
+    headline: uniq('Pick a path'),
+    question: 'Which path?',
+    options: [
+      { key: 'fast', label: 'Fast path', consequence: 'Ship today', recommended: true },
+      { key: 'safe', label: 'Safe path', consequence: 'Ship next week' },
+    ],
+  });
+  const item = created.json.action_item;
+
+  // Goal page shows controls, the recommended badge, Other, and More.
+  const goalPage = await fetch(`${base}/goals/${goal.id}`);
+  const goalHtml = await goalPage.text();
+  assert.equal(goalPage.status, 200);
+  assert.match(goalHtml, new RegExp(`/ui/action-items/${item.id}/answer`));
+  assert.match(goalHtml, /name="option" value="fast"/);
+  assert.match(goalHtml, /Recommended/);
+  assert.match(goalHtml, /Other answer…/);
+  assert.match(goalHtml, /<summary>More<\/summary>/);
+  assert.match(goalHtml, /\+4h/);
+  assert.match(goalHtml, /\+1 day/);
+  assert.match(goalHtml, /\+3 days/);
+  assert.match(goalHtml, /name="reason"/);
+  assert.match(goalHtml, /<details class="more">/);
+
+  // Home page shows controls in the queue and a compact anchor link on the goal card.
+  const homeHtml = await (await fetch(`${base}/`)).text();
+  assert.match(homeHtml, new RegExp(`id="item-${item.id}"`));
+  assert.match(homeHtml, new RegExp(`href="/#item-${item.id}"`));
+  assert.match(homeHtml, new RegExp(`/ui/action-items/${item.id}/answer`));
+  // No duplicate forms/ids in the compact goal card.
+  assert.equal((homeHtml.match(new RegExp(`id="item-${item.id}"`, 'g')) || []).length, 1);
+
+  // GET /ui never mutates.
+  const getUi = await fetch(`${base}/ui/action-items/${item.id}/answer`, { redirect: 'manual' });
+  assert.equal(getUi.status, 405);
+  assert.equal((await api('GET', `/api/tasks/${task.id}`)).json.action_items[0].status, 'open');
+
+  // Cross-origin POST is rejected.
+  const evil = await formPost(
+    `/ui/action-items/${item.id}/answer`,
+    { option: 'fast', return: '/' },
+    { headers: { origin: 'http://evil.example' } }
+  );
+  assert.equal(evil.status, 403);
+  assert.equal((await api('GET', `/api/tasks/${task.id}`)).json.action_items[0].status, 'open');
+
+  // Same-origin form POST works, ignores form actor, and redirects to the goal page with flash.
+  const sameOrigin = await formPost(
+    `/ui/action-items/${item.id}/answer`,
+    { option: 'fast', return: `/goals/${goal.id}`, actor: 'someone' },
+    { headers: { origin: base, 'sec-fetch-site': 'same-origin' } }
+  );
+  assert.equal(sameOrigin.status, 303);
+  assert.equal(
+    sameOrigin.headers.get('location'),
+    `/goals/${goal.id}?flash=answered&item=${item.id}`
+  );
+  const after = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(after.json.action_items[0].answered_by, 'owner');
+  assert.equal(after.json.action_items[0].answer_option, 'fast');
+  assert.equal(after.json.task.state, 'scheduled');
+
+  // Flash renders server-side from the item, and the Closed list shows the answer.
+  const flashPage = await fetch(base + sameOrigin.headers.get('location'));
+  const flashHtml = await flashPage.text();
+  assert.match(flashHtml, /Answered: .* — Fast path/);
+  assert.match(flashHtml, /<summary>Closed/);
+  assert.match(flashHtml, /option: Fast path/);
+  assert.match(flashHtml, /0 blocked on owner/);
+
+  // Home queue drops the item.
+  const homeAfter = await (await fetch(`${base}/`)).text();
+  assert.doesNotMatch(homeAfter, new RegExp(`id="item-${item.id}"`));
+
+  // Re-posting the same answer redirects with already_answered and a friendly flash.
+  const repeat = await formPost(`/ui/action-items/${item.id}/answer`, {
+    option: 'fast',
+    return: '/',
+  });
+  assert.equal(repeat.status, 303);
+  assert.match(repeat.headers.get('location'), /flash=already_answered/);
+  const repeatPage = await (await fetch(base + repeat.headers.get('location'))).text();
+  assert.match(repeatPage, /Already answered: option: fast/);
+
+  // Open redirect is blocked by the return allowlist.
+  const t2 = await makeTask();
+  const item2 = (await makeItem(t2.id, { kind: 'info' })).json.action_item;
+  const evilReturn = await formPost(`/ui/action-items/${item2.id}/answer`, {
+    answer: 'hello',
+    return: 'https://evil.example/phish',
+  });
+  assert.equal(evilReturn.status, 303);
+  assert.equal(evilReturn.headers.get('location'), `/?flash=answered_text&item=${item2.id}`);
+
+  // Empty answer and unknown option map to allowlisted flashes.
+  const t3 = await makeTask();
+  const info = (await makeItem(t3.id, { kind: 'info' })).json.action_item;
+  const empty = await formPost(`/ui/action-items/${info.id}/answer`, {
+    answer: '   ',
+    return: '/',
+  });
+  assert.equal(empty.status, 303);
+  assert.match(empty.headers.get('location'), /flash=empty_answer/);
+  assert.match(await (await fetch(base + empty.headers.get('location'))).text(), /Answer cannot be empty/);
+
+  const t4 = await makeTask();
+  const dec = (await makeItem(t4.id, { kind: 'decision', options: ['A', 'B'] })).json.action_item;
+  const unknown = await formPost(`/ui/action-items/${dec.id}/answer`, {
+    option: 'forged',
+    return: '/',
+  });
+  assert.equal(unknown.status, 303);
+  assert.match(unknown.headers.get('location'), /flash=unknown_option/);
+  assert.equal((await api('GET', `/api/tasks/${t4.id}`)).json.action_items[0].status, 'open');
+
+  // Form actor is ignored on info/action too; action has no fields and records done.
+  const t5 = await makeTask();
+  const action = (await makeItem(t5.id, { kind: 'action' })).json.action_item;
+  const actionForm = await formPost(`/ui/action-items/${action.id}/answer`, {
+    return: '/',
+    actor: 'mallory',
+  });
+  assert.equal(actionForm.status, 303);
+  assert.match(actionForm.headers.get('location'), /flash=done/);
+  const actionAfter = await api('GET', `/api/tasks/${t5.id}`);
+  assert.equal(actionAfter.json.action_items[0].answer, 'done');
+  assert.equal(actionAfter.json.action_items[0].answered_by, 'owner');
+});
+
+test('goal page keeps deferred items inline with active controls and dropped items under Closed', async () => {
+  const goal = (await api('POST', '/api/goals', {
+    title: uniq('Closed goal'),
+    outcome: 'Check closed list rendering',
+  })).json.goal;
+  const task = await makeTask({ goal_id: goal.id });
+  const item = (await makeItem(task.id, { kind: 'info', headline: uniq('Deferred item') }))
+    .json.action_item;
+
+  const defer = await formPost(`/ui/action-items/${item.id}/defer`, {
+    defer_hours: '4',
+    return: `/goals/${goal.id}`,
+  });
+  assert.equal(defer.status, 303);
+  const page = await (await fetch(base + defer.headers.get('location'))).text();
+  assert.match(page, /Deferred until/);
+  assert.match(page, new RegExp(`/ui/action-items/${item.id}/answer`));
+  assert.doesNotMatch(page, /<details class="closed">/);
+  assert.match(page, /In progress \(1\)/);
+  assert.match(page, /1 in progress \(1 blocked on owner\)/);
+
+  const drop = await formPost(`/ui/action-items/${item.id}/drop`, {
+    reason: 'No longer relevant',
+    return: `/goals/${goal.id}`,
+  });
+  assert.equal(drop.status, 303);
+  const page2 = await (await fetch(base + drop.headers.get('location'))).text();
+  assert.match(page2, /Dropped: No longer relevant/);
+  assert.match(page2, /<details class="closed"><summary>Closed: 1 tasks · 1 items<\/summary>/);
+  assert.match(page2, /Closed tasks \(1\)/);
+  assert.match(page2, /Closed items \(1\)/);
+});
+
+test('JSON API writes require JSON content-type and same-origin when headers are present', async () => {
+  const noCt = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    body: JSON.stringify({ title: 'no content type' }),
+  });
+  assert.equal(noCt.status, 415);
+
+  const formCt = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: 'title=form',
+  });
+  assert.equal(formCt.status, 415);
+
+  const crossOrigin = await api(
+    'POST',
+    '/api/tasks',
+    { title: 'cross origin' },
+    { headers: { origin: 'http://evil.example' } }
+  );
+  assert.equal(crossOrigin.status, 403);
+
+  const crossSite = await api(
+    'POST',
+    '/api/tasks',
+    { title: 'cross site' },
+    { headers: { 'sec-fetch-site': 'cross-site' } }
+  );
+  assert.equal(crossSite.status, 403);
+
+  const sameOrigin = await api(
+    'POST',
+    '/api/tasks',
+    { title: uniq('same origin') },
+    { headers: { origin: base, 'sec-fetch-site': 'same-origin' } }
+  );
+  assert.equal(sameOrigin.status, 201, sameOrigin.text);
+});
+
+test('AGENTS.md quickstart matches the real API endpoints', async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const agentsMd = fs.readFileSync(path.join(repoRoot, 'AGENTS.md'), 'utf8');
+  assert.match(agentsMd, /\/api\/goals/);
+  assert.match(agentsMd, /\/api\/tasks/);
+  assert.match(agentsMd, /\/api\/queue/);
+  assert.match(agentsMd, /\/api\/action-items\/:id\/answer/);
+  assert.match(agentsMd, /kind/);
+  assert.match(agentsMd, /\/ui\/action-items/);
+
+  // 1. GET /health
+  const health = await api('GET', '/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.json.ok, true);
+
+  // 2. POST /api/goals
+  const goalRes = await api('POST', '/api/goals', {
+    title: 'Ship agent onboarding',
+    outcome: 'Every new agent is productive in one session',
+    owner_agent: 'my-agent',
+  });
+  assert.equal(goalRes.status, 201, goalRes.text);
+  const goalId = goalRes.json.goal.id;
+  assert.match(goalId, /^goal_/);
+
+  // 3. POST /api/tasks
+  const taskRes = await api('POST', '/api/tasks', {
+    title: 'Draft onboarding doc',
+    goal_id: goalId,
+    owner_agent: 'my-agent',
+    acceptance: 'Doc landed and verified against the live API',
+    next_check_at: '2026-12-22T09:00:00Z',
+  });
+  assert.equal(taskRes.status, 201, taskRes.text);
+  const taskId = taskRes.json.task.id;
+  assert.match(taskId, /^tsk_/);
+  assert.equal(taskRes.json.task.state, 'scheduled');
+
+  // 4. POST /api/tasks/:id/action-items (options derive kind=decision)
+  const itemRes = await api('POST', `/api/tasks/${taskId}/action-items`, {
+    headline: 'Approve the onboarding outline',
+    question: 'Should the doc lead with the API or the working loop?',
+    options: ['Loop first', 'API first'],
+    recommendation: 'Loop first',
+    needs_by: '2026-12-23T17:00:00Z',
+    if_missed: 'Publish draft without approval',
+    dedupe_key: 'onboarding-outline-v1',
+  });
+  assert.equal(itemRes.status, 201, itemRes.text);
+  const itemId = itemRes.json.action_item.id;
+  assert.equal(itemRes.json.action_item.kind, 'decision');
+  assert.equal(itemRes.json.task.state, 'blocked_on_owner');
+
+  // Dedupe repeat returns 200 with the existing item.
+  const dedupeRes = await api('POST', `/api/tasks/${taskId}/action-items`, {
+    headline: 'Duplicate ask',
+    question: 'Duplicate?',
+    options: ['Loop first', 'API first'],
+    dedupe_key: 'onboarding-outline-v1',
+  });
+  assert.equal(dedupeRes.status, 200, dedupeRes.text);
+  assert.equal(dedupeRes.json.deduped, true);
+  assert.equal(dedupeRes.json.action_item.id, itemId);
+
+  // 5. GET /api/queue and GET /api/tasks/:id
+  const queue = await api('GET', '/api/queue');
+  assert.equal(queue.status, 200);
+  assert.ok(queue.json.items.some((i) => i.id === itemId));
+  const taskDetail = await api('GET', `/api/tasks/${taskId}`);
+  assert.equal(taskDetail.status, 200);
+  assert.equal(taskDetail.json.action_items[0].status, 'open');
+  assert.equal(taskDetail.json.action_items[0].kind, 'decision');
+
+  // Human answers via the API (the UI uses the same core function).
+  const answerRes = await api('POST', `/api/action-items/${itemId}/answer`, {
+    option: 'Loop first',
+    actor: 'my-agent',
+  });
+  assert.equal(answerRes.status, 200, answerRes.text);
+  assert.equal(answerRes.json.action_item.status, 'answered');
+  assert.equal(answerRes.json.task.state, 'scheduled');
+  assert.equal(answerRes.json.task.action_item_id, null);
+
+  // 6. Apply the answer and schedule the next check (PATCH never changes state).
+  const patchRes = await api('PATCH', `/api/tasks/${taskId}`, {
+    next_check_at: '2026-12-23T09:00:00Z',
+    actor: 'my-agent',
+  });
+  assert.equal(patchRes.status, 200, patchRes.text);
+  assert.equal(patchRes.json.task.next_check_at, '2026-12-23T09:00:00.000Z');
+
+  // Transition is documented in the working loop; verify a legal transition works.
+  const t2 = (await api('POST', '/api/tasks', { title: 'Transition smoke' })).json.task;
+  const trans = await api('POST', `/api/tasks/${t2.id}/transition`, {
+    state: 'waiting_on_condition',
+    reason: 'waiting for CI',
+    evidence: { run: '1234' },
+    actor: 'my-agent',
+  });
+  assert.equal(trans.status, 200, trans.text);
+  assert.equal(trans.json.task.state, 'waiting_on_condition');
+
+  // 7. POST /api/heartbeat
+  const hb = await api('POST', '/api/heartbeat', {
+    tasks_checked: 1,
+    transitions: 1,
+    items_created: 1,
+    errors: 0,
+    note: 'first run',
+    source: 'my-agent',
+  });
+  assert.equal(hb.status, 201, hb.text);
+  assert.equal(hb.json.heartbeat.source, 'my-agent');
+
+  // Goal detail shape used by the onboarding doc.
+  const goalDetail = await api('GET', `/api/goals/${goalId}`);
+  assert.equal(goalDetail.status, 200);
+  for (const key of ['goal', 'counts', 'blocked', 'tasks', 'action_items', 'history']) {
+    assert.ok(key in goalDetail.json, `goal detail missing ${key}`);
+  }
+});

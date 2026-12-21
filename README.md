@@ -1,0 +1,258 @@
+# Tenon
+
+**One queue for everything blocked on you.**
+
+Tenon is a joint agent/human task list. Agents advance the work; when a task needs a human decision, it lands in one queue with the question, options, recommendation, and deadline. The human answers once. The task resumes.
+
+> **Status:** self-hosted, single-user, no auth in this build. Hosted auth is a planned phase.
+
+## What it is
+
+A small tasks service for an agent workforce:
+
+- State lives in the tasks service (SQL), not in the OpenClaw workspace.
+- The heartbeat stays in OpenClaw: an OpenClaw cron job calls the service API.
+- The service is one simple Docker container: small HTTP JSON API, SQLite file in a mounted volume, no auth, designed for the secure local VPC.
+- It serves its own status UI on the same port, with answer/defer/drop controls for action items.
+- Google Tasks list **"Blocked on owner"** is the phone queue projection. Google Tasks is never the source of truth.
+- The UI is for status, triage, and resolving action items (answer, defer, drop). Every other edit stays in chat/API.
+
+Working name: **Tenon**.
+
+## The problem
+
+A human's day is a set of tasks that agents can advance, interrupted by moments where only the human can unblock them: give a card, approve a spend, send an email, answer a question. Today those moments are scattered across project chats. The owner finds out a task is blocked by checking each chat, or worse, when the task misses its date.
+
+N projects means N places to look. The one thing that cannot move without them is the hardest thing to find. The cost is context switching and late discovery.
+
+Tenon is not a better to-do list. It is the Chief of Staff's answer to one question: **what is blocked on the human right now?** Execution stays in OpenClaw. The task list is the shared state between the Chief of Staff and the owner, and the queue is the only surface the owner has to check.
+
+## How it works
+
+### Four working states
+
+A task is an outcome the Chief of Staff owns. Each task is in exactly one working state; the state decides what the heartbeat does next.
+
+| State | Meaning | What the Chief of Staff does |
+| --- | --- | --- |
+| `scheduled` | Next step is scheduled for a time | Ignore until `next_check_at`; then run the step |
+| `waiting_on_condition` | Blocked on a time, event, or condition | Evaluate the condition; if true, advance; if false, wait; past timeout, escalate |
+| `blocked_on_owner` | Needs the owner's action item | Check the item: answered -> apply and advance; deadline passed -> escalate once |
+| `done` | Outcome met with evidence | Nothing; terminal |
+
+`dropped` is a terminal exit with a reason. A task cannot silently stall.
+
+Rules that keep the model honest:
+
+- A task in `blocked_on_owner` has exactly one open action item.
+- A task in `waiting_on_condition` has a condition the Chief of Staff can evaluate. If it cannot evaluate it, the task is `blocked_on_owner` with a question, not a guess.
+- Every condition has a timeout. On timeout the task becomes `blocked_on_owner` with options: wait longer, cancel, or do it manually.
+- `done` requires evidence, or an explicit `dropped` with a reason.
+- The list is joint: agents create and advance tasks; the owner can add a task, answer, defer, or drop. Every change is attributed.
+
+### Action items and the unified queue
+
+One queue, all projects. The project is a filter chip, never a location.
+
+- Sorted overdue first, then soonest `needs_by`.
+- Each item: imperative headline, one-sentence question, up to 3 lines of context, 2 to 4 options, a recommendation, the deadline, what happens if unanswered, and a link to the task.
+- Answered items leave the queue immediately; task history keeps them.
+- One open item per task per blocking event, keyed by a dedupe key.
+- Queue length target: at most 7 open items. False-block rate target: under 10%.
+- One channel rule: the Chief of Staff asks questions only through action items. No side-channel "quick question" in a project chat.
+
+If the Chief of Staff cannot state the question in one sentence and give 2 to 4 options, it has not done the work. The item goes back to the task, not to the owner.
+
+### Action item kinds and resolution
+
+Every action item has an explicit `kind`:
+
+| `kind` | Meaning | UI control |
+| --- | --- | --- |
+| `decision` | Pick from 1–4 fixed options | Option buttons + "Other…" free text |
+| `action` | The owner must do a thing | One "I did it" button |
+| `info` | The owner must supply information | Text area + "Send answer" |
+
+`POST /api/tasks/:id/action-items` accepts `kind`; when omitted it derives `options.length > 0 ? 'decision' : 'info'` (backward compatible). Invalid kinds and kind/payload mismatches are `400`. Options may be strings or `{key, label, consequence, recommended}`; the service normalizes `key = key ?? label`, `label = label ?? key` and stores normalized objects.
+
+The UI renders the same controls in the home-page **Blocked on owner** queue and on the goal detail page. Each item has a quiet `<details>More</details>` with Defer (`+4h`, `+1 day`, `+3 days`) and Drop (required reason). Forms are plain HTML POSTs to `/ui/action-items/:id/{answer,defer,drop}`; they call the same core functions as the JSON API and 303-redirect back to `/` or `/goals/<id>` (allowlisted) with a server-built flash message.
+
+Answering an item runs in one SQLite transaction: the item becomes `answered` with `answer`, `answer_option`, `answer_note`, `answered_at`, `answered_by`, and if the task was `blocked_on_owner` with that item as `action_item_id`, the task becomes `scheduled` with `action_item_id = NULL` and `next_check_at = now`. Both `action_item_answered` and `task_transitioned` events are logged. The task does not jump to `done`; the answer is evidence for the next heartbeat. A concurrent or stale second answer gets `409`. Deferred items stay hidden from the queue until `deferred_until` and remain inline on their blocked task row on the goal page (not under Closed); dropped items keep their reason.
+
+The UI skips its 60-second refresh while a textarea/input is focused or dirty and disables the clicked submit button. POSTs require same-origin when `Origin`/`Sec-Fetch-Site` headers are present; JSON API writes also require `content-type: application/json`. GET never mutates. All labels, answers, reasons, and headlines are HTML-escaped; flash messages come from allowlisted codes and an item id looked up in the database.
+
+### OpenClaw heartbeat
+
+OpenClaw owns the heartbeat. An OpenClaw cron job calls the tasks service API.
+
+- Every 5 minutes, configurable in the 5-15 minute range. Stale after 40 minutes (`TASKS_STALE_MINUTES`, default 40).
+- Only tasks whose `next_check_at <= now` invoke the agent. If nothing is due, it is a cheap scheduler check, not an LLM call.
+- The service handles the deterministic part: due tasks, state transitions, item creation, item completion from Google Tasks, drift repair.
+- The Chief of Staff evaluates natural-language conditions and acts on scheduled steps.
+- Every run writes a heartbeat record: timestamp, tasks checked, transitions, items created, errors.
+- If the service is unreachable, the heartbeat logs the failure and alerts; the UI shows stale.
+
+From the owner's side: one push per new item; one morning brief; one click to answer; defer hides until a time; one escalation when a deadline passes; silence by default.
+
+### Google Tasks projection
+
+The phone surface is one Google Tasks list in the owner's own account: **`Blocked on owner`**.
+
+- One item per `blocked_on_owner` task.
+- Title: the imperative ask.
+- Notes: context, options, recommendation, link to the task, internal task id.
+- Due: `needs_by` date only. Time-of-day stays in the service.
+- Checkbox: done. Checking the box advances the task within one heartbeat and removes the item from the open queue.
+
+Google Tasks has no sharing. The current service account cannot see the owner's tasks. Programmatic access needs a one-time OAuth consent on the owner's account:
+
+```bash
+gog auth add you@example.com --services tasks
+```
+
+The token lives in the gog keyring, never in the repo or logs. If consent is blocked by Workspace policy, fall back to Todoist or Telegram.
+
+Checkbox is binary. It means "done" or "accept the recommendation". The notes always state what checking the box means. If an item has multiple options and the owner wants a different one, they reply in chat; the Chief of Staff records the answer.
+
+### Goals
+
+The UI leads with long-running goals. A goal is the high-level outcome the owner is tracking; tasks can belong to a goal via `tasks.goal_id`.
+
+- `title` (max 300), `outcome` (the goal statement), `status_note` (3-5 sentence status paragraph), `next_steps` (optional 1-2 line TLDR, max 240 chars), `state` (`active` | `paused` | `done` | `dropped`), `owner_agent`, optional `target_date` (ISO date `YYYY-MM-DD`).
+- Goal ids look like `goal_xxxxxxxxxxxx`.
+- Every goal returns task and action-item rollups, all computed with SQL `COUNT` (never from capped list lengths): `tasks_total`, `tasks_done`, `tasks_in_progress`, `tasks_dropped`, `blocked_on_owner` (a subset of in progress), `closed_tasks` (`tasks_done + tasks_dropped`), `items_open`, `items_deferred`, `items_answered`, `items_dropped`, and `closed_items` (`items_answered + items_dropped`). `tasks_open` remains as a deprecated alias of `tasks_in_progress`. Tasks and items are never summed: `tasks_done + tasks_in_progress + tasks_dropped = tasks_total` and `closed_tasks + tasks_in_progress = tasks_total`. Deferred items stay open on their blocked task and are excluded from `closed_items`. The UI progress line is `Progress: 8/10 tasks done · 1 in progress (0 blocked on owner) · 1 dropped`; `blocked on owner` is shown as a parenthesized subset and `dropped` is always shown.
+- Status and state changes are recorded in `goal_events` (`goal_created`, `goal_updated`, `goal_status_updated`).
+- `next_steps` is an explicit field set by the Chief of Staff; `PATCH /api/goals/:id` records it in `goal_updated`. Empty/whitespace stores `null`; values over 240 chars are `400`. Newlines are normalized to at most two lines. Explicit text always wins. On read, an empty `next_steps` derives `next_steps_effective` (source `derived`) from the first two in-progress tasks, ordered `blocked_on_owner` first, then earliest `next_check_at` (nulls last), truncated to 240 chars: blocked `"<title>: waiting on owner, <headline> (by <needs_by>)"`; scheduled `"<title>: starts <fmtTime> (owner <owner>)"`; waiting `"<title>: waiting on <condition> (check <fmtTime>)"`; scheduled with no start `"<title>: start not scheduled (owner <owner>)"`. `needs_by` is never rendered as a start. If there are no in-progress tasks, source is `none`. `next_steps` itself stays the raw stored value and the read path never writes.
+- The `Next: ...` line renders under `status_note` on the goal card and goal page, and is hidden when source is `none`. When the value is explicit and the goal's `updated_at` is older than 24h, the line gets a muted `· set Nd ago` suffix.
+- Existing databases migrate additively on startup: the `goals` and `goal_events` tables are created, `tasks.goal_id` and `goals.next_steps` are added with NULL for existing rows, and legacy blocked-state rows and event payloads are renamed to `blocked_on_owner`.
+
+The status page shows active goal cards first (title, target date, owner, status note, next steps, the shared progress line, blocked count, and the open action items inline), then the **Blocked on owner** queue, then **All tasks** inside a collapsed `<details>` element. A goal card is clickable across its whole surface via a stretched title link (`::after` overlay), while blocked headline links sit above it and still jump to `/#item-<id>`. Queue cards are not clickable because they contain forms.
+
+The goal detail page at `/goals/<goal_id>` leads with the goal header (title, target date, owner, state, full `status_note`, `Next:` line, progress line), then **In progress (N)** tasks ordered `blocked_on_owner` → `scheduled` → `waiting_on_condition`. Each row has a state-specific meta line: scheduled `owner: … · starts in 2d (Dec 23 09:00 UTC) · due Dec 24`, `start overdue 2h`, or `start not scheduled` (red); blocked `owner: … · waiting on owner: <headline> (by Dec 24)`; waiting `owner: … · waiting on: <condition> · check Dec 23 · due Dec 24`. `needs_by` is labeled `due`, never `starts`; an unassigned owner is rendered in warning style. Liveness is appended on the same line: `Working now` only when `last_checked_at` is within 15 minutes and the latest heartbeat is fresh, otherwise muted `last checked <age> ago`; null shows nothing for blocked/waiting and `not started` for scheduled. A blocked task row carries its open action item inline; deferred items also stay inline on their blocked task row as `Deferred until <time>` with controls. **Closed** is one collapsed `<details>` with summary `Closed: N tasks · M items` (zero units omitted, hidden when both are zero) containing `Closed tasks (N)` (done/dropped) and `Closed items (M)` (answered/dropped, newest first, latest 20 with `Showing latest 20 of N.` when capped); **All tasks (N)** is a second collapsed `<details>` with the full audit table (title, state, owner, needs_by, next_check_at, updated_at). A goal with no tasks shows only "No tasks in this goal yet."; an all-terminal goal shows "Nothing in progress. N tasks closed." Unknown goal ids return a simple HTML 404 page. The page refreshes every 60 seconds unless an input/textarea is focused or dirty.
+
+**Heartbeat instruction (Chief of Staff):** for every active goal, rewrite `next_steps` (and `status_note` when it changed) in the same `PATCH /api/goals/:id`; 1-2 lines, concrete dates, never "soon", and for each in-progress task state who owns it and when work starts or who is blocking it. Never repeat a `needs_by` due date as if it were a start; if there is no start, say so. When the agent evaluates a task, including a no-op check, set `tasks.last_checked_at` to now through `PATCH /api/tasks/:id`; the goal page uses it with the latest heartbeat for `Working now` vs `last checked`. No server-side auto-writer exists; a goal whose heartbeat stops updating goes stale visibly after 24h.
+
+Start signal: `scheduled` requires `next_check_at` (the start/next-action time). Creating a task in `scheduled` or transitioning into `scheduled` with no `next_check_at` defaults it to now; `PATCH /api/tasks/:id` cannot clear it on a scheduled task (`400 next_check_at is required for scheduled tasks`). `needs_by` is the deadline only and is never used as a start. A task waiting on a human decision is `blocked_on_owner` with an action item, not `scheduled` with a null check.
+
+Task transitions: `scheduled` and `blocked_on_owner` tasks may be `dropped` directly, so a not-yet-started task can be dropped without first changing state.
+
+### Status UI and action resolution
+
+The tasks service serves its own one-page status UI on the same port as the API, for example:
+
+`http://localhost:18791/`
+
+It shows every work item with its state, the blocked-on-owner items with controls per kind, next check time, last heartbeat time, and links. The UI can only answer, defer, or drop an existing action item; task and goal fields stay API/chat-only. No CSRF token is used (there is no auth or session); instead POSTs get a cheap same-origin check and GET never mutates.
+
+The included `docker-compose.yml` runs the service as the `tenon` service.
+
+## API overview
+
+No auth in v1. Bind to the secure local VPC; no public ingress.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/` | Status UI with action-item controls |
+| GET | `/goals/:id` | Goal detail page (HTML; controls, Closed list, all tasks in the goal, 404 HTML for unknown id) |
+| GET | `/health` | Liveness, last heartbeat, stale flag, counts |
+| GET | `/api/goals` | List goals with task counts and blocked items; active goals first |
+| POST | `/api/goals` | Create a goal (`title`, `outcome`, optional `status_note`, `next_steps`, `state`, `owner_agent`, `target_date`) |
+| GET | `/api/goals/:id` | Goal detail with its tasks, action items, and history |
+| PATCH | `/api/goals/:id` | Update goal fields/state (including `next_steps`); logs `goal_updated` / `goal_status_updated` |
+| GET | `/api/tasks?state=&project=&goal_id=&q=` | List work items |
+| POST | `/api/tasks` | Create a task (optional `goal_id`, validated; `scheduled` defaults `next_check_at` to now) |
+| GET | `/api/tasks/:id` | Task detail with action items and history |
+| PATCH | `/api/tasks/:id` | Update task fields from the Chief of Staff (optional `goal_id`, `last_checked_at`; cannot clear `next_check_at` while `scheduled`) |
+| POST | `/api/tasks/:id/transition` | Move state with reason/evidence; enforce the state machine |
+| GET | `/api/tasks/:id/action-items` | List action items for a task |
+| POST | `/api/tasks/:id/action-items` | Create the one open action item for a blocked task (`kind` optional; derives from options) |
+| GET | `/api/queue?project=&filter=all\|today\|overdue` | Open action items sorted overdue, then `needs_by` |
+| POST | `/api/action-items/:id/answer` | Answer by kind (decision: option or free text; action: defaults to `done`; info: text), close item, move task to `scheduled` |
+| POST | `/api/action-items/:id/defer` | Hide until a time |
+| POST | `/api/action-items/:id/drop` | Drop with a reason |
+| POST | `/ui/action-items/:id/answer` | HTML form wrapper over the answer core (303 redirect + flash) |
+| POST | `/ui/action-items/:id/defer` | HTML form wrapper over defer (`defer_hours` 1–720; 303 redirect + flash) |
+| POST | `/ui/action-items/:id/drop` | HTML form wrapper over drop (303 redirect + flash) |
+| GET | `/api/heartbeat` | Last heartbeat and stale state |
+| POST | `/api/heartbeat` | Record a heartbeat run and counts |
+| GET | `/api/events?task_id=&type=&limit=` | Audit log |
+| GET | `/api/export` | Full JSON export |
+
+The service is the source of truth. OpenClaw is the scheduler and executor. Google Tasks is a projection.
+
+### Schema migration
+
+Startup migrations are additive and idempotent. Existing databases get `action_items.kind TEXT` backfilled as `options != '[]' ? 'decision' : 'info'`, `action_items.answered_by TEXT`, `goals.next_steps TEXT`, and `tasks.last_checked_at TEXT`. `actionItemOut()` derives a kind if a row ever has `NULL`; `taskOut()` exposes `last_checked_at`. No `answer_text` column: `answer` holds free text or `option: <key>`, `answer_option` holds the key, and `answered_at`/`answered_by` record who answered.
+
+## Run it
+
+Requirements: Node 24 (built-in `node:sqlite`), no npm dependencies.
+
+### Local
+
+From the service directory:
+
+```bash
+TASKS_DB=./tasks.sqlite PORT=8080 node server.mjs
+```
+
+Open `http://127.0.0.1:8080/`. Health: `http://127.0.0.1:8080/health`.
+
+Environment:
+
+- `TASKS_DB` - SQLite file path. Default: `/data/tasks.sqlite`.
+- `PORT` - HTTP port. Default: `8080`.
+- `HOST` - bind address. Default: `0.0.0.0`.
+- `TASKS_STALE_MINUTES` - minutes without a heartbeat before the UI/health reports stale. Default: `40`.
+
+### Docker compose
+
+The included compose file defines a `tenon` service:
+
+```bash
+docker compose up -d tenon
+```
+
+- Host port: `${TASKS_SERVICE_PORT:-18791}` -> container `8080`.
+- Status page: `http://localhost:18791/`.
+- Database: `${OPENCLAW_DATA_DIR:-/srv/tenon}/tasks/tasks.sqlite` mounted at `/data`.
+- Healthcheck: `GET /health`.
+
+### Tests
+
+No npm dependencies; tests use Node's built-in `node:test` and `assert`, start the server on an ephemeral port, and use temporary SQLite databases:
+
+```bash
+node --test
+```
+
+Coverage includes kind validation/derivation, option normalization, answer validation by kind, the task transition transaction and events, UI form POSTs/redirects/flashes, return-path allowlisting, same-origin checks, defer/drop, coherent goal counts (8+1+1=10, deferred excluded from `closed_items`, 25 closed items capped at 20), the progress line and Closed group labels, start-signal defaults/rejection, `last_checked_at`/`Working now` freshness, per-task state lines, `next_steps` validation/derivation/freshness, legacy migration/backfill (including `last_checked_at`), and an AGENTS.md quickstart smoke test.
+
+## Current status
+
+**M0 is built.** The M0 skeleton lives in this repo as `server.mjs` with the `tenon` compose service. It includes:
+
+- SQLite schema: tasks, action_items, task_events, heartbeats, goals, goal_events.
+- Task CRUD and transitions.
+- Action items with `kind` (`decision|action|info`), options, recommendation, dedupe key, answer/defer/drop, and deterministic task resolution on answer.
+- Queue endpoint sorted overdue then `needs_by`.
+- Heartbeat record and stale calculation.
+- Audit events and JSON export.
+- Status page led by active goals, then the blocked-on-owner queue with answer/defer/drop controls, then all tasks, with a goal detail page at `/goals/:id` and a Closed list.
+- `node --test` suite covering API, UI resolution, migration, and AGENTS.md quickstart.
+
+Next milestones:
+
+- **M1** - State machine and action item rules, dedupe, audit/export hardening.
+- **M2** - OpenClaw heartbeat cron calling the API.
+- **M3** - Google Tasks queue projection (requires owner OAuth).
+- **M4** - Capture from conversations.
+- **M5** - Hardening and pilot.
+
+The current M0 service is a skeleton. M1 enforces the full rules; M2 wires the heartbeat; M3 projects the queue to Google Tasks.
+
+## Pointers
+
+- [AGENTS.md](./AGENTS.md) — customer-facing agent onboarding (API working loop + quickstart)
+
+Self-hosted, single-user, no auth in this build. Hosted auth is a planned phase.

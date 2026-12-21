@@ -1,0 +1,25 @@
+# Tenon — tasks service (standalone).
+# Runs the service on port 18791.
+services:
+  tenon:
+    image: node:24-alpine
+    restart: unless-stopped
+    working_dir: /srv/tasks
+    command: ["node", "/srv/tasks/server.mjs"]
+    environment:
+      TASKS_DB: /data/tasks.sqlite
+      PORT: "8080"
+    volumes:
+      - ./:/srv/tasks:ro
+      - tenon-data:/data
+    ports:
+      - "18791:8080"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+volumes:
+  tenon-data:
