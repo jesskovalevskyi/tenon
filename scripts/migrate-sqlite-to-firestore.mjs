@@ -77,6 +77,9 @@ export function validateExport(data) {
       errors.push(`field ${key} must be an array when present`);
     }
   }
+  if (Array.isArray(data.api_keys) && data.api_keys.length > 0) {
+    errors.push('api_keys must not be included in a migration bundle; re-mint hosted keys after import');
+  }
   if (Array.isArray(data.workspaces)) {
     const slugs = new Set();
     for (const w of data.workspaces) {

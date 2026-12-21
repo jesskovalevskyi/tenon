@@ -546,6 +546,40 @@ test('goals overflow flag and summary goal cap', async () => {
   assert.equal(goals[0].counts.tasks_total, 0);
 });
 
+test('goals summary blocked arrays use overflow query when queue cap is hit', async () => {
+  const { store } = await setup();
+  await store.createWorkspace({ id: 'ws_qov', name: 'QOverflow', slug: 'qov' });
+  const ws = store.forWorkspace('ws_qov');
+  const now = new Date().toISOString();
+  await ws.createGoal({
+    id: 'g_ov', title: 'Goal overflow', outcome: 'O', status_note: null,
+    next_steps: null, state: 'active', owner_agent: null, target_date: null, actor: 'api', now,
+  });
+  for (let n = 0; n < 55; n += 1) {
+    const tid = `tsk_ov_${n}`;
+    await ws.createTask({
+      id: tid,
+      fields: taskFields({ title: `Task ${n}`, goal_id: 'g_ov' }),
+      actor: 'api', now,
+    });
+    await ws.createActionItem(tid, itemFields(`act_ov_${n}`, {
+      dedupeKey: `dk-ov-${n}`,
+      needs_by: new Date(Date.now() + (60 - n) * 60000).toISOString(),
+      now,
+    }));
+  }
+  const summary = await ws.readSummary();
+  assert.equal(summary.queue_overflow, true);
+  assert.equal(summary.queue.length, 50);
+  assert.equal(summary.counts.queue, 55);
+  const goals = await ws.listGoalsSummary();
+  const fresh = await ws.goalBlockedItems('g_ov');
+  assert.equal(goals.length, 1);
+  assert.equal(goals[0].blocked.length, 55);
+  assert.equal(fresh.length, 55);
+  assert.deepEqual(goals[0].blocked.map((i) => i.id), fresh.map((i) => i.id));
+});
+
 test('heartbeat only advances, reopens deferred before writing, and reads do not reopen', async () => {
   const { store } = await setup();
   await store.createWorkspace({ id: 'ws_hb', name: 'HB', slug: 'hb' });

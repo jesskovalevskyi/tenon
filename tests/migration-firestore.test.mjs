@@ -194,9 +194,12 @@ test('migration apply preserves ids/timestamps/fields, writes locks, and is idem
 
   // Migration marker.
   const marker = fake.__get('migrations/sqlite_v2');
-  assert.equal(marker.workspace_id, 'ws_mig');
+  assert.equal(marker.imported_at, now);
+  assert.deepEqual(marker.workspace_ids, ['ws_mig']);
+  assert.deepEqual(marker.workspace_slugs, ['mig']);
   assert.equal(marker.source_hash, sourceHash);
   assert.equal(marker.counts.tasks, 1);
+  assert.equal(marker.counts.api_keys, 0);
 
   // Second run refuses without --force; with --force it overwrites deterministically.
   await assert.rejects(
@@ -348,7 +351,7 @@ test('migration CLI requires --owner-email for a single-tenant source', () => {
   }
 });
 
-test('migration imports v1 users, members, invites, and api_keys', async () => {
+test('migration imports v1 users, members, and invites but never api_keys', async () => {
   const data = {
     ...legacyExport(),
     workspaces: [{ id: 'ws_default', name: 'Default', slug: 'default', created_at: '2026-12-01T09:00:00.000Z' }],
@@ -369,12 +372,24 @@ test('migration imports v1 users, members, invites, and api_keys', async () => {
         invited_by: 'usr_v1', created_at: '2026-12-01T09:03:00.000Z', accepted_at: '2026-12-01T09:04:00.000Z', revoked_at: null,
       },
     ],
+  };
+  // A bundle carrying api_keys is rejected before any write (spec §4.1/§4.2 step 3).
+  const withKeys = {
+    ...data,
     api_keys: [{
       id: 'key_v1', workspace_id: 'ws_default', key_hash: 'hash', prefix: 'tnn_abcd1234',
       label: 'agent', created_by: 'usr_v1', created_at: '2026-12-01T09:05:00.000Z',
       last_used_at: null, revoked_at: null,
     }],
   };
+  const validation = validateExport(withKeys);
+  assert.equal(validation.ok, false);
+  assert.match(validation.errors.join(' '), /api_keys must not be included/);
+  await assert.rejects(
+    () => runMigration({ store: null, data: withKeys, workspaceId: 'ws_default', workspaceSlug: 'default', dryRun: false }),
+    /Invalid export: .*api_keys must not be included/
+  );
+
   const fake = new FakeFirestore();
   const store = await createFirestoreStore({ client: fake });
   await store.init();
@@ -385,7 +400,7 @@ test('migration imports v1 users, members, invites, and api_keys', async () => {
   assert.equal(result.counts.users, 1);
   assert.equal(result.counts.workspace_members, 1);
   assert.equal(result.counts.invites, 2);
-  assert.equal(result.counts.api_keys, 1);
+  assert.equal(result.counts.api_keys, 0);
   assert.equal(fake.__get('users/usr_v1').name, 'Owner');
   assert.equal(fake.__get('user_emails/owner@example.com').user_id, 'usr_v1');
   assert.equal(fake.__get('workspaces/ws_default/members/usr_v1').role, 'owner');
@@ -394,6 +409,8 @@ test('migration imports v1 users, members, invites, and api_keys', async () => {
   assert.equal(fake.__get('workspaces/ws_default/invites/inv_old').status, 'accepted');
   assert.ok(fake.__get(`workspaces/ws_default/invite_locks/${sha256Hex('pending@example.com')}`));
   assert.equal(fake.__get(`workspaces/ws_default/invite_locks/${sha256Hex('old@example.com')}`), undefined);
-  assert.equal(fake.__get('api_keys/key_v1').workspace_id, 'ws_default');
-  assert.equal(fake.__get('api_keys/key_v1').key_hash, 'hash');
+  assert.equal(Object.keys(fake.__dump()).filter((k) => k.startsWith('api_keys/')).length, 0);
+  const marker = fake.__get('migrations/sqlite_v2');
+  assert.deepEqual(marker.workspace_ids, ['ws_default']);
+  assert.deepEqual(marker.workspace_slugs, ['default']);
 });
