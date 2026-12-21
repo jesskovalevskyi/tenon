@@ -613,3 +613,35 @@ test('answer only deletes the task-open lock when it points at this item', async
   await ws.answerActionItem('il', { answerText: 'ok', answerOption: null, note: null, answeredBy: 'owner', now, kind: 'info' });
   assert.equal(fake.__get('workspaces/ws_lk/task_open_locks/tl').item_id, 'other_item');
 });
+
+test('direct adapter calls with omitted optional fields coerce undefined to null', async () => {
+  const { fake, store } = await setup();
+  await store.createWorkspace({ id: 'ws_undef', name: 'Undef', slug: 'undef' });
+  const ws = store.forWorkspace('ws_undef');
+  const now = new Date().toISOString();
+  await ws.createTask({ id: 't1', fields: taskFields({ title: 'Undef' }), actor: 'api', now });
+
+  // Omitted reason/evidence must land as null in event data, never undefined.
+  await ws.transitionTask('t1', { target: 'waiting_on_condition', actor: 'api', now });
+  let events = await ws.listTaskEvents({ taskId: 't1', limit: 50 });
+  const transitioned = events.find((e) => e.type === 'task_transitioned');
+  const transitionData = JSON.parse(transitioned.data);
+  assert.equal(transitionData.reason, null);
+  assert.equal(transitionData.evidence, null);
+
+  // Explicit dedupeKey: undefined must not leak into item docs or event data.
+  const created = await ws.createActionItem('t1', itemFields('a1', { dedupeKey: undefined }));
+  assert.equal(created.status, 201);
+  assert.equal(created.action_item.dedupe_key, null);
+  assert.equal(fake.__get('workspaces/ws_undef/action_items/a1').dedupe_key, null);
+  events = await ws.listTaskEvents({ taskId: 't1', limit: 50 });
+  const createdEvent = events.find((e) => e.type === 'action_item_created');
+  assert.equal(JSON.parse(createdEvent.data).dedupe_key, null);
+
+  // Omitted drop reason is also normalized in docs and events.
+  await ws.dropActionItem('a1', { actor: 'owner', now });
+  assert.equal(fake.__get('workspaces/ws_undef/action_items/a1').drop_reason, null);
+  events = await ws.listTaskEvents({ taskId: 't1', limit: 50 });
+  const droppedEvent = events.find((e) => e.type === 'action_item_dropped');
+  assert.equal(JSON.parse(droppedEvent.data).reason, null);
+});

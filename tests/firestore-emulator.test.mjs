@@ -144,3 +144,49 @@ test('Firestore emulator: 13-table CRUD, locks, transactions, summary, export', 
   await clearEmulator(store.db);
   await store.close();
 });
+
+test('Firestore emulator: direct adapter calls with omitted optional fields write null', { skip }, async () => {
+  const store = await createFirestoreStore({ projectId });
+  await store.init();
+  await clearEmulator(store.db);
+  const wid = `ws_undef_${Date.now().toString(16)}`;
+  const now = nowIso();
+  await store.createWorkspace({
+    id: wid, name: 'Undef', slug: `undef-${Date.now().toString(16)}`,
+    ownerEmail: `owner-${wid}@example.com`, now,
+  });
+  const ws = store.forWorkspace(wid);
+  await ws.createTask({
+    id: 't1',
+    fields: {
+      title: 'Undef task', outcome: null, acceptance: null, state: 'scheduled',
+      project: null, goal_id: null, owner_agent: null, next_check_at: now,
+      condition: null, timeout_at: null, needs_by: null, links: '[]',
+      last_checked_at: null, created_by: 'api',
+    },
+    actor: 'api', now,
+  });
+
+  // Direct calls omitting optional fields previously made the real SDK reject undefined.
+  await ws.transitionTask('t1', { target: 'waiting_on_condition', actor: 'api', now });
+  const created = await ws.createActionItem('t1', {
+    id: 'a1', headline: 'H', question: 'Q?', context: null, options: '[]', kind: 'info',
+    recommendation: null, needs_by: null, if_missed: null, amount: null, links: '[]',
+    dedupeKey: undefined, queue_task_id: null, source: 'api', actor: 'api', now,
+  });
+  assert.equal(created.status, 201);
+  await ws.dropActionItem('a1', { actor: 'owner', now });
+
+  const events = await ws.listTaskEvents({ taskId: 't1', limit: 50 });
+  const transitioned = events.find((e) => e.type === 'task_transitioned' && JSON.parse(e.data).to === 'waiting_on_condition');
+  assert.equal(JSON.parse(transitioned.data).reason, null);
+  assert.equal(JSON.parse(transitioned.data).evidence, null);
+  const createdEvent = events.find((e) => e.type === 'action_item_created');
+  assert.equal(JSON.parse(createdEvent.data).dedupe_key, null);
+  const itemDoc = await store.db.doc(`workspaces/${wid}/action_items/a1`).get();
+  assert.equal(itemDoc.data().dedupe_key, null);
+  assert.equal(itemDoc.data().drop_reason, null);
+
+  await clearEmulator(store.db);
+  await store.close();
+});
