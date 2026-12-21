@@ -85,7 +85,7 @@ The UI skips its 60-second refresh while a textarea/input is focused or dirty an
 
 OpenClaw owns the heartbeat. An OpenClaw cron job calls the tasks service API.
 
-- Every 5 minutes, configurable in the 5-15 minute range. Stale after 40 minutes (`TASKS_STALE_MINUTES`, default 40).
+- Every 5 minutes, configurable in the 5-15 minute range. Stale after 30 minutes (`TASKS_STALE_MINUTES`, default 30).
 - Only tasks whose `next_check_at <= now` invoke the agent. If nothing is due, it is a cheap scheduler check, not an LLM call.
 - The service handles the deterministic part: due tasks, state transitions, item creation, item completion from Google Tasks, drift repair.
 - The Chief of Staff evaluates natural-language conditions and acts on scheduled steps.
@@ -134,7 +134,7 @@ The goal detail page at `/goals/<goal_id>` leads with the goal header (title, ta
 
 Start signal: `scheduled` requires `next_check_at` (the start/next-action time). Creating a task in `scheduled` or transitioning into `scheduled` with no `next_check_at` defaults it to now; `PATCH /api/tasks/:id` cannot clear it on a scheduled task (`400 next_check_at is required for scheduled tasks`). `needs_by` is the deadline only and is never used as a start. A task waiting on a human decision is `blocked_on_owner` with an action item, not `scheduled` with a null check.
 
-Task transitions: `scheduled` and `blocked_on_owner` tasks may be `dropped` directly, so a not-yet-started task can be dropped without first changing state.
+Task transitions: `scheduled` and `blocked_on_owner` tasks may be `dropped` directly, so a not-yet-started task can be dropped without first changing state. Transitioning to `done` requires non-empty `evidence` (`400` otherwise, state unchanged). Transitioning directly to `blocked_on_owner` without an open action item is a `409`; create the item with `POST /api/tasks/:id/action-items`. Leaving `blocked_on_owner` drops the open item and clears `action_item_id`.
 
 ### Status UI and action resolution
 
@@ -203,7 +203,7 @@ Environment:
 - `TASKS_DB` - SQLite file path. Default: `/data/tasks.sqlite`.
 - `PORT` - HTTP port. Default: `8080`.
 - `HOST` - bind address. Default: `0.0.0.0`.
-- `TASKS_STALE_MINUTES` - minutes without a heartbeat before the UI/health reports stale. Default: `40`.
+- `TASKS_STALE_MINUTES` - minutes without a heartbeat before the UI/health reports stale. Default: `30`.
 
 ### Docker compose
 
@@ -226,7 +226,7 @@ No npm dependencies; tests use Node's built-in `node:test` and `assert`, start t
 node --test
 ```
 
-Coverage includes kind validation/derivation, option normalization, answer validation by kind, the task transition transaction and events, UI form POSTs/redirects/flashes, return-path allowlisting, same-origin checks, defer/drop, coherent goal counts (8+1+1=10, deferred excluded from `closed_items`, 25 closed items capped at 20), the progress line and Closed group labels, start-signal defaults/rejection, `last_checked_at`/`Working now` freshness, per-task state lines, `next_steps` validation/derivation/freshness, legacy migration/backfill (including `last_checked_at`), and an AGENTS.md quickstart smoke test.
+Coverage includes kind validation/derivation, option normalization, answer validation by kind, the task transition transaction and events, done-evidence enforcement, one-open-item/deferred/409 and dedupe/blocking_event_id/cross-task-key behavior, stale threshold default and override, UI form POSTs/redirects/flashes, return-path allowlisting, same-origin checks, defer/drop, coherent goal counts (8+1+1=10, deferred excluded from `closed_items`, 25 closed items capped at 20), the progress line and Closed group labels, start-signal defaults/rejection, `last_checked_at`/`Working now` freshness, per-task state lines, `next_steps` validation/derivation/freshness, legacy migration/backfill (including `last_checked_at`), and an AGENTS.md quickstart smoke test.
 
 ## Current status
 

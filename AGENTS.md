@@ -61,7 +61,7 @@ Creating a task in `scheduled` or transitioning into `scheduled` with no `next_c
 | `blocked_on_owner` | `scheduled`, `waiting_on_condition`, `done`, `dropped` |
 | `done`, `dropped` | none — terminal |
 
-Always pass evidence for `done`: put it in `evidence` (string or JSON) and say what changed in `reason`. Always pass a `reason` for `dropped` (`waiting_on_condition` cannot drop directly — move to `scheduled` first). The service records both; the heartbeat and reviewers rely on them. Leaving `blocked_on_owner` automatically drops any still-open action item for that task; don't drop it yourself first.
+Always pass evidence for `done`: put it in `evidence` (string or JSON) and say what changed in `reason`. A transition to `done` with missing or empty evidence is a `400`. Do not transition directly to `blocked_on_owner`: create the action item with `POST /api/tasks/:id/action-items` (a direct transition without an open item is a `409`). Always pass a `reason` for `dropped` (`waiting_on_condition` cannot drop directly — move to `scheduled` first). The service records both; the heartbeat and reviewers rely on them. Leaving `blocked_on_owner` automatically drops any still-open action item for that task; don't drop it yourself first.
 
 **4. Block on the human — create ONE action item.** Only when a decision, action, or missing information truly needs the human. Do not transition to `blocked_on_owner` first: `POST /api/tasks/:id/action-items` moves the task there and records the transition for you.
 ```bash
@@ -83,7 +83,7 @@ curl -s -X POST $TENON/api/tasks/tsk_xxxxxxxxxxxx/action-items -H 'content-type:
 - Options may be strings or `{key, label, consequence, recommended}`; the server normalizes `key = key ?? label`, `label = label ?? key` and stores the normalized objects. Submit the `key` in answers; the human sees `label`.
 - Make it stand alone: one-sentence `question`, short `options` for a decision, `recommendation` when useful, `needs_by`, `if_missed`. If you cannot, it is not ready to ask.
 - **One open item per task.** A second create returns 409 with `details.existing_action_item_id` — use that item.
-- **Dedupe:** stable `dedupe_key` per blocking event (or `blocking_event_id`; server builds `<task_id>:<blocking_event_id>`). Repeats return 200 with the existing item and `deduped: true`. Never reuse a key for a different question.
+- **Dedupe:** stable `dedupe_key` per blocking event (or `blocking_event_id`; server builds `<task_id>:<blocking_event_id>`). Repeats on the same task return 200 with the existing item and `deduped: true`. A key already used by another task is a 409. Never reuse a key for a different question.
 - **Do not also message the human.** The queue is the ask; if it is not an action item, it is not blocking.
 
 **5. Check whether the human answered.** `GET /api/tasks/:id` shows `action_items[].status` and `answer`/`answer_option`/`answer_note`/`answered_at`/`answered_by`; `GET /api/queue` shows only open items. The human answers in the UI or through the API (`POST /api/action-items/:id/answer`).
@@ -103,7 +103,7 @@ curl -s -X POST $TENON/api/heartbeat -H 'content-type: application/json' -d '{
   "source": "my-agent"
 }'
 ```
-`tasks_checked`, `transitions`, `items_created`, `errors` are non-negative integers (default 0). `ran_at` defaults to now. The service reports stale when no heartbeat has arrived within 40 minutes (`TASKS_STALE_MINUTES`), so the scheduler should call this every run.
+`tasks_checked`, `transitions`, `items_created`, `errors` are non-negative integers (default 0). `ran_at` defaults to now. The service reports stale when no heartbeat has arrived within 30 minutes (`TASKS_STALE_MINUTES`), so the scheduler should call this every run.
 
 **Heartbeat instruction (Chief of Staff):**
 
@@ -126,7 +126,7 @@ curl -s -X POST $TENON/api/heartbeat -H 'content-type: application/json' -d '{
 | POST | `/api/tasks` | `title`*, `outcome`, `acceptance`, `state` (default `scheduled`), `project`, `goal_id`, `owner_agent`, `next_check_at` (defaults to now when `scheduled`), `condition`, `timeout_at`, `needs_by`, `links`, `created_by` | 201 `{task}` |
 | GET | `/api/tasks/:id` | — | `{task, action_items, history}` |
 | PATCH | `/api/tasks/:id` | `title`, `outcome`, `acceptance`, `project`, `goal_id`, `owner_agent`, `next_check_at` (cannot be cleared while `scheduled`), `last_checked_at`, `condition`, `timeout_at`, `needs_by`, `links`, `actor` (do not set `action_item_id`) | `{task}` |
-| POST | `/api/tasks/:id/transition` | `state`* (or `to`), `reason`, `evidence`, `actor` | `{task}`; 409 illegal transition |
+| POST | `/api/tasks/:id/transition` | `state`* (or `to`), `reason`, `evidence`, `actor` | `{task}`; 409 illegal transition; 400 missing/empty evidence for `done`; 409 `blocked_on_owner` without an open action item |
 | GET | `/api/tasks/:id/action-items` | — | `{action_items, count}` |
 | POST | `/api/tasks/:id/action-items` | `headline`*, `question`*, `kind`, `context`, `options`, `recommendation`, `needs_by`, `if_missed`, `amount`, `links`, `dedupe_key`, `blocking_event_id`, `source`, `actor` | 201 `{action_item, task}`; 200 `{action_item, deduped:true}` on repeat; 409 if one is open |
 | GET | `/api/queue` | `?project=&filter=all\|today\|overdue` | `{items, count, heartbeat}`; open items only, overdue first then `needs_by` |

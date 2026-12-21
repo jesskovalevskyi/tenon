@@ -13,7 +13,7 @@ const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_PATH = process.env.TASKS_DB || '/data/tasks.sqlite';
 const STALE_ENV = Number(process.env.TASKS_STALE_MINUTES);
-const STALE_AFTER_MINUTES = Number.isFinite(STALE_ENV) && STALE_ENV > 0 ? STALE_ENV : 40;
+const STALE_AFTER_MINUTES = Number.isFinite(STALE_ENV) && STALE_ENV > 0 ? STALE_ENV : 30;
 const SERVICE_VERSION = '0.1.0-m0';
 
 const STATES = ['scheduled', 'waiting_on_condition', 'blocked_on_owner', 'done', 'dropped'];
@@ -288,6 +288,14 @@ function parseJson(value, fallback) {
 function jsonText(value) {
   if (value === null || value === undefined) return null;
   return JSON.stringify(value);
+}
+
+function hasEvidence(value) {
+  if (value === null || value === undefined) return false;
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === 'object') return Object.keys(value).length > 0;
+  return true;
 }
 
 function toIso(value, field) {
@@ -660,6 +668,13 @@ function nextStepsFields(row) {
 
 function getActionItemRow(id) {
   return db.prepare('SELECT * FROM action_items WHERE id = ?').get(id);
+}
+
+function findOpenActionItem(taskId) {
+  return db.prepare(
+    `SELECT * FROM action_items WHERE task_id = ? AND status IN ('open', 'deferred')
+     ORDER BY created_at ASC, id ASC LIMIT 1`
+  ).get(taskId);
 }
 
 function getLatestHeartbeatRow() {
@@ -2042,6 +2057,26 @@ function handleTransition(id, body) {
   if (!allowed.includes(target)) {
     throw new HttpError(409, `Illegal transition: ${row.state} -> ${target}`, { allowed });
   }
+  if (target === 'done' && !hasEvidence(body.evidence)) {
+    throw new HttpError(
+      400,
+      'evidence is required and must be non-empty to transition to done',
+      undefined,
+      'evidence_required'
+    );
+  }
+  let blockedItem = null;
+  if (target === 'blocked_on_owner') {
+    blockedItem = findOpenActionItem(id);
+    if (!blockedItem) {
+      throw new HttpError(
+        409,
+        'Cannot transition to blocked_on_owner without an open action item; create one with POST /api/tasks/:id/action-items',
+        { hint: 'POST /api/tasks/:id/action-items' },
+        'action_item_required'
+      );
+    }
+  }
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'api';
   const reason = optionalString(body, 'reason');
@@ -2054,8 +2089,10 @@ function handleTransition(id, body) {
   if (target === 'scheduled' && !nextCheckAt) nextCheckAt = now;
   if (target === 'blocked_on_owner') nextCheckAt = null;
 
-  db.prepare('UPDATE tasks SET state = ?, next_check_at = ?, updated_at = ? WHERE id = ?')
-    .run(target, nextCheckAt, now, id);
+  const actionItemId = target === 'blocked_on_owner' ? blockedItem.id : null;
+  db.prepare(
+    'UPDATE tasks SET state = ?, next_check_at = ?, action_item_id = ?, updated_at = ? WHERE id = ?'
+  ).run(target, nextCheckAt, actionItemId, now, id);
 
   // Leaving blocked_on_owner closes any still-open action item for the task.
   if (target !== 'blocked_on_owner') {
@@ -2131,22 +2168,33 @@ function handleCreateActionItem(taskId, body) {
     throw new HttpError(400, `${kind} items must not have options`);
   }
   const links = optionalArray(body, 'links');
-  const dedupeKey = body.dedupe_key
-    ? String(body.dedupe_key)
-    : body.blocking_event_id
-      ? `${taskId}:${body.blocking_event_id}`
-      : null;
+  let dedupeKey = null;
+  if (body.dedupe_key !== undefined && body.dedupe_key !== null && String(body.dedupe_key).trim()) {
+    dedupeKey = String(body.dedupe_key).trim();
+  } else if (
+    body.blocking_event_id !== undefined &&
+    body.blocking_event_id !== null &&
+    String(body.blocking_event_id).trim()
+  ) {
+    dedupeKey = `${taskId}:${String(body.blocking_event_id).trim()}`;
+  }
 
   if (dedupeKey) {
     const existing = db.prepare('SELECT * FROM action_items WHERE dedupe_key = ?').get(dedupeKey);
     if (existing) {
+      if (existing.task_id !== taskId) {
+        throw new HttpError(
+          409,
+          'dedupe_key is already used by another task',
+          { existing_action_item_id: existing.id, task_id: existing.task_id },
+          'dedupe_key_conflict'
+        );
+      }
       return { status: 200, payload: { action_item: actionItemOut(existing), deduped: true } };
     }
   }
 
-  const openExisting = db.prepare(
-    `SELECT * FROM action_items WHERE task_id = ? AND status IN ('open', 'deferred') LIMIT 1`
-  ).get(taskId);
+  const openExisting = findOpenActionItem(taskId);
   if (openExisting) {
     throw new HttpError(409, 'Task already has an open action item', {
       existing_action_item_id: openExisting.id,
@@ -2187,6 +2235,14 @@ function handleCreateActionItem(taskId, body) {
     if (dedupeKey && /UNIQUE/i.test(String(err && err.message))) {
       const existing = db.prepare('SELECT * FROM action_items WHERE dedupe_key = ?').get(dedupeKey);
       if (existing) {
+        if (existing.task_id !== taskId) {
+          throw new HttpError(
+            409,
+            'dedupe_key is already used by another task',
+            { existing_action_item_id: existing.id, task_id: existing.task_id },
+            'dedupe_key_conflict'
+          );
+        }
         return { status: 200, payload: { action_item: actionItemOut(existing), deduped: true } };
       }
     }
