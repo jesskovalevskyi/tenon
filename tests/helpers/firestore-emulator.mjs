@@ -62,7 +62,9 @@ export async function seedEmulatorWorkspace(store, {
   slug = `emu-${Date.now().toString(16)}`,
   now = new Date().toISOString(),
 } = {}) {
-  await store.createWorkspace({ id, name: `Workspace ${id}`, slug, ownerEmail: `owner-${id}@example.com`, now });
+  const createdWorkspace = await store.createWorkspace({
+    id, name: `Workspace ${id}`, slug, ownerEmail: `owner-${id}@example.com`, now,
+  });
   const ws = store.forWorkspace(id);
   await ws.createGoal({
     id: `${id}_goal`, title: 'Seed goal', outcome: 'Seeded outcome', status_note: null,
@@ -89,5 +91,8 @@ export async function seedEmulatorWorkspace(store, {
     ranAt: now, tasks_checked: 1, transitions: 0, items_created: 1, errors: 0,
     detail: null, note: 'seed', source: 'emulator',
   });
-  return { id, slug, ws, goalId: `${id}_goal`, taskId: `${id}_task`, itemId: created.action_item.id };
+  return {
+    id, slug, ws, goalId: `${id}_goal`, taskId: `${id}_task`, itemId: created.action_item.id,
+    invite: createdWorkspace.invite,
+  };
 }

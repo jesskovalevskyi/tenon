@@ -32,6 +32,26 @@ test('Firestore emulator: 13-table CRUD, locks, transactions, summary, export', 
   assert.ok(await ws.getTaskRow(taskId));
   assert.ok(await ws.getActionItemRow(itemId));
 
+  // Invite claim creates the member and consumes the invite.
+  const claimed = await store.claimInvite(wid, seed.invite.id, {
+    userId: `${wid}_usr`, email: seed.invite.email, now,
+  });
+  assert.equal(claimed.member_created, true);
+  assert.ok((await store.listMembers(wid)).some((m) => m.user_id === `${wid}_usr` && m.role === 'owner'));
+  const claimedInvite = await store.db.doc(`workspaces/${wid}/invites/${seed.invite.id}`).get();
+  assert.equal(claimedInvite.data().status, 'accepted');
+
+  // API key metadata: create, list, prefix lookup, revoke.
+  const keyId = `${wid}_key`;
+  await store.createApiKey({
+    id: keyId, workspaceId: wid, keyHash: 'hash', prefix: 'tnn_emu', label: 'emu',
+    createdBy: `${wid}_usr`, now,
+  });
+  assert.ok((await store.listApiKeys(wid)).some((k) => k.id === keyId));
+  assert.ok((await store.findApiKeysByPrefix('tnn_emu')).some((k) => k.id === keyId));
+  const revoked = await store.revokeApiKey(wid, keyId, { now });
+  assert.equal(revoked.revoked_at, now);
+
   // Dedupe returns 200 with the existing item; second open item is 409.
   const deduped = await ws.createActionItem(taskId, {
     id: `${wid}_dup`, headline: 'Seed decision', question: 'Which?', context: null,
@@ -89,7 +109,8 @@ test('Firestore emulator: 13-table CRUD, locks, transactions, summary, export', 
   assert.equal(exported.goals.length, 2);
   assert.ok(exported.task_events.length >= 5);
   assert.ok(exported.goal_events.length >= 1);
-  assert.equal(exported.heartbeats.length, 1);
+  // Seed helper posts one heartbeat and the defer/reopen test posts another.
+  assert.equal(exported.heartbeats.length, 2);
 
   // Reconcile repairs drift.
   const summaryDoc = await store.db.doc(`workspaces/${wid}/state/summary`).get();
@@ -99,6 +120,26 @@ test('Firestore emulator: 13-table CRUD, locks, transactions, summary, export', 
   const rec = await ws.reconcileSummary({ now });
   assert.equal(rec.counts.tasks, 1);
   assert.equal((await ws.readSummary()).counts.tasks, 1);
+
+  // users/user_emails via the migration importer (api_keys are never imported).
+  await store.importExportData({
+    workspaceId: wid,
+    workspaceSlug: seed.slug,
+    data: {
+      goals: [], tasks: [], action_items: [], task_events: [], goal_events: [], heartbeats: [],
+      users: [{
+        id: `${wid}_usr2`, email: `user-${wid}@example.com`, created_at: now, updated_at: now,
+      }],
+      workspace_members: [], invites: [],
+    },
+    now,
+    migrationId: `emu_${wid}`,
+  });
+  assert.equal((await store.db.doc(`users/${wid}_usr2`).get()).exists, true);
+  assert.equal(
+    (await store.db.doc(`user_emails/user-${wid}@example.com`).get()).data().user_id,
+    `${wid}_usr2`
+  );
 
   await clearEmulator(store.db);
   await store.close();
