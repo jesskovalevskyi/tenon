@@ -1,3 +1,4 @@
 *.sqlite
 *.sqlite-*
 data/
+node_modules/

@@ -1,800 +1,107 @@
 #!/usr/bin/env node
-// Tasks service — M0 skeleton for the joint agent/human task list.
-// Node 24, built-in node:sqlite, no npm dependencies, no auth (secure local VPC).
-// Env: PORT (default 8080), TASKS_DB (default /data/tasks.sqlite).
+// Tasks service — joint agent/human task list.
+// Node 24, built-in node:sqlite, no npm dependencies for local/SQLite mode.
+// Env: PORT (default 8080), TASKS_DB (default /data/tasks.sqlite),
+//      TENON_STORE=sqlite|firestore (default sqlite), TENON_FIRESTORE_PROJECT,
+//      TENON_DEFAULT_WORKSPACE (default ws_default).
 
 import http from 'node:http';
-import fs from 'node:fs';
-import path from 'node:path';
-import crypto from 'node:crypto';
-import { DatabaseSync } from 'node:sqlite';
+import { createSqliteStore } from './lib/store-sqlite.mjs';
+import { createFirestoreStore } from './lib/store-firestore.mjs';
+import {
+  SERVICE_VERSION,
+  STATES,
+  GOAL_STATES,
+  ACTION_ITEM_KINDS,
+  TRANSITIONS,
+  TERMINAL_STATES,
+  IN_PROGRESS_STATE_SET,
+  HttpError,
+  normalizeOption,
+  normalizeOptions,
+  itemKindOf,
+  findOption,
+  nowIso,
+  newId,
+  parseJson,
+  jsonText,
+  hasEvidence,
+  toIso,
+  requiredString,
+  optionalString,
+  optionalNextSteps,
+  optionalArray,
+  optionalNumber,
+  optionalDate,
+  nonNegativeInt,
+  goalOut,
+  goalEventOut,
+  taskOut,
+  actionItemOut,
+  eventOut,
+  heartbeatOut,
+  esc,
+  fmtTime,
+  conditionText,
+} from './lib/core.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
 const DB_PATH = process.env.TASKS_DB || '/data/tasks.sqlite';
 const STALE_ENV = Number(process.env.TASKS_STALE_MINUTES);
 const STALE_AFTER_MINUTES = Number.isFinite(STALE_ENV) && STALE_ENV > 0 ? STALE_ENV : 30;
-const SERVICE_VERSION = '0.1.0-m0';
-
-const STATES = ['scheduled', 'waiting_on_condition', 'blocked_on_owner', 'done', 'dropped'];
-const TERMINAL_STATES = new Set(['done', 'dropped']);
-const IN_PROGRESS_STATES = ['blocked_on_owner', 'scheduled', 'waiting_on_condition'];
-const IN_PROGRESS_STATE_SET = new Set(IN_PROGRESS_STATES);
-const GOAL_STATES = ['active', 'paused', 'done', 'dropped'];
-const ACTION_ITEM_KINDS = ['decision', 'action', 'info'];
-// Legacy state name kept only for the idempotent rename migration.
-const LEGACY_BLOCKED_STATE = ['blocked_on', 'slava'].join('_');
-
-// Simple M0 transition map. M1 enforces the full rules (evidence, one open item, etc.).
-const TRANSITIONS = {
-  scheduled: ['scheduled', 'waiting_on_condition', 'blocked_on_owner', 'done', 'dropped'],
-  waiting_on_condition: ['scheduled', 'blocked_on_owner', 'done'],
-  blocked_on_owner: ['scheduled', 'waiting_on_condition', 'done', 'dropped'],
-  done: [],
-  dropped: [],
-};
-
-// ---------------------------------------------------------------------------
-// Database
-// ---------------------------------------------------------------------------
-
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-const db = new DatabaseSync(DB_PATH);
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
-db.exec('PRAGMA busy_timeout = 5000;');
-
-db.exec(`
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  outcome TEXT,
-  acceptance TEXT,
-  state TEXT NOT NULL DEFAULT 'scheduled',
-  project TEXT,
-  owner_agent TEXT,
-  next_check_at TEXT,
-  condition TEXT,
-  timeout_at TEXT,
-  needs_by TEXT,
-  last_checked_at TEXT,
-  links TEXT NOT NULL DEFAULT '[]',
-  action_item_id TEXT,
-  created_by TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS action_items (
-  id TEXT PRIMARY KEY,
-  task_id TEXT NOT NULL REFERENCES tasks(id),
-  headline TEXT NOT NULL,
-  question TEXT NOT NULL,
-  context TEXT,
-  options TEXT NOT NULL DEFAULT '[]',
-  kind TEXT,
-  recommendation TEXT,
-  needs_by TEXT,
-  if_missed TEXT,
-  amount REAL,
-  links TEXT NOT NULL DEFAULT '[]',
-  dedupe_key TEXT,
-  status TEXT NOT NULL DEFAULT 'open',
-  answer TEXT,
-  answer_option TEXT,
-  answer_note TEXT,
-  answered_at TEXT,
-  answered_by TEXT,
-  deferred_until TEXT,
-  drop_reason TEXT,
-  queue_task_id TEXT,
-  source TEXT,
-  created_by TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS task_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  task_id TEXT,
-  action_item_id TEXT,
-  type TEXT NOT NULL,
-  actor TEXT,
-  data TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS heartbeats (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ran_at TEXT NOT NULL,
-  tasks_checked INTEGER NOT NULL DEFAULT 0,
-  transitions INTEGER NOT NULL DEFAULT 0,
-  items_created INTEGER NOT NULL DEFAULT 0,
-  errors INTEGER NOT NULL DEFAULT 0,
-  detail TEXT,
-  note TEXT,
-  source TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_state ON tasks(state);
-CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project);
-CREATE INDEX IF NOT EXISTS idx_action_items_task ON action_items(task_id);
-CREATE INDEX IF NOT EXISTS idx_action_items_status ON action_items(status);
-CREATE INDEX IF NOT EXISTS idx_action_items_needs_by ON action_items(needs_by);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_action_items_dedupe
-  ON action_items(dedupe_key) WHERE dedupe_key IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id);
-CREATE INDEX IF NOT EXISTS idx_task_events_created ON task_events(created_at);
-`);
-
-db.exec(`
-CREATE TABLE IF NOT EXISTS goals (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  outcome TEXT NOT NULL,
-  status_note TEXT,
-  next_steps TEXT,
-  state TEXT NOT NULL DEFAULT 'active',
-  owner_agent TEXT,
-  target_date TEXT,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS goal_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  goal_id TEXT NOT NULL,
-  type TEXT NOT NULL,
-  actor TEXT,
-  data TEXT,
-  created_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_goal_events_goal ON goal_events(goal_id);
-CREATE INDEX IF NOT EXISTS idx_goal_events_created ON goal_events(created_at);
-`);
-
-// Additive, idempotent migrations for existing databases.
-function runMigrations() {
-  const taskCols = db.prepare('PRAGMA table_info(tasks)').all().map((c) => c.name);
-  if (!taskCols.includes('goal_id')) {
-    db.exec('ALTER TABLE tasks ADD COLUMN goal_id TEXT REFERENCES goals(id)');
-  }
-  if (!taskCols.includes('last_checked_at')) {
-    db.exec('ALTER TABLE tasks ADD COLUMN last_checked_at TEXT');
-  }
-  db.exec('CREATE INDEX IF NOT EXISTS idx_tasks_goal ON tasks(goal_id)');
-
-  const goalCols = db.prepare('PRAGMA table_info(goals)').all().map((c) => c.name);
-  if (!goalCols.includes('next_steps')) {
-    db.exec('ALTER TABLE goals ADD COLUMN next_steps TEXT');
-  }
-
-  const itemCols = db.prepare('PRAGMA table_info(action_items)').all().map((c) => c.name);
-  if (!itemCols.includes('kind')) {
-    db.exec('ALTER TABLE action_items ADD COLUMN kind TEXT');
-  }
-  if (!itemCols.includes('answered_by')) {
-    db.exec('ALTER TABLE action_items ADD COLUMN answered_by TEXT');
-  }
-  // Backfill only rows without a kind; existing kinds (including explicit action) are kept.
-  db.exec(`
-    UPDATE action_items
-    SET kind = CASE
-      WHEN options IS NOT NULL AND TRIM(options) NOT IN ('', '[]') THEN 'decision'
-      ELSE 'info'
-    END
-    WHERE kind IS NULL
-  `);
-
-  // Rename the legacy blocked state to blocked_on_owner in rows and event payloads.
-  db.prepare('UPDATE tasks SET state = ? WHERE state = ?')
-    .run('blocked_on_owner', LEGACY_BLOCKED_STATE);
-  db.prepare(
-    'UPDATE task_events SET data = REPLACE(data, ?, ?) WHERE data LIKE ?'
-  ).run(LEGACY_BLOCKED_STATE, 'blocked_on_owner', `%${LEGACY_BLOCKED_STATE}%`);
+const DEFAULT_WORKSPACE = process.env.TENON_DEFAULT_WORKSPACE || 'ws_default';
+const STORE_KIND = String(process.env.TENON_STORE || 'sqlite').toLowerCase();
+if (!['sqlite', 'firestore'].includes(STORE_KIND)) {
+  throw new Error(`TENON_STORE must be sqlite or firestore (got ${STORE_KIND})`);
 }
 
-runMigrations();
+const store = STORE_KIND === 'firestore'
+  ? await createFirestoreStore({
+      projectId: process.env.TENON_FIRESTORE_PROJECT || null,
+      workspaceId: DEFAULT_WORKSPACE,
+      staleAfterMinutes: STALE_AFTER_MINUTES,
+    })
+  : createSqliteStore({ dbPath: DB_PATH, staleAfterMinutes: STALE_AFTER_MINUTES });
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
+await store.init();
+const db = store.kind === 'sqlite' ? store.db : null;
+const runMigrations = store.kind === 'sqlite' ? store.runMigrations : () => {};
 
-class HttpError extends Error {
-  constructor(status, message, details = undefined, code = undefined) {
-    super(message);
-    this.status = status;
-    this.details = details;
-    this.code = code;
-  }
+async function resolveRequestWorkspace(req) {
+  const rawHeader = req.headers['x-tenon-workspace'];
+  const ref = typeof rawHeader === 'string' && rawHeader.trim() ? rawHeader.trim() : DEFAULT_WORKSPACE;
+  const workspace = await store.resolveWorkspace(ref);
+  if (!workspace) throw new HttpError(404, 'Workspace not found');
+  return { ws: store.forWorkspace(workspace.id), workspace };
 }
 
-function normalizeOption(raw, index = 0) {
-  if (typeof raw === 'string') {
-    const s = raw.trim();
-    if (!s) throw new HttpError(400, `options[${index}] must be a non-empty string`);
-    return { key: s, label: s };
-  }
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    const keyRaw = raw.key ?? raw.label;
-    const labelRaw = raw.label ?? raw.key;
-    if (typeof keyRaw !== 'string' || !keyRaw.trim()) {
-      throw new HttpError(400, `options[${index}].key is required and must be a non-empty string`);
-    }
-    if (typeof labelRaw !== 'string' || !labelRaw.trim()) {
-      throw new HttpError(400, `options[${index}].label is required and must be a non-empty string`);
-    }
-    const out = { key: keyRaw.trim(), label: labelRaw.trim() };
-    if (raw.consequence !== undefined && raw.consequence !== null) {
-      if (typeof raw.consequence !== 'string') {
-        throw new HttpError(400, `options[${index}].consequence must be a string`);
-      }
-      out.consequence = raw.consequence.trim();
-    }
-    if (raw.recommended !== undefined) {
-      out.recommended = Boolean(raw.recommended);
-    }
-    return out;
-  }
-  throw new HttpError(400, `options[${index}] must be a string or an object`);
-}
-
-function normalizeOptions(rawOptions) {
-  if (!Array.isArray(rawOptions)) return [];
-  return rawOptions.map((opt, i) => normalizeOption(opt, i));
-}
-
-function itemKindOf(row) {
-  if (row && typeof row.kind === 'string' && ACTION_ITEM_KINDS.includes(row.kind)) {
-    return row.kind;
-  }
-  const options = parseJson(row?.options, []);
-  return Array.isArray(options) && options.length > 0 ? 'decision' : 'info';
-}
-
-function findOption(options, submitted) {
-  if (typeof submitted !== 'string') return null;
-  const needle = submitted.trim();
-  if (!needle) return null;
-  for (const raw of Array.isArray(options) ? options : []) {
-    try {
-      const opt = normalizeOption(raw);
-      if (opt.key === needle || opt.label === needle) return opt;
-    } catch {
-      // Skip malformed legacy option entries.
-    }
-  }
-  return null;
-}
-
-function nowIso() {
-  return new Date().toISOString();
-}
-
-function newId(prefix) {
-  return `${prefix}_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-}
-
-function parseJson(value, fallback) {
-  if (value === null || value === undefined || value === '') return fallback;
-  try {
-    return JSON.parse(value);
-  } catch {
-    return fallback;
-  }
-}
-
-function jsonText(value) {
-  if (value === null || value === undefined) return null;
-  return JSON.stringify(value);
-}
-
-function hasEvidence(value) {
-  if (value === null || value === undefined) return false;
-  if (typeof value === 'string') return value.trim().length > 0;
-  if (Array.isArray(value)) return value.length > 0;
-  if (typeof value === 'object') return Object.keys(value).length > 0;
-  return true;
-}
-
-function toIso(value, field) {
-  if (value === null || value === undefined || value === '') return null;
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) {
-    throw new HttpError(400, `Invalid timestamp for ${field}`);
-  }
-  return d.toISOString();
-}
-
-function requiredString(body, field, maxLen = 500) {
-  const v = body[field];
-  if (typeof v !== 'string' || !v.trim()) {
-    throw new HttpError(400, `${field} is required and must be a non-empty string`);
-  }
-  if (v.length > maxLen) {
-    throw new HttpError(400, `${field} is too long (max ${maxLen} chars)`);
-  }
-  return v.trim();
-}
-
-function optionalString(body, field, maxLen = 4000) {
-  const v = body[field];
-  if (v === null || v === undefined) return null;
-  if (typeof v !== 'string') {
-    throw new HttpError(400, `${field} must be a string`);
-  }
-  if (v.length > maxLen) {
-    throw new HttpError(400, `${field} is too long (max ${maxLen} chars)`);
-  }
-  return v;
-}
-
-function optionalNextSteps(body, field = 'next_steps', maxLen = 240) {
-  const v = body[field];
-  if (v === null || v === undefined) return null;
-  if (typeof v !== 'string') {
-    throw new HttpError(400, `${field} must be a string`);
-  }
-  const trimmed = v.replace(/\r\n?/g, '\n').trim();
-  if (!trimmed) return null;
-  if (trimmed.length > maxLen) {
-    throw new HttpError(400, `${field} must be ${maxLen} characters or fewer`);
-  }
-  return trimmed.replace(/\n{2,}/g, '\n');
-}
-
-function optionalArray(body, field) {
-  const v = body[field];
-  if (v === null || v === undefined) return [];
-  if (!Array.isArray(v)) {
-    throw new HttpError(400, `${field} must be an array`);
-  }
-  return v;
-}
-
-function optionalNumber(body, field) {
-  const v = body[field];
-  if (v === null || v === undefined || v === '') return null;
-  const n = Number(v);
-  if (!Number.isFinite(n)) throw new HttpError(400, `${field} must be a number`);
-  return n;
-}
-
-function optionalDate(body, field) {
-  const v = body[field];
-  if (v === null || v === undefined || v === '') return null;
-  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v) || Number.isNaN(Date.parse(v))) {
-    throw new HttpError(400, `${field} must be an ISO date (YYYY-MM-DD)`);
-  }
-  return v;
-}
-
-function nonNegativeInt(value, field) {
-  if (value === null || value === undefined) return 0;
-  const n = Number(value);
-  if (!Number.isInteger(n) || n < 0) {
-    throw new HttpError(400, `${field} must be a non-negative integer`);
-  }
-  return n;
-}
-
-function logEvent({ taskId = null, actionItemId = null, type, actor = 'api', data = null, at = null }) {
-  db.prepare(
-    `INSERT INTO task_events (task_id, action_item_id, type, actor, data, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(taskId, actionItemId, type, actor, data === null ? null : JSON.stringify(data), at || nowIso());
-}
-
-function logGoalEvent({ goalId, type, actor = 'api', data = null, at = null }) {
-  db.prepare(
-    `INSERT INTO goal_events (goal_id, type, actor, data, created_at)
-     VALUES (?, ?, ?, ?, ?)`
-  ).run(goalId, type, actor, data === null ? null : JSON.stringify(data), at || nowIso());
-}
-
-function goalOut(row) {
-  if (!row) return null;
-  return {
-    id: row.id,
-    title: row.title,
-    outcome: row.outcome,
-    status_note: row.status_note,
-    next_steps: row.next_steps ?? null,
-    state: row.state,
-    owner_agent: row.owner_agent,
-    target_date: row.target_date,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
-}
-
-function goalEventOut(row) {
-  return {
-    id: row.id,
-    goal_id: row.goal_id,
-    type: row.type,
-    actor: row.actor,
-    data: parseJson(row.data, null),
-    created_at: row.created_at,
-  };
-}
-
-function taskOut(row) {
-  if (!row) return null;
-  return {
-    id: row.id,
-    title: row.title,
-    outcome: row.outcome,
-    acceptance: row.acceptance,
-    state: row.state,
-    project: row.project,
-    goal_id: row.goal_id ?? null,
-    owner_agent: row.owner_agent,
-    next_check_at: row.next_check_at,
-    condition: parseJson(row.condition, null),
-    timeout_at: row.timeout_at,
-    needs_by: row.needs_by,
-    last_checked_at: row.last_checked_at ?? null,
-    links: parseJson(row.links, []),
-    action_item_id: row.action_item_id,
-    created_by: row.created_by,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
-}
-
-function actionItemOut(row) {
-  if (!row) return null;
-  return {
-    id: row.id,
-    task_id: row.task_id,
-    headline: row.headline,
-    question: row.question,
-    context: row.context,
-    options: parseJson(row.options, []),
-    kind: itemKindOf(row),
-    recommendation: row.recommendation,
-    needs_by: row.needs_by,
-    if_missed: row.if_missed,
-    amount: row.amount,
-    links: parseJson(row.links, []),
-    dedupe_key: row.dedupe_key,
-    status: row.status,
-    answer: row.answer,
-    answer_option: row.answer_option,
-    answer_note: row.answer_note,
-    answered_at: row.answered_at,
-    answered_by: row.answered_by ?? null,
-    deferred_until: row.deferred_until,
-    drop_reason: row.drop_reason,
-    queue_task_id: row.queue_task_id,
-    source: row.source,
-    created_by: row.created_by,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-  };
-}
-
-function eventOut(row) {
-  return {
-    id: row.id,
-    task_id: row.task_id,
-    action_item_id: row.action_item_id,
-    type: row.type,
-    actor: row.actor,
-    data: parseJson(row.data, null),
-    created_at: row.created_at,
-  };
-}
-
-function heartbeatOut(row) {
-  if (!row) return null;
-  return {
-    id: row.id,
-    ran_at: row.ran_at,
-    tasks_checked: row.tasks_checked,
-    transitions: row.transitions,
-    items_created: row.items_created,
-    errors: row.errors,
-    detail: parseJson(row.detail, null),
-    note: row.note,
-    source: row.source,
-  };
-}
-
-function getTaskRow(id) {
-  return db.prepare('SELECT * FROM tasks WHERE id = ?').get(id);
-}
-
-function getGoalRow(id) {
-  return db.prepare('SELECT * FROM goals WHERE id = ?').get(id);
-}
-
-function requireGoalExists(goalId) {
-  if (goalId === null || goalId === undefined || goalId === '') return null;
-  if (typeof goalId !== 'string') throw new HttpError(400, 'goal_id must be a string');
-  if (!getGoalRow(goalId)) throw new HttpError(400, `Unknown goal_id: ${goalId}`);
-  return goalId;
-}
-
-function goalCounts(goalId) {
-  reopenExpiredDeferred();
-  const tc = db.prepare(
-    `SELECT
-       COUNT(*) AS tasks_total,
-       COUNT(CASE WHEN state = 'done' THEN 1 END) AS tasks_done,
-       COUNT(CASE WHEN state IN ('blocked_on_owner', 'scheduled', 'waiting_on_condition') THEN 1 END) AS tasks_in_progress,
-       COUNT(CASE WHEN state = 'dropped' THEN 1 END) AS tasks_dropped,
-       COUNT(CASE WHEN state = 'blocked_on_owner' THEN 1 END) AS blocked_on_owner
-     FROM tasks WHERE goal_id = ?`
-  ).get(goalId);
-  const ic = db.prepare(
-    `SELECT
-       COUNT(CASE WHEN ai.status = 'open' THEN 1 END) AS items_open,
-       COUNT(CASE WHEN ai.status = 'deferred' THEN 1 END) AS items_deferred,
-       COUNT(CASE WHEN ai.status = 'answered' THEN 1 END) AS items_answered,
-       COUNT(CASE WHEN ai.status = 'dropped' THEN 1 END) AS items_dropped
-     FROM action_items ai
-     JOIN tasks t ON t.id = ai.task_id
-     WHERE t.goal_id = ?`
-  ).get(goalId);
-  const n = (v) => Number(v || 0);
-  const tasksDone = n(tc.tasks_done);
-  const tasksInProgress = n(tc.tasks_in_progress);
-  const tasksDropped = n(tc.tasks_dropped);
-  const itemsAnswered = n(ic.items_answered);
-  const itemsDropped = n(ic.items_dropped);
-  return {
-    tasks_total: n(tc.tasks_total),
-    tasks_done: tasksDone,
-    tasks_in_progress: tasksInProgress,
-    tasks_dropped: tasksDropped,
-    blocked_on_owner: n(tc.blocked_on_owner),
-    closed_tasks: tasksDone + tasksDropped,
-    items_open: n(ic.items_open),
-    items_deferred: n(ic.items_deferred),
-    items_answered: itemsAnswered,
-    items_dropped: itemsDropped,
-    closed_items: itemsAnswered + itemsDropped,
-    // Deprecated alias kept for API compatibility; the UI uses tasks_in_progress.
-    tasks_open: tasksInProgress,
-  };
-}
-
-function goalBlockedItems(goalId) {
-  reopenExpiredDeferred();
-  const nowMs = Date.parse(nowIso());
-  const rows = db.prepare(
-    `SELECT ai.*, t.title AS task_title
-     FROM action_items ai
-     JOIN tasks t ON t.id = ai.task_id
-     WHERE t.goal_id = ? AND ai.status = 'open'
-     ORDER BY COALESCE(ai.needs_by, '9999') ASC, ai.created_at ASC`
-  ).all(goalId);
-  return rows.map((r) => ({
-    ...actionItemOut(r),
-    task_title: r.task_title,
-    overdue: Boolean(r.needs_by && Date.parse(r.needs_by) < nowMs),
-  }));
-}
-
-function goalClosedItems(goalId) {
-  reopenExpiredDeferred();
-  const rows = db.prepare(
-    `SELECT ai.*, t.title AS task_title
-     FROM action_items ai
-     JOIN tasks t ON t.id = ai.task_id
-     WHERE t.goal_id = ? AND ai.status IN ('answered', 'dropped')
-     ORDER BY COALESCE(ai.updated_at, ai.created_at) DESC, ai.created_at DESC
-     LIMIT 20`
-  ).all(goalId);
-  return rows.map((r) => ({
-    ...actionItemOut(r),
-    task_title: r.task_title,
-  }));
-}
-
-function goalInlineItems(goalId) {
-  reopenExpiredDeferred();
-  const rows = db.prepare(
-    `SELECT ai.*, t.title AS task_title
-     FROM action_items ai
-     JOIN tasks t ON t.id = ai.task_id
-     WHERE t.goal_id = ? AND ai.status IN ('open', 'deferred')
-     ORDER BY ai.created_at ASC`
-  ).all(goalId);
-  return rows.map((r) => ({
-    ...actionItemOut(r),
-    task_title: r.task_title,
-  }));
-}
-
-function goalWithRollup(row) {
-  return {
-    ...goalOut(row),
-    ...nextStepsFields(row),
-    counts: goalCounts(row.id),
-    blocked: goalBlockedItems(row.id),
-  };
-}
-
-function derivedNextSteps(goalId) {
-  const rows = db.prepare(
-    `SELECT t.*,
-            ai.headline AS item_headline,
-            ai.needs_by AS item_needs_by
-     FROM tasks t
-     LEFT JOIN action_items ai
-       ON ai.task_id = t.id AND ai.status IN ('open', 'deferred')
-     WHERE t.goal_id = ?
-       AND t.state IN ('blocked_on_owner', 'scheduled', 'waiting_on_condition')
-     ORDER BY CASE WHEN t.state = 'blocked_on_owner' THEN 0 ELSE 1 END,
-       CASE WHEN t.next_check_at IS NULL THEN 1 ELSE 0 END,
-       t.next_check_at ASC,
-       t.created_at ASC
-     LIMIT 2`
-  ).all(goalId);
-  if (rows.length === 0) return null;
-  const parts = rows.map((t) => {
-    const owner = t.owner_agent || 'unassigned';
-    if (t.state === 'blocked_on_owner') {
-      const headline = t.item_headline || 'decision';
-      const by = t.item_needs_by || t.needs_by;
-      return `${t.title}: waiting on owner, ${headline}${by ? ` (by ${fmtTime(by)})` : ''}`;
-    }
-    if (t.state === 'scheduled') {
-      if (!t.next_check_at) return `${t.title}: start not scheduled (owner ${owner})`;
-      return `${t.title}: starts ${fmtTime(t.next_check_at)} (owner ${owner})`;
-    }
-    const cond = conditionText(parseJson(t.condition, null));
-    return `${t.title}: waiting on ${cond || 'condition'} (check ${fmtTime(t.next_check_at)})`;
-  });
-  const joined = parts.join(' · ');
-  return joined.length > 240 ? joined.slice(0, 240) : joined;
-}
-
-function nextStepsFields(row) {
+async function nextStepsFields(ws, row) {
   const explicit = typeof row.next_steps === 'string' ? row.next_steps.trim() : '';
   if (explicit) {
     return { next_steps_effective: explicit, next_steps_source: 'explicit' };
   }
-  const derived = derivedNextSteps(row.id);
+  const derived = await ws.derivedNextSteps(row.id);
   if (derived) {
     return { next_steps_effective: derived, next_steps_source: 'derived' };
   }
   return { next_steps_effective: null, next_steps_source: 'none' };
 }
 
-function getActionItemRow(id) {
-  return db.prepare('SELECT * FROM action_items WHERE id = ?').get(id);
-}
-
-function findOpenActionItem(taskId) {
-  return db.prepare(
-    `SELECT * FROM action_items WHERE task_id = ? AND status IN ('open', 'deferred')
-     ORDER BY created_at ASC, id ASC LIMIT 1`
-  ).get(taskId);
-}
-
-function getLatestHeartbeatRow() {
-  return db.prepare('SELECT * FROM heartbeats ORDER BY ran_at DESC, id DESC LIMIT 1').get();
-}
-
-function heartbeatStatus() {
-  const now = Date.now();
-  const row = getLatestHeartbeatRow();
-  const last = heartbeatOut(row);
-  let ageSeconds = null;
-  if (last) {
-    ageSeconds = Math.max(0, Math.floor((now - new Date(last.ran_at).getTime()) / 1000));
-  }
-  const stale = !last || ageSeconds > STALE_AFTER_MINUTES * 60;
+async function goalWithRollup(ws, row) {
   return {
-    now: new Date(now).toISOString(),
-    last_heartbeat: last,
-    stale,
-    stale_after_minutes: STALE_AFTER_MINUTES,
-    age_seconds: ageSeconds,
+    ...goalOut(row),
+    ...(await nextStepsFields(ws, row)),
+    counts: await ws.goalCounts(row.id),
+    blocked: await ws.goalBlockedItems(row.id),
   };
 }
 
-// Re-open deferred items whose reminder time has arrived.
-function reopenExpiredDeferred() {
-  const now = nowIso();
-  const rows = db.prepare(
-    `SELECT * FROM action_items
-     WHERE status = 'deferred' AND deferred_until IS NOT NULL AND deferred_until <= ?`
-  ).all(now);
-  for (const row of rows) {
-    db.prepare(
-      `UPDATE action_items SET status = 'open', deferred_until = NULL, updated_at = ? WHERE id = ?`
-    ).run(now, row.id);
-    logEvent({
-      taskId: row.task_id,
-      actionItemId: row.id,
-      type: 'action_item_reopened',
-      actor: 'service',
-      data: { deferred_until: row.deferred_until },
-      at: now,
-    });
-  }
-}
-
-function queueRows({ project = null, filter = 'all' } = {}) {
-  reopenExpiredDeferred();
-  const now = nowIso();
-  const nowMs = Date.parse(now);
-  let rows = db.prepare(
-    `SELECT ai.*,
-            t.title AS task_title,
-            t.project AS project,
-            t.owner_agent AS owner_agent,
-            t.state AS task_state
-     FROM action_items ai
-     JOIN tasks t ON t.id = ai.task_id
-     WHERE ai.status = 'open' AND t.state = 'blocked_on_owner'`
-  ).all();
-
-  if (project) rows = rows.filter((r) => r.project === project);
-
-  if (filter === 'overdue') {
-    rows = rows.filter((r) => r.needs_by && Date.parse(r.needs_by) < nowMs);
-  } else if (filter === 'today') {
-    const start = new Date(now);
-    start.setUTCHours(0, 0, 0, 0);
-    const end = new Date(start.getTime() + 24 * 60 * 60 * 1000);
-    rows = rows.filter((r) => {
-      if (!r.needs_by) return false;
-      const t = Date.parse(r.needs_by);
-      return t >= start.getTime() && t < end.getTime();
-    });
-  }
-
-  rows.sort((a, b) => {
-    const aOver = a.needs_by && Date.parse(a.needs_by) < nowMs ? 0 : 1;
-    const bOver = b.needs_by && Date.parse(b.needs_by) < nowMs ? 0 : 1;
-    if (aOver !== bOver) return aOver - bOver;
-    const aHas = a.needs_by ? 0 : 1;
-    const bHas = b.needs_by ? 0 : 1;
-    if (aHas !== bHas) return aHas - bHas;
-    if (a.needs_by && b.needs_by && a.needs_by !== b.needs_by) {
-      return a.needs_by < b.needs_by ? -1 : 1;
-    }
-    return a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0;
-  });
-
-  return rows.map((r) => ({
-    ...actionItemOut(r),
-    task_title: r.task_title,
-    project: r.project,
-    owner_agent: r.owner_agent,
-    task_state: r.task_state,
-    overdue: Boolean(r.needs_by && Date.parse(r.needs_by) < nowMs),
-    time_left_seconds: r.needs_by
-      ? Math.floor((Date.parse(r.needs_by) - nowMs) / 1000)
-      : null,
-  }));
-}
-
-// ---------------------------------------------------------------------------
-// HTML status page with action-item resolution controls
-// ---------------------------------------------------------------------------
-
-function esc(value) {
-  return String(value ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
-
-function fmtTime(iso) {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return esc(iso);
-  return `${d.toISOString().slice(0, 16).replace('T', ' ')} UTC`;
+async function requireGoalExists(ws, goalId) {
+  if (goalId === null || goalId === undefined || goalId === '') return null;
+  if (typeof goalId !== 'string') throw new HttpError(400, 'goal_id must be a string');
+  if (!(await ws.getGoalRow(goalId))) throw new HttpError(400, `Unknown goal_id: ${goalId}`);
+  return goalId;
 }
 
 const MONTHS_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -835,17 +142,6 @@ function fmtRelDuration(ms) {
   if (h < 24) return `${h}h`;
   const d = Math.floor(h / 24);
   return `${d}d`;
-}
-
-function conditionText(condition) {
-  if (condition === null || condition === undefined) return null;
-  if (typeof condition === 'string') return condition;
-  if (typeof condition === 'object') {
-    if (typeof condition.text === 'string') return condition.text;
-    if (typeof condition.description === 'string') return condition.description;
-    return JSON.stringify(condition);
-  }
-  return String(condition);
 }
 
 function progressLine(counts) {
@@ -1106,11 +402,11 @@ function displayOptions(options) {
   });
 }
 
-function flashHtml(url) {
+async function flashHtml(ws, url) {
   const code = url.searchParams.get('flash');
   if (!code || (!FLASH_OK_CODES.has(code) && !FLASH_ERR_CODES.has(code))) return '';
   const itemId = url.searchParams.get('item');
-  const item = itemId ? getActionItemRow(itemId) : null;
+  const item = itemId ? await ws.getActionItemRow(itemId) : null;
   let message = '';
 
   if (code === 'answered') {
@@ -1249,25 +545,14 @@ const REFRESH_SCRIPT = `<script>
 })();
 </script>`;
 
-function renderPage(url) {
-  const hb = heartbeatStatus();
-  const queue = queueRows({ filter: 'all' });
-  const flash = flashHtml(url);
-  const goalRows = db.prepare(
-    `SELECT * FROM goals WHERE state = 'active'
-     ORDER BY COALESCE(target_date, '9999-99-99') ASC, updated_at DESC`
-  ).all();
-  const goals = goalRows.map(goalWithRollup);
-  const tasks = db.prepare(
-    `SELECT * FROM tasks
-     ORDER BY CASE state
-       WHEN 'blocked_on_owner' THEN 0
-       WHEN 'scheduled' THEN 1
-       WHEN 'waiting_on_condition' THEN 2
-       ELSE 3 END,
-       COALESCE(needs_by, '9999') ASC,
-       created_at DESC`
-  ).all();
+async function renderPage(ws, url) {
+  const hb = await ws.heartbeatStatus();
+  const queue = await ws.queueRows({ filter: 'all' });
+  const flash = await flashHtml(ws, url);
+  const goalRows = await ws.listGoals({ activeOnly: true });
+  const goals = [];
+  for (const row of goalRows) goals.push(await goalWithRollup(ws, row));
+  const tasks = await ws.listAllTasksOrdered();
 
   const banner = hb.stale
     ? `<div class="banner stale">${
@@ -1377,20 +662,15 @@ ${REFRESH_SCRIPT}
 </html>`;
 }
 
-function renderGoalPage(goalRow, url) {
-  const goal = { ...goalOut(goalRow), ...nextStepsFields(goalRow) };
-  const counts = goalCounts(goal.id);
-  const closed = goalClosedItems(goal.id);
-  const inlineItems = goalInlineItems(goal.id);
-  const hb = heartbeatStatus();
-  const flash = flashHtml(url);
+async function renderGoalPage(ws, goalRow, url) {
+  const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)) };
+  const counts = await ws.goalCounts(goal.id);
+  const closed = await ws.goalClosedItems(goal.id);
+  const inlineItems = await ws.goalInlineItems(goal.id);
+  const hb = await ws.heartbeatStatus();
+  const flash = await flashHtml(ws, url);
   const returnPath = `/goals/${goal.id}`;
-  const allTasks = db.prepare(
-    `SELECT * FROM tasks WHERE goal_id = ?
-     ORDER BY CASE WHEN state IN ('done', 'dropped') THEN 1 ELSE 0 END,
-       COALESCE(updated_at, created_at) DESC,
-       created_at DESC`
-  ).all(goal.id).map(taskOut);
+  const allTasks = (await ws.listTasksByGoal(goal.id, { mode: 'goalPage' })).map(taskOut);
 
   const stateRank = { blocked_on_owner: 0, scheduled: 1, waiting_on_condition: 2 };
   const inProgress = allTasks
@@ -1722,60 +1002,31 @@ function uiRedirect(res, returnPath, flash, itemId) {
   sendRedirect(res, qs ? `${returnPath}?${qs}` : returnPath);
 }
 
-function handleHealth() {
-  const hb = heartbeatStatus();
-  const taskRows = db.prepare('SELECT state, COUNT(*) AS n FROM tasks GROUP BY state').all();
-  const byState = Object.fromEntries(STATES.map((s) => [s, 0]));
-  let totalTasks = 0;
-  for (const r of taskRows) {
-    byState[r.state] = r.n;
-    totalTasks += r.n;
-  }
-  const openItems = db.prepare(
-    `SELECT COUNT(*) AS n FROM action_items WHERE status IN ('open', 'deferred')`
-  ).get().n;
-  const queue = queueRows({ filter: 'all' });
-  const goalRows = db.prepare('SELECT state, COUNT(*) AS n FROM goals GROUP BY state').all();
-  const goalsByState = Object.fromEntries(GOAL_STATES.map((s) => [s, 0]));
-  let totalGoals = 0;
-  for (const r of goalRows) {
-    goalsByState[r.state] = r.n;
-    totalGoals += r.n;
-  }
-  return {
-    ok: true,
-    service: 'tasks-service',
-    version: SERVICE_VERSION,
-    now: hb.now,
-    last_heartbeat: hb.last_heartbeat,
-    stale: hb.stale,
-    stale_after_minutes: hb.stale_after_minutes,
-    counts: {
-      tasks: totalTasks,
-      by_state: byState,
-      goals: totalGoals,
-      goals_by_state: goalsByState,
-      open_action_items: openItems,
-      queue: queue.length,
-    },
-  };
+function handleHealth(ws) {
+  return (async () => {
+    const hb = await ws.heartbeatStatus();
+    const counts = await ws.healthCounts();
+    return {
+      ok: true,
+      service: 'tasks-service',
+      version: SERVICE_VERSION,
+      now: hb.now,
+      last_heartbeat: hb.last_heartbeat,
+      stale: hb.stale,
+      stale_after_minutes: hb.stale_after_minutes,
+      counts,
+    };
+  })();
 }
 
-function handleListGoals() {
-  const rows = db.prepare(
-    `SELECT * FROM goals
-     ORDER BY CASE state
-       WHEN 'active' THEN 0
-       WHEN 'paused' THEN 1
-       WHEN 'done' THEN 2
-       ELSE 3 END,
-       COALESCE(target_date, '9999-99-99') ASC,
-       updated_at DESC`
-  ).all();
-  return { goals: rows.map(goalWithRollup), count: rows.length };
+async function handleListGoals(ws) {
+  const rows = await ws.listGoals();
+  const goals = [];
+  for (const row of rows) goals.push(await goalWithRollup(ws, row));
+  return { goals, count: goals.length };
 }
 
-function handleCreateGoal(body) {
+async function handleCreateGoal(ws, body) {
   const title = requiredString(body, 'title', 300);
   const outcome = requiredString(body, 'outcome', 4000);
   const statusNote = optionalString(body, 'status_note', 4000);
@@ -1789,148 +1040,73 @@ function handleCreateGoal(body) {
   const id = newId('goal');
   const now = nowIso();
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
-  db.prepare(
-    `INSERT INTO goals (
-       id, title, outcome, status_note, next_steps, state, owner_agent, target_date, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, title, outcome, statusNote, nextSteps, state, ownerAgent, targetDate, now, now);
-  logGoalEvent({
-    goalId: id,
-    type: 'goal_created',
-    actor,
-    data: { title, state },
-    at: now,
+  const row = await ws.createGoal({
+    id, title, outcome, status_note: statusNote, next_steps: nextSteps, state,
+    owner_agent: ownerAgent, target_date: targetDate, actor, now,
   });
-  return { goal: goalWithRollup(getGoalRow(id)) };
+  return { goal: await goalWithRollup(ws, row) };
 }
 
-function handleGetGoal(id) {
-  const row = getGoalRow(id);
+async function handleGetGoal(ws, id) {
+  const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
-  const tasks = db.prepare(
-    `SELECT * FROM tasks WHERE goal_id = ?
-     ORDER BY CASE state
-       WHEN 'blocked_on_owner' THEN 0
-       WHEN 'scheduled' THEN 1
-       WHEN 'waiting_on_condition' THEN 2
-       ELSE 3 END,
-       COALESCE(needs_by, '9999') ASC,
-       created_at DESC`
-  ).all(id);
-  const items = db.prepare(
-    `SELECT ai.* FROM action_items ai
-     JOIN tasks t ON t.id = ai.task_id
-     WHERE t.goal_id = ?
-     ORDER BY ai.created_at DESC`
-  ).all(id);
-  const history = db.prepare(
-    'SELECT * FROM goal_events WHERE goal_id = ? ORDER BY created_at DESC, id DESC LIMIT 200'
-  ).all(id);
+  const tasks = await ws.listTasksByGoal(id, { mode: 'detail' });
+  const items = await ws.listActionItemsByGoal(id);
+  const history = await ws.listGoalEvents(id, 200);
   return {
-    goal: { ...goalOut(row), ...nextStepsFields(row) },
-    counts: goalCounts(id),
-    blocked: goalBlockedItems(id),
+    goal: { ...goalOut(row), ...(await nextStepsFields(ws, row)) },
+    counts: await ws.goalCounts(id),
+    blocked: await ws.goalBlockedItems(id),
     tasks: tasks.map(taskOut),
     action_items: items.map(actionItemOut),
     history: history.map(goalEventOut),
   };
 }
 
-function handlePatchGoal(id, body) {
-  const row = getGoalRow(id);
+async function handlePatchGoal(ws, id, body) {
+  const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
-  const fields = [];
-  const values = [];
-  const changed = [];
-  const add = (col, value) => {
-    fields.push(`${col} = ?`);
-    values.push(value);
-    changed.push(col);
-  };
-  if (body.title !== undefined) add('title', requiredString(body, 'title', 300));
-  if (body.outcome !== undefined) add('outcome', requiredString(body, 'outcome', 4000));
-  if (body.status_note !== undefined) add('status_note', optionalString(body, 'status_note', 4000));
-  if (body.next_steps !== undefined) add('next_steps', optionalNextSteps(body, 'next_steps', 240));
-  if (body.owner_agent !== undefined) add('owner_agent', optionalString(body, 'owner_agent', 300));
-  if (body.target_date !== undefined) add('target_date', optionalDate(body, 'target_date'));
-  let nextState = null;
+  const set = {};
+  if (body.title !== undefined) set.title = requiredString(body, 'title', 300);
+  if (body.outcome !== undefined) set.outcome = requiredString(body, 'outcome', 4000);
+  if (body.status_note !== undefined) set.status_note = optionalString(body, 'status_note', 4000);
+  if (body.next_steps !== undefined) set.next_steps = optionalNextSteps(body, 'next_steps', 240);
+  if (body.owner_agent !== undefined) set.owner_agent = optionalString(body, 'owner_agent', 300);
+  if (body.target_date !== undefined) set.target_date = optionalDate(body, 'target_date');
   if (body.state !== undefined) {
     if (!GOAL_STATES.includes(body.state)) {
       throw new HttpError(400, `state must be one of: ${GOAL_STATES.join(', ')}`);
     }
-    nextState = body.state;
-    add('state', nextState);
+    set.state = body.state;
   }
-  if (fields.length === 0) {
+  if (Object.keys(set).length === 0) {
     throw new HttpError(400, 'No updatable fields provided');
   }
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'api';
-  add('updated_at', now);
-  values.push(id);
-  db.prepare(`UPDATE goals SET ${fields.join(', ')} WHERE id = ?`).run(...values);
-
-  const stateChanged = nextState !== null && nextState !== row.state;
-  const otherChanged = changed.filter((c) => c !== 'state');
-  if (stateChanged) {
-    logGoalEvent({
-      goalId: id,
-      type: 'goal_status_updated',
-      actor,
-      data: { from: row.state, to: nextState },
-      at: now,
-    });
-  }
-  if (otherChanged.length > 0) {
-    logGoalEvent({
-      goalId: id,
-      type: 'goal_updated',
-      actor,
-      data: { fields: otherChanged },
-      at: now,
-    });
-  }
-  return { goal: goalWithRollup(getGoalRow(id)) };
+  const stateChange = set.state !== undefined && set.state !== row.state
+    ? { from: row.state, to: set.state }
+    : null;
+  const updated = await ws.patchGoal(id, { set, stateChange, actor, now });
+  return { goal: await goalWithRollup(ws, updated) };
 }
 
-function handleListTasks(url) {
+async function handleListTasks(ws, url) {
   const state = url.searchParams.get('state');
   const project = url.searchParams.get('project');
   const q = url.searchParams.get('q');
   const goalId = url.searchParams.get('goal_id');
-  const clauses = [];
-  const params = [];
-  if (state) {
-    clauses.push('state = ?');
-    params.push(state);
-  }
-  if (project) {
-    clauses.push('project = ?');
-    params.push(project);
-  }
-  if (goalId) {
-    clauses.push('goal_id = ?');
-    params.push(goalId);
-  }
-  if (q) {
-    clauses.push('(title LIKE ? OR outcome LIKE ? OR acceptance LIKE ? OR id LIKE ?)');
-    const like = `%${q}%`;
-    params.push(like, like, like, like);
-  }
-  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  const rows = db.prepare(
-    `SELECT * FROM tasks ${where} ORDER BY updated_at DESC, created_at DESC`
-  ).all(...params);
+  const rows = await ws.listTasks({ state, project, goalId, q });
   return { tasks: rows.map(taskOut), count: rows.length };
 }
 
-function handleCreateTask(body) {
+async function handleCreateTask(ws, body) {
   const title = requiredString(body, 'title', 300);
   const state = body.state === undefined || body.state === null ? 'scheduled' : body.state;
   if (!STATES.includes(state)) {
     throw new HttpError(400, `state must be one of: ${STATES.join(', ')}`);
   }
-  const goalId = requireGoalExists(body.goal_id);
+  const goalId = await requireGoalExists(ws, body.goal_id);
   const id = newId('tsk');
   const now = nowIso();
   let nextCheckAt = toIso(body.next_check_at, 'next_check_at');
@@ -1940,50 +1116,36 @@ function handleCreateTask(body) {
     : toIso(body.last_checked_at, 'last_checked_at');
   const condition = body.condition === undefined ? null : jsonText(body.condition);
   const links = optionalArray(body, 'links');
-  db.prepare(
-    `INSERT INTO tasks (
-       id, title, outcome, acceptance, state, project, goal_id, owner_agent,
-       next_check_at, condition, timeout_at, needs_by, links,
-       action_item_id, last_checked_at, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`
-  ).run(
+  const createdBy = optionalString(body, 'created_by') || 'api';
+  const row = await ws.createTask({
     id,
-    title,
-    optionalString(body, 'outcome'),
-    optionalString(body, 'acceptance'),
-    state,
-    optionalString(body, 'project'),
-    goalId,
-    optionalString(body, 'owner_agent'),
-    nextCheckAt,
-    condition,
-    toIso(body.timeout_at, 'timeout_at'),
-    toIso(body.needs_by, 'needs_by'),
-    JSON.stringify(links),
-    lastCheckedAt,
-    optionalString(body, 'created_by') || 'api',
+    fields: {
+      title,
+      outcome: optionalString(body, 'outcome'),
+      acceptance: optionalString(body, 'acceptance'),
+      state,
+      project: optionalString(body, 'project'),
+      goal_id: goalId,
+      owner_agent: optionalString(body, 'owner_agent'),
+      next_check_at: nextCheckAt,
+      condition,
+      timeout_at: toIso(body.timeout_at, 'timeout_at'),
+      needs_by: toIso(body.needs_by, 'needs_by'),
+      links: JSON.stringify(links),
+      last_checked_at: lastCheckedAt,
+      created_by: createdBy,
+    },
+    actor: createdBy,
     now,
-    now
-  );
-  logEvent({
-    taskId: id,
-    type: 'task_created',
-    actor: optionalString(body, 'created_by') || 'api',
-    data: { state, title },
-    at: now,
   });
-  return { task: taskOut(getTaskRow(id)) };
+  return { task: taskOut(row) };
 }
 
-function handleGetTask(id) {
-  const row = getTaskRow(id);
+async function handleGetTask(ws, id) {
+  const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
-  const items = db.prepare(
-    'SELECT * FROM action_items WHERE task_id = ? ORDER BY created_at DESC'
-  ).all(id);
-  const history = db.prepare(
-    'SELECT * FROM task_events WHERE task_id = ? ORDER BY created_at DESC, id DESC LIMIT 200'
-  ).all(id);
+  const items = await ws.listActionItemsByTask(id);
+  const history = await ws.listTaskEvents({ taskId: id, limit: 200 });
   return {
     task: taskOut(row),
     action_items: items.map(actionItemOut),
@@ -1991,27 +1153,23 @@ function handleGetTask(id) {
   };
 }
 
-function handlePatchTask(id, body) {
-  const row = getTaskRow(id);
+async function handlePatchTask(ws, id, body) {
+  const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
   if (Object.prototype.hasOwnProperty.call(body, 'state')) {
     throw new HttpError(400, 'Use POST /api/tasks/:id/transition to change state');
   }
-  const fields = [];
-  const values = [];
+  const set = {};
   const changed = [];
-
   const add = (col, value) => {
-    fields.push(`${col} = ?`);
-    values.push(value);
+    set[col] = value;
     changed.push(col);
   };
-
   if (body.title !== undefined) add('title', requiredString(body, 'title', 300));
   if (body.outcome !== undefined) add('outcome', optionalString(body, 'outcome'));
   if (body.acceptance !== undefined) add('acceptance', optionalString(body, 'acceptance'));
   if (body.project !== undefined) add('project', optionalString(body, 'project'));
-  if (body.goal_id !== undefined) add('goal_id', requireGoalExists(body.goal_id));
+  if (body.goal_id !== undefined) add('goal_id', await requireGoalExists(ws, body.goal_id));
   if (body.owner_agent !== undefined) add('owner_agent', optionalString(body, 'owner_agent'));
   if (body.next_check_at !== undefined) {
     const nextCheckAt = toIso(body.next_check_at, 'next_check_at');
@@ -2028,26 +1186,17 @@ function handlePatchTask(id, body) {
   if (body.needs_by !== undefined) add('needs_by', toIso(body.needs_by, 'needs_by'));
   if (body.links !== undefined) add('links', JSON.stringify(optionalArray(body, 'links')));
   if (body.action_item_id !== undefined) add('action_item_id', optionalString(body, 'action_item_id'));
-
-  if (fields.length === 0) {
+  if (changed.length === 0) {
     throw new HttpError(400, 'No updatable fields provided');
   }
   const now = nowIso();
-  add('updated_at', now);
-  values.push(id);
-  db.prepare(`UPDATE tasks SET ${fields.join(', ')} WHERE id = ?`).run(...values);
-  logEvent({
-    taskId: id,
-    type: 'task_updated',
-    actor: optionalString(body, 'actor') || 'api',
-    data: { fields: changed },
-    at: now,
-  });
-  return { task: taskOut(getTaskRow(id)) };
+  const actor = optionalString(body, 'actor') || 'api';
+  const updated = await ws.patchTask(id, { set, changedCols: changed, actor, now });
+  return { task: taskOut(updated) };
 }
 
-function handleTransition(id, body) {
-  const row = getTaskRow(id);
+async function handleTransition(ws, id, body) {
+  const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
   const target = body.state ?? body.to;
   if (!target || !STATES.includes(target)) {
@@ -2065,9 +1214,8 @@ function handleTransition(id, body) {
       'evidence_required'
     );
   }
-  let blockedItem = null;
   if (target === 'blocked_on_owner') {
-    blockedItem = findOpenActionItem(id);
+    const blockedItem = await ws.findOpenActionItem(id);
     if (!blockedItem) {
       throw new HttpError(
         409,
@@ -2081,61 +1229,24 @@ function handleTransition(id, body) {
   const actor = optionalString(body, 'actor') || 'api';
   const reason = optionalString(body, 'reason');
   const evidence = body.evidence ?? null;
-
-  let nextCheckAt = row.next_check_at;
-  if (body.next_check_at !== undefined) {
-    nextCheckAt = toIso(body.next_check_at, 'next_check_at');
-  }
-  if (target === 'scheduled' && !nextCheckAt) nextCheckAt = now;
-  if (target === 'blocked_on_owner') nextCheckAt = null;
-
-  const actionItemId = target === 'blocked_on_owner' ? blockedItem.id : null;
-  db.prepare(
-    'UPDATE tasks SET state = ?, next_check_at = ?, action_item_id = ?, updated_at = ? WHERE id = ?'
-  ).run(target, nextCheckAt, actionItemId, now, id);
-
-  // Leaving blocked_on_owner closes any still-open action item for the task.
-  if (target !== 'blocked_on_owner') {
-    const openItems = db.prepare(
-      `SELECT * FROM action_items WHERE task_id = ? AND status IN ('open', 'deferred')`
-    ).all(id);
-    for (const item of openItems) {
-      db.prepare(
-        `UPDATE action_items SET status = 'dropped', drop_reason = ?, deferred_until = NULL, updated_at = ?
-         WHERE id = ?`
-      ).run(`task transitioned to ${target}`, now, item.id);
-      logEvent({
-        taskId: id,
-        actionItemId: item.id,
-        type: 'action_item_dropped',
-        actor: 'service',
-        data: { reason: `task transitioned to ${target}` },
-        at: now,
-      });
-    }
-  }
-
-  logEvent({
-    taskId: id,
-    type: 'task_transitioned',
-    actor,
-    data: { from: row.state, to: target, reason, evidence },
-    at: now,
+  const nextCheckAt = body.next_check_at !== undefined
+    ? toIso(body.next_check_at, 'next_check_at')
+    : undefined;
+  const updated = await ws.transitionTask(id, {
+    target, nextCheckAt, actor, reason, evidence, now,
   });
-  return { task: taskOut(getTaskRow(id)) };
+  return { task: taskOut(updated) };
 }
 
-function handleListTaskActionItems(id) {
-  const row = getTaskRow(id);
+async function handleListTaskActionItems(ws, id) {
+  const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
-  const items = db.prepare(
-    'SELECT * FROM action_items WHERE task_id = ? ORDER BY created_at DESC'
-  ).all(id);
+  const items = await ws.listActionItemsByTask(id);
   return { action_items: items.map(actionItemOut), count: items.length };
 }
 
-function handleCreateActionItem(taskId, body) {
-  const task = getTaskRow(taskId);
+async function handleCreateActionItem(ws, taskId, body) {
+  const task = await ws.getTaskRow(taskId);
   if (!task) throw new HttpError(404, 'Task not found');
   if (TERMINAL_STATES.has(task.state)) {
     throw new HttpError(409, `Cannot add an action item to a task in state ${task.state}`);
@@ -2178,118 +1289,44 @@ function handleCreateActionItem(taskId, body) {
   ) {
     dedupeKey = `${taskId}:${String(body.blocking_event_id).trim()}`;
   }
-
-  if (dedupeKey) {
-    const existing = db.prepare('SELECT * FROM action_items WHERE dedupe_key = ?').get(dedupeKey);
-    if (existing) {
-      if (existing.task_id !== taskId) {
-        throw new HttpError(
-          409,
-          'dedupe_key is already used by another task',
-          { existing_action_item_id: existing.id, task_id: existing.task_id },
-          'dedupe_key_conflict'
-        );
-      }
-      return { status: 200, payload: { action_item: actionItemOut(existing), deduped: true } };
-    }
-  }
-
-  const openExisting = findOpenActionItem(taskId);
-  if (openExisting) {
-    throw new HttpError(409, 'Task already has an open action item', {
-      existing_action_item_id: openExisting.id,
-    });
-  }
-
   const now = nowIso();
   const id = newId('act');
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
-  try {
-    db.prepare(
-      `INSERT INTO action_items (
-         id, task_id, headline, question, context, options, kind, recommendation,
-         needs_by, if_missed, amount, links, dedupe_key, status,
-         queue_task_id, source, created_by, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?)`
-    ).run(
-      id,
-      taskId,
-      headline,
-      question,
-      optionalString(body, 'context'),
-      JSON.stringify(options),
-      kind,
-      optionalString(body, 'recommendation'),
-      toIso(body.needs_by, 'needs_by'),
-      optionalString(body, 'if_missed'),
-      optionalNumber(body, 'amount'),
-      JSON.stringify(links),
-      dedupeKey,
-      optionalString(body, 'queue_task_id'),
-      optionalString(body, 'source') || 'api',
-      actor,
-      now,
-      now
-    );
-  } catch (err) {
-    if (dedupeKey && /UNIQUE/i.test(String(err && err.message))) {
-      const existing = db.prepare('SELECT * FROM action_items WHERE dedupe_key = ?').get(dedupeKey);
-      if (existing) {
-        if (existing.task_id !== taskId) {
-          throw new HttpError(
-            409,
-            'dedupe_key is already used by another task',
-            { existing_action_item_id: existing.id, task_id: existing.task_id },
-            'dedupe_key_conflict'
-          );
-        }
-        return { status: 200, payload: { action_item: actionItemOut(existing), deduped: true } };
-      }
-    }
-    throw err;
-  }
-
-  if (task.state !== 'blocked_on_owner') {
-    db.prepare(
-      `UPDATE tasks SET state = 'blocked_on_owner', action_item_id = ?, next_check_at = NULL, updated_at = ? WHERE id = ?`
-    ).run(id, now, taskId);
-    logEvent({
-      taskId,
-      actionItemId: id,
-      type: 'task_transitioned',
-      actor,
-      data: { from: task.state, to: 'blocked_on_owner', reason: 'action item created' },
-      at: now,
-    });
-  } else {
-    db.prepare(
-      `UPDATE tasks SET action_item_id = ?, next_check_at = NULL, updated_at = ? WHERE id = ?`
-    ).run(id, now, taskId);
-  }
-
-  logEvent({
-    taskId,
-    actionItemId: id,
-    type: 'action_item_created',
+  const result = await ws.createActionItem(taskId, {
+    id,
+    headline,
+    question,
+    context: optionalString(body, 'context'),
+    options: JSON.stringify(options),
+    kind,
+    recommendation: optionalString(body, 'recommendation'),
+    needs_by: toIso(body.needs_by, 'needs_by'),
+    if_missed: optionalString(body, 'if_missed'),
+    amount: optionalNumber(body, 'amount'),
+    links: JSON.stringify(links),
+    dedupeKey,
+    queue_task_id: optionalString(body, 'queue_task_id'),
+    source: optionalString(body, 'source') || 'api',
     actor,
-    data: { headline, kind, dedupe_key: dedupeKey },
-    at: now,
+    now,
   });
-
+  if (result.deduped) {
+    return { status: 200, payload: { action_item: actionItemOut(result.action_item), deduped: true } };
+  }
   return {
     status: 201,
-    payload: { action_item: actionItemOut(getActionItemRow(id)), task: taskOut(getTaskRow(taskId)) },
+    payload: { action_item: actionItemOut(result.action_item), task: taskOut(result.task) },
   };
 }
 
-function handleQueue(url) {
+async function handleQueue(ws, url) {
   const project = url.searchParams.get('project') || null;
   const filter = url.searchParams.get('filter') || 'all';
   if (!['all', 'today', 'overdue'].includes(filter)) {
     throw new HttpError(400, 'filter must be one of: all, today, overdue');
   }
-  const items = queueRows({ project, filter });
-  const hb = heartbeatStatus();
+  const items = await ws.queueRows({ project, filter });
+  const hb = await ws.heartbeatStatus();
   return {
     generated_at: hb.now,
     count: items.length,
@@ -2305,146 +1342,8 @@ function handleQueue(url) {
   };
 }
 
-function handleAnswerActionItem(id, body) {
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const item = getActionItemRow(id);
-    if (!item) throw new HttpError(404, 'Action item not found');
-    if (item.status === 'answered') {
-      throw new HttpError(409, 'Action item is already answered', undefined, 'already_answered');
-    }
-    if (item.status === 'dropped') {
-      throw new HttpError(409, 'Action item is dropped', undefined, 'already_answered');
-    }
-
-    const kind = itemKindOf(item);
-    const options = parseJson(item.options, []);
-    const rawOption = body.option ?? body.option_key ?? null;
-    const rawAnswer = body.answer ?? null;
-    const rawNote = body.note ?? null;
-
-    if (rawOption !== null && typeof rawOption !== 'string') {
-      throw new HttpError(400, 'option must be a string');
-    }
-    if (rawAnswer !== null && typeof rawAnswer !== 'string') {
-      throw new HttpError(400, 'answer must be a string');
-    }
-    if (rawNote !== null && typeof rawNote !== 'string') {
-      throw new HttpError(400, 'note must be a string');
-    }
-
-    let answerText = null;
-    let answerOption = null;
-    let note = rawNote === null ? null : rawNote.trim();
-    if (note === '') note = null;
-    if (note !== null && note.length > 4000) {
-      throw new HttpError(400, 'note is too long (max 4000 chars)', undefined, 'bad_answer');
-    }
-
-    if (kind === 'decision') {
-      if (rawOption !== null && rawOption.trim() !== '') {
-        if (rawAnswer !== null && rawAnswer.trim() !== '') {
-          throw new HttpError(400, 'Provide either option or answer, not both', undefined, 'bad_answer');
-        }
-        const match = findOption(options, rawOption);
-        if (!match) {
-          throw new HttpError(400, `Unknown option: ${rawOption}`, undefined, 'unknown_option');
-        }
-        answerOption = match.key;
-        answerText = `option: ${match.key}`;
-      } else {
-        const text = rawAnswer === null ? '' : rawAnswer.trim();
-        if (!text) {
-          throw new HttpError(400, 'answer is required and must be non-empty', undefined, 'empty_answer');
-        }
-        if (text.length > 4000) {
-          throw new HttpError(400, 'answer is too long (max 4000 chars)', undefined, 'bad_answer');
-        }
-        answerText = text;
-      }
-    } else if (kind === 'info') {
-      if (rawOption !== null && rawOption.trim() !== '') {
-        throw new HttpError(400, 'info items do not accept an option', undefined, 'unknown_option');
-      }
-      const text = rawAnswer === null ? '' : rawAnswer.trim();
-      if (!text) {
-        throw new HttpError(400, 'answer is required and must be non-empty', undefined, 'empty_answer');
-      }
-      if (text.length > 4000) {
-        throw new HttpError(400, 'answer is too long (max 4000 chars)', undefined, 'bad_answer');
-      }
-      answerText = text;
-    } else {
-      // action
-      if (rawOption !== null && rawOption.trim() !== '') {
-        throw new HttpError(400, 'action items do not accept an option', undefined, 'bad_answer');
-      }
-      const text = rawAnswer === null ? '' : rawAnswer.trim();
-      if (text.length > 4000) {
-        throw new HttpError(400, 'answer is too long (max 4000 chars)', undefined, 'bad_answer');
-      }
-      answerText = text || 'done';
-    }
-
-    const answeredBy = optionalString(body, 'answered_by') || optionalString(body, 'actor') || 'owner';
-    const now = nowIso();
-    db.prepare(
-      `UPDATE action_items
-       SET status = 'answered', answer = ?, answer_option = ?, answer_note = ?,
-           answered_at = ?, answered_by = ?, deferred_until = NULL, updated_at = ?
-       WHERE id = ?`
-    ).run(answerText, answerOption, note, now, answeredBy, now, id);
-
-    const task = getTaskRow(item.task_id);
-    const moved = Boolean(task && task.state === 'blocked_on_owner' && task.action_item_id === id);
-    if (moved) {
-      db.prepare(
-        `UPDATE tasks SET state = 'scheduled', action_item_id = NULL, next_check_at = ?, updated_at = ?
-         WHERE id = ?`
-      ).run(now, now, task.id);
-    }
-
-    logEvent({
-      taskId: item.task_id,
-      actionItemId: id,
-      type: 'action_item_answered',
-      actor: answeredBy,
-      data: { kind, option: answerOption, answer: answerText },
-      at: now,
-    });
-    if (moved) {
-      logEvent({
-        taskId: task.id,
-        actionItemId: id,
-        type: 'task_transitioned',
-        actor: answeredBy,
-        data: {
-          from: 'blocked_on_owner',
-          to: 'scheduled',
-          reason: 'action item answered',
-          action_item_id: id,
-        },
-        at: now,
-      });
-    }
-
-    db.exec('COMMIT');
-    return {
-      action_item: actionItemOut(getActionItemRow(id)),
-      task: taskOut(getTaskRow(item.task_id)),
-    };
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore
-    }
-    throw err;
-  }
-}
-
-function handleDeferActionItem(id, body) {
-  const item = getActionItemRow(id);
+async function handleAnswerActionItem(ws, id, body) {
+  const item = await ws.getActionItemRow(id);
   if (!item) throw new HttpError(404, 'Action item not found');
   if (item.status === 'answered') {
     throw new HttpError(409, 'Action item is already answered', undefined, 'already_answered');
@@ -2453,27 +1352,104 @@ function handleDeferActionItem(id, body) {
     throw new HttpError(409, 'Action item is dropped', undefined, 'already_answered');
   }
 
-  const until = toIso(body.until ?? body.deferred_until ?? body.remind_at, 'until');
-  if (!until) throw new HttpError(400, 'until is required');
+  const kind = itemKindOf(item);
+  const options = parseJson(item.options, []);
+  const rawOption = body.option ?? body.option_key ?? null;
+  const rawAnswer = body.answer ?? null;
+  const rawNote = body.note ?? null;
 
+  if (rawOption !== null && typeof rawOption !== 'string') {
+    throw new HttpError(400, 'option must be a string');
+  }
+  if (rawAnswer !== null && typeof rawAnswer !== 'string') {
+    throw new HttpError(400, 'answer must be a string');
+  }
+  if (rawNote !== null && typeof rawNote !== 'string') {
+    throw new HttpError(400, 'note must be a string');
+  }
+
+  let answerText = null;
+  let answerOption = null;
+  let note = rawNote === null ? null : rawNote.trim();
+  if (note === '') note = null;
+  if (note !== null && note.length > 4000) {
+    throw new HttpError(400, 'note is too long (max 4000 chars)', undefined, 'bad_answer');
+  }
+
+  if (kind === 'decision') {
+    if (rawOption !== null && rawOption.trim() !== '') {
+      if (rawAnswer !== null && rawAnswer.trim() !== '') {
+        throw new HttpError(400, 'Provide either option or answer, not both', undefined, 'bad_answer');
+      }
+      const match = findOption(options, rawOption);
+      if (!match) {
+        throw new HttpError(400, `Unknown option: ${rawOption}`, undefined, 'unknown_option');
+      }
+      answerOption = match.key;
+      answerText = `option: ${match.key}`;
+    } else {
+      const text = rawAnswer === null ? '' : rawAnswer.trim();
+      if (!text) {
+        throw new HttpError(400, 'answer is required and must be non-empty', undefined, 'empty_answer');
+      }
+      if (text.length > 4000) {
+        throw new HttpError(400, 'answer is too long (max 4000 chars)', undefined, 'bad_answer');
+      }
+      answerText = text;
+    }
+  } else if (kind === 'info') {
+    if (rawOption !== null && rawOption.trim() !== '') {
+      throw new HttpError(400, 'info items do not accept an option', undefined, 'unknown_option');
+    }
+    const text = rawAnswer === null ? '' : rawAnswer.trim();
+    if (!text) {
+      throw new HttpError(400, 'answer is required and must be non-empty', undefined, 'empty_answer');
+    }
+    if (text.length > 4000) {
+      throw new HttpError(400, 'answer is too long (max 4000 chars)', undefined, 'bad_answer');
+    }
+    answerText = text;
+  } else {
+    if (rawOption !== null && rawOption.trim() !== '') {
+      throw new HttpError(400, 'action items do not accept an option', undefined, 'bad_answer');
+    }
+    const text = rawAnswer === null ? '' : rawAnswer.trim();
+    if (text.length > 4000) {
+      throw new HttpError(400, 'answer is too long (max 4000 chars)', undefined, 'bad_answer');
+    }
+    answerText = text || 'done';
+  }
+
+  const answeredBy = optionalString(body, 'answered_by') || optionalString(body, 'actor') || 'owner';
   const now = nowIso();
-  const actor = optionalString(body, 'actor') || 'owner';
-  db.prepare(
-    `UPDATE action_items SET status = 'deferred', deferred_until = ?, updated_at = ? WHERE id = ?`
-  ).run(until, now, id);
-  logEvent({
-    taskId: item.task_id,
-    actionItemId: id,
-    type: 'action_item_deferred',
-    actor,
-    data: { until },
-    at: now,
+  const result = await ws.answerActionItem(id, {
+    answerText, answerOption, note, answeredBy, now, kind,
   });
-  return { action_item: actionItemOut(getActionItemRow(id)) };
+  return {
+    action_item: actionItemOut(result.action_item),
+    task: taskOut(result.task),
+  };
 }
 
-function handleDropActionItem(id, body) {
-  const item = getActionItemRow(id);
+async function handleDeferActionItem(ws, id, body) {
+  const item = await ws.getActionItemRow(id);
+  if (!item) throw new HttpError(404, 'Action item not found');
+  if (item.status === 'answered') {
+    throw new HttpError(409, 'Action item is already answered', undefined, 'already_answered');
+  }
+  if (item.status === 'dropped') {
+    throw new HttpError(409, 'Action item is dropped', undefined, 'already_answered');
+  }
+  const until = toIso(body.until ?? body.deferred_until ?? body.remind_at, 'until');
+  if (!until) throw new HttpError(400, 'until is required');
+  const now = nowIso();
+  const actor = optionalString(body, 'actor') || 'owner';
+  const result = await ws.deferActionItem(id, { until, actor, now });
+  return { action_item: actionItemOut(result.action_item) };
+}
+
+async function handleDropActionItem(ws, id, body) {
+  const item = await ws.getActionItemRow(id);
   if (!item) throw new HttpError(404, 'Action item not found');
   if (item.status === 'answered') {
     throw new HttpError(409, 'Action item is already answered', undefined, 'already_answered');
@@ -2481,7 +1457,6 @@ function handleDropActionItem(id, body) {
   if (item.status === 'dropped') {
     throw new HttpError(409, 'Action item is already dropped', undefined, 'already_answered');
   }
-
   const reasonRaw = body.reason;
   if (typeof reasonRaw !== 'string' || !reasonRaw.trim()) {
     throw new HttpError(400, 'reason is required and must be a non-empty string', undefined, 'reason_required');
@@ -2492,43 +1467,14 @@ function handleDropActionItem(id, body) {
   const reason = reasonRaw.trim();
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'owner';
-  db.prepare(
-    `UPDATE action_items
-     SET status = 'dropped', drop_reason = ?, deferred_until = NULL, updated_at = ?
-     WHERE id = ?`
-  ).run(reason, now, id);
-
-  const task = getTaskRow(item.task_id);
-  if (task && task.state === 'blocked_on_owner' && task.action_item_id === id) {
-    db.prepare(
-      `UPDATE tasks SET state = 'dropped', action_item_id = NULL, updated_at = ? WHERE id = ?`
-    ).run(now, task.id);
-    logEvent({
-      taskId: task.id,
-      actionItemId: id,
-      type: 'task_transitioned',
-      actor,
-      data: { from: 'blocked_on_owner', to: 'dropped', reason },
-      at: now,
-    });
-  }
-
-  logEvent({
-    taskId: item.task_id,
-    actionItemId: id,
-    type: 'action_item_dropped',
-    actor,
-    data: { reason },
-    at: now,
-  });
-
+  const result = await ws.dropActionItem(id, { reason, actor, now });
   return {
-    action_item: actionItemOut(getActionItemRow(id)),
-    task: taskOut(getTaskRow(item.task_id)),
+    action_item: actionItemOut(result.action_item),
+    task: taskOut(result.task),
   };
 }
 
-function handlePostHeartbeat(body) {
+async function handlePostHeartbeat(ws, body) {
   const now = nowIso();
   let errors = 0;
   let detail = null;
@@ -2539,67 +1485,45 @@ function handlePostHeartbeat(body) {
     errors = nonNegativeInt(body.errors, 'errors');
   }
   const ranAt = body.ran_at ? toIso(body.ran_at, 'ran_at') : now;
-  const result = db.prepare(
-    `INSERT INTO heartbeats (
-       ran_at, tasks_checked, transitions, items_created, errors, detail, note, source
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
+  const row = await ws.postHeartbeat({
     ranAt,
-    nonNegativeInt(body.tasks_checked, 'tasks_checked'),
-    nonNegativeInt(body.transitions, 'transitions'),
-    nonNegativeInt(body.items_created, 'items_created'),
+    tasks_checked: nonNegativeInt(body.tasks_checked, 'tasks_checked'),
+    transitions: nonNegativeInt(body.transitions, 'transitions'),
+    items_created: nonNegativeInt(body.items_created, 'items_created'),
     errors,
-    detail === null ? null : JSON.stringify(detail),
-    optionalString(body, 'note'),
-    optionalString(body, 'source') || 'openclaw-cron'
-  );
-  const row = db.prepare('SELECT * FROM heartbeats WHERE id = ?').get(result.lastInsertRowid);
-  const status = heartbeatStatus();
+    detail,
+    note: optionalString(body, 'note'),
+    source: optionalString(body, 'source') || 'openclaw-cron',
+  });
+  const status = await ws.heartbeatStatus();
   return { heartbeat: heartbeatOut(row), stale: status.stale, age_seconds: status.age_seconds };
 }
 
-function handleGetHeartbeat() {
-  return heartbeatStatus();
+async function handleGetHeartbeat(ws) {
+  return ws.heartbeatStatus();
 }
 
-function handleEvents(url) {
+async function handleEvents(ws, url) {
   const taskId = url.searchParams.get('task_id');
   const type = url.searchParams.get('type');
   const limitRaw = Number(url.searchParams.get('limit') || 100);
   const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(Math.floor(limitRaw), 1), 1000) : 100;
-  const clauses = [];
-  const params = [];
-  if (taskId) {
-    clauses.push('task_id = ?');
-    params.push(taskId);
-  }
-  if (type) {
-    clauses.push('type = ?');
-    params.push(type);
-  }
-  const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
-  const rows = db.prepare(
-    `SELECT * FROM task_events ${where} ORDER BY created_at DESC, id DESC LIMIT ?`
-  ).all(...params, limit);
+  const rows = await ws.listTaskEvents({ taskId, type, limit });
   return { events: rows.map(eventOut), count: rows.length };
 }
 
-function handleExport() {
-  const goals = db.prepare('SELECT * FROM goals ORDER BY created_at ASC').all().map(goalOut);
-  const goalEvents = db.prepare('SELECT * FROM goal_events ORDER BY id ASC').all().map(goalEventOut);
-  const tasks = db.prepare('SELECT * FROM tasks ORDER BY created_at ASC').all().map(taskOut);
-  const actionItems = db.prepare('SELECT * FROM action_items ORDER BY created_at ASC').all().map(actionItemOut);
-  const events = db.prepare('SELECT * FROM task_events ORDER BY id ASC').all().map(eventOut);
-  const heartbeats = db.prepare('SELECT * FROM heartbeats ORDER BY ran_at ASC, id ASC').all().map(heartbeatOut);
+async function handleExport(ws, workspace) {
+  const data = await ws.exportData();
   return {
     exported_at: nowIso(),
     version: SERVICE_VERSION,
-    goals,
-    goal_events: goalEvents,
-    tasks,
-    action_items: actionItems,
-    task_events: events,
-    heartbeats,
+    workspace: { id: workspace.id, name: workspace.name, slug: workspace.slug },
+    goals: data.goals.map(goalOut),
+    goal_events: data.goal_events.map(goalEventOut),
+    tasks: data.tasks.map(taskOut),
+    action_items: data.action_items.map(actionItemOut),
+    task_events: data.task_events.map(eventOut),
+    heartbeats: data.heartbeats.map(heartbeatOut),
   };
 }
 
@@ -2617,12 +1541,13 @@ const server = http.createServer(async (req, res) => {
       throw new HttpError(400, 'Invalid URL encoding');
     }
     const method = req.method || 'GET';
+    const { ws, workspace } = await resolveRequestWorkspace(req);
 
     if (seg.length === 0) {
       if (method !== 'GET' && method !== 'HEAD') {
         throw new HttpError(405, 'Method not allowed');
       }
-      const html = renderPage(url);
+      const html = await renderPage(ws, url);
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();
@@ -2634,7 +1559,7 @@ const server = http.createServer(async (req, res) => {
 
     if (seg.length === 1 && seg[0] === 'health') {
       if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
-      sendJson(res, 200, handleHealth());
+      sendJson(res, 200, await handleHealth(ws));
       return;
     }
 
@@ -2643,9 +1568,9 @@ const server = http.createServer(async (req, res) => {
         throw new HttpError(405, 'Method not allowed');
       }
       if (seg.length === 2) {
-        const row = getGoalRow(seg[1]);
+        const row = await ws.getGoalRow(seg[1]);
         if (row) {
-          const html = renderGoalPage(row, url);
+          const html = await renderGoalPage(ws, row, url);
           if (method === 'HEAD') {
             res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
             res.end();
@@ -2681,12 +1606,12 @@ const server = http.createServer(async (req, res) => {
       if (seg[1] === 'goals') {
         if (seg.length === 2) {
           if (method === 'GET') {
-            sendJson(res, 200, handleListGoals());
+            sendJson(res, 200, await handleListGoals(ws));
             return;
           }
           if (method === 'POST') {
             const body = await readBody(req);
-            sendJson(res, 201, handleCreateGoal(body));
+            sendJson(res, 201, await handleCreateGoal(ws, body));
             return;
           }
           throw new HttpError(405, 'Method not allowed');
@@ -2694,12 +1619,12 @@ const server = http.createServer(async (req, res) => {
         if (seg.length === 3) {
           const id = seg[2];
           if (method === 'GET') {
-            sendJson(res, 200, handleGetGoal(id));
+            sendJson(res, 200, await handleGetGoal(ws, id));
             return;
           }
           if (method === 'PATCH') {
             const body = await readBody(req);
-            sendJson(res, 200, handlePatchGoal(id, body));
+            sendJson(res, 200, await handlePatchGoal(ws, id, body));
             return;
           }
           throw new HttpError(405, 'Method not allowed');
@@ -2709,12 +1634,12 @@ const server = http.createServer(async (req, res) => {
       if (seg[1] === 'tasks') {
         if (seg.length === 2) {
           if (method === 'GET') {
-            sendJson(res, 200, handleListTasks(url));
+            sendJson(res, 200, await handleListTasks(ws, url));
             return;
           }
           if (method === 'POST') {
             const body = await readBody(req);
-            sendJson(res, 201, handleCreateTask(body));
+            sendJson(res, 201, await handleCreateTask(ws, body));
             return;
           }
           throw new HttpError(405, 'Method not allowed');
@@ -2722,12 +1647,12 @@ const server = http.createServer(async (req, res) => {
         if (seg.length === 3) {
           const id = seg[2];
           if (method === 'GET') {
-            sendJson(res, 200, handleGetTask(id));
+            sendJson(res, 200, await handleGetTask(ws, id));
             return;
           }
           if (method === 'PATCH') {
             const body = await readBody(req);
-            sendJson(res, 200, handlePatchTask(id, body));
+            sendJson(res, 200, await handlePatchTask(ws, id, body));
             return;
           }
           throw new HttpError(405, 'Method not allowed');
@@ -2735,17 +1660,17 @@ const server = http.createServer(async (req, res) => {
         if (seg.length === 4 && seg[3] === 'transition') {
           if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
           const body = await readBody(req);
-          sendJson(res, 200, handleTransition(seg[2], body));
+          sendJson(res, 200, await handleTransition(ws, seg[2], body));
           return;
         }
         if (seg.length === 4 && seg[3] === 'action-items') {
           if (method === 'GET') {
-            sendJson(res, 200, handleListTaskActionItems(seg[2]));
+            sendJson(res, 200, await handleListTaskActionItems(ws, seg[2]));
             return;
           }
           if (method === 'POST') {
             const body = await readBody(req);
-            const result = handleCreateActionItem(seg[2], body);
+            const result = await handleCreateActionItem(ws, seg[2], body);
             sendJson(res, result.status, result.payload);
             return;
           }
@@ -2755,7 +1680,7 @@ const server = http.createServer(async (req, res) => {
 
       if (seg.length === 2 && seg[1] === 'queue') {
         if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
-        sendJson(res, 200, handleQueue(url));
+        sendJson(res, 200, await handleQueue(ws, url));
         return;
       }
 
@@ -2765,15 +1690,15 @@ const server = http.createServer(async (req, res) => {
         const action = seg[3];
         const body = await readBody(req);
         if (action === 'answer') {
-          sendJson(res, 200, handleAnswerActionItem(id, body));
+          sendJson(res, 200, await handleAnswerActionItem(ws, id, body));
           return;
         }
         if (action === 'defer') {
-          sendJson(res, 200, handleDeferActionItem(id, body));
+          sendJson(res, 200, await handleDeferActionItem(ws, id, body));
           return;
         }
         if (action === 'drop') {
-          sendJson(res, 200, handleDropActionItem(id, body));
+          sendJson(res, 200, await handleDropActionItem(ws, id, body));
           return;
         }
         throw new HttpError(404, 'Unknown action item action');
@@ -2781,12 +1706,12 @@ const server = http.createServer(async (req, res) => {
 
       if (seg.length === 2 && seg[1] === 'heartbeat') {
         if (method === 'GET') {
-          sendJson(res, 200, handleGetHeartbeat());
+          sendJson(res, 200, await handleGetHeartbeat(ws));
           return;
         }
         if (method === 'POST') {
           const body = await readBody(req);
-          sendJson(res, 201, handlePostHeartbeat(body));
+          sendJson(res, 201, await handlePostHeartbeat(ws, body));
           return;
         }
         throw new HttpError(405, 'Method not allowed');
@@ -2794,13 +1719,13 @@ const server = http.createServer(async (req, res) => {
 
       if (seg.length === 2 && seg[1] === 'events') {
         if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
-        sendJson(res, 200, handleEvents(url));
+        sendJson(res, 200, await handleEvents(ws, url));
         return;
       }
 
       if (seg.length === 2 && seg[1] === 'export') {
         if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
-        sendJson(res, 200, handleExport());
+        sendJson(res, 200, await handleExport(ws, workspace));
         return;
       }
     }
@@ -2819,7 +1744,7 @@ const server = http.createServer(async (req, res) => {
         const returnPath = safeReturnPath(form.return);
         try {
           if (action === 'answer') {
-            const result = handleAnswerActionItem(id, {
+            const result = await handleAnswerActionItem(ws, id, {
               option: form.option ?? null,
               answer: form.answer ?? null,
               note: form.note ?? null,
@@ -2841,11 +1766,11 @@ const server = http.createServer(async (req, res) => {
               throw new HttpError(400, 'defer_hours must be between 1 and 720', undefined, 'bad_defer');
             }
             const until = new Date(Date.now() + hours * 3600 * 1000).toISOString();
-            handleDeferActionItem(id, { until, actor: 'owner' });
+            await handleDeferActionItem(ws, id, { until, actor: 'owner' });
             uiRedirect(res, returnPath, 'deferred', id);
             return;
           }
-          handleDropActionItem(id, { reason: form.reason, actor: 'owner' });
+          await handleDropActionItem(ws, id, { reason: form.reason, actor: 'owner' });
           uiRedirect(res, returnPath, 'dropped', id);
           return;
         } catch (err) {
@@ -2883,16 +1808,16 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, HOST, () => {
   const addr = server.address();
   const actualPort = addr && typeof addr === 'object' ? addr.port : PORT;
-  console.log(`[tasks-service] listening on http://${HOST}:${actualPort} (db: ${DB_PATH})`);
+  console.log(`[tasks-service] listening on http://${HOST}:${actualPort} (store: ${STORE_KIND}${store.kind === 'sqlite' ? `, db: ${DB_PATH}` : ''})`);
 });
 
-export { server, db, runMigrations };
+export { server, db, runMigrations, store };
 
 function shutdown(signal) {
   console.log(`[tasks-service] ${signal} received, shutting down`);
-  server.close(() => {
+  server.close(async () => {
     try {
-      db.close();
+      await store.close();
     } catch {
       // ignore
     }
