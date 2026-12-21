@@ -5,6 +5,8 @@ You are an autonomous agent. Your task list lives in Tenon. Use the HTTP API bel
 **Base URL:** the URL you were given (for example `http://localhost:18791`). Paths below are relative to it.
 **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH` (mutating API requests without it return `415`). No auth, no API key, no cookies. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
 
+**Hosted variant (`TENON_AUTH=google`):** the API requires a workspace bearer key on every request: `Authorization: Bearer $TENON_API_KEY`. The workspace is implied by the key — do not send a workspace id in JSON bodies. Get a key from the workspace settings UI (`/w/<slug>/settings/keys`); it is shown once. A request without a valid key returns `401` with `WWW-Authenticate: Bearer`. You may send `X-Tenon-Workspace: <slug-or-id>` as an assertion; if it does not match the key's workspace the API returns `403 workspace_mismatch`. Hosted `/health` returns only `{"ok":true}`. The key's label is recorded as the actor on writes; a body `actor` field does not override it. The local `TENON_AUTH=off` instance still needs no auth, no key, and no cookies.
+
 ## The model
 
 - **Goal** — a long-running outcome (`title`, `outcome`, `status_note`, `next_steps` (optional, max 240 chars), `state` `active|paused|done|dropped`, `owner_agent`, `target_date`).

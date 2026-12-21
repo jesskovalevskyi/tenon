@@ -9,6 +9,35 @@ import http from 'node:http';
 import { createSqliteStore } from './lib/store-sqlite.mjs';
 import { createFirestoreStore } from './lib/store-firestore.mjs';
 import {
+  SESSION_COOKIE,
+  SESSION_TTL_MS,
+  SESSION_TOUCH_MS,
+  API_KEY_TOUCH_MS,
+  randomToken,
+  hashSessionId,
+  buildSessionCookieValue,
+  parseCookieHeader,
+  verifySessionCookieValue,
+  sessionCookieHeader,
+  clearSessionCookieHeader,
+  generateCsrfToken,
+  csrfMatches,
+  generateApiKey,
+  hashApiKey,
+  parseBearerToken,
+  safeEqual,
+  validateRedirectTo,
+  safeHostedReturnPath,
+  clientIp,
+  FixedWindowLimiter,
+} from './lib/auth.mjs';
+import {
+  createOidcProvider,
+  newPkce,
+  newOidcState,
+  newOidcNonce,
+} from './lib/oidc.mjs';
+import {
   SERVICE_VERSION,
   STATES,
   GOAL_STATES,
@@ -23,6 +52,7 @@ import {
   findOption,
   nowIso,
   newId,
+  sha256Hex,
   parseJson,
   jsonText,
   hasEvidence,
@@ -54,6 +84,33 @@ const DEFAULT_WORKSPACE = process.env.TENON_DEFAULT_WORKSPACE || 'ws_default';
 const STORE_KIND = String(process.env.TENON_STORE || 'sqlite').toLowerCase();
 if (!['sqlite', 'firestore'].includes(STORE_KIND)) {
   throw new Error(`TENON_STORE must be sqlite or firestore (got ${STORE_KIND})`);
+}
+const AUTH_MODE = String(process.env.TENON_AUTH || 'off').toLowerCase();
+if (!['off', 'google'].includes(AUTH_MODE)) {
+  throw new Error(`TENON_AUTH must be off or google (got ${AUTH_MODE})`);
+}
+const AUTH_ON = AUTH_MODE === 'google';
+const SURFACE = String(process.env.TENON_SURFACE || 'all').toLowerCase();
+if (!['all', 'api', 'ui'].includes(SURFACE)) {
+  throw new Error(`TENON_SURFACE must be all, api, or ui (got ${SURFACE})`);
+}
+const PUBLIC_URL = process.env.TENON_PUBLIC_URL ? String(process.env.TENON_PUBLIC_URL).replace(/\/+$/, '') : null;
+const GOOGLE_CLIENT_ID = process.env.TENON_GOOGLE_CLIENT_ID || null;
+const GOOGLE_CLIENT_SECRET = process.env.TENON_GOOGLE_CLIENT_SECRET || null;
+const SESSION_SECRET = process.env.TENON_SESSION_SECRET || null;
+const OIDC_ISSUER = process.env.TENON_OIDC_ISSUER || 'https://accounts.google.com';
+const ALLOWED_EMAILS = process.env.TENON_ALLOWED_EMAILS
+  ? new Set(String(process.env.TENON_ALLOWED_EMAILS).split(',').map((e) => e.trim().toLowerCase()).filter(Boolean))
+  : null;
+if (AUTH_ON) {
+  const missing = [];
+  if (!GOOGLE_CLIENT_ID) missing.push('TENON_GOOGLE_CLIENT_ID');
+  if (!GOOGLE_CLIENT_SECRET) missing.push('TENON_GOOGLE_CLIENT_SECRET');
+  if (!SESSION_SECRET) missing.push('TENON_SESSION_SECRET');
+  if (!PUBLIC_URL) missing.push('TENON_PUBLIC_URL');
+  if (missing.length) {
+    throw new Error(`TENON_AUTH=google requires ${missing.join(', ')}`);
+  }
 }
 
 const store = STORE_KIND === 'firestore'
@@ -453,16 +510,41 @@ async function flashHtml(ws, url) {
   return `<div class="banner ${cls} flash">${esc(message)}</div>`;
 }
 
-function actionControls(item, returnPath) {
+function hiddenCsrf(ctx) {
+  return ctx && ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : '';
+}
+
+function hostedNavHtml(ctx) {
+  if (!ctx || !ctx.hosted) return '';
+  const base = ctx.base || '';
+  const ownerLinks = ctx.isOwner
+    ? `<a href="${base}/settings/members">members</a>
+       <a href="${base}/invites">invites</a>`
+    : '';
+  const who = ctx.user ? esc(ctx.user.email || '') : '';
+  return `<nav class="hosted-nav" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:16px;font-size:14px">
+    <a href="${base}/">${esc(ctx.workspace?.name || 'Workspace')}</a>
+    <a href="${base}/settings/keys">keys</a>
+    ${ownerLinks}
+    <span style="margin-left:auto">${who}</span>
+    <form method="post" action="/logout" style="display:inline">
+      ${hiddenCsrf(ctx)}
+      <button type="submit" class="btn small">Sign out</button>
+    </form>
+  </nav>`;
+}
+
+function actionControls(item, returnPath, ctx = {}) {
   const id = encodeURIComponent(item.id);
-  const hidden = `<input type="hidden" name="return" value="${esc(returnPath)}">`;
+  const base = ctx.base || '';
+  const hidden = `<input type="hidden" name="return" value="${esc(returnPath)}">${hiddenCsrf(ctx)}`;
   const options = displayOptions(item.options);
   let kind = item.kind || (options.length > 0 ? 'decision' : 'info');
   if (kind === 'decision' && options.length === 0) kind = 'info';
 
   let main = '';
   if (kind === 'decision') {
-    main = `<form method="post" action="/ui/action-items/${id}/answer" class="action-form">
+    main = `<form method="post" action="${base}/ui/action-items/${id}/answer" class="action-form">
       ${hidden}
       <div class="option-list">
         ${options.map((opt) => `<button type="submit" name="option" value="${esc(opt.key)}" class="btn option-btn">
@@ -474,19 +556,19 @@ function actionControls(item, returnPath) {
     </form>
     <details class="other">
       <summary>Other answer…</summary>
-      <form method="post" action="/ui/action-items/${id}/answer" class="action-form">
+      <form method="post" action="${base}/ui/action-items/${id}/answer" class="action-form">
         ${hidden}
         <textarea name="answer" required maxlength="4000" rows="3" placeholder="Type your answer"></textarea>
         <button type="submit" class="btn">Send answer</button>
       </form>
     </details>`;
   } else if (kind === 'action') {
-    main = `<form method="post" action="/ui/action-items/${id}/answer" class="action-form">
+    main = `<form method="post" action="${base}/ui/action-items/${id}/answer" class="action-form">
       ${hidden}
       <button type="submit" class="btn primary">I did it</button>
     </form>`;
   } else {
-    main = `<form method="post" action="/ui/action-items/${id}/answer" class="action-form">
+    main = `<form method="post" action="${base}/ui/action-items/${id}/answer" class="action-form">
       ${hidden}
       <textarea name="answer" required maxlength="4000" rows="3" placeholder="Your answer"></textarea>
       <button type="submit" class="btn primary">Send answer</button>
@@ -496,14 +578,14 @@ function actionControls(item, returnPath) {
   const more = `<details class="more">
     <summary>More</summary>
     <div class="more-body">
-      <form method="post" action="/ui/action-items/${id}/defer" class="inline-form">
+      <form method="post" action="${base}/ui/action-items/${id}/defer" class="inline-form">
         ${hidden}
         <span class="more-label">Defer</span>
         <button type="submit" name="defer_hours" value="4" class="btn small">+4h</button>
         <button type="submit" name="defer_hours" value="24" class="btn small">+1 day</button>
         <button type="submit" name="defer_hours" value="72" class="btn small">+3 days</button>
       </form>
-      <form method="post" action="/ui/action-items/${id}/drop" class="inline-form drop-form">
+      <form method="post" action="${base}/ui/action-items/${id}/drop" class="inline-form drop-form">
         ${hidden}
         <input type="text" name="reason" required maxlength="1000" placeholder="Reason for dropping (required)">
         <button type="submit" class="btn small danger">Drop</button>
@@ -545,7 +627,8 @@ const REFRESH_SCRIPT = `<script>
 })();
 </script>`;
 
-async function renderPage(ws, url) {
+async function renderPage(ws, url, ctx = {}) {
+  const base = ctx.base || '';
   const hb = await ws.heartbeatStatus();
   const queue = await ws.queueRows({ filter: 'all' });
   const flash = await flashHtml(ws, url);
@@ -569,12 +652,12 @@ async function renderPage(ws, url) {
               const due = item.needs_by
                 ? `<span class="goal-due ${item.overdue ? 'overdue' : ''}">needs by ${esc(fmtTime(item.needs_by))}</span>`
                 : '<span class="goal-due">no deadline</span>';
-              return `<li><a class="goal-blocked-headline" href="/#item-${esc(item.id)}">${esc(item.headline)}</a> ${due}</li>`;
+              return `<li><a class="goal-blocked-headline" href="${base}/#item-${esc(item.id)}">${esc(item.headline)}</a> ${due}</li>`;
             }).join('')}</ul>`
           : '<div class="meta">Nothing blocked on owner.</div>';
         return `<div class="card goal-card" id="goal-${esc(g.id)}">
           <div class="row">
-            <a class="goal-title" href="/goals/${encodeURIComponent(g.id)}">${esc(g.title)}</a>
+            <a class="goal-title" href="${base}/goals/${encodeURIComponent(g.id)}">${esc(g.title)}</a>
             <span class="badge state-${esc(g.state)}">${esc(g.state)}</span>
           </div>
           <div class="meta">${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}</div>
@@ -600,7 +683,7 @@ async function renderPage(ws, url) {
           ${rec}
           ${deadline}
           ${linkListHtml(item.links)}
-          ${actionControls(item, '/')}
+          ${actionControls(item, `${base}/`, ctx)}
         </div>`;
       }).join('')
     : `<div class="empty">Nothing is waiting on you. Chief of Staff checked ${esc(fmtAge(hb.age_seconds))}.</div>`;
@@ -632,6 +715,7 @@ ${PAGE_CSS}
 </head>
 <body>
 <main>
+  ${hostedNavHtml(ctx)}
   <h1>Goals</h1>
   <div class="sub">Answer, defer, or drop items · refreshed every 60s · other edits stay in chat</div>
   ${banner}
@@ -650,11 +734,11 @@ ${PAGE_CSS}
 
   <footer>
     <a href="/health">health</a>
-    <a href="/api/goals">goals JSON</a>
+    ${ctx.hosted ? '' : `<a href="/api/goals">goals JSON</a>
     <a href="/api/tasks">tasks JSON</a>
     <a href="/api/queue">queue JSON</a>
     <a href="/api/heartbeat">heartbeat JSON</a>
-    <a href="/api/export">export JSON</a>
+    <a href="/api/export">export JSON</a>`}
   </footer>
 </main>
 ${REFRESH_SCRIPT}
@@ -662,14 +746,15 @@ ${REFRESH_SCRIPT}
 </html>`;
 }
 
-async function renderGoalPage(ws, goalRow, url) {
+async function renderGoalPage(ws, goalRow, url, ctx = {}) {
+  const base = ctx.base || '';
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)) };
   const counts = await ws.goalCounts(goal.id);
   const closed = await ws.goalClosedItems(goal.id);
   const inlineItems = await ws.goalInlineItems(goal.id);
   const hb = await ws.heartbeatStatus();
   const flash = await flashHtml(ws, url);
-  const returnPath = `/goals/${goal.id}`;
+  const returnPath = `${base}/goals/${goal.id}`;
   const allTasks = (await ws.listTasksByGoal(goal.id, { mode: 'goalPage' })).map(taskOut);
 
   const stateRank = { blocked_on_owner: 0, scheduled: 1, waiting_on_condition: 2 };
@@ -707,7 +792,7 @@ async function renderGoalPage(ws, goalRow, url) {
           <div class="headline">${esc(item.headline)}</div>
           <div class="meta">Deferred until ${esc(fmtTime(item.deferred_until))}</div>
           <div class="question">${esc(item.question)}</div>
-          ${actionControls(item, returnPath)}
+          ${actionControls(item, returnPath, ctx)}
         </div>`;
       } else if (item) {
         const itemOverdue = Boolean(item.needs_by && Date.parse(item.needs_by) < nowMs);
@@ -715,7 +800,7 @@ async function renderGoalPage(ws, goalRow, url) {
           <div class="headline">${esc(item.headline)}</div>
           <div class="meta">needs by <span class="goal-due ${itemOverdue ? 'overdue' : ''}">${esc(fmtTime(item.needs_by))}</span></div>
           <div class="question">${esc(item.question)}</div>
-          ${actionControls(item, returnPath)}
+          ${actionControls(item, returnPath, ctx)}
         </div>`;
       } else {
         itemHtml = '<div class="meta">No open action item</div>';
@@ -824,7 +909,8 @@ async function renderGoalPage(ws, goalRow, url) {
 </head>
 <body>
 <main>
-  <a class="back" href="/">← All goals</a>
+  ${hostedNavHtml(ctx)}
+  <a class="back" href="${base}/">← All goals</a>
   <h1>${esc(goal.title)}</h1>
   <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span></div>
   ${flash}
@@ -842,8 +928,8 @@ async function renderGoalPage(ws, goalRow, url) {
   ${allTasksDetails}
 
   <footer>
-    <a href="/">goals</a>
-    <a href="/api/goals/${encodeURIComponent(goal.id)}">goal JSON</a>
+    <a href="${base}/">goals</a>
+    ${ctx.hosted ? '' : `<a href="/api/goals/${encodeURIComponent(goal.id)}">goal JSON</a>`}
     <a href="/health">health</a>
   </footer>
 </main>
@@ -985,8 +1071,8 @@ function safeReturnPath(value) {
   return '/';
 }
 
-function sendRedirect(res, location) {
-  res.writeHead(303, {
+function sendRedirect(res, location, status = 303) {
+  res.writeHead(status, {
     location,
     'cache-control': 'no-store',
     'content-length': 0,
@@ -1540,8 +1626,977 @@ async function handleExport(ws, workspace) {
 }
 
 // ---------------------------------------------------------------------------
+// Hosted auth: Google OIDC, sessions, CSRF, invites, keys (spec v2 §3)
+// ---------------------------------------------------------------------------
+
+const TRUST_PROXY = AUTH_ON && STORE_KIND === 'firestore';
+const loginLimiter = new FixedWindowLimiter({ windowMs: 60_000, max: 20 });
+const apiRequestLimiter = new FixedWindowLimiter({ windowMs: 60_000, max: 600 });
+const apiWriteLimiter = new FixedWindowLimiter({ windowMs: 60_000, max: 60 });
+const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
+
+let oidcProviderPromise = null;
+async function getOidcProvider() {
+  if (!oidcProviderPromise) {
+    oidcProviderPromise = createOidcProvider({
+      clientId: GOOGLE_CLIENT_ID,
+      clientSecret: GOOGLE_CLIENT_SECRET,
+      publicUrl: PUBLIC_URL,
+      issuer: OIDC_ISSUER,
+    }).catch((err) => {
+      oidcProviderPromise = null;
+      throw err;
+    });
+  }
+  return oidcProviderPromise;
+}
+
+function rateLimitLogin(req) {
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const result = loginLimiter.hit(ip);
+  if (!result.allowed) {
+    const err = new HttpError(429, 'Too many login attempts', { retry_after: result.retryAfter }, 'rate_limited');
+    err.headers = { 'Retry-After': String(result.retryAfter) };
+    throw err;
+  }
+}
+
+function unauthorizedError() {
+  const err = new HttpError(401, 'Unauthorized', undefined, 'unauthorized');
+  err.headers = { 'WWW-Authenticate': 'Bearer' };
+  return err;
+}
+
+async function loadSessionAuth(req) {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const raw = cookies[SESSION_COOKIE];
+  if (!raw) return null;
+  const sessionId = verifySessionCookieValue(raw, SESSION_SECRET);
+  if (!sessionId) return null;
+  const idHash = hashSessionId(sessionId);
+  const session = await store.getSession(idHash);
+  if (!session || session.revoked_at) return null;
+  const now = nowIso();
+  if (String(session.expires_at) <= now) return null;
+  const user = await store.getUser(session.user_id);
+  if (!user) return null;
+  const lastSeen = session.last_seen_at ? Date.parse(session.last_seen_at) : 0;
+  if (!lastSeen || Date.now() - lastSeen >= SESSION_TOUCH_MS) {
+    await store.touchSession(idHash, { now });
+  }
+  return { session, user, idHash };
+}
+
+async function createSessionForUser(userId) {
+  const sessionId = randomToken(32);
+  const now = nowIso();
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  await store.createSession({
+    idHash: hashSessionId(sessionId),
+    userId,
+    csrfToken: generateCsrfToken(),
+    createdAt: now,
+    expiresAt,
+  });
+  return sessionId;
+}
+
+function renderLoginPage(redirectTo = '/') {
+  const target = validateRedirectTo(redirectTo);
+  const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — Tenon</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main>
+  <h1>Sign in to Tenon</h1>
+  <div class="card">
+    <p>Tenon is invite-only. Sign in with the Google account that was invited.</p>
+    <p><a class="btn primary" href="${esc(start)}">Sign in with Google</a></p>
+  </div>
+</main>
+</body>
+</html>`;
+}
+
+function renderMessagePage(title, message, { link = '/login', linkLabel = 'Sign in' } = {}) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} — Tenon</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main>
+  <h1>${esc(title)}</h1>
+  <div class="card"><p>${esc(message)}</p><p><a href="${esc(link)}">${esc(linkLabel)}</a></p></div>
+</main>
+</body>
+</html>`;
+}
+
+function renderSessionExpiredPage() {
+  return renderMessagePage('Session expired', 'Your session expired. Sign in again to continue.', {
+    link: '/login',
+    linkLabel: 'Sign in again',
+  });
+}
+
+function renderNotInvitedPage() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Not invited — Tenon</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main>
+  <h1>Not invited</h1>
+  <div class="card"><p>This Google account is not invited to Tenon. Ask the workspace owner for an invite.</p></div>
+</main>
+</body>
+</html>`;
+}
+
+function hostedPageShell(title, bodyHtml, ctx, { refresh = false } = {}) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} — Tenon</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main>
+  ${hostedNavHtml(ctx)}
+  ${bodyHtml}
+</main>
+${refresh ? REFRESH_SCRIPT : ''}
+</body>
+</html>`;
+}
+
+async function renderChooserPage(auth) {
+  const memberships = await store.listUserWorkspaces(auth.user.id);
+  const items = memberships.map((m) => `<li style="margin:8px 0">
+    <a class="goal-title" href="/w/${encodeURIComponent(m.workspace.slug)}/">${esc(m.workspace.name)}</a>
+    <span class="meta">${esc(m.workspace.slug)} · ${esc(m.role)}</span>
+  </li>`).join('');
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workspaces — Tenon</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main>
+  <h1>Your workspaces</h1>
+  <div class="sub">Signed in as ${esc(auth.user.email || '')}</div>
+  <div class="card"><ul style="list-style:none;padding:0">${items}</ul></div>
+  <form method="post" action="/logout" style="margin-top:16px">
+    ${hiddenCsrf({ csrf: auth.session.csrf_token })}
+    <button type="submit" class="btn small">Sign out</button>
+  </form>
+</main>
+</body>
+</html>`;
+}
+
+async function renderKeysPage(workspace, ctx, { createdKey = null } = {}) {
+  const keys = await store.listApiKeys(workspace.id);
+  const createdBanner = createdKey
+    ? `<div class="card" style="border:2px solid #2e7d32">
+        <strong>New API key (shown once — copy it now):</strong>
+        <pre style="white-space:pre-wrap;word-break:break-all">${esc(createdKey)}</pre>
+      </div>`
+    : '';
+  const rows = keys.map((k) => {
+    const active = !k.revoked_at;
+    const canRevoke = ctx.isOwner || k.created_by === ctx.user.email || k.created_by === ctx.user.id;
+    return `<tr>
+      <td><code>${esc(k.prefix || '')}</code></td>
+      <td>${esc(k.label || '')}</td>
+      <td>${esc(k.created_by || '')}</td>
+      <td>${esc(fmtTime(k.created_at))}</td>
+      <td>${esc(fmtTime(k.last_used_at))}</td>
+      <td>${active ? 'active' : `revoked ${esc(fmtTime(k.revoked_at))}`}</td>
+      <td>${active && canRevoke ? `<form method="post" action="${ctx.base}/settings/keys/${encodeURIComponent(k.id)}/revoke" style="display:inline">
+        ${hiddenCsrf(ctx)}
+        <button type="submit" class="btn small danger">Revoke</button>
+      </form>` : ''}</td>
+    </tr>`;
+  }).join('');
+  const table = keys.length
+    ? `<div class="table-wrap"><table class="task-table">
+        <thead><tr><th>Prefix</th><th>Label</th><th>Created by</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`
+    : '<div class="empty">No API keys yet.</div>';
+  return hostedPageShell('API keys', `
+    <h1>API keys</h1>
+    <div class="sub">Workspace ${esc(workspace.name)} · agents use <code>Authorization: Bearer &lt;key&gt;</code></div>
+    ${createdBanner}
+    <div class="card">
+      <form method="post" action="${ctx.base}/settings/keys" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        ${hiddenCsrf(ctx)}
+        <input type="text" name="label" required maxlength="100" placeholder="Key label (e.g. chief-of-staff)">
+        <button type="submit" class="btn primary">Create key</button>
+      </form>
+    </div>
+    ${table}
+  `, ctx);
+}
+
+async function renderMembersPage(workspace, ctx) {
+  const members = await store.listMembers(workspace.id);
+  const rows = [];
+  for (const m of members) {
+    const user = await store.getUser(m.user_id);
+    const email = user?.email || m.user_id;
+    const roleSelect = `<form method="post" action="${ctx.base}/settings/members/${encodeURIComponent(m.user_id)}/role" style="display:flex;gap:6px;align-items:center">
+      ${hiddenCsrf(ctx)}
+      <select name="role">
+        <option value="member"${m.role === 'member' ? ' selected' : ''}>member</option>
+        <option value="owner"${m.role === 'owner' ? ' selected' : ''}>owner</option>
+      </select>
+      <button type="submit" class="btn small">Set role</button>
+    </form>`;
+    const removeForm = `<form method="post" action="${ctx.base}/settings/members/${encodeURIComponent(m.user_id)}/remove" style="display:inline">
+      ${hiddenCsrf(ctx)}
+      <button type="submit" class="btn small danger">Remove</button>
+    </form>`;
+    rows.push(`<tr>
+      <td>${esc(email)}</td>
+      <td>${esc(user?.name || '')}</td>
+      <td>${roleSelect}</td>
+      <td>${removeForm}</td>
+    </tr>`);
+  }
+  return hostedPageShell('Members', `
+    <h1>Members</h1>
+    <div class="sub">Workspace ${esc(workspace.name)}</div>
+    <div class="table-wrap"><table class="task-table">
+      <thead><tr><th>Email</th><th>Name</th><th>Role</th><th></th></tr></thead>
+      <tbody>${rows.join('')}</tbody>
+    </table></div>
+  `, ctx);
+}
+
+async function renderInvitesPage(workspace, ctx) {
+  const invites = await store.listInvites(workspace.id);
+  const rows = invites.map((inv) => {
+    const pending = !inv.accepted_at && !inv.revoked_at;
+    const status = pending ? 'pending' : (inv.accepted_at ? 'accepted' : 'revoked');
+    return `<tr>
+      <td>${esc(inv.email || '')}</td>
+      <td>${esc(inv.role || '')}</td>
+      <td>${esc(status)}</td>
+      <td>${esc(inv.invited_by || '')}</td>
+      <td>${esc(fmtTime(inv.created_at))}</td>
+      <td>${pending ? `<form method="post" action="${ctx.base}/invites/${encodeURIComponent(inv.id)}/revoke" style="display:inline">
+        ${hiddenCsrf(ctx)}
+        <button type="submit" class="btn small danger">Revoke</button>
+      </form>` : ''}</td>
+    </tr>`;
+  }).join('');
+  const table = invites.length
+    ? `<div class="table-wrap"><table class="task-table">
+        <thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Invited by</th><th>Created</th><th></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`
+    : '<div class="empty">No invites yet.</div>';
+  return hostedPageShell('Invites', `
+    <h1>Invites</h1>
+    <div class="sub">Workspace ${esc(workspace.name)} · invite-only onboarding</div>
+    <div class="card">
+      <form method="post" action="${ctx.base}/invites" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        ${hiddenCsrf(ctx)}
+        <input type="email" name="email" required placeholder="partner@example.com">
+        <select name="role">
+          <option value="member">member</option>
+          <option value="owner">owner</option>
+        </select>
+        <button type="submit" class="btn primary">Invite</button>
+      </form>
+    </div>
+    ${table}
+  `, ctx);
+}
+
+async function handleGoogleStart(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  rateLimitLogin(req);
+  const provider = await getOidcProvider();
+  const state = newOidcState();
+  const nonce = newOidcNonce();
+  const { codeVerifier, codeChallenge } = await newPkce();
+  const redirectTo = validateRedirectTo(
+    url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/'
+  );
+  const now = nowIso();
+  const expiresAt = new Date(Date.now() + OIDC_STATE_TTL_MS).toISOString();
+  await store.createOidcState({
+    stateHash: sha256Hex(state),
+    nonce,
+    codeVerifier,
+    redirectTo,
+    createdAt: now,
+    expiresAt,
+  });
+  const redirectUri = `${PUBLIC_URL}/auth/google/callback`;
+  const authUrl = await provider.buildAuthorizationUrl({
+    redirectUri, state, nonce, codeChallenge,
+  });
+  sendRedirect(res, authUrl, 302);
+}
+
+async function handleGoogleCallback(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  rateLimitLogin(req);
+  const error = url.searchParams.get('error');
+  const state = url.searchParams.get('state');
+  const code = url.searchParams.get('code');
+  if (error || !state || !code) {
+    sendHtml(res, 400, renderMessagePage('Sign-in failed', 'Google sign-in was cancelled or incomplete.'));
+    return;
+  }
+  const stateRow = await store.consumeOidcState(sha256Hex(state), { now: nowIso() });
+  if (!stateRow) {
+    sendHtml(res, 400, renderMessagePage('Sign-in expired', 'That sign-in link expired or was already used. Start again.'));
+    return;
+  }
+  const provider = await getOidcProvider();
+  let claims;
+  try {
+    claims = await provider.exchangeCallback({
+      callbackUrl: `${PUBLIC_URL}${url.pathname}${url.search}`,
+      state,
+      nonce: stateRow.nonce,
+      codeVerifier: stateRow.code_verifier,
+      redirectUri: `${PUBLIC_URL}/auth/google/callback`,
+    });
+  } catch (err) {
+    console.error('[auth] oidc callback failed:', err && err.message ? err.message : String(err));
+    sendHtml(res, 400, renderMessagePage('Sign-in failed', 'Could not verify the Google sign-in response. Try again.'));
+    return;
+  }
+  const email = claims && claims.email ? String(claims.email).trim().toLowerCase() : '';
+  if (!claims || !claims.sub || !email || claims.email_verified !== true) {
+    sendHtml(res, 403, renderNotInvitedPage());
+    return;
+  }
+  if (ALLOWED_EMAILS && !ALLOWED_EMAILS.has(email)) {
+    console.log(`[auth] login rejected (not on allowlist): ${email}`);
+    sendHtml(res, 403, renderNotInvitedPage());
+    return;
+  }
+  const now = nowIso();
+  const user = await store.upsertUser({
+    googleSub: String(claims.sub),
+    email,
+    name: claims.name ?? null,
+    now,
+  });
+  const pending = await store.listPendingInvitesByEmail(email);
+  for (const inv of pending) {
+    try {
+      await store.claimInvite(inv.workspace_id, inv.id, { userId: user.id, email, now: nowIso() });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 409)) throw err;
+    }
+  }
+  const memberships = await store.listUserWorkspaces(user.id);
+  if (memberships.length === 0) {
+    console.log(`[auth] login rejected (not invited): ${email}`);
+    sendHtml(res, 403, renderNotInvitedPage());
+    return;
+  }
+  const sessionId = await createSessionForUser(user.id);
+  res.setHeader('Set-Cookie', sessionCookieHeader(sessionId, SESSION_SECRET));
+  sendRedirect(res, validateRedirectTo(stateRow.redirect_to || '/'), 303);
+}
+
+async function handleLogout(req, res) {
+  if ((req.method || 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  checkSameOrigin(req);
+  const auth = await loadSessionAuth(req);
+  if (!auth) {
+    res.setHeader('Set-Cookie', clearSessionCookieHeader());
+    sendRedirect(res, '/login', 303);
+    return;
+  }
+  const form = await readFormBody(req);
+  if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  await store.revokeSession(auth.idHash, { now: nowIso() });
+  res.setHeader('Set-Cookie', clearSessionCookieHeader());
+  sendRedirect(res, '/login', 303);
+}
+
+async function handleHostedActionForm(req, res, form, action, id, ws, ctx, auth) {
+  const base = ctx.base;
+  const returnPath = safeHostedReturnPath(form.return, `${base}/`);
+  const actor = auth.user.email || auth.user.id;
+  try {
+    if (action === 'answer') {
+      const result = await handleAnswerActionItem(ws, id, {
+        option: form.option ?? null,
+        answer: form.answer ?? null,
+        note: form.note ?? null,
+        answered_by: actor,
+        actor,
+      });
+      const flash = result.action_item.kind === 'action'
+        ? 'done'
+        : result.action_item.answer_option
+          ? 'answered'
+          : 'answered_text';
+      uiRedirect(res, returnPath, flash, id);
+      return;
+    }
+    if (action === 'defer') {
+      const rawHours = form.defer_hours;
+      const hours = rawHours === undefined || rawHours === '' ? NaN : Number(rawHours);
+      if (!Number.isFinite(hours) || hours < 1 || hours > 720) {
+        throw new HttpError(400, 'defer_hours must be between 1 and 720', undefined, 'bad_defer');
+      }
+      const until = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+      await handleDeferActionItem(ws, id, { until, actor });
+      uiRedirect(res, returnPath, 'deferred', id);
+      return;
+    }
+    await handleDropActionItem(ws, id, { reason: form.reason, actor });
+    uiRedirect(res, returnPath, 'dropped', id);
+  } catch (err) {
+    if (err instanceof HttpError) {
+      let code;
+      if (err.status === 409) code = 'already_answered';
+      else if (err.status === 404) code = 'not_found';
+      else if (err.status === 400) {
+        code = err.code && FLASH_ERR_CODES.has(err.code) ? err.code : 'bad_request';
+      } else {
+        code = 'bad_request';
+      }
+      uiRedirect(res, returnPath, code, id);
+      return;
+    }
+    throw err;
+  }
+}
+
+async function handleHostedUi(req, res, url, seg, method, auth) {
+  const slug = seg[1];
+  const workspace = await store.resolveWorkspace(slug);
+  if (!workspace) {
+    sendHtml(res, 404, renderMessagePage('Not found', 'That workspace does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
+    return;
+  }
+  if (!auth) {
+    if (method === 'POST') {
+      sendHtml(res, 401, renderSessionExpiredPage());
+      return;
+    }
+    const next = validateRedirectTo(url.pathname);
+    sendRedirect(res, `/login?redirect_to=${encodeURIComponent(next)}`, 303);
+    return;
+  }
+  const member = await store.getMembership(workspace.id, auth.user.id);
+  if (!member) {
+    sendHtml(res, 404, renderMessagePage('Not found', 'That page does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
+    return;
+  }
+  const isOwner = member.role === 'owner';
+  const base = `/w/${encodeURIComponent(workspace.slug)}`;
+  const ctx = {
+    hosted: true,
+    base,
+    csrf: auth.session.csrf_token,
+    user: auth.user,
+    workspace,
+    isOwner,
+    member,
+  };
+  const ws = store.forWorkspace(workspace.id);
+
+  // /w/:slug/ and /w/:slug
+  if (seg.length === 2) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const html = await renderPage(ws, url, ctx);
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+
+  // /w/:slug/goals/:id
+  if (seg[2] === 'goals' && seg.length === 4) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const row = await ws.getGoalRow(seg[3]);
+    if (!row) {
+      sendHtml(res, 404, renderMessagePage('Not found', `No goal with id "${seg[3]}".`, { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    const html = await renderGoalPage(ws, row, url, ctx);
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+
+  // UI action-item forms: POST /w/:slug/ui/action-items/:id/{answer,defer,drop}
+  if (seg[2] === 'ui' && seg[3] === 'action-items' && seg.length === 6 && ['answer', 'defer', 'drop'].includes(seg[5])) {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    await handleHostedActionForm(req, res, form, seg[5], seg[4], ws, ctx, auth);
+    return;
+  }
+
+  // /w/:slug/settings/keys
+  if (seg[2] === 'settings' && seg[3] === 'keys') {
+    if (seg.length === 4 && (method === 'GET' || method === 'HEAD')) {
+      const html = await renderKeysPage(workspace, ctx);
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
+    if (seg.length === 4 && method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      const label = String(form.label || '').trim();
+      if (!label) throw new HttpError(400, 'label is required');
+      if (label.length > 100) throw new HttpError(400, 'label is too long (max 100 chars)');
+      const generated = generateApiKey();
+      const now = nowIso();
+      await store.createApiKey({
+        id: newId('key'),
+        workspaceId: workspace.id,
+        keyHash: generated.keyHash,
+        prefix: generated.prefix,
+        label,
+        createdBy: auth.user.email || auth.user.id,
+        now,
+      });
+      const html = await renderKeysPage(workspace, ctx, { createdKey: generated.key });
+      sendHtml(res, 201, html);
+      return;
+    }
+    if (seg.length === 6 && seg[4] && seg[5] === 'revoke' && method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      const existingKeys = await store.listApiKeys(workspace.id);
+      const target = existingKeys.find((k) => k.id === seg[4]);
+      if (!target) throw new HttpError(404, 'API key not found');
+      if (!isOwner && target.created_by !== auth.user.email && target.created_by !== auth.user.id) {
+        sendHtml(res, 403, renderMessagePage('Forbidden', 'Members can only revoke keys they created.', { link: `${base}/settings/keys`, linkLabel: 'Back' }));
+        return;
+      }
+      await store.revokeApiKey(workspace.id, seg[4], { now: nowIso() });
+      sendRedirect(res, `${base}/settings/keys`, 303);
+      return;
+    }
+  }
+
+  // /w/:slug/settings/members (owner only)
+  if (seg[2] === 'settings' && seg[3] === 'members') {
+    if (!isOwner) {
+      sendHtml(res, 403, renderMessagePage('Forbidden', 'Only workspace owners can manage members.', { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (seg.length === 4 && (method === 'GET' || method === 'HEAD')) {
+      const html = await renderMembersPage(workspace, ctx);
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
+    if (seg.length === 6 && seg[5] === 'role' && method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      await store.setMemberRole(workspace.id, seg[4], form.role, { now: nowIso() });
+      sendRedirect(res, `${base}/settings/members`, 303);
+      return;
+    }
+    if (seg.length === 6 && seg[5] === 'remove' && method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      await store.removeMember(workspace.id, seg[4]);
+      sendRedirect(res, `${base}/settings/members`, 303);
+      return;
+    }
+  }
+
+  // /w/:slug/invites (owner only)
+  if (seg[2] === 'invites') {
+    if (!isOwner) {
+      sendHtml(res, 403, renderMessagePage('Forbidden', 'Only workspace owners can manage invites.', { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (seg.length === 3 && (method === 'GET' || method === 'HEAD')) {
+      const html = await renderInvitesPage(workspace, ctx);
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
+    if (seg.length === 3 && method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      const email = String(form.email || '').trim().toLowerCase();
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw new HttpError(400, 'A valid email is required');
+      }
+      const role = form.role === 'owner' ? 'owner' : 'member';
+      await store.createInvite(workspace.id, {
+        id: newId('inv'),
+        email,
+        role,
+        invitedBy: auth.user.email || auth.user.id,
+        now: nowIso(),
+      });
+      sendRedirect(res, `${base}/invites`, 303);
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'revoke' && method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      await store.revokeInvite(workspace.id, seg[3], { now: nowIso() });
+      sendRedirect(res, `${base}/invites`, 303);
+      return;
+    }
+  }
+
+  throw new HttpError(404, 'Not found');
+}
+
+async function authenticateApiKey(req) {
+  const token = parseBearerToken(req);
+  if (!token) throw unauthorizedError();
+  const m = /^(tnn_[A-Za-z0-9]{8})_[A-Za-z0-9]{32}$/.exec(token);
+  if (!m) throw unauthorizedError();
+  const prefix = m[1];
+  const hash = hashApiKey(token);
+  const candidates = await store.findApiKeysByPrefix(prefix);
+  let key = null;
+  for (const candidate of candidates) {
+    if (candidate.key_hash && safeEqual(String(candidate.key_hash), hash)) {
+      key = candidate;
+      break;
+    }
+  }
+  if (!key || key.revoked_at) throw unauthorizedError();
+  return key;
+}
+
+async function handleHostedApi(req, res, url, seg, method) {
+  const key = await authenticateApiKey(req);
+  const reqLimit = apiRequestLimiter.hit(`key:${key.id}`);
+  if (!reqLimit.allowed) {
+    res.setHeader('Retry-After', String(reqLimit.retryAfter));
+    throw new HttpError(429, 'Rate limit exceeded', { retry_after: reqLimit.retryAfter }, 'rate_limited');
+  }
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const writeLimit = apiWriteLimiter.hit(`key:${key.id}`);
+    if (!writeLimit.allowed) {
+      res.setHeader('Retry-After', String(writeLimit.retryAfter));
+      throw new HttpError(429, 'Write rate limit exceeded', { retry_after: writeLimit.retryAfter }, 'rate_limited');
+    }
+  }
+  const assertedRaw = req.headers['x-tenon-workspace'];
+  if (typeof assertedRaw === 'string' && assertedRaw.trim()) {
+    const asserted = await store.resolveWorkspace(assertedRaw.trim());
+    if (!asserted || asserted.id !== key.workspace_id) {
+      throw new HttpError(403, 'workspace_mismatch', undefined, 'workspace_mismatch');
+    }
+  }
+  const workspace = await store.resolveWorkspace(key.workspace_id);
+  if (!workspace) throw unauthorizedError();
+  const nowMs = Date.now();
+  if (!key.last_used_at || nowMs - Date.parse(key.last_used_at) >= API_KEY_TOUCH_MS) {
+    await store.touchApiKey(key.id, { now: nowIso() });
+  }
+  const ws = store.forWorkspace(workspace.id);
+  const actorOverride = key.label || key.prefix || key.id;
+  await dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride });
+}
+
+async function handleHosted(req, res, url, seg, method) {
+  // Public routes.
+  if (seg.length === 1 && seg[0] === 'health') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'login') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    rateLimitLogin(req);
+    const redirectTo = validateRedirectTo(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/');
+    const auth = await loadSessionAuth(req);
+    if (auth) {
+      sendRedirect(res, redirectTo, 303);
+      return;
+    }
+    const html = renderLoginPage(redirectTo);
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+  if (seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'start' && seg.length === 3) {
+    await handleGoogleStart(req, res, url);
+    return;
+  }
+  if (seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'callback' && seg.length === 3) {
+    await handleGoogleCallback(req, res, url);
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'logout') {
+    await handleLogout(req, res);
+    return;
+  }
+
+  // API is bearer-only; never accept the session cookie here.
+  if (seg[0] === 'api') {
+    await handleHostedApi(req, res, url, seg, method);
+    return;
+  }
+
+  const auth = await loadSessionAuth(req);
+
+  if (seg.length === 0) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    if (!auth) {
+      sendRedirect(res, '/login', 303);
+      return;
+    }
+    const memberships = await store.listUserWorkspaces(auth.user.id);
+    if (memberships.length === 0) {
+      sendHtml(res, 403, renderNotInvitedPage());
+      return;
+    }
+    if (memberships.length === 1) {
+      sendRedirect(res, `/w/${encodeURIComponent(memberships[0].workspace.slug)}/`, 303);
+      return;
+    }
+    const html = await renderChooserPage(auth);
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+
+  if (seg[0] === 'w' && seg.length >= 2) {
+    await handleHostedUi(req, res, url, seg, method, auth);
+    return;
+  }
+
+  // Old unscoped UI routes are not valid in hosted mode.
+  throw new HttpError(404, 'Not found');
+}
+
+// ---------------------------------------------------------------------------
 // Server
 // ---------------------------------------------------------------------------
+
+async function readApiBody(req, actorOverride) {
+  const body = await readBody(req);
+  if (actorOverride) {
+    body.actor = actorOverride;
+    body.answered_by = actorOverride;
+    body.created_by = actorOverride;
+  }
+  return body;
+}
+
+async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null }) {
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    checkSameOrigin(req);
+    requireJsonContentType(req);
+  }
+  if (seg[1] === 'goals') {
+    if (seg.length === 2) {
+      if (method === 'GET') {
+        sendJson(res, 200, await handleListGoals(ws));
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 201, await handleCreateGoal(ws, body));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 3) {
+      const id = seg[2];
+      if (method === 'GET') {
+        sendJson(res, 200, await handleGetGoal(ws, id));
+        return;
+      }
+      if (method === 'PATCH') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePatchGoal(ws, id, body));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+  }
+
+  if (seg[1] === 'tasks') {
+    if (seg.length === 2) {
+      if (method === 'GET') {
+        sendJson(res, 200, await handleListTasks(ws, url));
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 201, await handleCreateTask(ws, body));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 3) {
+      const id = seg[2];
+      if (method === 'GET') {
+        sendJson(res, 200, await handleGetTask(ws, id));
+        return;
+      }
+      if (method === 'PATCH') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePatchTask(ws, id, body));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 4 && seg[3] === 'transition') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 200, await handleTransition(ws, seg[2], body));
+      return;
+    }
+    if (seg.length === 4 && seg[3] === 'action-items') {
+      if (method === 'GET') {
+        sendJson(res, 200, await handleListTaskActionItems(ws, seg[2]));
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readApiBody(req, actorOverride);
+        const result = await handleCreateActionItem(ws, seg[2], body);
+        sendJson(res, result.status, result.payload);
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+  }
+
+  if (seg.length === 2 && seg[1] === 'queue') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleQueue(ws, url));
+    return;
+  }
+
+  if (seg[1] === 'action-items' && seg.length === 4) {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const id = seg[2];
+    const action = seg[3];
+    const body = await readApiBody(req, actorOverride);
+    if (action === 'answer') {
+      sendJson(res, 200, await handleAnswerActionItem(ws, id, body));
+      return;
+    }
+    if (action === 'defer') {
+      sendJson(res, 200, await handleDeferActionItem(ws, id, body));
+      return;
+    }
+    if (action === 'drop') {
+      sendJson(res, 200, await handleDropActionItem(ws, id, body));
+      return;
+    }
+    throw new HttpError(404, 'Unknown action item action');
+  }
+
+  if (seg.length === 2 && seg[1] === 'heartbeat') {
+    if (method === 'GET') {
+      sendJson(res, 200, await handleGetHeartbeat(ws));
+      return;
+    }
+    if (method === 'POST') {
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 201, await handlePostHeartbeat(ws, body));
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+
+  if (seg.length === 2 && seg[1] === 'events') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleEvents(ws, url));
+    return;
+  }
+
+  if (seg.length === 2 && seg[1] === 'export') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleExport(ws, workspace));
+    return;
+  }
+
+  throw new HttpError(404, 'Not found');
+}
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -1553,6 +2608,19 @@ const server = http.createServer(async (req, res) => {
       throw new HttpError(400, 'Invalid URL encoding');
     }
     const method = req.method || 'GET';
+
+    if (SURFACE === 'api' && !(seg[0] === 'api' || (seg.length === 1 && seg[0] === 'health'))) {
+      throw new HttpError(404, 'Not found');
+    }
+    if (SURFACE === 'ui' && seg[0] === 'api') {
+      throw new HttpError(404, 'Not found');
+    }
+
+    if (AUTH_ON) {
+      await handleHosted(req, res, url, seg, method);
+      return;
+    }
+
     const { ws, workspace } = await resolveRequestWorkspace(req);
 
     if (seg.length === 0) {
@@ -1611,135 +2679,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'api') {
-      if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-        checkSameOrigin(req);
-        requireJsonContentType(req);
-      }
-      if (seg[1] === 'goals') {
-        if (seg.length === 2) {
-          if (method === 'GET') {
-            sendJson(res, 200, await handleListGoals(ws));
-            return;
-          }
-          if (method === 'POST') {
-            const body = await readBody(req);
-            sendJson(res, 201, await handleCreateGoal(ws, body));
-            return;
-          }
-          throw new HttpError(405, 'Method not allowed');
-        }
-        if (seg.length === 3) {
-          const id = seg[2];
-          if (method === 'GET') {
-            sendJson(res, 200, await handleGetGoal(ws, id));
-            return;
-          }
-          if (method === 'PATCH') {
-            const body = await readBody(req);
-            sendJson(res, 200, await handlePatchGoal(ws, id, body));
-            return;
-          }
-          throw new HttpError(405, 'Method not allowed');
-        }
-      }
-
-      if (seg[1] === 'tasks') {
-        if (seg.length === 2) {
-          if (method === 'GET') {
-            sendJson(res, 200, await handleListTasks(ws, url));
-            return;
-          }
-          if (method === 'POST') {
-            const body = await readBody(req);
-            sendJson(res, 201, await handleCreateTask(ws, body));
-            return;
-          }
-          throw new HttpError(405, 'Method not allowed');
-        }
-        if (seg.length === 3) {
-          const id = seg[2];
-          if (method === 'GET') {
-            sendJson(res, 200, await handleGetTask(ws, id));
-            return;
-          }
-          if (method === 'PATCH') {
-            const body = await readBody(req);
-            sendJson(res, 200, await handlePatchTask(ws, id, body));
-            return;
-          }
-          throw new HttpError(405, 'Method not allowed');
-        }
-        if (seg.length === 4 && seg[3] === 'transition') {
-          if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
-          const body = await readBody(req);
-          sendJson(res, 200, await handleTransition(ws, seg[2], body));
-          return;
-        }
-        if (seg.length === 4 && seg[3] === 'action-items') {
-          if (method === 'GET') {
-            sendJson(res, 200, await handleListTaskActionItems(ws, seg[2]));
-            return;
-          }
-          if (method === 'POST') {
-            const body = await readBody(req);
-            const result = await handleCreateActionItem(ws, seg[2], body);
-            sendJson(res, result.status, result.payload);
-            return;
-          }
-          throw new HttpError(405, 'Method not allowed');
-        }
-      }
-
-      if (seg.length === 2 && seg[1] === 'queue') {
-        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
-        sendJson(res, 200, await handleQueue(ws, url));
-        return;
-      }
-
-      if (seg[1] === 'action-items' && seg.length === 4) {
-        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
-        const id = seg[2];
-        const action = seg[3];
-        const body = await readBody(req);
-        if (action === 'answer') {
-          sendJson(res, 200, await handleAnswerActionItem(ws, id, body));
-          return;
-        }
-        if (action === 'defer') {
-          sendJson(res, 200, await handleDeferActionItem(ws, id, body));
-          return;
-        }
-        if (action === 'drop') {
-          sendJson(res, 200, await handleDropActionItem(ws, id, body));
-          return;
-        }
-        throw new HttpError(404, 'Unknown action item action');
-      }
-
-      if (seg.length === 2 && seg[1] === 'heartbeat') {
-        if (method === 'GET') {
-          sendJson(res, 200, await handleGetHeartbeat(ws));
-          return;
-        }
-        if (method === 'POST') {
-          const body = await readBody(req);
-          sendJson(res, 201, await handlePostHeartbeat(ws, body));
-          return;
-        }
-        throw new HttpError(405, 'Method not allowed');
-      }
-
-      if (seg.length === 2 && seg[1] === 'events') {
-        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
-        sendJson(res, 200, await handleEvents(ws, url));
-        return;
-      }
-
-      if (seg.length === 2 && seg[1] === 'export') {
-        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
-        sendJson(res, 200, await handleExport(ws, workspace));
-        return;
-      }
+      await dispatchApi(req, res, url, seg, method, { ws, workspace });
+      return;
     }
 
     if (seg[0] === 'ui') {
@@ -1807,6 +2748,9 @@ const server = http.createServer(async (req, res) => {
     throw new HttpError(404, 'Not found');
   } catch (err) {
     if (err instanceof HttpError) {
+      if (err.headers && typeof err.headers === 'object') {
+        for (const [key, value] of Object.entries(err.headers)) res.setHeader(key, value);
+      }
       const payload = { error: err.message };
       if (err.details !== undefined) payload.details = err.details;
       sendJson(res, err.status, payload);

@@ -13,6 +13,7 @@
     "migrate:dry-run": "node scripts/migrate-sqlite-to-firestore.mjs --dry-run"
   },
   "dependencies": {
-    "@google-cloud/firestore": "9.4.1"
+    "@google-cloud/firestore": "9.4.1",
+    "openid-client": "6.9.1"
   }
 }

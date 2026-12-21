@@ -80,6 +80,34 @@ export function validateReconcileArgs(opts) {
   return workspace;
 }
 
+export function validateCreateInviteArgs(opts) {
+  const workspace = String(opts.workspace || '').trim();
+  if (!workspace) throw new Error('--workspace is required (slug or id)');
+  const email = String(opts.email || '').trim().toLowerCase();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('--email is required and must be a valid email');
+  }
+  const role = String(opts.role || 'member').trim().toLowerCase();
+  if (!['owner', 'member'].includes(role)) {
+    throw new Error('--role must be owner or member');
+  }
+  return { workspace, email, role };
+}
+
+export async function runCreateInvite(store, opts) {
+  const { workspace: workspaceRef, email, role } = validateCreateInviteArgs(opts);
+  const workspace = await store.resolveWorkspace(workspaceRef);
+  if (!workspace) throw new Error(`Workspace not found: ${workspaceRef}`);
+  const invite = await store.createInvite(workspace.id, {
+    id: opts.inviteId || newId('inv'),
+    email,
+    role,
+    invitedBy: opts.invitedBy || 'admin-cli',
+    now: nowIso(),
+  });
+  return { workspace: { id: workspace.id, name: workspace.name, slug: workspace.slug }, invite };
+}
+
 export async function runReconcile(store, opts = {}) {
   const workspaceRef = validateReconcileArgs(opts);
   const workspace = await store.resolveWorkspace(workspaceRef);
@@ -106,6 +134,9 @@ function parseArgs(argv) {
     else if (a === '--id') args.id = rest[++i];
     else if (a === '--invite-id') args.inviteId = rest[++i];
     else if (a === '--workspace') args.workspace = rest[++i];
+    else if (a === '--email') args.email = rest[++i];
+    else if (a === '--role') args.role = rest[++i];
+    else if (a === '--invited-by') args.invitedBy = rest[++i];
     else if (a === '--help' || a === '-h') args.help = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
@@ -114,6 +145,7 @@ function parseArgs(argv) {
 
 const USAGE = `Usage:
   admin.mjs create-workspace --name NAME --slug SLUG --owner-email EMAIL [--id ws_...]
+  admin.mjs create-invite --workspace SLUG_OR_ID --email EMAIL [--role owner|member]
   admin.mjs ensure-workspace [--id ws_default] [--name Default] [--slug default]
   admin.mjs reconcile --workspace ws_default`;
 
@@ -133,12 +165,13 @@ async function createStore() {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (args.help || !['create-workspace', 'ensure-workspace', 'reconcile'].includes(args.command)) {
+  if (args.help || !['create-workspace', 'create-invite', 'ensure-workspace', 'reconcile'].includes(args.command)) {
     console.log(USAGE);
     process.exit(args.help ? 0 : 1);
   }
   // Validate arguments before opening the store so bad args do not touch /data.
   if (args.command === 'create-workspace') validateCreateWorkspaceArgs(args);
+  else if (args.command === 'create-invite') validateCreateInviteArgs(args);
   else if (args.command === 'ensure-workspace') validateEnsureWorkspaceArgs(args);
   else if (args.command === 'reconcile') validateReconcileArgs(args);
 
@@ -146,6 +179,7 @@ async function main() {
   try {
     let result;
     if (args.command === 'create-workspace') result = await runCreateWorkspace(store, args);
+    else if (args.command === 'create-invite') result = await runCreateInvite(store, args);
     else if (args.command === 'ensure-workspace') result = await runEnsureWorkspace(store, args);
     else result = await runReconcile(store, args);
     console.log(JSON.stringify(result, null, 2));
