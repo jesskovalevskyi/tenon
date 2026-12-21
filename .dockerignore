@@ -1,0 +1,15 @@
+.git
+.gitignore
+node_modules
+tests
+data
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+docker-compose.yml
+firebase.json
+firestore.rules
+firestore.indexes.json
+README.md
+AGENTS.md
