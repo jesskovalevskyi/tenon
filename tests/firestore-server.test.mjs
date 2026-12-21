@@ -116,3 +116,53 @@ test('server runs on TENON_STORE=firestore: CRUD, queue, answer, export, workspa
   assert.equal(iA.status, 201, iA.text);
   assert.equal(iB.status, 201, iB.text);
 });
+
+test('queue, goals, and health GET read only state/summary', async () => {
+  // Ensure the default workspace has a goal/task/item and a heartbeat.
+  const goalRes = await api('POST', '/api/goals', { title: uniq('ReadGoal'), outcome: 'O' });
+  const taskRes = await api('POST', '/api/tasks', { title: uniq('ReadTask'), goal_id: goalRes.json.goal.id });
+  await api('POST', `/api/tasks/${taskRes.json.task.id}/action-items`, {
+    headline: 'Read item', question: 'Q?', options: ['a', 'b'],
+  });
+  await api('POST', '/api/heartbeat', { tasks_checked: 1, transitions: 0, items_created: 0, errors: 0 });
+
+  for (const pathname of ['/api/queue', '/api/goals', '/health']) {
+    fake.__clearReads();
+    const res = await api('GET', pathname);
+    assert.equal(res.status, 200, pathname);
+    const reads = fake.__reads.map((r) => (r.kind === 'doc' ? r.path : `QUERY:${r.collection}`));
+    assert.deepEqual(reads, ['workspaces/ws_default/state/summary'], `${pathname} reads: ${reads.join(', ')}`);
+  }
+});
+
+test('GET does not reopen expired deferred items or bump summary version', async () => {
+  const taskRes = await api('POST', '/api/tasks', { title: uniq('DeferTask') });
+  const itemRes = await api('POST', `/api/tasks/${taskRes.json.task.id}/action-items`, {
+    headline: 'Defer me', question: 'Q?', options: ['a'],
+  });
+  const item = itemRes.json.action_item;
+  const defer = await api('POST', `/api/action-items/${item.id}/defer`, { until: new Date(Date.now() - 1000).toISOString() });
+  assert.equal(defer.status, 200, defer.text);
+  const before = fake.__get('workspaces/ws_default/state/summary').version;
+  const queue = await api('GET', '/api/queue');
+  assert.equal(queue.status, 200);
+  const after = fake.__get('workspaces/ws_default/state/summary').version;
+  assert.equal(after, before);
+  assert.equal(fake.__get(`workspaces/ws_default/action_items/${item.id}`).status, 'deferred');
+  const hb = await api('POST', '/api/heartbeat', { tasks_checked: 1, transitions: 0, items_created: 0, errors: 0 });
+  assert.equal(hb.status, 201);
+  assert.equal(fake.__get(`workspaces/ws_default/action_items/${item.id}`).status, 'open');
+});
+
+test('workspace_id in PATCH body is rejected with 400', async () => {
+  const goalRes = await api('POST', '/api/goals', { title: uniq('WsGoal'), outcome: 'O' });
+  const taskRes = await api('POST', '/api/tasks', { title: uniq('WsTask'), goal_id: goalRes.json.goal.id });
+  const patchTask = await api('PATCH', `/api/tasks/${taskRes.json.task.id}`, {
+    title: 'changed', workspace_id: 'ws_other',
+  });
+  assert.equal(patchTask.status, 400);
+  const patchGoal = await api('PATCH', `/api/goals/${goalRes.json.goal.id}`, {
+    title: 'changed', workspace_id: 'ws_other',
+  });
+  assert.equal(patchGoal.status, 400);
+});

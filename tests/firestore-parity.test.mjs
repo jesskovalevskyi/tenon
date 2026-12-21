@@ -1,0 +1,118 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { FakeFirestore } from './helpers/fake-firestore.mjs';
+import { createFirestoreStore } from '../lib/store-firestore.mjs';
+import { createSqliteStore } from '../lib/store-sqlite.mjs';
+import {
+  goalOut, taskOut, actionItemOut, goalEventOut, eventOut, heartbeatOut,
+} from '../lib/core.mjs';
+
+function taskFields(extra = {}) {
+  return {
+    title: 'Task', outcome: null, acceptance: null, state: 'scheduled', project: null,
+    goal_id: null, owner_agent: null, next_check_at: null, condition: null,
+    timeout_at: null, needs_by: null, links: '[]', last_checked_at: null, created_by: 'api',
+    ...extra,
+  };
+}
+
+function itemFields(id, extra = {}) {
+  return {
+    id, headline: `Headline ${id}`, question: 'Q?', context: null,
+    options: JSON.stringify([{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }]),
+    kind: 'decision', recommendation: null, needs_by: null, if_missed: null, amount: null,
+    links: '[]', dedupeKey: `dk_${id}`, queue_task_id: null, source: 'api', actor: 'api',
+    now: '2026-12-21T10:00:00.000Z', ...extra,
+  };
+}
+
+async function buildFixture(ws) {
+  const t0 = '2026-12-21T10:00:00.000Z';
+  const t1 = '2026-12-21T10:05:00.000Z';
+  const t2 = '2026-12-21T10:10:00.000Z';
+  await ws.createGoal({ id: 'g1', title: 'Goal 1', outcome: 'Outcome 1', status_note: 'note', next_steps: null, state: 'active', owner_agent: 'agent-a', target_date: '2026-12-31', actor: 'api', now: t0 });
+  await ws.createGoal({ id: 'g2', title: 'Goal 2', outcome: 'Outcome 2', status_note: null, next_steps: 'explicit next', state: 'paused', owner_agent: null, target_date: null, actor: 'api', now: t0 });
+  await ws.createTask({ id: 't1', fields: taskFields({ title: 'Task 1', goal_id: 'g1', next_check_at: t0 }), actor: 'api', now: t0 });
+  await ws.createTask({ id: 't2', fields: taskFields({ title: 'Task 2', goal_id: 'g1', next_check_at: t0 }), actor: 'api', now: t0 });
+  await ws.createTask({ id: 't3', fields: taskFields({ title: 'Task 3', goal_id: 'g2', next_check_at: t0 }), actor: 'api', now: t0 });
+  await ws.createActionItem('t1', itemFields('i1', { needs_by: '2026-12-22T10:00:00.000Z', now: t1 }));
+  await ws.answerActionItem('i1', { answerText: 'option: a', answerOption: 'a', note: null, answeredBy: 'owner', now: t2, kind: 'decision' });
+  await ws.createActionItem('t2', itemFields('i2', { now: t1 }));
+  await ws.transitionTask('t3', { target: 'done', actor: 'api', evidence: 'shipped', now: t2 });
+}
+
+function sortById(rows) {
+  return [...rows].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+function stripId(row) {
+  const { id, ...rest } = row;
+  return rest;
+}
+
+async function snapshot(ws) {
+  const goals = sortById(await ws.listGoals());
+  const goalViews = [];
+  for (const g of goals) {
+    goalViews.push({
+      goal: goalOut(g),
+      counts: await ws.goalCounts(g.id),
+      blocked: await ws.goalBlockedItems(g.id),
+      derived_next_steps: await ws.derivedNextSteps(g.id),
+    });
+  }
+  const tasks = sortById((await ws.listTasks({})).map(taskOut));
+  const queue = await ws.queueRows({});
+  const data = await ws.exportData();
+  return {
+    goals: goalViews,
+    tasks,
+    queue,
+    export: {
+      goals: sortById(data.goals.map(goalOut)),
+      tasks: sortById(data.tasks.map(taskOut)),
+      action_items: sortById(data.action_items.map(actionItemOut)),
+      task_events: data.task_events.map((e) => stripId(eventOut(e))),
+      goal_events: data.goal_events.map((e) => stripId(goalEventOut(e))),
+      heartbeats: data.heartbeats.map((h) => stripId(heartbeatOut(h))),
+    },
+  };
+}
+
+test('SQLite and Firestore produce identical API payloads for the same fixture', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-parity-'));
+  try {
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    const sqliteWs = sqlite.forWorkspace();
+
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+    await firestore.createWorkspace({ id: 'ws_parity', name: 'Parity', slug: 'parity' });
+    const fsWs = firestore.forWorkspace('ws_parity');
+
+    await buildFixture(sqliteWs);
+    await buildFixture(fsWs);
+
+    const sqliteSnap = await snapshot(sqliteWs);
+    const fsSnap = await snapshot(fsWs);
+    assert.deepEqual(fsSnap.goals, sqliteSnap.goals);
+    assert.deepEqual(fsSnap.tasks, sqliteSnap.tasks);
+    assert.deepEqual(fsSnap.queue, sqliteSnap.queue);
+    assert.deepEqual(fsSnap.export.goals, sqliteSnap.export.goals);
+    assert.deepEqual(fsSnap.export.tasks, sqliteSnap.export.tasks);
+    assert.deepEqual(fsSnap.export.action_items, sqliteSnap.export.action_items);
+    assert.deepEqual(fsSnap.export.task_events, sqliteSnap.export.task_events);
+    assert.deepEqual(fsSnap.export.goal_events, sqliteSnap.export.goal_events);
+    assert.deepEqual(fsSnap.export.heartbeats, sqliteSnap.export.heartbeats);
+
+    await sqlite.close();
+    await firestore.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

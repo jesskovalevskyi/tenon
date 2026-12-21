@@ -1,21 +1,39 @@
 #!/usr/bin/env node
-// Operator CLI for workspace bootstrap (spec §2.3 / Phase 0).
+// Operator CLI for workspace bootstrap and summary reconcile (spec §7 Phase 0).
 //
 //   node scripts/admin.mjs create-workspace --name "Acme" --slug acme --owner-email owner@example.com
+//   node scripts/admin.mjs ensure-workspace [--id ws_default] [--name Default] [--slug default]
+//   node scripts/admin.mjs reconcile --workspace ws_default
 //
 // Store is selected by TENON_STORE (sqlite default, or firestore with TENON_FIRESTORE_PROJECT).
-// Creates the workspace, the slug lock, and a pending owner invite in one transaction.
+// Arguments are validated before opening the store.
 
 import { pathToFileURL } from 'node:url';
-import { newId, nowIso } from '../lib/core.mjs';
+import {
+  newId, nowIso, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_SLUG,
+} from '../lib/core.mjs';
+
+function validateSlug(slug) {
+  if (!slug || !/^[a-z0-9][a-z0-9-]*$/.test(slug)) {
+    throw new Error('--slug is required and must match ^[a-z0-9][a-z0-9-]*$');
+  }
+}
+
+export function validateCreateWorkspaceArgs(opts) {
+  const name = String(opts.name || '').trim();
+  const slug = String(opts.slug || '').trim().toLowerCase();
+  if (!name) throw new Error('--name is required');
+  validateSlug(slug);
+  if (!opts.ownerEmail && !opts.ownerUserId) {
+    throw new Error('--owner-email is required (or --owner-user-id)');
+  }
+}
 
 export async function runCreateWorkspace(store, opts) {
   const name = String(opts.name || '').trim();
   const slug = String(opts.slug || '').trim().toLowerCase();
   if (!name) throw new Error('--name is required');
-  if (!slug || !/^[a-z0-9][a-z0-9-]*$/.test(slug)) {
-    throw new Error('--slug is required and must match ^[a-z0-9][a-z0-9-]*$');
-  }
+  validateSlug(slug);
   const id = opts.id || newId('ws');
   const ownerEmail = opts.ownerEmail ? String(opts.ownerEmail).trim().toLowerCase() : null;
   const ownerUserId = opts.ownerUserId || null;
@@ -30,6 +48,52 @@ export async function runCreateWorkspace(store, opts) {
   };
 }
 
+export function validateEnsureWorkspaceArgs(opts) {
+  const slug = String(opts.slug || DEFAULT_WORKSPACE_SLUG).trim().toLowerCase();
+  validateSlug(slug);
+  if (opts.id !== undefined && !String(opts.id).trim()) throw new Error('--id must be non-empty');
+}
+
+// Dev-only helper: create the workspace if absent, otherwise return the existing one.
+export async function runEnsureWorkspace(store, opts = {}) {
+  const id = opts.id || DEFAULT_WORKSPACE_ID;
+  const name = String(opts.name || 'Default').trim();
+  const slug = String(opts.slug || DEFAULT_WORKSPACE_SLUG).trim().toLowerCase();
+  validateEnsureWorkspaceArgs({ ...opts, id, slug });
+  const existing = await store.resolveWorkspace(id);
+  if (existing) {
+    return { workspace: existing, created: false };
+  }
+  const existingSlug = await store.resolveWorkspace(slug);
+  if (existingSlug) {
+    throw new Error(`Workspace slug already exists: ${slug}`);
+  }
+  const result = await store.createWorkspace({
+    id, name, slug, createdBy: 'admin-cli', now: nowIso(),
+  });
+  return { workspace: result.workspace, created: true };
+}
+
+export function validateReconcileArgs(opts) {
+  const workspace = String(opts.workspace || DEFAULT_WORKSPACE_ID).trim();
+  if (!workspace) throw new Error('--workspace must be non-empty');
+  return workspace;
+}
+
+export async function runReconcile(store, opts = {}) {
+  const workspaceRef = validateReconcileArgs(opts);
+  const workspace = await store.resolveWorkspace(workspaceRef);
+  if (!workspace) throw new Error(`Workspace not found: ${workspaceRef}`);
+  if (typeof store.reconcileWorkspaceSummary === 'function') {
+    return store.reconcileWorkspaceSummary(workspace.id, { now: nowIso() });
+  }
+  const ws = store.forWorkspace(workspace.id);
+  if (ws && typeof ws.reconcileSummary === 'function') {
+    return ws.reconcileSummary({ now: nowIso() });
+  }
+  throw new Error('reconcile requires TENON_STORE=firestore');
+}
+
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   const args = { command };
@@ -41,11 +105,17 @@ function parseArgs(argv) {
     else if (a === '--owner-user-id') args.ownerUserId = rest[++i];
     else if (a === '--id') args.id = rest[++i];
     else if (a === '--invite-id') args.inviteId = rest[++i];
+    else if (a === '--workspace') args.workspace = rest[++i];
     else if (a === '--help' || a === '-h') args.help = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
   return args;
 }
+
+const USAGE = `Usage:
+  admin.mjs create-workspace --name NAME --slug SLUG --owner-email EMAIL [--id ws_...]
+  admin.mjs ensure-workspace [--id ws_default] [--name Default] [--slug default]
+  admin.mjs reconcile --workspace ws_default`;
 
 async function createStore() {
   const kind = String(process.env.TENON_STORE || 'sqlite').toLowerCase();
@@ -63,13 +133,21 @@ async function createStore() {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (args.help || args.command !== 'create-workspace') {
-    console.log('Usage: admin.mjs create-workspace --name NAME --slug SLUG --owner-email EMAIL [--id ws_...]');
+  if (args.help || !['create-workspace', 'ensure-workspace', 'reconcile'].includes(args.command)) {
+    console.log(USAGE);
     process.exit(args.help ? 0 : 1);
   }
+  // Validate arguments before opening the store so bad args do not touch /data.
+  if (args.command === 'create-workspace') validateCreateWorkspaceArgs(args);
+  else if (args.command === 'ensure-workspace') validateEnsureWorkspaceArgs(args);
+  else if (args.command === 'reconcile') validateReconcileArgs(args);
+
   const store = await createStore();
   try {
-    const result = await runCreateWorkspace(store, args);
+    let result;
+    if (args.command === 'create-workspace') result = await runCreateWorkspace(store, args);
+    else if (args.command === 'ensure-workspace') result = await runEnsureWorkspace(store, args);
+    else result = await runReconcile(store, args);
     console.log(JSON.stringify(result, null, 2));
   } finally {
     await store.close();

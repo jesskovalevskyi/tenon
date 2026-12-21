@@ -1,94 +1,64 @@
 {
   "indexes": [
+    { "collectionGroup": "tasks", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "state", "order": "ASCENDING" },
+      { "fieldPath": "updated_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "tasks", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "project", "order": "ASCENDING" },
+      { "fieldPath": "updated_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "tasks", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "goal_id", "order": "ASCENDING" },
+      { "fieldPath": "updated_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "tasks", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "state", "order": "ASCENDING" },
+      { "fieldPath": "next_check_at", "order": "ASCENDING" } ] },
+
+    { "collectionGroup": "action_items", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "task_id", "order": "ASCENDING" },
+      { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "action_items", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "task_id", "order": "ASCENDING" },
+      { "fieldPath": "status", "order": "ASCENDING" } ] },
+    { "collectionGroup": "action_items", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "goal_id", "order": "ASCENDING" },
+      { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "action_items", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "status", "order": "ASCENDING" },
+      { "fieldPath": "deferred_until", "order": "ASCENDING" } ] },
+    { "collectionGroup": "action_items", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "status", "order": "ASCENDING" },
+      { "fieldPath": "updated_at", "order": "DESCENDING" } ] },
+
+    { "collectionGroup": "task_events", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "task_id", "order": "ASCENDING" },
+      { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "task_events", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "type", "order": "ASCENDING" },
+      { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+    { "collectionGroup": "task_events", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "task_id", "order": "ASCENDING" },
+      { "fieldPath": "type", "order": "ASCENDING" },
+      { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+
+    { "collectionGroup": "goal_events", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "goal_id", "order": "ASCENDING" },
+      { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+
+    { "collectionGroup": "api_keys", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "workspace_id", "order": "ASCENDING" },
+      { "fieldPath": "created_at", "order": "DESCENDING" } ] },
+
+    { "collectionGroup": "invites", "queryScope": "COLLECTION_GROUP", "fields": [
+      { "fieldPath": "email", "order": "ASCENDING" },
+      { "fieldPath": "status", "order": "ASCENDING" } ] }
+  ],
+  "fieldOverrides": [
     {
-      "collectionGroup": "tasks",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "state", "order": "ASCENDING" },
-        { "fieldPath": "next_check_at", "order": "ASCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "tasks",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "goal_id", "order": "ASCENDING" },
-        { "fieldPath": "state", "order": "ASCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "action_items",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "status", "order": "ASCENDING" },
-        { "fieldPath": "needs_by", "order": "ASCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "action_items",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "task_id", "order": "ASCENDING" },
-        { "fieldPath": "status", "order": "ASCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "action_items",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "status", "order": "ASCENDING" },
-        { "fieldPath": "deferred_until", "order": "ASCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "task_events",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "task_id", "order": "ASCENDING" },
-        { "fieldPath": "created_at", "order": "DESCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "task_events",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "type", "order": "ASCENDING" },
-        { "fieldPath": "created_at", "order": "DESCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "goal_events",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "goal_id", "order": "ASCENDING" },
-        { "fieldPath": "created_at", "order": "DESCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "goal_events",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "type", "order": "ASCENDING" },
-        { "fieldPath": "created_at", "order": "DESCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "api_keys",
-      "queryScope": "COLLECTION",
-      "fields": [
-        { "fieldPath": "workspace_id", "order": "ASCENDING" },
-        { "fieldPath": "created_at", "order": "DESCENDING" }
-      ]
-    },
-    {
-      "collectionGroup": "invites",
-      "queryScope": "COLLECTION_GROUP",
-      "fields": [
-        { "fieldPath": "email", "order": "ASCENDING" },
-        { "fieldPath": "accepted_at", "order": "ASCENDING" },
-        { "fieldPath": "revoked_at", "order": "ASCENDING" }
+      "collectionGroup": "members",
+      "fieldPath": "user_id",
+      "indexes": [
+        { "order": "ASCENDING", "queryScope": "COLLECTION_GROUP" }
       ]
     }
-  ],
-  "fieldOverrides": []
+  ]
 }

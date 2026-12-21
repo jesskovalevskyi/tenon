@@ -52,7 +52,7 @@ function legacyExport() {
       {
         id: 'act_dup', task_id: 'tsk_legacy', headline: 'Duplicate', question: 'Which?',
         context: null, options: [], kind: 'info', recommendation: null, needs_by: null,
-        if_missed: null, amount: null, links: [], dedupe_key: 'dup-key', status: 'answered',
+        if_missed: null, amount: null, links: [], dedupe_key: null, status: 'answered',
         answer: 'done', answer_option: null, answer_note: null, answered_at: t1,
         answered_by: 'owner', deferred_until: null, drop_reason: null, queue_task_id: null,
         source: 'api', created_by: 'api', created_at: t0, updated_at: t1,
@@ -85,8 +85,7 @@ test('validateExport rejects missing arrays, duplicate ids, and broken reference
   assert.equal(plan.valid, true);
   assert.equal(plan.locks.action_item_locks, 1);
   assert.equal(plan.locks.task_open_locks, 1);
-  assert.equal(plan.duplicates.length, 1);
-  assert.equal(plan.duplicates[0].kind, 'dedupe_key');
+  assert.equal(plan.duplicates.length, 0);
 });
 
 test('migration dry-run is read-only and CLI reports counts', () => {
@@ -130,8 +129,7 @@ test('migration apply preserves ids/timestamps/fields, writes locks, and is idem
   assert.equal(result.created_workspace, true);
   assert.equal(result.created_invite, true);
   assert.equal(result.counts.tasks, 1);
-  assert.equal(result.duplicates.length, 1);
-  assert.equal(result.duplicates[0].kind, 'dedupe_key');
+  assert.equal(result.duplicates.length, 0);
 
   const ws = store.forWorkspace('ws_mig');
   const task = await ws.getTaskRow('tsk_legacy');
@@ -159,14 +157,18 @@ test('migration apply preserves ids/timestamps/fields, writes locks, and is idem
   const legacyTeDocs = teDocs.filter(([, v]) => v.legacy_id !== undefined && v.legacy_id !== null);
   assert.equal(legacyTeDocs.length, 2);
   assert.deepEqual(legacyTeDocs.map(([, v]) => v.legacy_id).sort(), [1, 2]);
+  assert.ok(fake.__get('workspaces/ws_mig/task_events/e_000000000001'));
+  assert.ok(fake.__get('workspaces/ws_mig/task_events/e_000000000002'));
   assert.ok(legacyTeDocs.every(([, v]) => v.workspace_id === 'ws_mig'));
   assert.ok(teDocs.some(([, v]) => v.type === 'summary_reconciled'), 'drift repair logged');
   const geDocs = Object.entries(taskEvents).filter(([k]) => k.startsWith('workspaces/ws_mig/goal_events/'));
   assert.equal(geDocs.length, 1);
   assert.equal(geDocs[0][1].legacy_id, 1);
+  assert.ok(fake.__get('workspaces/ws_mig/goal_events/ge_000000000001'));
   const hbDocs = Object.entries(taskEvents).filter(([k]) => k.startsWith('workspaces/ws_mig/heartbeats/'));
   assert.equal(hbDocs.length, 1);
   assert.equal(hbDocs[0][1].legacy_id, 1);
+  assert.ok(fake.__get('workspaces/ws_mig/heartbeats/hb_000000000001'));
 
   // Locks: dedupe points at the live item; task-open points at the open item; owner invite lock exists.
   assert.equal(fake.__get(`workspaces/ws_mig/action_item_locks/${sha256Hex('dup-key')}`).item_id, 'act_open');
@@ -176,8 +178,8 @@ test('migration apply preserves ids/timestamps/fields, writes locks, and is idem
 
   // Summary and goal counts recomputed from data.
   const summary = await ws.readSummary();
-  assert.equal(summary.counts.goals_total, 1);
-  assert.equal(summary.counts.tasks_total, 1);
+  assert.equal(summary.counts.goals, 1);
+  assert.equal(summary.counts.tasks, 1);
   assert.equal(summary.counts.by_state.blocked_on_owner, 1);
   assert.equal(summary.counts.open_action_items, 1);
   assert.equal(summary.queue.length, 1);
@@ -191,30 +193,33 @@ test('migration apply preserves ids/timestamps/fields, writes locks, and is idem
   assert.equal(queue[0].id, 'act_open');
 
   // Migration marker.
-  const marker = fake.__get('meta/migrations/sqlite_v2');
+  const marker = fake.__get('migrations/sqlite_v2');
   assert.equal(marker.workspace_id, 'ws_mig');
   assert.equal(marker.source_hash, sourceHash);
   assert.equal(marker.counts.tasks, 1);
 
-  // Second run skips everything, does not duplicate events, and keeps the summary stable.
+  // Second run refuses without --force; with --force it overwrites deterministically.
+  await assert.rejects(
+    () => runMigration({
+      store, data, workspaceId: 'ws_mig', workspaceSlug: 'mig', ownerEmail: 'owner@example.com',
+      dryRun: false, source: 'export.json', sourceHash, now: nowIso(),
+    }),
+    (err) => err.code === 'migration_exists'
+  );
   const second = await runMigration({
     store, data, workspaceId: 'ws_mig', workspaceSlug: 'mig', ownerEmail: 'owner@example.com',
-    dryRun: false, source: 'export.json', sourceHash, now: nowIso(),
+    dryRun: false, source: 'export.json', sourceHash, now: nowIso(), force: true,
   });
   assert.equal(second.created_workspace, false);
-  assert.equal(second.skipped.tasks, 1);
-  assert.equal(second.skipped.goals, 1);
-  assert.equal(second.skipped.action_items, 2);
-  assert.equal(second.skipped.task_events, 2);
-  assert.equal(second.skipped.goal_events, 1);
-  assert.equal(second.skipped.heartbeats, 1);
+  assert.equal(second.forced, true);
+  assert.equal(second.skipped.tasks, 0);
   const after = fake.__dump();
   const afterLegacyEvents = Object.entries(after)
     .filter(([k, v]) => k.startsWith('workspaces/ws_mig/task_events/') && v.legacy_id !== undefined && v.legacy_id !== null);
   assert.equal(afterLegacyEvents.length, 2);
   assert.equal(Object.keys(after).filter((k) => k.startsWith('workspaces/ws_mig/heartbeats/')).length, 1);
   const summary2 = await ws.readSummary();
-  assert.equal(summary2.counts.tasks_total, 1);
+  assert.equal(summary2.counts.tasks, 1);
   assert.equal(summary2.counts.open_action_items, 1);
   assert.equal((await ws.queueRows({})).length, 1);
 });
@@ -233,7 +238,7 @@ test('migration into ws_default keeps the existing default workspace and adds th
   assert.ok(fake.__get(`workspaces/ws_default/invite_locks/${sha256Hex('slava@example.com')}`));
   const ws = store.forWorkspace('ws_default');
   assert.equal((await ws.getTaskRow('tsk_legacy')).title, 'Legacy task');
-  assert.equal((await ws.readSummary()).counts.tasks_total, 1);
+  assert.equal((await ws.readSummary()).counts.tasks, 1);
 });
 
 test('migration dry-run and apply from a live SQLite database', async () => {
@@ -251,7 +256,7 @@ test('migration dry-run and apply from a live SQLite database', async () => {
     await sws.postHeartbeat({ ranAt: now, tasks_checked: 1, transitions: 1, items_created: 1, errors: 0, detail: null, note: null, source: 'test' });
 
     // CLI dry-run directly from SQLite.
-    const cli = spawnSync(process.execPath, [CLI, '--sqlite', dbPath, '--dry-run'], { encoding: 'utf8' });
+    const cli = spawnSync(process.execPath, [CLI, '--sqlite', dbPath, '--dry-run', '--owner-email', 'owner@example.com'], { encoding: 'utf8' });
     assert.equal(cli.status, 0, cli.stderr);
     const plan = JSON.parse(cli.stdout);
     assert.equal(plan.valid, true);
@@ -288,11 +293,107 @@ test('migration dry-run and apply from a live SQLite database', async () => {
     assert.equal((await ws.goalCounts('goal_s')).tasks_total, 1);
     assert.equal((await ws.goalCounts('goal_s')).items_answered, 1);
     const sum = await ws.readSummary();
-    assert.equal(sum.counts.tasks_total, 1);
+    assert.equal(sum.counts.tasks, 1);
     assert.equal(sum.counts.by_state.scheduled, 1);
     assert.ok(sum.heartbeat, 'summary heartbeat backfilled');
     assert.equal((await ws.listTaskEvents({ taskId: 'tsk_s', limit: 1000 })).length, data.task_events.length);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('migration rejects duplicate dedupe keys and multiple open items before any write', async () => {
+  const dupDedupe = legacyExport();
+  dupDedupe.action_items[1].dedupe_key = 'dup-key';
+  const validation = validateExport(dupDedupe);
+  assert.equal(validation.ok, false);
+  assert.match(validation.errors.join(' '), /duplicate dedupe_key dup-key/);
+  assert.equal(buildMigrationPlan(dupDedupe).valid, false);
+
+  const dupOpen = legacyExport();
+  dupOpen.action_items.push({
+    ...dupOpen.action_items[1], id: 'act_open2', status: 'open', dedupe_key: null, task_id: 'tsk_legacy',
+  });
+  const validation2 = validateExport(dupOpen);
+  assert.equal(validation2.ok, false);
+  assert.match(validation2.errors.join(' '), /multiple open\/deferred action items/);
+
+  for (const data of [dupDedupe, dupOpen]) {
+    const fake = new FakeFirestore();
+    const store = await createFirestoreStore({ client: fake });
+    await store.init();
+    fake.__clearReads();
+    await assert.rejects(
+      () => runMigration({
+        store, data, workspaceId: 'ws_bad', workspaceSlug: 'bad', ownerEmail: 'owner@example.com',
+        dryRun: false, source: 'bad.json', sourceHash: 'h', now: nowIso(),
+      }),
+      (err) => err.errors && err.errors.length > 0
+    );
+    const docs = Object.keys(fake.__dump()).filter((k) => k.startsWith('workspaces/ws_bad') || k.startsWith('slugs/bad'));
+    assert.equal(docs.length, 0, 'no writes before conflict failure');
+  }
+});
+
+test('migration CLI requires --owner-email for a single-tenant source', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-mig-owner-'));
+  const file = path.join(tmp, 'export.json');
+  fs.writeFileSync(file, JSON.stringify(legacyExport()));
+  try {
+    const res = spawnSync(process.execPath, [CLI, '--input', file, '--dry-run'], { encoding: 'utf8' });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /owner-email/i);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('migration imports v1 users, members, invites, and api_keys', async () => {
+  const data = {
+    ...legacyExport(),
+    workspaces: [{ id: 'ws_default', name: 'Default', slug: 'default', created_at: '2026-12-01T09:00:00.000Z' }],
+    users: [{
+      id: 'usr_v1', google_sub: 'sub_1', email: 'Owner@Example.com', name: 'Owner',
+      created_at: '2026-12-01T09:00:00.000Z', updated_at: '2026-12-01T09:00:00.000Z',
+    }],
+    workspace_members: [{
+      workspace_id: 'ws_default', user_id: 'usr_v1', role: 'owner', created_at: '2026-12-01T09:01:00.000Z',
+    }],
+    invites: [
+      {
+        id: 'inv_v1', workspace_id: 'ws_default', email: 'pending@example.com', role: 'member',
+        invited_by: 'usr_v1', created_at: '2026-12-01T09:02:00.000Z', accepted_at: null, revoked_at: null,
+      },
+      {
+        id: 'inv_old', workspace_id: 'ws_default', email: 'old@example.com', role: 'member',
+        invited_by: 'usr_v1', created_at: '2026-12-01T09:03:00.000Z', accepted_at: '2026-12-01T09:04:00.000Z', revoked_at: null,
+      },
+    ],
+    api_keys: [{
+      id: 'key_v1', workspace_id: 'ws_default', key_hash: 'hash', prefix: 'tnn_abcd1234',
+      label: 'agent', created_by: 'usr_v1', created_at: '2026-12-01T09:05:00.000Z',
+      last_used_at: null, revoked_at: null,
+    }],
+  };
+  const fake = new FakeFirestore();
+  const store = await createFirestoreStore({ client: fake });
+  await store.init();
+  const result = await runMigration({
+    store, data, workspaceId: 'ws_default', workspaceSlug: 'default',
+    dryRun: false, source: 'v1.json', sourceHash: 'v1', now: nowIso(),
+  });
+  assert.equal(result.counts.users, 1);
+  assert.equal(result.counts.workspace_members, 1);
+  assert.equal(result.counts.invites, 2);
+  assert.equal(result.counts.api_keys, 1);
+  assert.equal(fake.__get('users/usr_v1').name, 'Owner');
+  assert.equal(fake.__get('user_emails/owner@example.com').user_id, 'usr_v1');
+  assert.equal(fake.__get('workspaces/ws_default/members/usr_v1').role, 'owner');
+  assert.equal(fake.__get('workspaces/ws_default/members/usr_v1').user_id, 'usr_v1');
+  assert.equal(fake.__get('workspaces/ws_default/invites/inv_v1').status, 'pending');
+  assert.equal(fake.__get('workspaces/ws_default/invites/inv_old').status, 'accepted');
+  assert.ok(fake.__get(`workspaces/ws_default/invite_locks/${sha256Hex('pending@example.com')}`));
+  assert.equal(fake.__get(`workspaces/ws_default/invite_locks/${sha256Hex('old@example.com')}`), undefined);
+  assert.equal(fake.__get('api_keys/key_v1').workspace_id, 'ws_default');
+  assert.equal(fake.__get('api_keys/key_v1').key_hash, 'hash');
 });

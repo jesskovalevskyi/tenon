@@ -24,6 +24,7 @@ import {
   eventOut,
   heartbeatOut,
   nowIso,
+  findMigrationConflicts,
 } from '../lib/core.mjs';
 
 const REQUIRED_ARRAYS = ['tasks', 'action_items', 'goals', 'task_events', 'goal_events', 'heartbeats'];
@@ -69,6 +70,28 @@ export function validateExport(data) {
   }
   for (const ev of data.goal_events) {
     if (!goalIds.has(ev.goal_id)) errors.push(`goal_event ${ev.id} references unknown goal_id ${ev.goal_id}`);
+  }
+
+  for (const key of ['workspaces', 'users', 'workspace_members', 'invites', 'api_keys']) {
+    if (data[key] !== undefined && !Array.isArray(data[key])) {
+      errors.push(`field ${key} must be an array when present`);
+    }
+  }
+  if (Array.isArray(data.workspaces)) {
+    const slugs = new Set();
+    for (const w of data.workspaces) {
+      if (w && w.slug) {
+        if (slugs.has(w.slug)) errors.push(`duplicate workspace slug: ${w.slug}`);
+        slugs.add(w.slug);
+      }
+    }
+  }
+  for (const conflict of findMigrationConflicts(data)) {
+    if (conflict.kind === 'dedupe_key') {
+      errors.push(`duplicate dedupe_key ${conflict.dedupe_key} on action items: ${conflict.item_ids.join(', ')}`);
+    } else if (conflict.kind === 'task_open') {
+      errors.push(`task ${conflict.task_id} has multiple open/deferred action items: ${conflict.item_ids.join(', ')}`);
+    }
   }
 
   const counts = Object.fromEntries(REQUIRED_ARRAYS.map((k) => [k, data[k].length]));
@@ -123,6 +146,7 @@ export async function runMigration({
   sourceHash = null,
   migrationId = 'sqlite_v2',
   now = nowIso(),
+  force = false,
 }) {
   const validation = validateExport(data);
   if (!validation.ok) {
@@ -137,15 +161,16 @@ export async function runMigration({
     throw new Error('apply requires a Firestore store (TENON_STORE=firestore with TENON_FIRESTORE_PROJECT)');
   }
   return store.importExportData({
-    workspaceId, workspaceName, workspaceSlug, ownerEmail, data, source, sourceHash, migrationId, now,
+    workspaceId, workspaceName, workspaceSlug, ownerEmail, data, source, sourceHash, migrationId, now, force,
   });
 }
 
 function parseArgs(argv) {
-  const args = { workspace: DEFAULT_WORKSPACE_ID, dryRun: false, ownerEmail: 'viacheslav@kovalevskyi.com', migrationId: 'sqlite_v2' };
+  const args = { workspace: DEFAULT_WORKSPACE_ID, dryRun: false, ownerEmail: null, migrationId: 'sqlite_v2', force: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--dry-run') args.dryRun = true;
+    else if (a === '--force') args.force = true;
     else if (a === '--project') args.project = argv[++i];
     else if (a === '--input') args.input = argv[++i];
     else if (a === '--sqlite') args.sqlite = argv[++i];
@@ -180,7 +205,7 @@ async function loadExportFromSqlite(dbPath) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help || (!args.input && !args.sqlite)) {
-    console.log('Usage: migrate-sqlite-to-firestore.mjs (--input export.json | --sqlite tasks.sqlite) [--dry-run] [--project ID] [--workspace ws_default] [--owner-email EMAIL]');
+    console.log('Usage: migrate-sqlite-to-firestore.mjs (--input export.json | --sqlite tasks.sqlite) [--dry-run] [--force] [--project ID] [--workspace ws_default] [--owner-email EMAIL]');
     process.exit(args.help ? 0 : 1);
   }
   let data;
@@ -192,6 +217,12 @@ async function main() {
   } else {
     data = await loadExportFromSqlite(args.sqlite);
     sourceHash = sha256Hex(JSON.stringify(data));
+  }
+
+  const hasV1Workspaces = Array.isArray(data.workspaces) && data.workspaces.length > 0;
+  if (!args.ownerEmail && !hasV1Workspaces) {
+    console.error('--owner-email is required for a single-tenant source');
+    process.exit(1);
   }
 
   const validation = validateExport(data);
@@ -222,6 +253,7 @@ async function main() {
     source: args.input ? path.basename(args.input) : args.sqlite,
     sourceHash,
     migrationId: args.migrationId,
+    force: args.force,
   });
   console.log(JSON.stringify(result, null, 2));
   await store.close();

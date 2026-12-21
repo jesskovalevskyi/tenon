@@ -134,12 +134,24 @@ class Query {
     return this._next({ limit: n });
   }
   async get() {
+    const special = this.spec.filters.filter((f) => ['in', 'not-in', 'array-contains-any'].includes(f.op));
+    if (special.length > 1) {
+      const err = new Error('INVALID_ARGUMENT: Firestore allows at most one in/not-in/array-contains-any filter per query');
+      err.code = 'invalid-argument';
+      throw err;
+    }
     this.db.__queries.push({
       collection: this.spec.collection,
       collectionGroup: this.spec.collectionGroup ? this.spec.collection : null,
       filters: this.spec.filters.map((f) => ({ field: f.field, op: f.op })),
       orderBy: this.spec.orderBy.map((o) => ({ field: o.field, direction: o.direction })),
       limit: this.spec.limit ?? null,
+    });
+    this.db.__reads.push({
+      kind: 'query',
+      collection: this.spec.collection,
+      filters: this.spec.filters.map((f) => ({ field: f.field, op: f.op })),
+      orderBy: this.spec.orderBy.map((o) => ({ field: o.field, direction: o.direction })),
     });
     let entries = [...this.db.__docs.entries()].map(([path, data]) => ({ path, data }));
     const segs = this.spec.collection.split('/');
@@ -233,6 +245,7 @@ class DocRef {
     this.id = id;
   }
   async get() {
+    this.db.__reads.push({ kind: 'doc', path: this.path });
     return makeSnapshot(this, this.db.__docs.get(this.path));
   }
   async set(data, options = {}) {
@@ -366,6 +379,7 @@ export class FakeFirestore {
   constructor() {
     this.__docs = new Map();
     this.__queries = [];
+    this.__reads = [];
     this.__txChain = Promise.resolve();
     this.__idSeq = 0;
     this.FieldValue = FieldValue;
@@ -409,5 +423,8 @@ export class FakeFirestore {
   }
   __clearQueries() {
     this.__queries.length = 0;
+  }
+  __clearReads() {
+    this.__reads.length = 0;
   }
 }

@@ -8,7 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { FakeFirestore } from './helpers/fake-firestore.mjs';
 import { createFirestoreStore } from '../lib/store-firestore.mjs';
 import { createSqliteStore } from '../lib/store-sqlite.mjs';
-import { runCreateWorkspace } from '../scripts/admin.mjs';
+import {
+  runCreateWorkspace, runEnsureWorkspace, runReconcile,
+} from '../scripts/admin.mjs';
 import { sha256Hex } from '../lib/core.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -95,10 +97,55 @@ test('admin CLI create-workspace runs against SQLite via TASKS_DB', () => {
     assert.equal(out.invite.role, 'owner');
 
     const dup = spawnSync(process.execPath, [
-      CLI, 'create-workspace', '--name', 'Gamma 2', '--slug', 'gamma',
+      CLI, 'create-workspace', '--name', 'Gamma 2', '--slug', 'gamma', '--owner-email', 'other@gamma.test',
     ], { encoding: 'utf8', env });
     assert.notEqual(dup.status, 0);
     assert.match(dup.stderr, /slug/i);
+
+    const badArgs = spawnSync(process.execPath, [
+      CLI, 'create-workspace', '--name', 'Bad', '--slug', 'Bad Slug',
+    ], { encoding: 'utf8', env: { ...env, TASKS_DB: '/nonexistent-dir/tasks.sqlite' } });
+    assert.notEqual(badArgs.status, 0);
+    assert.match(badArgs.stderr, /slug/);
+
+    const ensured = spawnSync(process.execPath, [CLI, 'ensure-workspace'], { encoding: 'utf8', env });
+    assert.equal(ensured.status, 0, ensured.stderr);
+    const ensuredOut = JSON.parse(ensured.stdout);
+    assert.equal(ensuredOut.workspace.id, 'ws_default');
+    assert.equal(ensuredOut.created, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('admin ensure-workspace and reconcile work on Firestore and SQLite', async () => {
+  const fake = new FakeFirestore();
+  const store = await createFirestoreStore({ client: fake });
+  await store.init();
+  const first = await runEnsureWorkspace(store, {});
+  assert.equal(first.workspace.id, 'ws_default');
+  assert.equal(first.created, false);
+  const second = await runEnsureWorkspace(store, { id: 'ws_dev', name: 'Dev', slug: 'dev' });
+  assert.equal(second.created, true);
+  const third = await runEnsureWorkspace(store, { id: 'ws_dev', name: 'Dev', slug: 'dev' });
+  assert.equal(third.created, false);
+
+  const ws = store.forWorkspace('ws_dev');
+  const now = new Date().toISOString();
+  await ws.createGoal({ id: 'gd', title: 'GD', outcome: 'O', status_note: null, next_steps: null, state: 'active', owner_agent: null, target_date: null, actor: 'api', now });
+  const summary = fake.__get('workspaces/ws_dev/state/summary');
+  summary.counts.goals = 99;
+  fake.__set('workspaces/ws_dev/state/summary', summary);
+  const reconciled = await runReconcile(store, { workspace: 'dev' });
+  assert.equal(reconciled.counts.goals, 1);
+  assert.equal((await ws.readSummary()).counts.goals, 1);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-admin-reconcile-'));
+  try {
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    await assert.rejects(() => runReconcile(sqlite, { workspace: 'ws_default' }), /TENON_STORE=firestore/);
+    await sqlite.close();
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

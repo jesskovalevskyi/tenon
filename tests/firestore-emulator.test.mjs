@@ -4,56 +4,102 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFirestoreStore } from '../lib/store-firestore.mjs';
 import { nowIso } from '../lib/core.mjs';
+import { clearEmulator, seedEmulatorWorkspace } from './helpers/firestore-emulator.mjs';
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST;
 const projectId = process.env.TENON_FIRESTORE_PROJECT || 'tenon-emulator';
 const skip = emulator ? false : 'FIRESTORE_EMULATOR_HOST not set';
 
-test('Firestore emulator: CRUD, locks, answer transaction, summary', { skip }, async () => {
+test('Firestore emulator: 13-table CRUD, locks, transactions, summary, export', { skip }, async () => {
   const store = await createFirestoreStore({ projectId });
   await store.init();
-  const wid = `ws_emu_${Date.now().toString(16)}`;
-  await store.createWorkspace({ id: wid, name: 'Emulator', slug: `emu-${Date.now().toString(16)}` });
-  const ws = store.forWorkspace(wid);
+  await clearEmulator(store.db);
+  const seed = await seedEmulatorWorkspace(store, {
+    id: `ws_emu_${Date.now().toString(16)}`,
+    slug: `emu-${Date.now().toString(16)}`,
+  });
+  const { ws, id: wid, goalId, taskId, itemId } = seed;
   const now = nowIso();
-  await ws.createGoal({
-    id: `${wid}_g1`, title: 'Emu goal', outcome: 'O', status_note: null, next_steps: null,
-    state: 'active', owner_agent: null, target_date: null, actor: 'api', now,
-  });
-  await ws.createTask({
-    id: `${wid}_t1`,
-    fields: {
-      title: 'Emu task', outcome: null, acceptance: null, state: 'scheduled', project: null,
-      goal_id: `${wid}_g1`, owner_agent: null, next_check_at: now, condition: null,
-      timeout_at: null, needs_by: null, links: '[]', last_checked_at: null, created_by: 'api',
-    },
-    actor: 'api', now,
-  });
-  const created = await ws.createActionItem(`${wid}_t1`, {
-    id: `${wid}_i1`, headline: 'Pick', question: 'Which?', context: null,
+
+  // Workspace, slug, summary, goal, task, action item, lock docs.
+  assert.ok(await store.resolveWorkspace(wid));
+  assert.ok(await store.resolveWorkspace(seed.slug));
+  const summary0 = await ws.readSummary();
+  assert.equal(summary0.counts.tasks, 1);
+  assert.equal(summary0.counts.goals, 1);
+  assert.equal(summary0.queue.length, 1);
+  assert.ok(await ws.getGoalRow(goalId));
+  assert.ok(await ws.getTaskRow(taskId));
+  assert.ok(await ws.getActionItemRow(itemId));
+
+  // Dedupe returns 200 with the existing item; second open item is 409.
+  const deduped = await ws.createActionItem(taskId, {
+    id: `${wid}_dup`, headline: 'Seed decision', question: 'Which?', context: null,
     options: JSON.stringify([{ key: 'a', label: 'A' }]), kind: 'decision',
     recommendation: null, needs_by: null, if_missed: null, amount: null, links: '[]',
     dedupeKey: `${wid}_dk`, queue_task_id: null, source: 'api', actor: 'api', now,
   });
-  assert.equal(created.status, 201);
-  const dup = await ws.createActionItem(`${wid}_t1`, {
-    id: `${wid}_i2`, headline: 'Pick', question: 'Which?', context: null,
-    options: JSON.stringify([{ key: 'a', label: 'A' }]), kind: 'decision',
-    recommendation: null, needs_by: null, if_missed: null, amount: null, links: '[]',
-    dedupeKey: `${wid}_dk`, queue_task_id: null, source: 'api', actor: 'api', now,
-  });
-  assert.equal(dup.status, 200);
-  assert.equal(dup.deduped, true);
+  assert.equal(deduped.status, 200);
+  assert.equal(deduped.deduped, true);
+  assert.equal(deduped.action_item.id, itemId);
+  await assert.rejects(
+    () => ws.createActionItem(taskId, {
+      id: `${wid}_second`, headline: 'Second', question: 'Q?', context: null,
+      options: '[]', kind: 'info', recommendation: null, needs_by: null, if_missed: null,
+      amount: null, links: '[]', dedupeKey: null, queue_task_id: null, source: 'api',
+      actor: 'api', now,
+    }),
+    (err) => err.status === 409
+  );
+
+  // Defer -> heartbeat reopen (no write on read) -> answer -> transition.
+  await ws.deferActionItem(itemId, { until: new Date(Date.now() - 1000).toISOString(), actor: 'owner', now });
+  assert.equal((await ws.queueRows({})).length, 0);
+  assert.equal((await ws.getActionItemRow(itemId)).status, 'deferred');
+  await ws.postHeartbeat({ ranAt: now, tasks_checked: 1, transitions: 0, items_created: 0, errors: 0, detail: null, note: null, source: 'emulator' });
+  assert.equal((await ws.getActionItemRow(itemId)).status, 'open');
   assert.equal((await ws.queueRows({})).length, 1);
-  const answered = await ws.answerActionItem(`${wid}_i1`, {
+
+  const answered = await ws.answerActionItem(itemId, {
     answerText: 'option: a', answerOption: 'a', note: null, answeredBy: 'owner', now, kind: 'decision',
   });
   assert.equal(answered.task.state, 'scheduled');
-  const summary = await ws.readSummary();
-  assert.equal(summary.counts.tasks_total, 1);
-  assert.equal(summary.counts.by_state.scheduled, 1);
-  assert.equal(summary.counts.open_action_items, 0);
-  assert.equal(summary.queue.length, 0);
-  assert.equal((await ws.goalCounts(`${wid}_g1`)).items_answered, 1);
+  assert.equal((await ws.queueRows({})).length, 0);
+
+  // Goal move propagates item.goal_id and counts.
+  const g2 = `${wid}_g2`;
+  await ws.createGoal({
+    id: g2, title: 'Second goal', outcome: 'O', status_note: null, next_steps: null,
+    state: 'active', owner_agent: null, target_date: null, actor: 'api', now,
+  });
+  await ws.patchTask(taskId, { set: { goal_id: g2 }, changedCols: ['goal_id'], actor: 'api', now });
+  assert.equal((await ws.getActionItemRow(itemId)).goal_id, g2);
+  assert.equal((await ws.goalCounts(g2)).items_answered, 1);
+  assert.equal((await ws.goalCounts(goalId)).items_answered, 0);
+
+  // Events, goal events, heartbeats, export.
+  const events = await ws.listTaskEvents({ taskId, limit: 200 });
+  assert.ok(events.length >= 5);
+  const goalEvents = await ws.listGoalEvents(goalId, 200);
+  assert.ok(goalEvents.length >= 1);
+  assert.ok((await ws.listTaskEvents({ type: 'task_created', limit: 200 })).length >= 1);
+  const exported = await ws.exportData();
+  assert.equal(exported.tasks.length, 1);
+  assert.equal(exported.action_items.length, 1);
+  assert.equal(exported.goals.length, 2);
+  assert.ok(exported.task_events.length >= 5);
+  assert.ok(exported.goal_events.length >= 1);
+  assert.equal(exported.heartbeats.length, 1);
+
+  // Reconcile repairs drift.
+  const summaryDoc = await store.db.doc(`workspaces/${wid}/state/summary`).get();
+  const raw = summaryDoc.data();
+  raw.counts.tasks = 99;
+  await store.db.doc(`workspaces/${wid}/state/summary`).set(raw);
+  const rec = await ws.reconcileSummary({ now });
+  assert.equal(rec.counts.tasks, 1);
+  assert.equal((await ws.readSummary()).counts.tasks, 1);
+
+  await clearEmulator(store.db);
   await store.close();
 });

@@ -1004,8 +1004,9 @@ function uiRedirect(res, returnPath, flash, itemId) {
 
 function handleHealth(ws) {
   return (async () => {
-    const hb = await ws.heartbeatStatus();
-    const counts = await ws.healthCounts();
+    const summary = typeof ws.readSummary === 'function' ? await ws.readSummary() : null;
+    const hb = await ws.heartbeatStatus({ summary });
+    const counts = await ws.healthCounts({ summary });
     return {
       ok: true,
       service: 'tasks-service',
@@ -1020,6 +1021,10 @@ function handleHealth(ws) {
 }
 
 async function handleListGoals(ws) {
+  if (typeof ws.listGoalsSummary === 'function') {
+    const goals = await ws.listGoalsSummary();
+    return { goals, count: goals.length };
+  }
   const rows = await ws.listGoals();
   const goals = [];
   for (const row of rows) goals.push(await goalWithRollup(ws, row));
@@ -1064,6 +1069,9 @@ async function handleGetGoal(ws, id) {
 }
 
 async function handlePatchGoal(ws, id, body) {
+  if (Object.prototype.hasOwnProperty.call(body, 'workspace_id')) {
+    throw new HttpError(400, 'workspace_id cannot be changed');
+  }
   const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
   const set = {};
@@ -1154,6 +1162,9 @@ async function handleGetTask(ws, id) {
 }
 
 async function handlePatchTask(ws, id, body) {
+  if (Object.prototype.hasOwnProperty.call(body, 'workspace_id')) {
+    throw new HttpError(400, 'workspace_id cannot be changed');
+  }
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
   if (Object.prototype.hasOwnProperty.call(body, 'state')) {
@@ -1325,8 +1336,9 @@ async function handleQueue(ws, url) {
   if (!['all', 'today', 'overdue'].includes(filter)) {
     throw new HttpError(400, 'filter must be one of: all, today, overdue');
   }
-  const items = await ws.queueRows({ project, filter });
-  const hb = await ws.heartbeatStatus();
+  const summary = typeof ws.readSummary === 'function' ? await ws.readSummary() : null;
+  const items = await ws.queueRows({ project, filter, summary });
+  const hb = await ws.heartbeatStatus({ summary });
   return {
     generated_at: hb.now,
     count: items.length,

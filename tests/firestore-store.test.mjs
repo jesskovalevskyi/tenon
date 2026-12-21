@@ -80,11 +80,11 @@ async function assertSummaryMatches(ws) {
   const goals = await ws.listGoals();
   const items = [];
   for (const t of tasks) items.push(...await ws.listActionItemsByTask(t.id));
-  assert.equal(summary.counts.tasks_total, tasks.length);
+  assert.equal(summary.counts.tasks, tasks.length);
   for (const s of STATES) {
     assert.equal(summary.counts.by_state[s], tasks.filter((t) => t.state === s).length, `by_state ${s}`);
   }
-  assert.equal(summary.counts.goals_total, goals.length);
+  assert.equal(summary.counts.goals, goals.length);
   for (const s of GOAL_STATES) {
     assert.equal(summary.counts.goals_by_state[s], goals.filter((g) => g.state === s).length, `goals_by_state ${s}`);
   }
@@ -275,8 +275,10 @@ test('summary queue is capped at 50 entries', async () => {
   }
   const summary = await ws.readSummary();
   assert.equal(summary.queue.length, 50);
-  assert.equal(summary.counts.queue, 50);
-  assert.equal((await ws.queueRows({})).length, 50);
+  assert.equal(summary.queue_overflow, true);
+  assert.equal(summary.counts.queue, 52);
+  // Overflow path serves the same result as the uncapped query.
+  assert.equal((await ws.queueRows({})).length, 52);
   assert.equal(summary.counts.open_action_items, 52);
 });
 
@@ -393,7 +395,7 @@ test('query shapes execute and match firestore.indexes.json', async () => {
 
   assert.ok(has((q) => q.collection === 'workspaces/ws_q/tasks' && filtersOf(q) === 'state=='), 'tasks by state');
   assert.ok(has((q) => q.collection === 'workspaces/ws_q/tasks' && filtersOf(q) === 'goal_id=='), 'tasks by goal');
-  assert.ok(has((q) => q.collection === 'workspaces/ws_q/action_items' && filtersOf(q) === 'statusin,task_idin'), 'items by task+status');
+  assert.ok(has((q) => q.collection === 'workspaces/ws_q/action_items' && filtersOf(q) === 'goal_id=='), 'items by goal');
   assert.ok(has((q) => q.collection === 'workspaces/ws_q/action_items' && filtersOf(q) === 'deferred_until<=,status=='), 'expired deferred');
   assert.ok(has((q) => q.collection === 'workspaces/ws_q/task_events' && filtersOf(q) === 'task_id==' && q.orderBy.some((o) => o.field === 'created_at' && o.direction === 'desc')), 'events by task');
   assert.ok(has((q) => q.collection === 'workspaces/ws_q/task_events' && filtersOf(q) === 'type==' && q.orderBy.some((o) => o.field === 'created_at' && o.direction === 'desc')), 'events by type');
@@ -401,26 +403,38 @@ test('query shapes execute and match firestore.indexes.json', async () => {
   assert.ok(has((q) => q.collection === 'workspaces/ws_q/heartbeats' && q.orderBy.some((o) => o.field === 'ran_at' && o.direction === 'desc') && q.limit === 1), 'latest heartbeat');
   assert.ok(has((q) => q.collection === 'api_keys' && filtersOf(q) === 'prefix=='), 'key by prefix');
   assert.ok(has((q) => q.collection === 'api_keys' && filtersOf(q) === 'workspace_id==' && q.orderBy.some((o) => o.field === 'created_at' && o.direction === 'desc')), 'keys by workspace');
-  assert.ok(has((q) => q.collectionGroup === 'invites' && filtersOf(q) === 'accepted_at==,email==,revoked_at==' && q.limit === 20), 'pending invites collection group');
+  assert.ok(has((q) => q.collectionGroup === 'invites' && filtersOf(q) === 'email==,status==' && q.limit === 20), 'pending invites collection group');
   assert.ok(has((q) => q.collection === 'workspaces/ws_q/members' && filtersOf(q) === 'role==' && q.limit === 2), 'last owner query');
 
   const indexes = JSON.parse(fs.readFileSync(path.join(ROOT, 'firestore.indexes.json'), 'utf8'));
   const indexKey = (i) => `${i.collectionGroup}:${i.queryScope}:${i.fields.map((f) => `${f.fieldPath} ${f.order}`).join(',')}`;
   const have = new Set(indexes.indexes.map(indexKey));
   const expected = [
+    'tasks:COLLECTION:state ASCENDING,updated_at DESCENDING',
+    'tasks:COLLECTION:project ASCENDING,updated_at DESCENDING',
+    'tasks:COLLECTION:goal_id ASCENDING,updated_at DESCENDING',
     'tasks:COLLECTION:state ASCENDING,next_check_at ASCENDING',
-    'tasks:COLLECTION:goal_id ASCENDING,state ASCENDING',
-    'action_items:COLLECTION:status ASCENDING,needs_by ASCENDING',
+    'action_items:COLLECTION:task_id ASCENDING,created_at DESCENDING',
     'action_items:COLLECTION:task_id ASCENDING,status ASCENDING',
+    'action_items:COLLECTION:goal_id ASCENDING,created_at DESCENDING',
     'action_items:COLLECTION:status ASCENDING,deferred_until ASCENDING',
+    'action_items:COLLECTION:status ASCENDING,updated_at DESCENDING',
     'task_events:COLLECTION:task_id ASCENDING,created_at DESCENDING',
     'task_events:COLLECTION:type ASCENDING,created_at DESCENDING',
+    'task_events:COLLECTION:task_id ASCENDING,type ASCENDING,created_at DESCENDING',
     'goal_events:COLLECTION:goal_id ASCENDING,created_at DESCENDING',
-    'goal_events:COLLECTION:type ASCENDING,created_at DESCENDING',
     'api_keys:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
-    'invites:COLLECTION_GROUP:email ASCENDING,accepted_at ASCENDING,revoked_at ASCENDING',
+    'invites:COLLECTION_GROUP:email ASCENDING,status ASCENDING',
   ];
+  assert.equal(indexes.indexes.length, 15);
+  assert.equal(indexes.fieldOverrides.length, 1);
+  assert.equal(indexes.fieldOverrides[0].collectionGroup, 'members');
+  assert.equal(indexes.fieldOverrides[0].fieldPath, 'user_id');
+  assert.equal(indexes.fieldOverrides[0].indexes[0].queryScope, 'COLLECTION_GROUP');
   for (const e of expected) assert.ok(have.has(e), `missing index: ${e}`);
+  const firebase = JSON.parse(fs.readFileSync(path.join(ROOT, 'firebase.json'), 'utf8'));
+  assert.equal(firebase.firestore.indexes, 'firestore.indexes.json');
+  assert.equal(firebase.firestore.rules, 'firestore.rules');
   const rules = fs.readFileSync(path.join(ROOT, 'firestore.rules'), 'utf8');
   assert.match(rules, /allow read, write: if false;/);
 });
@@ -434,13 +448,134 @@ test('reconcileSummary repairs drift in goal counts and summary', async () => {
   await ws.createTask({ id: 'tr', fields: taskFields({ title: 'TR', goal_id: 'gr', state: 'scheduled' }), actor: 'api', now });
   // Corrupt the summary and goal counts directly.
   const summary = fake.__get('workspaces/ws_rec/state/summary');
-  summary.counts.tasks_total = 99;
+  summary.counts.tasks = 99;
   fake.__set('workspaces/ws_rec/state/summary', summary);
   const goal = fake.__get('workspaces/ws_rec/goals/gr');
   goal.counts.tasks_total = 99;
   fake.__set('workspaces/ws_rec/goals/gr', goal);
   const result = await ws.reconcileSummary({ now });
-  assert.equal(result.counts.tasks_total, 1);
-  assert.equal((await ws.readSummary()).counts.tasks_total, 1);
+  assert.equal(result.counts.tasks, 1);
+  assert.equal((await ws.readSummary()).counts.tasks, 1);
   assert.equal((await ws.goalCounts('gr')).tasks_total, 1);
+});
+
+test('changing a task goal moves task and item counts and propagates item.goal_id', async () => {
+  const { store } = await setup();
+  await store.createWorkspace({ id: 'ws_gm', name: 'GoalMove', slug: 'goalmove' });
+  const ws = store.forWorkspace('ws_gm');
+  const now = new Date().toISOString();
+  await ws.createGoal({ id: 'gA', title: 'A', outcome: 'O', status_note: null, next_steps: null, state: 'active', owner_agent: null, target_date: null, actor: 'api', now });
+  await ws.createGoal({ id: 'gB', title: 'B', outcome: 'O', status_note: null, next_steps: null, state: 'active', owner_agent: null, target_date: null, actor: 'api', now });
+  await ws.createTask({ id: 't1', fields: taskFields({ title: 'T1', goal_id: 'gA' }), actor: 'api', now });
+  await ws.createActionItem('t1', itemFields('i1'));
+
+  const moved = await ws.patchTask('t1', { set: { goal_id: 'gB' }, changedCols: ['goal_id'], actor: 'api', now });
+  assert.equal(moved.goal_id, 'gB');
+  assert.equal((await ws.getActionItemRow('i1')).goal_id, 'gB');
+  assert.equal((await ws.goalCounts('gA')).items_open, 0);
+  assert.equal((await ws.goalCounts('gA')).tasks_total, 0);
+  assert.equal((await ws.goalCounts('gB')).items_open, 1);
+  assert.equal((await ws.goalCounts('gB')).tasks_total, 1);
+  const summary = await ws.readSummary();
+  assert.equal(summary.goals.find((g) => g.id === 'gA').counts.items_open, 0);
+  assert.equal(summary.goals.find((g) => g.id === 'gB').counts.items_open, 1);
+  assert.equal(summary.queue[0].goal_id, 'gB');
+
+  await ws.dropActionItem('i1', { reason: 'no longer needed', actor: 'owner', now });
+  const gB = await ws.goalCounts('gB');
+  assert.equal(gB.items_open, 0);
+  assert.equal(gB.items_dropped, 1);
+  assert.equal(gB.closed_items, 1);
+});
+
+test('documents mirror workspace_id, use ISO timestamps, and carry spec fields', async () => {
+  const { fake, store } = await setup();
+  const created = await store.createWorkspace({ id: 'ws_model', name: 'Model', slug: 'model', ownerEmail: 'Owner@Example.com' });
+  const ws = store.forWorkspace('ws_model');
+  const now = new Date().toISOString();
+  await ws.createGoal({ id: 'gm', title: 'GM', outcome: 'O', status_note: null, next_steps: 'explicit', state: 'active', owner_agent: null, target_date: null, actor: 'api', now });
+  await ws.createTask({ id: 'tm', fields: taskFields({ title: 'TM', goal_id: 'gm' }), actor: 'api', now });
+  await ws.createActionItem('tm', itemFields('im', { options: JSON.stringify([{ key: 'a', label: 'A' }]), links: JSON.stringify(['https://example.com']) }));
+
+  for (const path of ['workspaces/ws_model/goals/gm', 'workspaces/ws_model/tasks/tm', 'workspaces/ws_model/action_items/im']) {
+    const doc = fake.__get(path);
+    assert.equal(doc.workspace_id, 'ws_model', `${path} workspace_id`);
+    assert.equal(typeof doc.created_at, 'string', `${path} created_at is ISO string`);
+  }
+  assert.equal(fake.__get('workspaces/ws_model/action_items/im').goal_id, 'gm');
+  const invite = fake.__get(`workspaces/ws_model/invites/${created.invite.id}`);
+  assert.equal(invite.status, 'pending');
+  await store.claimInvite('ws_model', created.invite.id, { userId: 'usr_m', email: 'owner@example.com' });
+  assert.equal(fake.__get(`workspaces/ws_model/invites/${created.invite.id}`).status, 'accepted');
+  const member = fake.__get('workspaces/ws_model/members/usr_m');
+  assert.equal(member.user_id, 'usr_m');
+  assert.equal(member.workspace_id, 'ws_model');
+  assert.equal(typeof member.created_at, 'string');
+
+  const summary = fake.__get('workspaces/ws_model/state/summary');
+  assert.equal(typeof summary.counts.tasks, 'number');
+  assert.equal(summary.counts.tasks_total, undefined);
+  assert.equal(summary.counts.goals, 1);
+  assert.equal(summary.queue_overflow, false);
+  assert.equal(summary.goals_overflow, false);
+  assert.equal(summary.goals[0].next_steps, 'explicit');
+  assert.equal(typeof summary.goals[0].created_at, 'string');
+  assert.equal(summary.queue[0].goal_id, 'gm');
+  assert.ok(Array.isArray(summary.queue[0].options));
+  assert.ok(Array.isArray(summary.queue[0].links));
+  assert.equal(typeof summary.queue[0].created_at, 'string');
+});
+
+test('goals overflow flag and summary goal cap', async () => {
+  const { store } = await setup();
+  await store.createWorkspace({ id: 'ws_gcap', name: 'GCap', slug: 'gcap' });
+  const ws = store.forWorkspace('ws_gcap');
+  const now = new Date().toISOString();
+  for (let i = 0; i < 101; i += 1) {
+    await ws.createGoal({
+      id: `g${String(i).padStart(3, '0')}`, title: `Goal ${i}`, outcome: 'O', status_note: null,
+      next_steps: null, state: 'active', owner_agent: null, target_date: null, actor: 'api', now,
+    });
+  }
+  const summary = await ws.readSummary();
+  assert.equal(summary.goals.length, 100);
+  assert.equal(summary.goals_overflow, true);
+  assert.equal(summary.counts.goals, 101);
+  const goals = await ws.listGoalsSummary();
+  assert.equal(goals.length, 101);
+  assert.equal(goals[0].counts.tasks_total, 0);
+});
+
+test('heartbeat only advances, reopens deferred before writing, and reads do not reopen', async () => {
+  const { store } = await setup();
+  await store.createWorkspace({ id: 'ws_hb', name: 'HB', slug: 'hb' });
+  const ws = store.forWorkspace('ws_hb');
+  const now = new Date().toISOString();
+  const newer = '2026-12-21T12:00:00.000Z';
+  const older = '2026-12-21T11:00:00.000Z';
+  await ws.postHeartbeat({ ranAt: newer, tasks_checked: 0, transitions: 0, items_created: 0, errors: 0, detail: null, note: 'new', source: 'test' });
+  await ws.postHeartbeat({ ranAt: older, tasks_checked: 0, transitions: 0, items_created: 0, errors: 0, detail: null, note: 'old', source: 'test' });
+  assert.equal((await ws.readSummary()).heartbeat.ran_at, newer);
+
+  await ws.createTask({ id: 'th', fields: taskFields({ title: 'TH' }), actor: 'api', now });
+  await ws.createActionItem('th', itemFields('ih'));
+  await ws.deferActionItem('ih', { until: new Date(Date.now() - 1000).toISOString(), actor: 'owner', now });
+  // Read does not write/reopen.
+  assert.equal((await ws.queueRows({})).length, 0);
+  assert.equal((await ws.getActionItemRow('ih')).status, 'deferred');
+  await ws.postHeartbeat({ ranAt: '2026-12-21T12:05:00.000Z', tasks_checked: 1, transitions: 0, items_created: 0, errors: 0, detail: null, note: null, source: 'test' });
+  assert.equal((await ws.getActionItemRow('ih')).status, 'open');
+  assert.equal((await ws.queueRows({})).length, 1);
+});
+
+test('answer only deletes the task-open lock when it points at this item', async () => {
+  const { fake, store } = await setup();
+  await store.createWorkspace({ id: 'ws_lk', name: 'Lock', slug: 'lock' });
+  const ws = store.forWorkspace('ws_lk');
+  const now = new Date().toISOString();
+  await ws.createTask({ id: 'tl', fields: taskFields({ title: 'TL' }), actor: 'api', now });
+  await ws.createActionItem('tl', itemFields('il'));
+  fake.__set('workspaces/ws_lk/task_open_locks/tl', { item_id: 'other_item', task_id: 'tl' });
+  await ws.answerActionItem('il', { answerText: 'ok', answerOption: null, note: null, answeredBy: 'owner', now, kind: 'info' });
+  assert.equal(fake.__get('workspaces/ws_lk/task_open_locks/tl').item_id, 'other_item');
 });
