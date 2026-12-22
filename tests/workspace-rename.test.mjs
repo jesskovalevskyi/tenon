@@ -120,3 +120,89 @@ test('Firestore store (fake): workspace rename contract and cache invalidation',
   await assertRenameContract(store, 'firestore');
   await store.close();
 });
+
+test('Firestore store (fake): warm second instance converges after rename and slug reuse', async () => {
+  const fake = new FakeFirestore();
+  const ttlMs = 30;
+  const a = await createFirestoreStore({ client: fake, resolveCacheTtlMs: ttlMs });
+  const b = await createFirestoreStore({ client: fake, resolveCacheTtlMs: ttlMs });
+  await a.init();
+  await b.init();
+  const now = new Date().toISOString();
+  try {
+    await a.createWorkspace({ id: 'ws_a', name: 'Alpha', slug: 'alpha', ownerUserId: 'u1', now });
+    // Warm B's resolve cache on both the slug and id paths (a normal request would).
+    assert.equal((await b.resolveWorkspace('alpha')).id, 'ws_a');
+    assert.equal((await b.resolveWorkspace('ws_a')).name, 'Alpha');
+
+    await a.renameWorkspace('ws_a', { name: 'Alpha Two', slug: 'alpha-two', now });
+
+    // Old slug stops resolving on B immediately: slugs/{slug} is the cross-instance source of truth.
+    assert.equal(await b.resolveWorkspace('alpha'), null);
+    // Cached workspace metadata on B is bounded by the TTL and then converges.
+    await new Promise((resolve) => setTimeout(resolve, ttlMs + 40));
+    const byId = await b.resolveWorkspace('ws_a');
+    assert.equal(byId.name, 'Alpha Two');
+    assert.equal(byId.slug, 'alpha-two');
+    const byNewSlug = await b.resolveWorkspace('alpha-two');
+    assert.equal(byNewSlug.id, 'ws_a');
+    assert.equal(byNewSlug.name, 'Alpha Two');
+
+    // Reusing the old slug on A routes to the new workspace on B (no stale slug cache).
+    await a.createWorkspace({ id: 'ws_reuse', name: 'Reuse', slug: 'alpha', createdBy: 'cli', now });
+    assert.equal((await b.resolveWorkspace('alpha')).id, 'ws_reuse');
+    assert.equal((await a.resolveWorkspace('alpha')).id, 'ws_reuse');
+  } finally {
+    await a.close();
+    await b.close();
+  }
+});
+
+test('Firestore store (fake): in-flight resolve cannot re-cache stale data after rename', async () => {
+  const fake = new FakeFirestore();
+  const now = new Date().toISOString();
+  const setup = await createFirestoreStore({ client: fake });
+  await setup.init();
+  await setup.createWorkspace({ id: 'ws_a', name: 'Alpha', slug: 'alpha', ownerUserId: 'u1', now });
+  await setup.createWorkspace({ id: 'ws_b', name: 'Beta', slug: 'beta', ownerUserId: 'u2', now });
+  await setup.close();
+  // Fresh store instance with an empty resolve cache (simulates another warm instance or a
+  // lookup that starts before the rename commits).
+  const store = await createFirestoreStore({ client: fake });
+  await store.init();
+
+  const docProto = Object.getPrototypeOf(fake.collection('workspaces').doc('ws_a'));
+  const origGet = docProto.get;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let pausedResolve;
+  const paused = new Promise((resolve) => { pausedResolve = resolve; });
+  let intercept = true;
+  docProto.get = async function patchedGet() {
+    const snap = await origGet.call(this);
+    if (intercept && this.path === 'workspaces/ws_a') {
+      intercept = false;
+      pausedResolve();
+      await gate; // request descheduled after reading the old workspace document
+    }
+    return snap;
+  };
+  try {
+    const inflight = store.resolveWorkspace('alpha');
+    await paused;
+    // Rename commits while the lookup above holds the pre-rename workspace snapshot.
+    await store.renameWorkspace('ws_a', { name: 'Alpha Two', slug: 'alpha-two', now });
+    release();
+    await inflight;
+  } finally {
+    docProto.get = origGet;
+  }
+
+  // The raced lookup must not have re-cached the old slug or old workspace metadata.
+  assert.equal(await store.resolveWorkspace('alpha'), null);
+  const byId = await store.resolveWorkspace('ws_a');
+  assert.equal(byId.name, 'Alpha Two');
+  assert.equal(byId.slug, 'alpha-two');
+  assert.equal((await store.resolveWorkspace('alpha-two')).id, 'ws_a');
+  await store.close();
+});

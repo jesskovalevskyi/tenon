@@ -11,10 +11,14 @@
 import { pathToFileURL } from 'node:url';
 import {
   newId, nowIso, DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_SLUG,
+  WORKSPACE_SLUG_MAX, WORKSPACE_SLUG_RE,
 } from '../lib/core.mjs';
 
 function validateSlug(slug) {
-  if (!slug || !/^[a-z0-9][a-z0-9-]*$/.test(slug)) {
+  if (slug && slug.length > WORKSPACE_SLUG_MAX) {
+    throw new Error(`--slug is too long (max ${WORKSPACE_SLUG_MAX} chars)`);
+  }
+  if (!slug || !WORKSPACE_SLUG_RE.test(slug)) {
     throw new Error('--slug is required and must match ^[a-z0-9][a-z0-9-]*$');
   }
 }

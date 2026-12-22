@@ -150,3 +150,33 @@ test('admin ensure-workspace and reconcile work on Firestore and SQLite', async 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('admin CLI rejects slugs longer than 63 chars on create-workspace', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-admin-cli-slug-'));
+  const dbPath = path.join(tmp, 'tasks.sqlite');
+  try {
+    const env = { ...process.env, TASKS_DB: dbPath, TENON_STORE: 'sqlite' };
+    const tooLong = 'a'.repeat(64);
+    const res = spawnSync(process.execPath, [
+      CLI, 'create-workspace', '--name', 'Long Slug', '--slug', tooLong, '--owner-email', 'owner@example.com',
+    ], { encoding: 'utf8', env });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /63/);
+    assert.equal(fs.existsSync(dbPath), false, 'invalid args must not open/create the store');
+
+    const max = 'a'.repeat(63);
+    const ok = spawnSync(process.execPath, [
+      CLI, 'create-workspace', '--name', 'Max Slug', '--slug', max, '--owner-email', 'owner@example.com',
+    ], { encoding: 'utf8', env });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.equal(JSON.parse(ok.stdout).workspace.slug, max);
+
+    const ensureLong = spawnSync(process.execPath, [
+      CLI, 'ensure-workspace', '--slug', tooLong,
+    ], { encoding: 'utf8', env });
+    assert.notEqual(ensureLong.status, 0);
+    assert.match(ensureLong.stderr, /63/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
