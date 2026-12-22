@@ -368,7 +368,7 @@ test('public agent onboarding doc is unauthenticated; hosted UI links docs and f
   assert.match(keysPage.text, /href="\/agents\.md"/);
 });
 
-test('public privacy page is unauthenticated; login and workspace link it', async () => {
+test('public privacy page is unauthenticated; workspace links it', async () => {
   const page = await req('GET', '/privacy');
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-type'), /text\/html/);
@@ -377,6 +377,12 @@ test('public privacy page is unauthenticated; login and workspace link it', asyn
   assert.match(page.text, /22 December 2026/);
   assert.match(page.text, /viacheslav@kovalevskyi\.com/);
   assert.match(page.text, /<li><code>__Host-tenon_session<\/code> — your signed-in session\.<\/li>/);
+  assert.match(page.text, /<p><strong>Invites\.<\/strong> When a workspace owner invites someone/);
+  assert.match(page.text, /SHA-256 hash/);
+  assert.match(page.text, /Standard Contractual Clauses/);
+  assert.match(page.text, /within 30 days/);
+  assert.match(page.text, /California residents/);
+  assert.match(page.text, /post a notice on this page/);
 
   const head = await req('HEAD', '/privacy');
   assert.equal(head.status, 200);
@@ -393,16 +399,12 @@ test('public privacy page is unauthenticated; login and workspace link it', asyn
   const mdPost = await req('POST', '/privacy.md', { json: {} });
   assert.equal(mdPost.status, 405);
 
-  const loginPage = await req('GET', '/login');
-  assert.equal(loginPage.status, 200);
-  assert.match(loginPage.text, /<a href="\/privacy">Privacy<\/a>/);
-
   const workspacePage = await req('GET', '/w/acme/', { cookie: aliceCookie });
   assert.equal(workspacePage.status, 200);
   assert.match(workspacePage.text, /<a href="\/privacy">Privacy<\/a>/);
 });
 
-test('public terms page is unauthenticated; login and workspace link it', async () => {
+test('public terms page is unauthenticated; workspace links it', async () => {
   const page = await req('GET', '/terms');
   assert.equal(page.status, 200);
   assert.match(page.headers.get('content-type'), /text\/html/);
@@ -412,6 +414,12 @@ test('public terms page is unauthenticated; login and workspace link it', async 
   assert.match(page.text, /viacheslav@kovalevskyi\.com/);
   assert.match(page.text, /<a href="\/privacy">Privacy Policy<\/a>/);
   assert.match(page.text, /<li>break the law or help someone else do so;<\/li>/);
+  assert.match(page.text, /maliciously probe/);
+  assert.match(page.text, /Where practicable/);
+  assert.match(page.text, /San Francisco County/);
+  assert.match(page.text, /<h3>General<\/h3>/);
+  assert.match(page.text, /willful misconduct/);
+  assert.match(page.text, /post a notice on this page/);
 
   const head = await req('HEAD', '/terms');
   assert.equal(head.status, 200);
@@ -432,13 +440,23 @@ test('public terms page is unauthenticated; login and workspace link it', async 
   const mdPut = await req('PUT', '/terms.md', { json: {} });
   assert.equal(mdPut.status, 405);
 
-  const loginPage = await req('GET', '/login');
-  assert.equal(loginPage.status, 200);
-  assert.match(loginPage.text, /<a href="\/terms">Terms<\/a>/);
-
   const workspacePage = await req('GET', '/w/acme/', { cookie: aliceCookie });
   assert.equal(workspacePage.status, 200);
   assert.match(workspacePage.text, /<a href="\/terms">Terms<\/a>/);
+});
+
+test('login shows sign-in acceptance line linking Terms and Privacy', async () => {
+  const loginPage = await req('GET', '/login');
+  assert.equal(loginPage.status, 200);
+  assert.match(loginPage.text, /<a href="\/privacy">Privacy<\/a>/);
+  assert.match(loginPage.text, /<a href="\/terms">Terms<\/a>/);
+  assert.match(
+    loginPage.text,
+    /<p>By signing in, you agree to the <a href="\/terms">Terms of Service<\/a> and <a href="\/privacy">Privacy Policy<\/a>\.<\/p>/,
+  );
+  const buttonAt = loginPage.text.indexOf('Sign in with Google');
+  const acceptanceAt = loginPage.text.indexOf('By signing in, you agree to the');
+  assert.ok(buttonAt >= 0 && acceptanceAt > buttonAt, 'acceptance line follows the sign-in button');
 });
 
 test('single-workspace user redirects from /; non-member gets 404', async () => {

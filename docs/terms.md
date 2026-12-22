@@ -1,3 +1,4 @@
+
 Effective date: 22 December 2026 · Operator: Viacheslav Kovalevskyi · Contact: viacheslav@kovalevskyi.com
 
 ---
@@ -24,12 +25,15 @@ you believe a key or session has been compromised. You must be at least 16 years
 Do not:
 
 - break the law or help someone else do so;
-- attack, overload, probe or disrupt the service or its rate limits;
+- attack, overload, maliciously probe or disrupt the service or its rate limits;
 - try to reach another workspace's data, or another person's account;
 - use Tenon to store or distribute malware, spam or unlawful content;
 - resell the hosted service as your own.
 
-We may suspend a workspace that breaks these rules or puts the service at risk.
+We may suspend a workspace that breaks these rules or puts the service at risk. Where practicable,
+we will tell the workspace owner why before or when we suspend a workspace, and give them a
+reasonable chance to export data and fix the breach, unless the breach or risk requires immediate
+action.
 
 ### Your content
 
@@ -56,8 +60,10 @@ that affects you.
 
 To the fullest extent permitted by law, we are not liable for indirect, incidental or
 consequential losses, or for lost profits, revenue, data or goodwill arising from your use of
-Tenon. Our total liability for any claim is limited to the amount you paid us in the 12 months
-before the claim — which, for the free hosted service, is zero.
+Tenon. Our total liability for all claims relating to Tenon is limited to the amount you paid us
+in the 12 months before the first claim — which, for the free hosted service, is zero. Nothing in
+these terms limits liability that cannot be limited by law, including liability for fraud, gross
+negligence or willful misconduct.
 
 ### Termination
 
@@ -67,14 +73,22 @@ your content, liability and governing law survive termination.
 
 ### Governing law
 
-These terms are governed by the laws of the State of California, USA, and disputes are subject to
-the courts located there.
+These terms are governed by the laws of the State of California, without regard to its
+conflict-of-laws rules. You and we agree to the exclusive jurisdiction of the state and federal
+courts located in San Francisco County, California, except that nothing in these terms prevents
+you from bringing a claim in a court where mandatory consumer law gives you that right.
 
 ### Changes to these terms
 
 If we change these terms we update the date at the top of this page and, for material changes,
-tell workspace owners by email. Continuing to use Tenon after a change means you accept the
-updated terms.
+post a notice on this page before the change takes effect. Continuing to use Tenon after a change
+means you accept the updated terms.
+
+### General
+
+If any provision of these terms is held unenforceable, the remaining provisions stay in effect. Our
+failure to enforce a provision is not a waiver. These terms are the entire agreement between you
+and us about the hosted service.
 
 ### Contact
 

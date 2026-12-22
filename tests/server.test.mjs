@@ -767,6 +767,9 @@ test('GET /privacy serves public HTML and /privacy.md serves markdown without au
   assert.match(html, /<h1>Privacy Policy<\/h1>/);
   assert.match(html, /22 December 2026/);
   assert.match(html, /viacheslav@kovalevskyi\.com/);
+  assert.match(html, /<p><strong>Invites\.<\/strong> When a workspace owner invites someone/);
+  assert.match(html, /Standard Contractual Clauses/);
+  assert.match(html, /within 30 days/);
 
   const md = await fetch(base + '/privacy.md');
   assert.equal(md.status, 200);
@@ -793,6 +796,9 @@ test('GET /terms serves public HTML and /terms.md serves markdown without auth',
   assert.match(html, /22 December 2026/);
   assert.match(html, /viacheslav@kovalevskyi\.com/);
   assert.match(html, /<a href="\/privacy">Privacy Policy<\/a>/);
+  assert.match(html, /maliciously probe/);
+  assert.match(html, /San Francisco County/);
+  assert.match(html, /<h3>General<\/h3>/);
 
   const md = await fetch(base + '/terms.md');
   assert.equal(md.status, 200);

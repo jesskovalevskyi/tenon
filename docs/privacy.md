@@ -1,3 +1,4 @@
+
 Effective date: 22 December 2026 · Operator: Viacheslav Kovalevskyi · Contact: viacheslav@kovalevskyi.com
 
 ---
@@ -14,12 +15,16 @@ Google account identifier. We do not receive your password, and we do not read y
 or any other Google data.
 
 **What you put in Tenon.** The workspaces you belong to, their goals, tasks, sub-tasks, action
-items, answers, heartbeats, comments and event history. API keys you create are stored only as
-hashes.
+items, answers, heartbeats, comments and event history. API keys are stored as a SHA-256 hash plus
+a short public prefix and label.
+
+**Invites.** When a workspace owner invites someone, we store the invitee's email address and
+role until the invite is accepted, revoked or expires, and we keep an audit record of the invite.
 
 **Technical data.** Our servers record the IP address, request ID, time and action for sign-in,
-sign-out, invite, key, member and workspace changes, and standard request logs (IP address, user
-agent, URL, status). We use this to run the service, keep it secure and debug problems.
+sign-out, invite, key, member and workspace changes, together with the actor, target and metadata
+of each change, and Google Cloud request logs (IP address, user agent, URL, status). We use this
+to run the service, keep it secure and debug problems.
 
 ### Cookies
 
@@ -33,9 +38,15 @@ third-party tracking cookies.
 
 ### How we use it
 
-To sign you in, show your workspaces, store and sync your tasks, send heartbeats you configure,
-and keep the service secure and working. We do not sell your data, we do not use it for
+To sign you in, show your workspaces, store and sync your tasks, record heartbeats your agents
+send, and keep the service secure and working. We do not sell your data, we do not use it for
 advertising, and we do not train models on it.
+
+If you are in the EEA or UK, we process account and workspace data to perform our contract with
+you, and security and audit data on the basis of our legitimate interests in keeping the service
+secure. Data is stored in the United States; where we transfer personal data from the EEA or UK,
+we rely on the European Commission's Standard Contractual Clauses (and the UK Addendum where
+applicable).
 
 ### Who we share it with
 
@@ -45,17 +56,30 @@ sign-in. We disclose data otherwise only if the law requires it.
 
 ### How long we keep it
 
-Workspace data stays while your workspace is active. Sign-in sessions and pending sign-in states
-expire automatically. Security audit records are kept for up to 12 months. When you ask us to
-delete your account or workspace, we remove its data, apart from records we must keep for security
-or legal reasons.
+We keep workspace data until you delete the workspace or ask us to delete it. We will complete a
+deletion request within 30 days, apart from records we must keep for security or legal reasons.
+
+Sign-in sessions expire after 7 days and pending sign-in states after 10 minutes.
+
+Security audit records are kept only as long as needed to keep the service secure.
+
+Google Cloud request logs are kept in Cloud Logging for up to 30 days.
 
 ### Your choices
 
-You can export your workspace data at any time (`/api/export` with your API key), correct it in
-the app, or ask us to delete your account or workspace by writing to the address below. If you are
-in the EEA or UK, you also have the right to object to processing and to complain to your data
-protection authority.
+You can export your workspace's goals, tasks, action items, events and heartbeats at any time
+(`/api/export` with your API key), correct your workspace data in the app, or ask us for a copy of
+your account and membership data, or ask us to delete your account or workspace, by writing to the
+address below.
+
+If you are in the EEA or UK, you also have the right to access, correct, delete, restrict or object
+to our processing of your personal data, to receive a copy of it in a portable format, and to
+complain to your data protection authority. To exercise any of these rights, email
+viacheslav@kovalevskyi.com.
+
+California residents may request access to, correction of, or deletion of their personal
+information, and may opt out of the sale or sharing of personal information; we do not sell or
+share personal information. Email viacheslav@kovalevskyi.com to exercise these rights.
 
 ### Security
 
@@ -69,8 +93,8 @@ Tenon is not directed to children under 16 and we do not knowingly collect their
 
 ### Changes
 
-If this policy changes, we update the date at the top of this page and, for material changes,
-tell workspace owners by email.
+If this policy changes, we update the date at the top of this page and, for material changes, post
+a notice on this page before the change takes effect.
 
 ### Contact
 

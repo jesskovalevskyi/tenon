@@ -2108,6 +2108,7 @@ function renderLoginPage(redirectTo = '/') {
   <div class="card">
     <p>Tenon is invite-only. Sign in with the Google account that was invited.</p>
     <p><a class="btn primary" href="${esc(start)}">Sign in with Google</a></p>
+    <p>By signing in, you agree to the <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.</p>
   </div>
   <footer>
     <a href="/privacy">Privacy</a>
