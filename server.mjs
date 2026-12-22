@@ -1541,7 +1541,10 @@ async function handleCreateActionItem(ws, taskId, body) {
   }
   return {
     status: 201,
-    payload: { action_item: actionItemOut(result.action_item), task: taskOut(result.task) },
+    payload: {
+      action_item: actionItemOut(result.action_item),
+      task: await taskOutWithSubtasks(ws, result.task),
+    },
   };
 }
 
@@ -1654,7 +1657,7 @@ async function handleAnswerActionItem(ws, id, body) {
   });
   return {
     action_item: actionItemOut(result.action_item),
-    task: taskOut(result.task),
+    task: await taskOutWithSubtasks(ws, result.task),
   };
 }
 
@@ -1697,7 +1700,7 @@ async function handleDropActionItem(ws, id, body) {
   const result = await ws.dropActionItem(id, { reason, actor, now });
   return {
     action_item: actionItemOut(result.action_item),
-    task: taskOut(result.task),
+    task: await taskOutWithSubtasks(ws, result.task),
   };
 }
 

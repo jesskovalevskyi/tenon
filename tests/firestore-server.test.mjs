@@ -167,6 +167,56 @@ test('workspace_id in PATCH body is rejected with 400', async () => {
   assert.equal(patchGoal.status, 400);
 });
 
+test('action-item mutation responses include subtasks rollup for parent tasks', async () => {
+  const goalRes = await api('POST', '/api/goals', { title: uniq('AiRollupGoal'), outcome: 'O' });
+  assert.equal(goalRes.status, 201, goalRes.text);
+  const parentRes = await api('POST', '/api/tasks', {
+    title: uniq('AiRollupParent'),
+    goal_id: goalRes.json.goal.id,
+    next_check_at: new Date(Date.now() + 86400_000).toISOString(),
+  });
+  assert.equal(parentRes.status, 201, parentRes.text);
+  const parent = parentRes.json.task;
+  const childRes = await api('POST', '/api/tasks', {
+    title: uniq('AiRollupChild'),
+    parent_id: parent.id,
+    next_check_at: new Date(Date.now() + 86400_000).toISOString(),
+  });
+  assert.equal(childRes.status, 201, childRes.text);
+
+  const openRollup = {
+    total: 1, done: 0, dropped: 0, in_progress: 1, blocked_on_owner: 0, all_closed: false,
+  };
+  const detail = await api('GET', `/api/tasks/${parent.id}`);
+  assert.equal(detail.status, 200, detail.text);
+  assert.deepEqual(detail.json.task.subtasks, openRollup);
+
+  let r = await api('POST', `/api/tasks/${parent.id}/action-items`, {
+    kind: 'info', headline: uniq('AiHeadline'), question: 'What now?',
+  });
+  assert.equal(r.status, 201, r.text);
+  assert.equal(r.json.task.state, 'blocked_on_owner');
+  assert.deepEqual(r.json.task.subtasks, openRollup);
+  const item = r.json.action_item;
+
+  r = await api('POST', `/api/action-items/${item.id}/answer`, { answer: 'answered' });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.task.state, 'scheduled');
+  assert.deepEqual(r.json.task.subtasks, openRollup);
+
+  r = await api('POST', `/api/tasks/${parent.id}/action-items`, {
+    kind: 'info', headline: uniq('AiHeadline'), question: 'Drop me?',
+  });
+  assert.equal(r.status, 201, r.text);
+  const item2 = r.json.action_item;
+  r = await api('POST', `/api/action-items/${item2.id}/drop`, { reason: 'not needed' });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.task.state, 'dropped');
+  assert.deepEqual(r.json.task.subtasks, {
+    total: 1, done: 0, dropped: 1, in_progress: 0, blocked_on_owner: 0, all_closed: true,
+  });
+});
+
 test('PATCH and transition responses include subtasks rollup for parent tasks', async () => {
   const goalRes = await api('POST', '/api/goals', { title: uniq('RollupGoal'), outcome: 'O' });
   assert.equal(goalRes.status, 201, goalRes.text);

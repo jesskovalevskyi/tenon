@@ -427,6 +427,63 @@ test('hierarchy: PATCH and transition responses include subtasks rollup for pare
   });
 });
 
+test('hierarchy: action-item mutation responses include subtasks rollup for parents', async () => {
+  const goal = await makeGoal();
+  const parent = await makeTask({
+    goal_id: goal.id, title: uniq('AiParent'), next_check_at: iso(DAY),
+  });
+  const child = await makeTask({
+    title: uniq('AiChild'), parent_id: parent.id, next_check_at: iso(DAY),
+  });
+  const openRollup = {
+    total: 1, done: 0, dropped: 0, in_progress: 1, blocked_on_owner: 0, all_closed: false,
+  };
+
+  const detail = await api('GET', `/api/tasks/${parent.id}`);
+  assert.equal(detail.status, 200, detail.text);
+  assert.deepEqual(detail.json.task.subtasks, openRollup);
+
+  // POST /api/tasks/:id/action-items
+  let r = await api('POST', `/api/tasks/${parent.id}/action-items`, {
+    kind: 'info', headline: uniq('AiHeadline'), question: 'What now?',
+  });
+  assert.equal(r.status, 201, r.text);
+  assert.equal(r.json.task.state, 'blocked_on_owner');
+  assert.deepEqual(r.json.task.subtasks, openRollup);
+  const item = r.json.action_item;
+
+  // POST /api/action-items/:id/answer
+  r = await api('POST', `/api/action-items/${item.id}/answer`, { answer: 'answered' });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.task.state, 'scheduled');
+  assert.deepEqual(r.json.task.subtasks, openRollup);
+
+  // POST /api/action-items/:id/drop — dropping the parent cascades the child,
+  // and the response reflects the updated rollup.
+  r = await api('POST', `/api/tasks/${parent.id}/action-items`, {
+    kind: 'info', headline: uniq('AiHeadline'), question: 'Drop me?',
+  });
+  assert.equal(r.status, 201, r.text);
+  const item2 = r.json.action_item;
+  r = await api('POST', `/api/action-items/${item2.id}/drop`, { reason: 'not needed' });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.task.state, 'dropped');
+  assert.deepEqual(r.json.task.subtasks, {
+    total: 1, done: 0, dropped: 1, in_progress: 0, blocked_on_owner: 0, all_closed: true,
+  });
+
+  // Leaf action-item responses still return subtasks: null.
+  const leaf = await makeTask({ goal_id: goal.id, next_check_at: iso(DAY) });
+  r = await api('POST', `/api/tasks/${leaf.id}/action-items`, {
+    kind: 'info', headline: uniq('AiLeaf'), question: 'Leaf?',
+  });
+  assert.equal(r.status, 201, r.text);
+  assert.equal(r.json.task.subtasks, null);
+  r = await api('POST', `/api/action-items/${r.json.action_item.id}/answer`, { answer: 'leaf ok' });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.task.subtasks, null);
+});
+
 test('hierarchy: goal page nesting, auto-expand, hints, breadcrumbs, all tasks tree order', async () => {
   const goal = await makeGoal({ title: uniq('Nested goal') });
   const parent = await makeTask({
