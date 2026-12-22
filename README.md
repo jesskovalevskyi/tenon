@@ -267,12 +267,13 @@ The NAS dogfood deployment stays on `TENON_AUTH=off` + SQLite, which still start
 
 `TENON_STORE=sqlite` (default) keeps SQLite; in auth-off mode it serves the default workspace (or `X-Tenon-Workspace`), and in auth mode tenant tables are scoped by `workspace_id`. `TENON_STORE=firestore` selects the Firestore adapter in `lib/store-firestore.mjs`; the SQLite adapter is in `lib/store-sqlite.mjs` and shared validation/mappers/count helpers are in `lib/core.mjs`.
 
-Firestore mode requires `TENON_FIRESTORE_PROJECT` and Application Default Credentials (or an injected client in tests). No service-account JSON keys. The Admin SDK (`@google-cloud/firestore`) is loaded lazily only in Firestore mode, so SQLite mode stays dependency-free.
+Firestore mode requires `TENON_FIRESTORE_PROJECT` and Application Default Credentials (or an injected client in tests). `TENON_FIRESTORE_DATABASE` optionally selects a named Firestore database in that project (default `(default)`), which lets staging and production share a project with separate data. No service-account JSON keys. The Admin SDK (`@google-cloud/firestore`) is loaded lazily only in Firestore mode, so SQLite mode stays dependency-free.
 
 Environment:
 
 - `TENON_STORE` - `sqlite` (default) or `firestore`.
 - `TENON_FIRESTORE_PROJECT` - GCP project id for Firestore mode.
+- `TENON_FIRESTORE_DATABASE` - Firestore database id in that project for Firestore mode. Default: `(default)`.
 - `TENON_DEFAULT_WORKSPACE` - workspace id/slug used when `TENON_AUTH=off`. Default: `ws_default`.
 - `TENON_AUTH` - `off` (default) or `google`. Auth-off requires `TENON_DEV_INSECURE=1` and refuses to start when hosted indicators (`K_SERVICE`, `TENON_SURFACE`, `NODE_ENV=production`) are present.
 - `TENON_GOOGLE_CLIENT_ID`, `TENON_GOOGLE_CLIENT_SECRET`, `TENON_SESSION_SECRET`, `TENON_PUBLIC_URL` - required when `TENON_AUTH=google` on the UI/combined surface (startup fails if missing). `TENON_SURFACE=api` is bearer-only and does not require them.

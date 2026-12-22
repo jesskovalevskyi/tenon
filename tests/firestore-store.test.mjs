@@ -4,7 +4,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { FakeFirestore } from './helpers/fake-firestore.mjs';
-import { createFirestoreStore } from '../lib/store-firestore.mjs';
+import {
+  createFirestoreStore,
+  resolveFirestoreDatabaseId,
+  buildFirestoreClientOptions,
+  setFirestoreClientFactory,
+} from '../lib/store-firestore.mjs';
 import { sha256Hex, STATES, GOAL_STATES } from '../lib/core.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -645,4 +650,45 @@ test('direct adapter calls with omitted optional fields coerce undefined to null
   events = await ws.listTaskEvents({ taskId: 't1', limit: 50 });
   const droppedEvent = events.find((e) => e.type === 'action_item_dropped');
   assert.equal(JSON.parse(droppedEvent.data).reason, null);
+});
+
+test('TENON_FIRESTORE_DATABASE selects a named database and defaults to (default)', () => {
+  assert.equal(resolveFirestoreDatabaseId({ TENON_FIRESTORE_DATABASE: 'tenon-dev' }), 'tenon-dev');
+  assert.equal(resolveFirestoreDatabaseId({ TENON_FIRESTORE_DATABASE: '  tenon-dev  ' }), 'tenon-dev');
+  assert.equal(resolveFirestoreDatabaseId({ TENON_FIRESTORE_DATABASE: '' }), '(default)');
+  assert.equal(resolveFirestoreDatabaseId({ TENON_FIRESTORE_DATABASE: '   ' }), '(default)');
+  assert.equal(resolveFirestoreDatabaseId({}), '(default)');
+
+  assert.deepEqual(
+    buildFirestoreClientOptions({ projectId: 'gen-lang-client-0666974601', databaseId: 'tenon-dev' }),
+    { projectId: 'gen-lang-client-0666974601', databaseId: 'tenon-dev' }
+  );
+  assert.deepEqual(
+    buildFirestoreClientOptions({ projectId: 'p', databaseId: '(default)' }),
+    { projectId: 'p', databaseId: '(default)' }
+  );
+});
+
+test('store construction forwards the named database (or default) to the Firestore client', async () => {
+  const previous = process.env.TENON_FIRESTORE_DATABASE;
+  const seen = [];
+  setFirestoreClientFactory(async (opts) => {
+    seen.push(opts);
+    return new FakeFirestore();
+  });
+  try {
+    process.env.TENON_FIRESTORE_DATABASE = 'tenon-dev';
+    await createFirestoreStore({ projectId: 'tenon-project' });
+    delete process.env.TENON_FIRESTORE_DATABASE;
+    await createFirestoreStore({ projectId: 'tenon-project' });
+  } finally {
+    setFirestoreClientFactory(null);
+    if (previous === undefined) delete process.env.TENON_FIRESTORE_DATABASE;
+    else process.env.TENON_FIRESTORE_DATABASE = previous;
+  }
+
+  assert.deepEqual(seen, [
+    { projectId: 'tenon-project', databaseId: 'tenon-dev' },
+    { projectId: 'tenon-project', databaseId: '(default)' },
+  ]);
 });

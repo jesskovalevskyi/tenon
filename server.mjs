@@ -5,6 +5,7 @@
 // openid-client lazily (both require `npm ci`).
 // Env: PORT (default 8080), TASKS_DB (default /data/tasks.sqlite),
 //      TENON_STORE=sqlite|firestore (default sqlite), TENON_FIRESTORE_PROJECT,
+//      TENON_FIRESTORE_DATABASE (default (default)),
 //      TENON_DEFAULT_WORKSPACE (default ws_default),
 //      TENON_AUTH=off|google, TENON_GOOGLE_CLIENT_ID, TENON_GOOGLE_CLIENT_SECRET,
 //      TENON_SESSION_SECRET, TENON_PUBLIC_URL, TENON_ALLOWED_EMAILS,
