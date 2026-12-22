@@ -2,3 +2,8 @@
 *.sqlite-*
 data/
 node_modules/
+tenon-export.json
+backups/
+*.log
+migration/
+nas-export*

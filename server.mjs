@@ -9,7 +9,8 @@
 //      TENON_AUTH=off|google, TENON_GOOGLE_CLIENT_ID, TENON_GOOGLE_CLIENT_SECRET,
 //      TENON_SESSION_SECRET, TENON_PUBLIC_URL, TENON_ALLOWED_EMAILS,
 //      TENON_OIDC_ISSUER (default https://accounts.google.com),
-//      TENON_SURFACE=all|api|ui (default all).
+//      TENON_SURFACE=all|api|ui (default all), TENON_DEV_INSECURE=1 (auth-off local
+//      development only; required whenever TENON_AUTH != google).
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -89,7 +90,6 @@ import {
 } from './lib/core.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
-const HOST = process.env.HOST || '0.0.0.0';
 const DB_PATH = process.env.TASKS_DB || '/data/tasks.sqlite';
 const STALE_ENV = Number(process.env.TASKS_STALE_MINUTES);
 const STALE_AFTER_MINUTES = Number.isFinite(STALE_ENV) && STALE_ENV > 0 ? STALE_ENV : 30;
@@ -107,6 +107,35 @@ const SURFACE = String(process.env.TENON_SURFACE || 'all').toLowerCase();
 if (!['all', 'api', 'ui'].includes(SURFACE)) {
   throw new Error(`TENON_SURFACE must be all, api, or ui (got ${SURFACE})`);
 }
+
+// Fail closed: hosted indicators must never run with auth disabled. Auth-off is a
+// local development mode only and requires TENON_DEV_INSECURE=1 explicitly.
+const HOSTED_INDICATORS = [];
+if (process.env.K_SERVICE !== undefined) HOSTED_INDICATORS.push('K_SERVICE');
+if (process.env.TENON_SURFACE !== undefined) HOSTED_INDICATORS.push('TENON_SURFACE');
+if (String(process.env.NODE_ENV || '').toLowerCase() === 'production') HOSTED_INDICATORS.push('NODE_ENV=production');
+const DEV_INSECURE = process.env.TENON_DEV_INSECURE === '1';
+function isLoopbackHost(host) {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+if (!AUTH_ON) {
+  if (HOSTED_INDICATORS.length) {
+    throw new Error(
+      `TENON_AUTH=${AUTH_MODE} is refused when hosted indicators are present (${HOSTED_INDICATORS.join(', ')}); set TENON_AUTH=google`
+    );
+  }
+  if (!DEV_INSECURE) {
+    throw new Error('TENON_AUTH=off requires TENON_DEV_INSECURE=1 (local development only)');
+  }
+}
+// Auth-off defaults to loopback. Firestore auth-off is strictly loopback-only; SQLite
+// auth-off may opt into a non-loopback bind explicitly (needed for Docker port publishing).
+const HOST = process.env.HOST || (AUTH_ON ? '0.0.0.0' : '127.0.0.1');
+if (!AUTH_ON && STORE_KIND === 'firestore' && !isLoopbackHost(HOST)) {
+  throw new Error(
+    `TENON_STORE=firestore with TENON_AUTH=${AUTH_MODE} requires a loopback HOST (127.0.0.1 or ::1); got ${HOST}`
+  );
+}
 const PUBLIC_URL = process.env.TENON_PUBLIC_URL ? String(process.env.TENON_PUBLIC_URL).replace(/\/+$/, '') : null;
 const AGENT_DOC_MD = fs.readFileSync(new URL('./docs/agents.md', import.meta.url), 'utf8');
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
@@ -117,7 +146,9 @@ const OIDC_ISSUER = process.env.TENON_OIDC_ISSUER || 'https://accounts.google.co
 const ALLOWED_EMAILS = process.env.TENON_ALLOWED_EMAILS
   ? new Set(String(process.env.TENON_ALLOWED_EMAILS).split(',').map((e) => e.trim().toLowerCase()).filter(Boolean))
   : null;
-if (AUTH_ON) {
+if (AUTH_ON && SURFACE !== 'api') {
+  // The bearer-only API surface needs no OIDC client credentials or session secret;
+  // the UI (and combined) surface still fails fast when any are missing.
   const missing = [];
   if (!GOOGLE_CLIENT_ID) missing.push('TENON_GOOGLE_CLIENT_ID');
   if (!GOOGLE_CLIENT_SECRET) missing.push('TENON_GOOGLE_CLIENT_SECRET');

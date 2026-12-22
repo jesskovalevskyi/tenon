@@ -36,6 +36,7 @@ test('TENON_AUTH=off SQLite server starts without node_modules', async () => {
         HOST: '127.0.0.1',
         TENON_AUTH: 'off',
         TENON_STORE: 'sqlite',
+        TENON_DEV_INSECURE: '1',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     });

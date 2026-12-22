@@ -207,7 +207,7 @@ Environment:
 
 - `TASKS_DB` - SQLite file path. Default: `/data/tasks.sqlite`.
 - `PORT` - HTTP port. Default: `8080`.
-- `HOST` - bind address. Default: `0.0.0.0`.
+- `HOST` - bind address. Default: `0.0.0.0` in hosted mode, `127.0.0.1` in auth-off mode.
 - `TASKS_STALE_MINUTES` - minutes without a heartbeat before the UI/health reports stale. Default: `30`.
 
 ### Docker compose
@@ -261,7 +261,7 @@ API keys (`tnn_<8>_<32>`) are shown once, stored as SHA-256 hashes, bound to one
 
 The hosted UI links to the public agent onboarding doc at `/agents.md` (`https://tenon.page/agents.md`) and to feedback at <https://github.com/jesskovalevskyi/tenon/issues> from the workspace nav; the API keys page also points agents at `/agents.md`. The doc covers key minting (`/w/<slug>/settings/keys`, label = actor), bearer auth, `X-Tenon-Workspace`, the API loop, heartbeat cron setup, `401`/`403`/`429` semantics, and rate limits. It is served without auth in every mode and on `TENON_SURFACE=all|api|ui`.
 
-The NAS dogfood deployment stays on `TENON_AUTH=off` + SQLite, which still starts without `node_modules`; hosted auth (and Firestore) requires `npm ci`.
+The NAS dogfood deployment stays on `TENON_AUTH=off` + SQLite, which still starts without `node_modules`; it must set `TENON_DEV_INSECURE=1` and an explicit `HOST=0.0.0.0` when published through Docker. Hosted auth (and Firestore) requires `npm ci`.
 
 ## Multi-tenant storage adapter (Phase 0)
 
@@ -274,8 +274,9 @@ Environment:
 - `TENON_STORE` - `sqlite` (default) or `firestore`.
 - `TENON_FIRESTORE_PROJECT` - GCP project id for Firestore mode.
 - `TENON_DEFAULT_WORKSPACE` - workspace id/slug used when `TENON_AUTH=off`. Default: `ws_default`.
-- `TENON_AUTH` - `off` (default) or `google`.
-- `TENON_GOOGLE_CLIENT_ID`, `TENON_GOOGLE_CLIENT_SECRET`, `TENON_SESSION_SECRET`, `TENON_PUBLIC_URL` - required when `TENON_AUTH=google` (startup fails if missing).
+- `TENON_AUTH` - `off` (default) or `google`. Auth-off requires `TENON_DEV_INSECURE=1` and refuses to start when hosted indicators (`K_SERVICE`, `TENON_SURFACE`, `NODE_ENV=production`) are present.
+- `TENON_GOOGLE_CLIENT_ID`, `TENON_GOOGLE_CLIENT_SECRET`, `TENON_SESSION_SECRET`, `TENON_PUBLIC_URL` - required when `TENON_AUTH=google` on the UI/combined surface (startup fails if missing). `TENON_SURFACE=api` is bearer-only and does not require them.
+- `TENON_DEV_INSECURE` - must be `1` when `TENON_AUTH=off` (local development only). With `TENON_STORE=firestore`, auth-off also requires a loopback `HOST`.
 - `TENON_ALLOWED_EMAILS` - optional comma-separated login allowlist.
 - `TENON_OIDC_ISSUER` - OIDC issuer; default `https://accounts.google.com`.
 - `TENON_SURFACE` - `all` (default), `api`, or `ui`.
@@ -292,7 +293,7 @@ Composite indexes and deny-all rules live in `firestore.indexes.json` and `fires
 ```bash
 node scripts/migrate-sqlite-to-firestore.mjs --input export.json --dry-run
 node scripts/migrate-sqlite-to-firestore.mjs --sqlite ./tasks.sqlite --dry-run
-node scripts/migrate-sqlite-to-firestore.mjs --input export.json --project gen-lang-client-0666974601
+node scripts/migrate-sqlite-to-firestore.mjs --input export.json --project YOUR_GCP_PROJECT
 ```
 
 ### Workspace bootstrap CLI

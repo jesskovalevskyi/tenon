@@ -21,17 +21,24 @@ async function freePort() {
 async function startServer(env) {
   const port = await freePort();
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-surface-'));
+  const childEnv = {
+    ...process.env,
+    TASKS_DB: path.join(tmp, 'tasks.sqlite'),
+    PORT: String(port),
+    HOST: '127.0.0.1',
+    TENON_STORE: 'sqlite',
+  };
+  for (const key of ['K_SERVICE', 'NODE_ENV', 'TENON_AUTH', 'TENON_SURFACE', 'TENON_DEV_INSECURE',
+    'TENON_GOOGLE_CLIENT_ID', 'TENON_GOOGLE_CLIENT_SECRET', 'TENON_SESSION_SECRET', 'TENON_PUBLIC_URL']) {
+    delete childEnv[key];
+  }
+  for (const [key, value] of Object.entries(env || {})) {
+    if (value === null || value === undefined) delete childEnv[key];
+    else childEnv[key] = String(value);
+  }
   const child = spawn(process.execPath, ['server.mjs'], {
     cwd: ROOT,
-    env: {
-      ...process.env,
-      TASKS_DB: path.join(tmp, 'tasks.sqlite'),
-      PORT: String(port),
-      HOST: '127.0.0.1',
-      TENON_AUTH: 'off',
-      TENON_STORE: 'sqlite',
-      ...env,
-    },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let out = '';
@@ -60,11 +67,16 @@ async function startServer(env) {
   };
 }
 
-test('TENON_SURFACE=api serves only /api/* and /health', async () => {
-  const srv = await startServer({ TENON_SURFACE: 'api' });
+test('TENON_SURFACE=api is bearer-only and starts without OIDC/session secrets', async () => {
+  const srv = await startServer({
+    TENON_AUTH: 'google',
+    TENON_SURFACE: 'api',
+  });
   try {
     assert.equal((await fetch(`${srv.base}/health`)).status, 200);
-    assert.equal((await fetch(`${srv.base}/api/queue`)).status, 200);
+    const api = await fetch(`${srv.base}/api/queue`);
+    assert.equal(api.status, 401);
+    assert.equal(api.headers.get('www-authenticate'), 'Bearer');
     assert.equal((await fetch(`${srv.base}/agents.md`)).status, 200);
     assert.equal((await fetch(`${srv.base}/`)).status, 404);
     assert.equal((await fetch(`${srv.base}/login`)).status, 404);
@@ -75,10 +87,20 @@ test('TENON_SURFACE=api serves only /api/* and /health', async () => {
 });
 
 test('TENON_SURFACE=ui serves UI routes and 404s /api/*', async () => {
-  const srv = await startServer({ TENON_SURFACE: 'ui' });
+  const srv = await startServer({
+    TENON_AUTH: 'google',
+    TENON_SURFACE: 'ui',
+    TENON_GOOGLE_CLIENT_ID: 'test-client-id',
+    TENON_GOOGLE_CLIENT_SECRET: 'test-client-secret',
+    TENON_SESSION_SECRET: 'test-session-secret-0123456789abcdef0123456789abcdef',
+    TENON_PUBLIC_URL: 'http://tenon.test',
+  });
   try {
     assert.equal((await fetch(`${srv.base}/health`)).status, 200);
-    assert.equal((await fetch(`${srv.base}/`)).status, 200);
+    const root = await fetch(`${srv.base}/`, { redirect: 'manual' });
+    assert.equal(root.status, 303);
+    assert.equal(root.headers.get('location'), '/login');
+    assert.equal((await fetch(`${srv.base}/login`)).status, 200);
     assert.equal((await fetch(`${srv.base}/agents.md`)).status, 200);
     assert.equal((await fetch(`${srv.base}/api/queue`)).status, 404);
     assert.equal((await fetch(`${srv.base}/api/goals`)).status, 404);

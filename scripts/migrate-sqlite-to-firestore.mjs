@@ -3,11 +3,11 @@
 //
 // Usage:
 //   node scripts/migrate-sqlite-to-firestore.mjs --input export.json --dry-run
-//   node scripts/migrate-sqlite-to-firestore.mjs --input export.json --project gen-lang-client-0666974601
+//   node scripts/migrate-sqlite-to-firestore.mjs --input export.json --project YOUR_GCP_PROJECT
 //   node scripts/migrate-sqlite-to-firestore.mjs --sqlite /data/tasks.sqlite --dry-run
 //
 // Flags: --project, --input, --sqlite, --workspace (default ws_default), --dry-run,
-//        --owner-email (default viacheslav@kovalevskyi.com), --migration-id (default sqlite_v2).
+//        --owner-email EMAIL (required for single-tenant sources), --migration-id (default sqlite_v2).
 // Uses Application Default Credentials; no service-account JSON key.
 
 import fs from 'node:fs';

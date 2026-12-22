@@ -9,6 +9,9 @@ services:
     environment:
       TASKS_DB: /data/tasks.sqlite
       PORT: "8080"
+      HOST: "0.0.0.0"
+      TENON_AUTH: "off"
+      TENON_DEV_INSECURE: "1"
     volumes:
       - ./:/srv/tasks:ro
       - tenon-data:/data

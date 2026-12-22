@@ -11,6 +11,10 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-m1-test-'));
 process.env.TASKS_DB = path.join(tmpDir, 'tasks.sqlite');
 process.env.PORT = '0';
 process.env.HOST = '127.0.0.1';
+delete process.env.NODE_ENV;
+delete process.env.K_SERVICE;
+delete process.env.TENON_SURFACE;
+process.env.TENON_DEV_INSECURE = '1';
 delete process.env.TASKS_STALE_MINUTES;
 
 const { server, db } = await import('../server.mjs');

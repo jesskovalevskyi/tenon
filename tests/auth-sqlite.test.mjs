@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
-import { SESSION_COOKIE, hashApiKey, buildSessionCookieValue, generateApiKey } from '../lib/auth.mjs';
+import { SESSION_COOKIE, hashApiKey, hashSessionId, buildSessionCookieValue, generateApiKey } from '../lib/auth.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-auth-sqlite-'));
 const fake = createFakeOidc();
@@ -586,6 +586,21 @@ test('owner invites, member roles, non-owner 403, last-owner guard', async () =>
   });
   assert.equal(removeAlice.status, 409);
 
+  // Bob mints a key in Acme, then Alice removes him: the key and his session are revoked.
+  const bobAcmeKeys = await req('GET', '/w/acme/settings/keys', { cookie: bobCookie });
+  assert.equal(bobAcmeKeys.status, 200, bobAcmeKeys.text);
+  const bobAcmeCsrf = csrfFrom(bobAcmeKeys.text);
+  const bobOffboardKeyRes = await req('POST', '/w/acme/settings/keys', {
+    cookie: bobCookie,
+    form: { label: 'bob-offboard', _csrf: bobAcmeCsrf },
+  });
+  assert.equal(bobOffboardKeyRes.status, 201, bobOffboardKeyRes.text);
+  const bobOffboardKey = /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/.exec(bobOffboardKeyRes.text)[0];
+  const bobKeyBefore = await req('GET', '/api/queue', {
+    headers: { authorization: `Bearer ${bobOffboardKey}` },
+  });
+  assert.equal(bobKeyBefore.status, 200, bobKeyBefore.text);
+
   // Removing bob works.
   const removeBob = await req('POST', `/w/acme/settings/members/${bob.id}/remove`, {
     cookie: aliceCookie,
@@ -593,6 +608,36 @@ test('owner invites, member roles, non-owner 403, last-owner guard', async () =>
   });
   assert.equal(removeBob.status, 303);
   assert.equal(await store.getMembership('ws_acme', bob.id), null);
+
+  // Old cookie is dead: POST returns 401 session-expired, GET redirects to login.
+  const oldCookiePost = await req('POST', '/w/acme/ui/action-items/x/answer', {
+    cookie: bobCookie,
+    form: { option: 'fast', _csrf: 'stale' },
+  });
+  assert.equal(oldCookiePost.status, 401);
+  assert.match(oldCookiePost.text, /Session expired/i);
+  const oldCookieGet = await req('GET', '/w/acme/', { cookie: bobCookie });
+  assert.equal(oldCookieGet.status, 303);
+  assert.match(oldCookieGet.location, /^\/login/);
+
+  // Old key is dead.
+  const oldKey = await req('GET', '/api/queue', {
+    headers: { authorization: `Bearer ${bobOffboardKey}` },
+  });
+  assert.equal(oldKey.status, 401);
+  assert.equal(oldKey.headers.get('www-authenticate'), 'Bearer');
+
+  // A key Bob created in another workspace (Gamma) is not affected by removal from Acme.
+  const gammaOther = generateApiKey();
+  await store.createApiKey({
+    id: 'key_gamma_other', workspaceId: 'ws_gamma', keyHash: gammaOther.keyHash,
+    prefix: gammaOther.prefix, label: 'gamma-other', createdBy: 'bob@example.com',
+    now: new Date().toISOString(),
+  });
+  const gammaStill = await req('GET', '/api/queue', {
+    headers: { authorization: `Bearer ${gammaOther.key}` },
+  });
+  assert.equal(gammaStill.status, 200, gammaStill.text);
 });
 
 test('SQLite auth: create-workspace --owner-user-id resolves on first login', async () => {
@@ -633,6 +678,16 @@ test('SQLite auth: workspace settings rename (owner-only, CSRF, validation, conf
   const now = new Date().toISOString();
   const alice = await store.getUserByEmail('alice@example.com');
   const bob = await store.getUserByEmail('bob@example.com');
+  // Bob's earlier session was revoked when he was removed from Acme; mint a fresh one.
+  const bobSessionId = 'bob-rename-session';
+  await store.createSession({
+    idHash: hashSessionId(bobSessionId),
+    userId: bob.id,
+    csrfToken: 'bob-rename-csrf',
+    createdAt: now,
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  bobCookie = `${SESSION_COOKIE}=${buildSessionCookieValue(bobSessionId, process.env.TENON_SESSION_SECRET)}`;
   await store.createWorkspace({
     id: 'ws_rename', name: 'Old Name', slug: 'old-name', ownerUserId: alice.id,
     createdBy: 'cli', now,

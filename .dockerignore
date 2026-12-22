@@ -13,3 +13,8 @@ firestore.rules
 firestore.indexes.json
 README.md
 AGENTS.md
+tenon-export.json
+backups/
+*.log
+migration/
+nas-export*

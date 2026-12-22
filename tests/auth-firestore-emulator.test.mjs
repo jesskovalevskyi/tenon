@@ -440,11 +440,45 @@ test('Firestore auth: invite UI, CSRF on all forms, member roles, last-owner gua
     cookie: aliceCookie, form: { _csrf: csrfMembers },
   });
   assert.equal(removeAlice.status, 409);
+  // Bob mints a key in Acme, then Alice removes him: the key and his session are revoked.
+  const bobOffboardKeyRes = await req('POST', '/w/acme/settings/keys', {
+    cookie: bobCookie, form: { label: 'bob-offboard', _csrf: csrfBobKeys },
+  });
+  assert.equal(bobOffboardKeyRes.status, 201, bobOffboardKeyRes.text);
+  const bobOffboardKey = /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/.exec(bobOffboardKeyRes.text)[0];
+  assert.equal((await req('GET', '/api/queue', {
+    headers: { authorization: `Bearer ${bobOffboardKey}` },
+  })).status, 200);
+  assert.equal((await req('GET', '/api/queue', {
+    headers: { authorization: `Bearer ${aliceKeyRes.text.match(/tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/)[0]}` },
+  })).status, 200);
+
   const removeBob = await req('POST', `/w/acme/settings/members/${bob.id}/remove`, {
     cookie: aliceCookie, form: { _csrf: csrfMembers },
   });
   assert.equal(removeBob.status, 303);
   assert.equal(await store.getMembership('ws_acme', bob.id), null);
+
+  // Old cookie is dead: POST returns 401 session-expired, GET redirects to login.
+  const oldCookiePost = await req('POST', '/w/acme/ui/action-items/x/answer', {
+    cookie: bobCookie, form: { option: 'fast', _csrf: 'stale' },
+  });
+  assert.equal(oldCookiePost.status, 401);
+  assert.match(oldCookiePost.text, /Session expired/i);
+  const oldCookieGet = await req('GET', '/w/acme/', { cookie: bobCookie });
+  assert.equal(oldCookieGet.status, 303);
+  assert.match(oldCookieGet.location, /^\/login/);
+
+  // Old key is dead; Alice's key in the same workspace still works.
+  const oldKey = await req('GET', '/api/queue', {
+    headers: { authorization: `Bearer ${bobOffboardKey}` },
+  });
+  assert.equal(oldKey.status, 401);
+  assert.equal(oldKey.headers.get('www-authenticate'), 'Bearer');
+  const aliceKey = /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/.exec(aliceKeyRes.text)[0];
+  assert.equal((await req('GET', '/api/queue', {
+    headers: { authorization: `Bearer ${aliceKey}` },
+  })).status, 200);
 });
 
 test('Firestore auth: cross-workspace GET/PATCH/answer 404 and export isolation', { skip }, async () => {
