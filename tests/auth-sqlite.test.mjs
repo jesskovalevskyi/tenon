@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
-import { SESSION_COOKIE, hashApiKey, buildSessionCookieValue } from '../lib/auth.mjs';
+import { SESSION_COOKIE, hashApiKey, buildSessionCookieValue, generateApiKey } from '../lib/auth.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-auth-sqlite-'));
 const fake = createFakeOidc();
@@ -591,4 +591,134 @@ test('login endpoints rate limit per IP with 429 and Retry-After', async () => {
   assert.ok(limited, 'expected a 429 after repeated login starts');
   assert.ok(Number(limited.headers.get('retry-after')) >= 1);
   assert.equal(limited.json.error, 'Too many login attempts');
+});
+
+test('SQLite auth: workspace settings rename (owner-only, CSRF, validation, conflict, export)', async () => {
+  const now = new Date().toISOString();
+  const alice = await store.getUserByEmail('alice@example.com');
+  const bob = await store.getUserByEmail('bob@example.com');
+  await store.createWorkspace({
+    id: 'ws_rename', name: 'Old Name', slug: 'old-name', ownerUserId: alice.id,
+    createdBy: 'cli', now,
+  });
+  await store.createInvite('ws_rename', {
+    id: 'inv_rename_bob', email: 'bob@example.com', role: 'member', invitedBy: 'alice@example.com', now,
+  });
+  await store.claimInvite('ws_rename', 'inv_rename_bob', {
+    userId: bob.id, email: 'bob@example.com', now,
+  });
+  seedTaskAndItem(store.forWorkspace('ws_rename'), { taskId: 'tsk_rename', itemId: 'act_rename', title: 'Rename task' });
+
+  // Owner sees the settings page and nav link; non-owner does not.
+  const page = await req('GET', '/w/old-name/settings', { cookie: aliceCookie });
+  assert.equal(page.status, 200, page.text);
+  const csrf = csrfFrom(page.text);
+  assert.match(page.text, /action="\/w\/old-name\/settings"/);
+  assert.match(page.text, /name="name"/);
+  assert.match(page.text, /name="slug"/);
+  const home = await req('GET', '/w/old-name/', { cookie: aliceCookie });
+  assert.match(home.text, /href="\/w\/old-name\/settings"/);
+
+  const bobHome = await req('GET', '/w/old-name/', { cookie: bobCookie });
+  assert.equal(bobHome.status, 200, bobHome.text);
+  assert.doesNotMatch(bobHome.text, /href="\/w\/old-name\/settings"/);
+  const bobPage = await req('GET', '/w/old-name/settings', { cookie: bobCookie });
+  assert.equal(bobPage.status, 403);
+  const bobPost = await req('POST', '/w/old-name/settings', {
+    cookie: bobCookie,
+    form: { name: 'Hijacked', slug: 'hijacked', _csrf: csrfFrom(bobHome.text) },
+  });
+  assert.equal(bobPost.status, 403);
+
+  // CSRF and same-origin checks.
+  const noCsrf = await req('POST', '/w/old-name/settings', {
+    cookie: aliceCookie, form: { name: 'New', slug: 'old-name' },
+  });
+  assert.equal(noCsrf.status, 403);
+  const badCsrf = await req('POST', '/w/old-name/settings', {
+    cookie: aliceCookie, form: { name: 'New', slug: 'old-name', _csrf: 'wrong' },
+  });
+  assert.equal(badCsrf.status, 403);
+  const crossOrigin = await req('POST', '/w/old-name/settings', {
+    cookie: aliceCookie,
+    headers: { origin: 'https://evil.example' },
+    form: { name: 'New', slug: 'old-name', _csrf: csrf },
+  });
+  assert.equal(crossOrigin.status, 403);
+
+  // Validation errors leave the workspace unchanged.
+  const emptyName = await req('POST', '/w/old-name/settings', {
+    cookie: aliceCookie, form: { name: '   ', slug: 'old-name', _csrf: csrf },
+  });
+  assert.equal(emptyName.status, 400);
+  assert.match(emptyName.text, /name is required/i);
+  const longName = await req('POST', '/w/old-name/settings', {
+    cookie: aliceCookie, form: { name: 'x'.repeat(101), slug: 'old-name', _csrf: csrf },
+  });
+  assert.equal(longName.status, 400);
+  assert.match(longName.text, /too long/i);
+  for (const badSlug of ['Bad Slug', 'UpperCase', '-leading', 'under_score', '']) {
+    const res = await req('POST', '/w/old-name/settings', {
+      cookie: aliceCookie, form: { name: 'Old Name', slug: badSlug, _csrf: csrf },
+    });
+    assert.equal(res.status, 400, `slug ${JSON.stringify(badSlug)} should be rejected`);
+  }
+
+  // Slug conflict is 409 and does not change anything.
+  const conflict = await req('POST', '/w/old-name/settings', {
+    cookie: aliceCookie, form: { name: 'Old Name', slug: 'beta', _csrf: csrf },
+  });
+  assert.equal(conflict.status, 409);
+  assert.match(conflict.text, /already exists/i);
+  assert.equal((await store.resolveWorkspace('old-name')).name, 'Old Name');
+
+  // Name-only update trims the name and keeps the slug.
+  const nameOnly = await req('POST', '/w/old-name/settings', {
+    cookie: aliceCookie, form: { name: '  New Name  ', _csrf: csrf },
+  });
+  assert.equal(nameOnly.status, 303, nameOnly.text);
+  assert.equal(nameOnly.location, '/w/old-name/');
+  assert.equal((await store.resolveWorkspace('ws_rename')).name, 'New Name');
+
+  // Rename slug + name: redirect to the new URL, old slug released.
+  const renamed = await req('POST', '/w/old-name/settings', {
+    cookie: aliceCookie, form: { name: 'Renamed Co', slug: 'renamed-co', _csrf: csrf },
+  });
+  assert.equal(renamed.status, 303, renamed.text);
+  assert.equal(renamed.location, '/w/renamed-co/');
+  const ws = await store.resolveWorkspace('renamed-co');
+  assert.equal(ws.id, 'ws_rename');
+  assert.equal(ws.name, 'Renamed Co');
+  assert.equal(await store.resolveWorkspace('old-name'), null);
+  assert.equal((await req('GET', '/w/old-name/', { cookie: aliceCookie })).status, 404);
+
+  // Nav and chooser reflect the new name; export carries the new name/slug.
+  const newHome = await req('GET', '/w/renamed-co/', { cookie: aliceCookie });
+  assert.equal(newHome.status, 200);
+  assert.match(newHome.text, /Renamed Co/);
+  assert.match(newHome.text, /href="\/w\/renamed-co\/settings"/);
+  const chooser = await req('GET', '/', { cookie: aliceCookie });
+  assert.equal(chooser.status, 200);
+  assert.match(chooser.text, /Renamed Co/);
+  assert.match(chooser.text, /\/w\/renamed-co\//);
+
+  const generated = generateApiKey();
+  await store.createApiKey({
+    id: 'key_rename', workspaceId: 'ws_rename', keyHash: generated.keyHash,
+    prefix: generated.prefix, label: 'rename-export', createdBy: 'alice@example.com', now,
+  });
+  const exp = await req('GET', '/api/export', {
+    headers: { authorization: `Bearer ${generated.key}` },
+  });
+  assert.equal(exp.status, 200, exp.text);
+  assert.equal(exp.json.workspace.name, 'Renamed Co');
+  assert.equal(exp.json.workspace.slug, 'renamed-co');
+  assert.ok(exp.json.tasks.some((t) => t.id === 'tsk_rename'));
+
+  // Rename does not break the last-owner guard.
+  const lastOwner = await req('POST', `/w/renamed-co/settings/members/${alice.id}/role`, {
+    cookie: aliceCookie, form: { role: 'member', _csrf: csrfFrom(newHome.text) },
+  });
+  assert.equal(lastOwner.status, 409);
+  assert.equal((await store.getMembership('ws_rename', alice.id)).role, 'owner');
 });

@@ -82,6 +82,9 @@ import {
   esc,
   fmtTime,
   conditionText,
+  normalizeWorkspaceRename,
+  WORKSPACE_NAME_MAX,
+  WORKSPACE_SLUG_MAX,
 } from './lib/core.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
@@ -541,7 +544,8 @@ function hostedNavHtml(ctx) {
   if (!ctx || !ctx.hosted) return '';
   const base = ctx.base || '';
   const ownerLinks = ctx.isOwner
-    ? `<a href="${base}/settings/members">members</a>
+    ? `<a href="${base}/settings">settings</a>
+       <a href="${base}/settings/members">members</a>
        <a href="${base}/invites">invites</a>`
     : '';
   const who = ctx.user ? esc(ctx.user.email || '') : '';
@@ -1946,6 +1950,29 @@ async function renderChooserPage(auth) {
 </html>`;
 }
 
+function renderSettingsPage(workspace, ctx, { error = null, values = null } = {}) {
+  const v = values || { name: workspace.name, slug: workspace.slug };
+  const errBanner = error ? `<div class="banner err">${esc(error)}</div>` : '';
+  return hostedPageShell('Workspace settings', `
+    <h1>Workspace settings</h1>
+    <div class="sub">Workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div>
+    ${errBanner}
+    <div class="card">
+      <form method="post" action="${ctx.base}/settings" style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
+        ${hiddenCsrf(ctx)}
+        <label style="display:flex;flex-direction:column;gap:4px">Workspace name
+          <input type="text" name="name" value="${esc(v.name || '')}" required maxlength="${WORKSPACE_NAME_MAX}">
+        </label>
+        <label style="display:flex;flex-direction:column;gap:4px">Workspace slug
+          <input type="text" name="slug" value="${esc(v.slug || '')}" required maxlength="${WORKSPACE_SLUG_MAX}" pattern="[a-z0-9][a-z0-9-]*" title="Lowercase letters, digits, and hyphens; must start with a letter or digit">
+        </label>
+        <button type="submit" class="btn primary">Save changes</button>
+      </form>
+      <p class="meta">Changing the slug changes the workspace URL. Existing links to the old slug will stop working.</p>
+    </div>
+  `, ctx);
+}
+
 async function renderKeysPage(workspace, ctx, { createdKey = null } = {}) {
   const keys = await store.listApiKeys(workspace.id);
   const createdBanner = createdKey
@@ -2306,6 +2333,60 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
     }
     await handleHostedActionForm(req, res, form, seg[5], seg[4], ws, ctx, auth);
+    return;
+  }
+
+  // /w/:slug/settings (owner only)
+  if (seg[2] === 'settings' && seg.length === 3) {
+    if (!isOwner) {
+      sendHtml(res, 403, renderMessagePage('Forbidden', 'Only workspace owners can change workspace settings.', { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (method === 'GET' || method === 'HEAD') {
+      const html = renderSettingsPage(workspace, ctx);
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const submittedName = form.name;
+    const submittedSlug = form.slug === undefined ? workspace.slug : form.slug;
+    let norm;
+    try {
+      norm = normalizeWorkspaceRename({ name: submittedName, slug: submittedSlug });
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 400) {
+        const html = renderSettingsPage(workspace, ctx, {
+          error: err.message,
+          values: { name: String(submittedName ?? ''), slug: String(submittedSlug ?? '') },
+        });
+        sendHtml(res, 400, html);
+        return;
+      }
+      throw err;
+    }
+    let updated;
+    try {
+      updated = await store.renameWorkspace(workspace.id, {
+        name: norm.name, slug: norm.slug, now: nowIso(),
+      });
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 409 && err.code === 'slug_taken') {
+        sendHtml(res, 409, renderSettingsPage(workspace, ctx, { error: err.message, values: norm }));
+        return;
+      }
+      throw err;
+    }
+    sendRedirect(res, `/w/${encodeURIComponent(updated.slug)}/`, 303);
     return;
   }
 
