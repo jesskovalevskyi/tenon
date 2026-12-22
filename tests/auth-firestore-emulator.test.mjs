@@ -7,6 +7,7 @@ import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
 import { clearEmulator } from './helpers/firestore-emulator.mjs';
 import {
   SESSION_COOKIE,
+  OIDC_COOKIE,
   hashApiKey,
   hashSessionId,
   buildSessionCookieValue,
@@ -104,17 +105,32 @@ function csrfFrom(html) {
   return m[1];
 }
 
+function assertSecurityHeaders(res, label) {
+  assert.match(res.headers.get('strict-transport-security') || '', /max-age=31536000/, `${label}: HSTS`);
+  const csp = res.headers.get('content-security-policy') || '';
+  assert.match(csp, /default-src 'self'/, `${label}: CSP default-src`);
+  assert.match(csp, /frame-ancestors 'none'/, `${label}: CSP frame-ancestors`);
+  assert.equal(res.headers.get('x-frame-options'), 'DENY', `${label}: X-Frame-Options`);
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${label}: nosniff`);
+  assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${label}: Referrer-Policy`);
+}
+
 async function login(email, { sub, name, redirectTo = '/', headers = {} } = {}) {
   const start = await req('GET', `/auth/google/start?redirect_to=${encodeURIComponent(redirectTo)}`, { headers });
   assert.equal(start.status, 302, start.text);
   const state = stateFromAuthUrl(start.location);
+  const rawOidc = start.setCookies.find((c) => c.startsWith(`${OIDC_COOKIE}=`));
+  assert.ok(rawOidc, 'start must set the OIDC binding cookie');
+  const oidcCookie = rawOidc.split(';')[0];
   fake.setClaimsForState(state, {
     sub: sub || `sub_${email}`,
     email,
     email_verified: true,
     name: name || email.split('@')[0],
   });
-  const cb = await req('GET', `/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`, { headers });
+  const cb = await req('GET', `/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`, {
+    headers: { ...headers, cookie: oidcCookie },
+  });
   return cb;
 }
 
@@ -164,9 +180,14 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   // Anonymous hosted behavior.
   const health = await req('GET', '/health');
   assert.deepEqual(health.json, { ok: true });
+  assertSecurityHeaders(health, '/health');
   const anonApi = await req('GET', '/api/queue');
   assert.equal(anonApi.status, 401);
   assert.equal(anonApi.headers.get('www-authenticate'), 'Bearer');
+  assertSecurityHeaders(anonApi, '/api/queue 401');
+  const loginPage = await req('GET', '/login');
+  assert.equal(loginPage.status, 200);
+  assertSecurityHeaders(loginPage, '/login');
 
   // Bob is invited to ws_bob but is not on TENON_ALLOWED_EMAILS: 403 and invite stays pending.
   const bobLogin = await login('bob@example.com', { sub: 'sub_bob' });
@@ -244,7 +265,7 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   });
   assert.equal(match.status, 200);
 
-  // Actor attribution: key label wins.
+  // Actor attribution: stable key identity wins; label is metadata.
   const taskRes = await req('POST', '/api/tasks', {
     headers: { authorization: `Bearer ${apiKey}` },
     json: { title: 'Firestore key task', next_check_at: new Date().toISOString(), actor: 'spoof' },
@@ -253,7 +274,7 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   const events = await req('GET', '/api/events?type=task_created', {
     headers: { authorization: `Bearer ${apiKey}` },
   });
-  assert.equal(events.json.events.find((e) => e.task_id === taskRes.json.task.id).actor, 'acme-agent');
+  assert.equal(events.json.events.find((e) => e.task_id === taskRes.json.task.id).actor, `key:${keys[0].prefix}`);
 
   // Revoke stops the key.
   const revoke = await req('POST', `/w/acme/settings/keys/${keys[0].id}/revoke`, {
@@ -263,8 +284,9 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   const revoked = await req('GET', '/api/queue', { headers: { authorization: `Bearer ${apiKey}` } });
   assert.equal(revoked.status, 401);
 
-  // Per-IP login rate limit (trusts first X-Forwarded-For entry in Firestore mode).
-  const ipHeaders = { 'x-forwarded-for': '198.51.100.7, 10.0.0.1' };
+  // Per-IP login rate limit trusts the rightmost X-Forwarded-For entry (Cloud Run appends
+  // the real client IP); spoofed leading entries must not create new buckets.
+  const ipHeaders = { 'x-forwarded-for': '198.51.100.7, 203.0.113.9' };
   let limited = null;
   for (let i = 0; i < 40; i += 1) {
     const res = await req('GET', '/auth/google/start?redirect_to=/', { headers: ipHeaders });
@@ -272,11 +294,86 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   }
   assert.ok(limited, 'expected 429 after repeated login starts');
   assert.ok(Number(limited.headers.get('retry-after')) >= 1);
-  // A different first entry is a different bucket.
+  // A different spoofed leading entry with the same real client IP stays limited.
+  const sameRealIp = await req('GET', '/auth/google/start?redirect_to=/', {
+    headers: { 'x-forwarded-for': '198.51.100.8, 203.0.113.9' },
+  });
+  assert.equal(sameRealIp.status, 429);
+  // A different real client IP is a different bucket.
   const otherIp = await req('GET', '/auth/google/start?redirect_to=/', {
-    headers: { 'x-forwarded-for': '198.51.100.8' },
+    headers: { 'x-forwarded-for': '198.51.100.7, 203.0.113.10' },
   });
   assert.equal(otherIp.status, 302);
+
+  // Sensitive actions were written to the append-only audit collection.
+  const audit = await store.listAuditEvents(null, { limit: 500 });
+  const actions = new Set(audit.map((e) => e.action));
+  for (const expected of ['auth.login', 'auth.login_denied', 'invite.claim', 'key.create', 'key.revoke']) {
+    assert.ok(actions.has(expected), `missing Firestore audit action ${expected}`);
+  }
+  const denied = audit.find((e) => e.action === 'auth.login_denied');
+  assert.ok(denied);
+  assert.ok(!JSON.stringify(denied).includes('bob@example.com'));
+});
+
+test('Firestore auth: OIDC callback requires the browser binding cookie', { skip }, async () => {
+  await ensureServer();
+  const claims = { sub: 'sub_alice', email: 'alice@example.com', email_verified: true, name: 'Alice' };
+  const start = await req('GET', '/auth/google/start?redirect_to=/');
+  assert.equal(start.status, 302, start.text);
+  const rawOidc = start.setCookies.find((c) => c.startsWith(`${OIDC_COOKIE}=`));
+  assert.ok(rawOidc);
+  assert.match(rawOidc, /HttpOnly/);
+  assert.match(rawOidc, /Secure/);
+  assert.match(rawOidc, /SameSite=Lax/);
+  const state = stateFromAuthUrl(start.location);
+  fake.setClaimsForState(state, claims);
+  const noCookie = await req('GET', `/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`);
+  assert.equal(noCookie.status, 400, noCookie.text);
+  assert.equal(cookiePairFrom(noCookie), null);
+
+  const start2 = await req('GET', '/auth/google/start?redirect_to=/');
+  const state2 = stateFromAuthUrl(start2.location);
+  const oidc2 = start2.setCookies.find((c) => c.startsWith(`${OIDC_COOKIE}=`)).split(';')[0];
+  fake.setClaimsForState(state2, claims);
+  const ok = await req('GET', `/auth/google/callback?code=test-code&state=${encodeURIComponent(state2)}`, {
+    cookie: oidc2,
+  });
+  assert.equal(ok.status, 303, ok.text);
+  assert.ok(cookiePairFrom(ok));
+  assert.ok(ok.setCookies.some((c) => c.startsWith(`${OIDC_COOKIE}=;`) && /Max-Age=0/.test(c)));
+});
+
+test('Firestore auth: expired invites are not pending/claimable and can be pruned', { skip }, async () => {
+  await ensureServer();
+  const now = new Date().toISOString();
+  const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
+  const alice = await store.getUserByEmail('alice@example.com');
+  await store.createWorkspace({
+    id: 'ws_exp', name: 'Exp', slug: 'exp', ownerUserId: alice.id, createdBy: 'cli', now,
+  });
+  await store.createInvite('ws_exp', {
+    id: 'inv_old_late', email: 'late@example.com', role: 'member', invitedBy: 'alice@example.com', now: old,
+  });
+  const oldInvite = (await store.listInvites('ws_exp')).find((i) => i.id === 'inv_old_late');
+  assert.ok(oldInvite.expires_at);
+  assert.equal((await store.listPendingInvitesByEmail('late@example.com', { now })).length, 0);
+  await assert.rejects(
+    async () => store.claimInvite('ws_exp', 'inv_old_late', { userId: alice.id, email: 'late@example.com', now }),
+    (err) => {
+      assert.equal(err.status, 409);
+      assert.equal(err.code, 'invite_expired');
+      return true;
+    }
+  );
+  const pruned = await store.pruneExpiredInvites({ now });
+  assert.ok(pruned.expired >= 1);
+  const expired = (await store.listInvites('ws_exp')).find((i) => i.id === 'inv_old_late');
+  assert.ok(expired.expired_at);
+  const fresh = await store.createInvite('ws_exp', {
+    id: 'inv_new_late', email: 'late@example.com', role: 'member', invitedBy: 'alice@example.com', now,
+  });
+  assert.ok(fresh.expires_at);
 });
 
 test('Firestore auth: anonymous unknown slug, expired-session POST, logout revocation', { skip }, async () => {

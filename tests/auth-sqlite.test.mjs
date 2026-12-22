@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
-import { SESSION_COOKIE, hashApiKey, hashSessionId, buildSessionCookieValue, generateApiKey } from '../lib/auth.mjs';
+import { SESSION_COOKIE, OIDC_COOKIE, hashApiKey, hashSessionId, buildSessionCookieValue, generateApiKey } from '../lib/auth.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-auth-sqlite-'));
 const fake = createFakeOidc();
@@ -72,28 +72,43 @@ function csrfFrom(html) {
   return m[1];
 }
 
+function assertSecurityHeaders(res, label) {
+  assert.match(res.headers.get('strict-transport-security') || '', /max-age=31536000/, `${label}: HSTS`);
+  const csp = res.headers.get('content-security-policy') || '';
+  assert.match(csp, /default-src 'self'/, `${label}: CSP default-src`);
+  assert.match(csp, /frame-ancestors 'none'/, `${label}: CSP frame-ancestors`);
+  assert.match(csp, /script-src 'self' 'sha256-/, `${label}: CSP hashed refresh script`);
+  assert.equal(res.headers.get('x-frame-options'), 'DENY', `${label}: X-Frame-Options`);
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${label}: nosniff`);
+  assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${label}: Referrer-Policy`);
+}
+
 async function startLogin(redirectTo = '/') {
   const res = await req('GET', `/auth/google/start?redirect_to=${encodeURIComponent(redirectTo)}`);
   assert.equal(res.status, 302, res.text);
   const location = res.location;
   assert.ok(location.startsWith('https://accounts.google.com/o/oauth2/v2/auth'));
-  return { state: stateFromAuthUrl(location), location };
+  const rawOidc = res.setCookies.find((c) => c.startsWith(`${OIDC_COOKIE}=`));
+  assert.ok(rawOidc, 'start must set the OIDC binding cookie');
+  return { state: stateFromAuthUrl(location), location, oidcCookie: rawOidc.split(';')[0] };
 }
 
-async function completeLogin(state, claims) {
+async function completeLogin(state, claims, { oidcCookie = null } = {}) {
   fake.setClaimsForState(state, claims);
-  return req('GET', `/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`);
+  return req('GET', `/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`, {
+    headers: oidcCookie ? { cookie: oidcCookie } : {},
+  });
 }
 
 async function login(email, { sub, name, redirectTo = '/', emailVerified = true } = {}) {
-  const { state } = await startLogin(redirectTo);
+  const { state, oidcCookie } = await startLogin(redirectTo);
   const res = await completeLogin(state, {
     sub: sub || `sub_${email}`,
     email,
     email_verified: emailVerified,
     name: name || email.split('@')[0],
-  });
-  return { res, state };
+  }, { oidcCookie });
+  return { res, state, oidcCookie };
 }
 
 function seedTaskAndItem(ws, { taskId, itemId, title = 'Seeded task' }) {
@@ -174,10 +189,14 @@ test('anonymous requests: hosted health, login page, redirects, API 401', async 
   const loginPage = await req('GET', '/login');
   assert.equal(loginPage.status, 200);
   assert.match(loginPage.text, /\/auth\/google\/start/);
+  assertSecurityHeaders(loginPage, '/login');
+  assertSecurityHeaders(health, '/health');
 
   const api = await req('GET', '/api/queue');
   assert.equal(api.status, 401);
   assert.equal(api.headers.get('www-authenticate'), 'Bearer');
+  assertSecurityHeaders(api, '/api/queue 401');
+  assert.ok(api.headers.get('x-request-id'), 'responses carry a request id');
 
   const badKey = await req('GET', '/api/queue', {
     headers: { authorization: 'Bearer tnn_AAAAAAAA_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' },
@@ -190,10 +209,25 @@ test('anonymous requests: hosted health, login page, redirects, API 401', async 
 });
 
 test('non-invited Google account gets 403; OIDC state is single-use', async () => {
-  const { res, state } = await login('eve@example.com', { sub: 'sub_eve' });
+  const logs = [];
+  const origLog = console.log;
+  console.log = (...args) => { logs.push(args.map(String).join(' ')); };
+  let result;
+  try {
+    result = await login('eve@example.com', { sub: 'sub_eve' });
+  } finally {
+    console.log = origLog;
+  }
+  const { res, state } = result;
   assert.equal(res.status, 403, res.text);
   assert.match(res.text, /Not invited/i);
   assert.equal(cookiePairFrom(res), null);
+  assert.ok(!logs.some((line) => line.includes('eve@example.com')), 'denial logs must not contain the email');
+  const denied = (await store.listAuditEvents(null, { limit: 50 }))
+    .find((e) => e.action === 'auth.login_denied');
+  assert.ok(denied, 'denied login is audited');
+  assert.ok(!JSON.stringify(denied).includes('eve@example.com'), 'audit denial must not store the raw email');
+  assert.match(denied.target, /^email:h:/);
 
   // Replaying the consumed state fails and does not create a session.
   fake.setClaimsForState(state, { sub: 'sub_eve', email: 'eve@example.com', email_verified: true, name: 'Eve' });
@@ -241,6 +275,7 @@ test('invited user signs in, invite is claimed, cookie flags, chooser works', as
   const acmePage = await req('GET', '/w/acme/', { cookie: aliceCookie });
   assert.equal(acmePage.status, 200);
   assert.match(acmePage.text, /Goals/);
+  assertSecurityHeaders(acmePage, '/w/acme/');
   assert.match(acmePage.text, /name="_csrf"/);
   assert.match(acmePage.text, /action="\/logout"/);
 
@@ -250,6 +285,35 @@ test('invited user signs in, invite is claimed, cookie flags, chooser works', as
   // Session cookie is never accepted on /api/*.
   const apiWithCookie = await req('GET', '/api/queue', { cookie: aliceCookie });
   assert.equal(apiWithCookie.status, 401);
+});
+
+test('OIDC callback is bound to the browser cookie (login CSRF)', async () => {
+  const claims = { sub: 'sub_alice', email: 'alice@example.com', email_verified: true, name: 'Alice' };
+
+  // Start a login, then hit the callback from a browser without the binding cookie.
+  const first = await startLogin('/');
+  assert.match(first.oidcCookie, new RegExp(`^${OIDC_COOKIE}=`));
+  assert.match(first.location, /^https:\/\/accounts\.google\.com/);
+  fake.setClaimsForState(first.state, claims);
+  const noCookie = await req('GET', `/auth/google/callback?code=test-code&state=${encodeURIComponent(first.state)}`);
+  assert.equal(noCookie.status, 400, noCookie.text);
+  assert.equal(cookiePairFrom(noCookie), null, 'no session on binding failure');
+
+  // A wrong binding cookie is rejected too.
+  const second = await startLogin('/');
+  fake.setClaimsForState(second.state, claims);
+  const wrong = await completeLogin(second.state, claims, { oidcCookie: `${OIDC_COOKIE}=wrong-binding` });
+  assert.equal(wrong.status, 400, wrong.text);
+  assert.equal(cookiePairFrom(wrong), null);
+
+  // Correct binding succeeds and clears the OIDC cookie.
+  const third = await startLogin('/');
+  const ok = await completeLogin(third.state, claims, { oidcCookie: third.oidcCookie });
+  assert.equal(ok.status, 303, ok.text);
+  assert.ok(cookiePairFrom(ok), 'session cookie set with valid binding');
+  const cleared = ok.setCookies.find((c) => c.startsWith(`${OIDC_COOKIE}=;`));
+  assert.ok(cleared, 'OIDC binding cookie is cleared');
+  assert.match(cleared, /Max-Age=0/);
 });
 
 test('public agent onboarding doc is unauthenticated; hosted UI links docs and feedback', async () => {
@@ -470,7 +534,7 @@ test('API key mint (shown once), list, bearer auth, actor attribution, revoke', 
   assert.equal(events.status, 200);
   const createdEvent = events.json.events.find((e) => e.task_id === taskRes.json.task.id);
   assert.ok(createdEvent);
-  assert.equal(createdEvent.actor, 'chief-of-staff', 'key label wins over body actor');
+  assert.equal(createdEvent.actor, `key:${listed[0].prefix}`, 'stable key identity wins over label and body actor');
 
   // Per-key write rate limit: 60 writes/minute (token bucket), then 429 with Retry-After.
   let limitedWrite = null;
@@ -660,6 +724,46 @@ test('SQLite auth: create-workspace --owner-user-id resolves on first login', as
   assert.ok(memberships.some((m) => m.workspace_id === 'ws_pending' && m.role === 'owner'));
 });
 
+test('SQLite auth: expired invites are not pending, not auto-claimed, and can be pruned', async () => {
+  const now = new Date().toISOString();
+  const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000).toISOString();
+  const alice = await store.getUserByEmail('alice@example.com');
+  await store.createWorkspace({
+    id: 'ws_exp', name: 'Exp', slug: 'exp', ownerUserId: alice.id, createdBy: 'cli', now,
+  });
+  await store.createInvite('ws_exp', {
+    id: 'inv_old_late', email: 'late@example.com', role: 'member', invitedBy: 'alice@example.com', now: old,
+  });
+  const oldInvite = (await store.listInvites('ws_exp')).find((i) => i.id === 'inv_old_late');
+  assert.ok(oldInvite.expires_at, 'invite stores expires_at');
+  assert.equal((await store.listPendingInvitesByEmail('late@example.com', { now })).length, 0);
+
+  // Login must not auto-claim an expired invite.
+  const { res: denied } = await login('late@example.com', { sub: 'sub_late' });
+  assert.equal(denied.status, 403, denied.text);
+  assert.equal((await store.listInvites('ws_exp')).find((i) => i.id === 'inv_old_late').accepted_at, null);
+
+  // Cleanup marks it expired; a fresh invite to the same address is then allowed.
+  const pruned = await store.pruneExpiredInvites({ now });
+  assert.ok(pruned.expired >= 1);
+  const expired = (await store.listInvites('ws_exp')).find((i) => i.id === 'inv_old_late');
+  assert.ok(expired.expired_at);
+  const fresh = await store.createInvite('ws_exp', {
+    id: 'inv_new_late', email: 'late@example.com', role: 'member', invitedBy: 'alice@example.com', now,
+  });
+  assert.ok(fresh.expires_at);
+  const { res: ok } = await login('late@example.com', { sub: 'sub_late' });
+  assert.equal(ok.status, 303, ok.text);
+  const claimed = (await store.listInvites('ws_exp')).find((i) => i.id === 'inv_new_late');
+  assert.ok(claimed.accepted_at);
+
+  // UI shows expiry state.
+  const invitesPage = await req('GET', '/w/exp/invites', { cookie: aliceCookie });
+  assert.equal(invitesPage.status, 200);
+  assert.match(invitesPage.text, /Expires/);
+  assert.match(invitesPage.text, /expired/);
+});
+
 test('login endpoints rate limit per IP with 429 and Retry-After', async () => {
   let limited = null;
   for (let i = 0; i < 40; i += 1) {
@@ -812,4 +916,42 @@ test('SQLite auth: workspace settings rename (owner-only, CSRF, validation, conf
   });
   assert.equal(lastOwner.status, 409);
   assert.equal((await store.getMembership('ws_rename', alice.id)).role, 'owner');
+});
+
+test('SQLite auth: audit trail covers sensitive actions and contains no secrets', async () => {
+  const events = await store.listAuditEvents(null, { limit: 1000 });
+  const actions = new Set(events.map((e) => e.action));
+  for (const expected of [
+    'auth.login', 'auth.login_denied', 'session.revoke',
+    'invite.create', 'invite.claim', 'invite.revoke',
+    'key.create', 'key.revoke', 'member.role', 'member.remove', 'workspace.rename',
+  ]) {
+    assert.ok(actions.has(expected), `missing audit action ${expected}`);
+  }
+  for (const e of events) {
+    assert.ok(e.id, 'audit event has id');
+    assert.ok(e.created_at, 'audit event has timestamp');
+    assert.ok(e.request_id, 'audit event has request id');
+    assert.ok(e.ip, 'audit event has ip');
+  }
+  const serialized = JSON.stringify(events);
+  assert.doesNotMatch(serialized, /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/, 'no plaintext API key');
+  assert.doesNotMatch(serialized, /__Host-tenon_session=/, 'no session cookie');
+  // Append-only surface: no mutation helpers for audit events.
+  assert.equal(store.updateAuditEvent, undefined);
+  assert.equal(store.deleteAuditEvent, undefined);
+});
+
+test('SQLite auth: failed bearer auth is rate limited per IP before store lookup', async () => {
+  let limited = null;
+  for (let i = 0; i < 60; i += 1) {
+    const res = await req('GET', '/api/queue', {
+      headers: { authorization: 'Bearer tnn_AAAAAAAA_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' },
+    });
+    if (res.status === 429) { limited = res; break; }
+    assert.equal(res.status, 401, res.text);
+  }
+  assert.ok(limited, 'expected 429 after repeated failed bearer attempts');
+  assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+  assert.match(limited.json.error, /failed authentication/i);
 });

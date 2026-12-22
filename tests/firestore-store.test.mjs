@@ -403,7 +403,7 @@ test('query shapes execute and match firestore.indexes.json', async () => {
   assert.ok(has((q) => q.collection === 'workspaces/ws_q/heartbeats' && q.orderBy.some((o) => o.field === 'ran_at' && o.direction === 'desc') && q.limit === 1), 'latest heartbeat');
   assert.ok(has((q) => q.collection === 'api_keys' && filtersOf(q) === 'prefix=='), 'key by prefix');
   assert.ok(has((q) => q.collection === 'api_keys' && filtersOf(q) === 'workspace_id==' && q.orderBy.some((o) => o.field === 'created_at' && o.direction === 'desc')), 'keys by workspace');
-  assert.ok(has((q) => q.collectionGroup === 'invites' && filtersOf(q) === 'email==,status==' && q.limit === 20), 'pending invites collection group');
+  assert.ok(has((q) => q.collectionGroup === 'invites' && filtersOf(q) === 'email==,status==' && q.limit === 100), 'pending invites collection group');
   assert.ok(has((q) => q.collection === 'workspaces/ws_q/members' && filtersOf(q) === 'role==' && q.limit === 2), 'last owner query');
 
   const indexes = JSON.parse(fs.readFileSync(path.join(ROOT, 'firestore.indexes.json'), 'utf8'));
@@ -424,9 +424,10 @@ test('query shapes execute and match firestore.indexes.json', async () => {
     'task_events:COLLECTION:task_id ASCENDING,type ASCENDING,created_at DESCENDING',
     'goal_events:COLLECTION:goal_id ASCENDING,created_at DESCENDING',
     'api_keys:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
+    'audit_events:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
     'invites:COLLECTION_GROUP:email ASCENDING,status ASCENDING',
   ];
-  assert.equal(indexes.indexes.length, 15);
+  assert.equal(indexes.indexes.length, 16);
   assert.equal(indexes.fieldOverrides.length, 1);
   assert.equal(indexes.fieldOverrides[0].collectionGroup, 'members');
   assert.equal(indexes.fieldOverrides[0].fieldPath, 'user_id');

@@ -13,7 +13,7 @@ The hosted API requires a workspace bearer key on **every** `/api/*` call.
 
 1. The workspace owner (or a member) signs in at `https://tenon.page`.
 2. Open `https://tenon.page/w/<slug>/settings/keys` (replace `<slug>` with the workspace slug).
-3. Create a key with a **label equal to the actor name** you want recorded (for example `chief-of-staff` or `my-agent`). The label is recorded as the actor on writes; a body `actor` field does not override it.
+3. Create a key with a descriptive **label** (for example `chief-of-staff` or `my-agent`). The label is metadata only: writes are attributed to the stable key identity `key:<prefix>`, and a body `actor` field does not override it.
 4. Copy the key immediately: it is shown once (`tnn_<8>_<32>`), stored only as a SHA-256 hash, and can be revoked from the same page.
 
 Store the key in an environment variable or secret — never in task text, links, commits, or logs.

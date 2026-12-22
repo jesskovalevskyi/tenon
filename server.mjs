@@ -14,6 +14,7 @@
 
 import http from 'node:http';
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import { createSqliteStore } from './lib/store-sqlite.mjs';
 import { createFirestoreStore } from './lib/store-firestore.mjs';
 import {
@@ -38,6 +39,10 @@ import {
   safeHostedReturnPath,
   clientIp,
   TokenBucketLimiter,
+  OIDC_COOKIE,
+  oidcCookieHeader,
+  clearOidcCookieHeader,
+  emailFingerprint,
 } from './lib/auth.mjs';
 import {
   createOidcProvider,
@@ -85,6 +90,7 @@ import {
   fmtTime,
   conditionText,
   normalizeWorkspaceRename,
+  inviteIsExpired,
   WORKSPACE_NAME_MAX,
   WORKSPACE_SLUG_MAX,
 } from './lib/core.mjs';
@@ -1109,6 +1115,29 @@ function sendMarkdown(res, status, text) {
   res.end(text);
 }
 
+// Security headers applied to every response (HTML, API, markdown, errors, redirects).
+// The inline refresh script is allowed by its exact SHA-256 hash, not 'unsafe-inline'.
+const REFRESH_SCRIPT_SHA256 = crypto.createHash('sha256').update(REFRESH_SCRIPT, 'utf8').digest('base64');
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  `script-src 'self' 'sha256-${REFRESH_SCRIPT_SHA256}'`,
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "frame-ancestors 'none'",
+  "base-uri 'none'",
+  "form-action 'self'",
+].join('; ');
+const SECURITY_HEADERS = {
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
+  'content-security-policy': CONTENT_SECURITY_POLICY,
+  'x-frame-options': 'DENY',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+};
+function applySecurityHeaders(res) {
+  for (const [key, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(key, value);
+}
+
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload, null, 2);
   res.writeHead(status, {
@@ -1814,7 +1843,52 @@ const TRUST_PROXY = AUTH_ON && STORE_KIND === 'firestore';
 const loginLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
 const apiRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 600 });
 const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
+// Failed bearer-auth attempts per client IP, checked before any Firestore lookup.
+const apiAuthFailureLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
+let lastOidcPruneMs = 0;
+
+function appendSetCookie(res, value) {
+  const prev = res.getHeader('Set-Cookie');
+  if (!prev) res.setHeader('Set-Cookie', value);
+  else if (Array.isArray(prev)) res.setHeader('Set-Cookie', [...prev, value]);
+  else res.setHeader('Set-Cookie', [String(prev), value]);
+}
+
+// Append-only audit event; failures are logged without PII and never block the action.
+async function auditEvent(req, { workspaceId = null, actor = null, action, target = null, metadata = null }) {
+  try {
+    await store.appendAuditEvent({
+      workspaceId,
+      actor,
+      action,
+      target,
+      ip: clientIp(req, { trustProxy: TRUST_PROXY }),
+      requestId: req.tenonRequestId || null,
+      metadata,
+      now: nowIso(),
+    });
+  } catch (err) {
+    console.error('[audit] failed to append event:', action, err && err.message ? err.message : String(err));
+  }
+}
+
+async function runMaintenance() {
+  try {
+    const oidc = await store.pruneOidcStates({ now: nowIso() });
+    const invites = await store.pruneExpiredInvites({ now: nowIso() });
+    if (oidc.removed || invites.expired) {
+      console.log(`[maintenance] pruned oidc_states=${oidc.removed} expired_invites=${invites.expired}`);
+    }
+  } catch (err) {
+    console.error('[maintenance] prune failed:', err && err.message ? err.message : String(err));
+  }
+}
+
+if (AUTH_ON) {
+  const timer = setInterval(() => { void runMaintenance(); }, 10 * 60 * 1000);
+  if (typeof timer.unref === 'function') timer.unref();
+}
 
 let oidcProviderPromise = null;
 async function getOidcProvider() {
@@ -2050,7 +2124,7 @@ async function renderKeysPage(workspace, ctx, { createdKey = null } = {}) {
     : '<div class="empty">No API keys yet.</div>';
   return hostedPageShell('API keys', `
     <h1>API keys</h1>
-    <div class="sub">Workspace ${esc(workspace.name)} · agents use <code>Authorization: Bearer &lt;key&gt;</code> · give them the onboarding doc: <a href="/agents.md">/agents.md</a></div>
+    <div class="sub">Workspace ${esc(workspace.name)} · agents use <code>Authorization: Bearer &lt;key&gt;</code> · writes are attributed to <code>key:&lt;prefix&gt;</code>; the label is metadata · give them the onboarding doc: <a href="/agents.md">/agents.md</a></div>
     ${createdBanner}
     <div class="card">
       <form method="post" action="${ctx.base}/settings/keys" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
@@ -2100,15 +2174,20 @@ async function renderMembersPage(workspace, ctx) {
 
 async function renderInvitesPage(workspace, ctx) {
   const invites = await store.listInvites(workspace.id);
+  const now = nowIso();
   const rows = invites.map((inv) => {
-    const pending = !inv.accepted_at && !inv.revoked_at;
-    const status = pending ? 'pending' : (inv.accepted_at ? 'accepted' : 'revoked');
+    const accepted = Boolean(inv.accepted_at);
+    const revoked = Boolean(inv.revoked_at);
+    const expired = !accepted && !revoked && inviteIsExpired(inv, now);
+    const pending = !accepted && !revoked && !expired;
+    const status = accepted ? 'accepted' : revoked ? 'revoked' : expired ? 'expired' : 'pending';
     return `<tr>
       <td>${esc(inv.email || '')}</td>
       <td>${esc(inv.role || '')}</td>
       <td>${esc(status)}</td>
       <td>${esc(inv.invited_by || '')}</td>
       <td>${esc(fmtTime(inv.created_at))}</td>
+      <td>${inv.expires_at ? esc(fmtTime(inv.expires_at)) : '—'}</td>
       <td>${pending ? `<form method="post" action="${ctx.base}/invites/${encodeURIComponent(inv.id)}/revoke" style="display:inline">
         ${hiddenCsrf(ctx)}
         <button type="submit" class="btn small danger">Revoke</button>
@@ -2117,13 +2196,13 @@ async function renderInvitesPage(workspace, ctx) {
   }).join('');
   const table = invites.length
     ? `<div class="table-wrap"><table class="task-table">
-        <thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Invited by</th><th>Created</th><th></th></tr></thead>
+        <thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Invited by</th><th>Created</th><th>Expires</th><th></th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`
     : '<div class="empty">No invites yet.</div>';
   return hostedPageShell('Invites', `
     <h1>Invites</h1>
-    <div class="sub">Workspace ${esc(workspace.name)} · invite-only onboarding</div>
+    <div class="sub">Workspace ${esc(workspace.name)} · invite-only onboarding · invites expire after 14 days</div>
     <div class="card">
       <form method="post" action="${ctx.base}/invites" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         ${hiddenCsrf(ctx)}
@@ -2142,6 +2221,11 @@ async function renderInvitesPage(workspace, ctx) {
 async function handleGoogleStart(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
   rateLimitLogin(req);
+  // Opportunistic cleanup of expired/used OIDC state rows (at most once per minute).
+  if (Date.now() - lastOidcPruneMs >= 60_000) {
+    lastOidcPruneMs = Date.now();
+    try { await store.pruneOidcStates({ now: nowIso() }); } catch { /* best effort */ }
+  }
   const provider = await getOidcProvider();
   const state = await newOidcState();
   const nonce = await newOidcNonce();
@@ -2151,14 +2235,19 @@ async function handleGoogleStart(req, res, url) {
   );
   const now = nowIso();
   const expiresAt = new Date(Date.now() + OIDC_STATE_TTL_MS).toISOString();
+  // Bind the authorization request to this browser with a short-lived cookie; the
+  // callback must present the same random value or the login is rejected (login CSRF).
+  const binding = randomToken(32);
   await store.createOidcState({
     stateHash: sha256Hex(state),
     nonce,
     codeVerifier,
     redirectTo,
+    bindingHash: sha256Hex(binding),
     createdAt: now,
     expiresAt,
   });
+  res.setHeader('Set-Cookie', oidcCookieHeader(binding));
   const redirectUri = `${PUBLIC_URL}/auth/google/callback`;
   const authUrl = await provider.buildAuthorizationUrl({
     redirectUri, state, nonce, codeChallenge,
@@ -2169,6 +2258,8 @@ async function handleGoogleStart(req, res, url) {
 async function handleGoogleCallback(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
   rateLimitLogin(req);
+  // The binding cookie is single-use; clear it on every callback outcome.
+  res.setHeader('Set-Cookie', clearOidcCookieHeader());
   const error = url.searchParams.get('error');
   const state = url.searchParams.get('state');
   const code = url.searchParams.get('code');
@@ -2179,6 +2270,13 @@ async function handleGoogleCallback(req, res, url) {
   const stateRow = await store.consumeOidcState(sha256Hex(state), { now: nowIso() });
   if (!stateRow) {
     sendHtml(res, 400, renderMessagePage('Sign-in expired', 'That sign-in link expired or was already used. Start again.'));
+    return;
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const binding = cookies[OIDC_COOKIE];
+  const expectedBindingHash = stateRow.binding_hash || stateRow.bindingHash || null;
+  if (!binding || !expectedBindingHash || !safeEqual(sha256Hex(binding), String(expectedBindingHash))) {
+    sendHtml(res, 400, renderMessagePage('Sign-in failed', 'This sign-in link is not bound to this browser. Start again.'));
     return;
   }
   const provider = await getOidcProvider();
@@ -2198,11 +2296,21 @@ async function handleGoogleCallback(req, res, url) {
   }
   const email = claims && claims.email ? String(claims.email).trim().toLowerCase() : '';
   if (!claims || !claims.sub || !email || claims.email_verified !== true) {
+    await auditEvent(req, {
+      action: 'auth.login_denied',
+      target: `email:${emailFingerprint(email, SESSION_SECRET)}`,
+      metadata: { reason: 'invalid_claims' },
+    });
     sendHtml(res, 403, renderNotInvitedPage());
     return;
   }
   if (ALLOWED_EMAILS && !ALLOWED_EMAILS.has(email)) {
-    console.log(`[auth] login rejected (not on allowlist): ${email}`);
+    console.log(`[auth] login rejected (not on allowlist): ${emailFingerprint(email, SESSION_SECRET)}`);
+    await auditEvent(req, {
+      action: 'auth.login_denied',
+      target: `email:${emailFingerprint(email, SESSION_SECRET)}`,
+      metadata: { reason: 'not_on_allowlist' },
+    });
     sendHtml(res, 403, renderNotInvitedPage());
     return;
   }
@@ -2213,22 +2321,40 @@ async function handleGoogleCallback(req, res, url) {
     name: claims.name ?? null,
     now,
   });
-  const pending = await store.listPendingInvitesByEmail(email);
+  const pending = await store.listPendingInvitesByEmail(email, { now });
   for (const inv of pending) {
     try {
-      await store.claimInvite(inv.workspace_id, inv.id, { userId: user.id, email, now: nowIso() });
+      await store.claimInvite(inv.workspace_id, inv.id, { userId: user.id, email, now });
+      await auditEvent(req, {
+        workspaceId: inv.workspace_id,
+        actor: email,
+        action: 'invite.claim',
+        target: inv.id,
+        metadata: { role: inv.role || 'member' },
+      });
     } catch (err) {
       if (!(err instanceof HttpError && err.status === 409)) throw err;
     }
   }
   const memberships = await store.listUserWorkspaces(user.id);
   if (memberships.length === 0) {
-    console.log(`[auth] login rejected (not invited): ${email}`);
+    console.log(`[auth] login rejected (not invited): ${emailFingerprint(email, SESSION_SECRET)}`);
+    await auditEvent(req, {
+      action: 'auth.login_denied',
+      target: `email:${emailFingerprint(email, SESSION_SECRET)}`,
+      metadata: { reason: 'not_invited' },
+    });
     sendHtml(res, 403, renderNotInvitedPage());
     return;
   }
   const sessionId = await createSessionForUser(user.id);
-  res.setHeader('Set-Cookie', sessionCookieHeader(sessionId, SESSION_SECRET));
+  appendSetCookie(res, sessionCookieHeader(sessionId, SESSION_SECRET));
+  await auditEvent(req, {
+    actor: email,
+    action: 'auth.login',
+    target: user.id,
+    metadata: { via: 'google' },
+  });
   sendRedirect(res, validateRedirectTo(stateRow.redirect_to || '/'), 303);
 }
 
@@ -2246,6 +2372,12 @@ async function handleLogout(req, res) {
     throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
   }
   await store.revokeSession(auth.idHash, { now: nowIso() });
+  await auditEvent(req, {
+    actor: auth.user.email || auth.user.id,
+    action: 'session.revoke',
+    target: auth.user.id,
+    metadata: { via: 'logout' },
+  });
   res.setHeader('Set-Cookie', clearSessionCookieHeader());
   sendRedirect(res, '/login', 303);
 }
@@ -2326,6 +2458,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
   const isOwner = member.role === 'owner';
+  const actor = auth.user.email || auth.user.id;
   const base = `/w/${encodeURIComponent(workspace.slug)}`;
   const ctx = {
     hosted: true,
@@ -2431,6 +2564,18 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       }
       throw err;
     }
+    await auditEvent(req, {
+      workspaceId: workspace.id,
+      actor,
+      action: 'workspace.rename',
+      target: workspace.id,
+      metadata: {
+        old_name: workspace.name,
+        old_slug: workspace.slug,
+        new_name: updated.name,
+        new_slug: updated.slug,
+      },
+    });
     sendRedirect(res, `/w/${encodeURIComponent(updated.slug)}/`, 303);
     return;
   }
@@ -2458,14 +2603,22 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       if (label.length > 100) throw new HttpError(400, 'label is too long (max 100 chars)');
       const generated = generateApiKey();
       const now = nowIso();
+      const keyId = newId('key');
       await store.createApiKey({
-        id: newId('key'),
+        id: keyId,
         workspaceId: workspace.id,
         keyHash: generated.keyHash,
         prefix: generated.prefix,
         label,
-        createdBy: auth.user.email || auth.user.id,
+        createdBy: actor,
         now,
+      });
+      await auditEvent(req, {
+        workspaceId: workspace.id,
+        actor,
+        action: 'key.create',
+        target: keyId,
+        metadata: { prefix: generated.prefix, label },
       });
       const html = await renderKeysPage(workspace, ctx, { createdKey: generated.key });
       sendHtml(res, 201, html);
@@ -2485,6 +2638,13 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         return;
       }
       await store.revokeApiKey(workspace.id, seg[4], { now: nowIso() });
+      await auditEvent(req, {
+        workspaceId: workspace.id,
+        actor,
+        action: 'key.revoke',
+        target: seg[4],
+        metadata: { prefix: target.prefix || null, label: target.label || null },
+      });
       sendRedirect(res, `${base}/settings/keys`, 303);
       return;
     }
@@ -2512,7 +2672,15 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
         throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
       }
+      const before = await store.getMembership(workspace.id, seg[4]);
       await store.setMemberRole(workspace.id, seg[4], form.role, { now: nowIso() });
+      await auditEvent(req, {
+        workspaceId: workspace.id,
+        actor,
+        action: 'member.role',
+        target: seg[4],
+        metadata: { old_role: before?.role ?? null, new_role: form.role },
+      });
       sendRedirect(res, `${base}/settings/members`, 303);
       return;
     }
@@ -2522,7 +2690,14 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
         throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
       }
-      await store.removeMember(workspace.id, seg[4]);
+      const removal = await store.removeMember(workspace.id, seg[4]);
+      await auditEvent(req, {
+        workspaceId: workspace.id,
+        actor,
+        action: 'member.remove',
+        target: seg[4],
+        metadata: { revoked_sessions: removal?.revoked_sessions ?? null },
+      });
       sendRedirect(res, `${base}/settings/members`, 303);
       return;
     }
@@ -2555,12 +2730,19 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         throw new HttpError(400, 'A valid email is required');
       }
       const role = form.role === 'owner' ? 'owner' : 'member';
-      await store.createInvite(workspace.id, {
+      const invite = await store.createInvite(workspace.id, {
         id: newId('inv'),
         email,
         role,
-        invitedBy: auth.user.email || auth.user.id,
+        invitedBy: actor,
         now: nowIso(),
+      });
+      await auditEvent(req, {
+        workspaceId: workspace.id,
+        actor,
+        action: 'invite.create',
+        target: invite?.id ?? null,
+        metadata: { email, role, expires_at: invite?.expires_at ?? null },
       });
       sendRedirect(res, `${base}/invites`, 303);
       return;
@@ -2572,6 +2754,12 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
       }
       await store.revokeInvite(workspace.id, seg[3], { now: nowIso() });
+      await auditEvent(req, {
+        workspaceId: workspace.id,
+        actor,
+        action: 'invite.revoke',
+        target: seg[3],
+      });
       sendRedirect(res, `${base}/invites`, 303);
       return;
     }
@@ -2600,7 +2788,21 @@ async function authenticateApiKey(req) {
 }
 
 async function handleHostedApi(req, res, url, seg, method) {
-  const key = await authenticateApiKey(req);
+  // Per-IP failed-auth budget is checked before any Firestore read so bogus keys
+  // cannot amplify reads.
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const authCheck = apiAuthFailureLimiter.peek(ip);
+  if (!authCheck.allowed) {
+    res.setHeader('Retry-After', String(authCheck.retryAfter));
+    throw new HttpError(429, 'Too many failed authentication attempts', { retry_after: authCheck.retryAfter }, 'rate_limited');
+  }
+  let key;
+  try {
+    key = await authenticateApiKey(req);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 401) apiAuthFailureLimiter.hit(ip);
+    throw err;
+  }
   const reqLimit = apiRequestLimiter.hit(`key:${key.id}`);
   if (!reqLimit.allowed) {
     res.setHeader('Retry-After', String(reqLimit.retryAfter));
@@ -2627,7 +2829,8 @@ async function handleHostedApi(req, res, url, seg, method) {
     await store.touchApiKey(key.id, { now: nowIso() });
   }
   const ws = store.forWorkspace(workspace.id);
-  const actorOverride = key.label || key.prefix || key.id;
+  // Stable, non-user-chosen key identity; the label is metadata only.
+  const actorOverride = `key:${key.prefix || key.id}`;
   await dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride });
 }
 
@@ -2860,6 +3063,10 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
 }
 
 const server = http.createServer(async (req, res) => {
+  applySecurityHeaders(res);
+  const requestId = newId('req');
+  req.tenonRequestId = requestId;
+  res.setHeader('x-request-id', requestId);
   try {
     const url = new URL(req.url, 'http://localhost');
     let seg;
