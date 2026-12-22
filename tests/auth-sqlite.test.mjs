@@ -252,6 +252,42 @@ test('invited user signs in, invite is claimed, cookie flags, chooser works', as
   assert.equal(apiWithCookie.status, 401);
 });
 
+test('public agent onboarding doc is unauthenticated; hosted UI links docs and feedback', async () => {
+  const doc = await req('GET', '/agents.md');
+  assert.equal(doc.status, 200);
+  assert.match(doc.headers.get('content-type'), /text\/markdown/);
+  assert.match(doc.headers.get('cache-control'), /public/);
+  assert.match(doc.text, /https:\/\/tenon-api-154943889340\.us-west1\.run\.app/);
+  assert.match(doc.text, /https:\/\/tenon\.page/);
+  assert.match(doc.text, /\/w\/<slug>\/settings\/keys/);
+  assert.match(doc.text, /Authorization: Bearer/);
+  assert.match(doc.text, /X-Tenon-Workspace/);
+  assert.match(doc.text, /workspace_mismatch/);
+  assert.match(doc.text, /401/);
+  assert.match(doc.text, /429/);
+  assert.match(doc.text, /Retry-After/);
+  assert.match(doc.text, /600 API requests\/minute/);
+  assert.match(doc.text, /60 API writes\/minute/);
+  assert.match(doc.text, /\/api\/heartbeat/);
+  assert.match(doc.text, /cron/i);
+  assert.match(doc.text, /https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues/);
+  assert.doesNotMatch(doc.text, /TENON_AUTH=off/);
+
+  const head = await req('HEAD', '/agents.md');
+  assert.equal(head.status, 200);
+  const post = await req('POST', '/agents.md', { json: {} });
+  assert.equal(post.status, 405);
+
+  const page = await req('GET', '/w/acme/', { cookie: aliceCookie });
+  assert.equal(page.status, 200);
+  assert.match(page.text, /href="\/agents\.md"/);
+  assert.match(page.text, /href="https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues"/);
+
+  const keysPage = await req('GET', '/w/acme/settings/keys', { cookie: aliceCookie });
+  assert.equal(keysPage.status, 200);
+  assert.match(keysPage.text, /href="\/agents\.md"/);
+});
+
 test('single-workspace user redirects from /; non-member gets 404', async () => {
   const { res } = await login('bob@example.com', { sub: 'sub_bob', name: 'Bob', redirectTo: '/' });
   assert.equal(res.status, 303, res.text);

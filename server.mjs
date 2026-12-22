@@ -12,6 +12,7 @@
 //      TENON_SURFACE=all|api|ui (default all).
 
 import http from 'node:http';
+import fs from 'node:fs';
 import { createSqliteStore } from './lib/store-sqlite.mjs';
 import { createFirestoreStore } from './lib/store-firestore.mjs';
 import {
@@ -107,6 +108,8 @@ if (!['all', 'api', 'ui'].includes(SURFACE)) {
   throw new Error(`TENON_SURFACE must be all, api, or ui (got ${SURFACE})`);
 }
 const PUBLIC_URL = process.env.TENON_PUBLIC_URL ? String(process.env.TENON_PUBLIC_URL).replace(/\/+$/, '') : null;
+const AGENT_DOC_MD = fs.readFileSync(new URL('./docs/agents.md', import.meta.url), 'utf8');
+const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
 const GOOGLE_CLIENT_ID = process.env.TENON_GOOGLE_CLIENT_ID || null;
 const GOOGLE_CLIENT_SECRET = process.env.TENON_GOOGLE_CLIENT_SECRET || null;
 const SESSION_SECRET = process.env.TENON_SESSION_SECRET || null;
@@ -553,6 +556,8 @@ function hostedNavHtml(ctx) {
     <a href="${base}/">${esc(ctx.workspace?.name || 'Workspace')}</a>
     <a href="${base}/settings/keys">keys</a>
     ${ownerLinks}
+    <a href="/agents.md">agent docs</a>
+    <a href="${FEEDBACK_URL}" target="_blank" rel="noopener">feedback</a>
     <span style="margin-left:auto">${who}</span>
     <form method="post" action="/logout" style="display:inline">
       ${hiddenCsrf(ctx)}
@@ -1063,6 +1068,15 @@ function renderNotFoundPage(message) {
 // ---------------------------------------------------------------------------
 // HTTP handlers
 // ---------------------------------------------------------------------------
+
+function sendMarkdown(res, status, text) {
+  res.writeHead(status, {
+    'content-type': 'text/markdown; charset=utf-8',
+    'cache-control': 'public, max-age=300',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end(text);
+}
 
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload, null, 2);
@@ -2005,7 +2019,7 @@ async function renderKeysPage(workspace, ctx, { createdKey = null } = {}) {
     : '<div class="empty">No API keys yet.</div>';
   return hostedPageShell('API keys', `
     <h1>API keys</h1>
-    <div class="sub">Workspace ${esc(workspace.name)} · agents use <code>Authorization: Bearer &lt;key&gt;</code></div>
+    <div class="sub">Workspace ${esc(workspace.name)} · agents use <code>Authorization: Bearer &lt;key&gt;</code> · give them the onboarding doc: <a href="/agents.md">/agents.md</a></div>
     ${createdBanner}
     <div class="card">
       <form method="post" action="${ctx.base}/settings/keys" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
@@ -2824,6 +2838,22 @@ const server = http.createServer(async (req, res) => {
       throw new HttpError(400, 'Invalid URL encoding');
     }
     const method = req.method || 'GET';
+
+    // Public agent onboarding doc: no auth, available on every surface/mode.
+    if (seg.length === 1 && seg[0] === 'agents.md') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      if (method === 'HEAD') {
+        res.writeHead(200, {
+          'content-type': 'text/markdown; charset=utf-8',
+          'cache-control': 'public, max-age=300',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end();
+      } else {
+        sendMarkdown(res, 200, AGENT_DOC_MD);
+      }
+      return;
+    }
 
     if (SURFACE === 'api' && !(seg[0] === 'api' || (seg.length === 1 && seg[0] === 'health'))) {
       throw new HttpError(404, 'Not found');

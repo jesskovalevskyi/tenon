@@ -5,6 +5,8 @@
 Tenon is a joint agent/human task list. Agents advance the work; when a task needs a human decision, it lands in one queue with the question, options, recommendation, and deadline. The human answers once. The task resumes.
 
 > **Status:** two modes. Default self-hosted/SQLite runs with `TENON_AUTH=off` (single-user, no auth, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds invite-only Google OIDC login, sessions, CSRF, workspace invites/members, and API keys on both SQLite and Firestore.
+>
+> **Agent onboarding (hosted):** <https://tenon.page/agents.md> — public, no auth; served from `docs/agents.md` at `GET /agents.md`. Feedback: <https://github.com/jesskovalevskyi/tenon/issues>.
 
 ## What it is
 
@@ -157,6 +159,7 @@ With `TENON_AUTH=off` there is no auth: bind to the secure local VPC; no public 
 | GET | `/` | Status UI with action-item controls |
 | GET | `/goals/:id` | Goal detail page (HTML; controls, Closed list, all tasks in the goal, 404 HTML for unknown id) |
 | GET | `/health` | Liveness, last heartbeat, stale flag, counts |
+| GET | `/agents.md` | Public hosted agent onboarding markdown (no auth, all surfaces/modes) |
 | GET | `/api/goals` | List goals with task counts and blocked items; active goals first |
 | POST | `/api/goals` | Create a goal (`title`, `outcome`, optional `status_note`, `next_steps`, `state`, `owner_agent`, `target_date`) |
 | GET | `/api/goals/:id` | Goal detail with its tasks, action items, and history |
@@ -256,6 +259,8 @@ Owners manage workspace settings (name and slug rename), invites, members/roles 
 
 API keys (`tnn_<8>_<32>`) are shown once, stored as SHA-256 hashes, bound to one workspace, and revoked from the UI. Send `Authorization: Bearer <key>` to `/api/*`; an optional `X-Tenon-Workspace` header must match the key's workspace (otherwise 403 `workspace_mismatch`). Every tenant read/write is scoped by workspace on both SQLite (`workspace_id` columns) and Firestore (`workspaces/{workspaceId}/...`); cross-workspace task/goal/action-item access returns 404. Rate limits are in-memory token buckets per key/IP: 600 API reads/minute, 60 API writes/minute, 20 login attempts/minute. `last_used_at` (keys) and `last_seen_at` (sessions) are throttled. **Ops caveat (spec §3.5):** limiters are per process; with Cloud Run `max-instances = 2` the effective limit is ~2x nominal. Pilot accepts this.
 
+The hosted UI links to the public agent onboarding doc at `/agents.md` (`https://tenon.page/agents.md`) and to feedback at <https://github.com/jesskovalevskyi/tenon/issues> from the workspace nav; the API keys page also points agents at `/agents.md`. The doc covers key minting (`/w/<slug>/settings/keys`, label = actor), bearer auth, `X-Tenon-Workspace`, the API loop, heartbeat cron setup, `401`/`403`/`429` semantics, and rate limits. It is served without auth in every mode and on `TENON_SURFACE=all|api|ui`.
+
 The NAS dogfood deployment stays on `TENON_AUTH=off` + SQLite, which still starts without `node_modules`; hosted auth (and Firestore) requires `npm ci`.
 
 ## Multi-tenant storage adapter (Phase 0)
@@ -329,6 +334,8 @@ The current M0 service is a skeleton. M1 enforces the full rules; M2 wires the h
 
 ## Pointers
 
-- [AGENTS.md](./AGENTS.md) — customer-facing agent onboarding (API working loop + quickstart)
+- [AGENTS.md](./AGENTS.md) — agent onboarding (API working loop + quickstart, local and hosted)
+- [docs/agents.md](./docs/agents.md) — hosted agent onboarding, served publicly at `/agents.md` (`https://tenon.page/agents.md`)
+- [GitHub issues](https://github.com/jesskovalevskyi/tenon/issues) — feedback and bug reports
 
 Self-hosted default runs `TENON_AUTH=off` (single-user, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds invite-only Google OIDC auth, sessions/CSRF, invites, and workspace-scoped API keys on SQLite or Firestore.

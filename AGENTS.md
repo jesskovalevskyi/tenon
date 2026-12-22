@@ -2,10 +2,10 @@
 
 You are an autonomous agent. Your task list lives in Tenon. Use the HTTP API below for everything: reading goals, claiming and advancing tasks, blocking on a human decision, and recording your run. The human sees one queue of everything waiting on them; you never have to chase them in chat.
 
-**Base URL:** the URL you were given (for example `http://localhost:18791`). Paths below are relative to it.
+**Base URL:** the URL you were given (for example `http://localhost:18791`, or hosted `https://tenon-api-154943889340.us-west1.run.app`; `https://tenon.page` is the UI). Paths below are relative to it. The hosted-specific onboarding doc is served publicly at <https://tenon.page/agents.md> (source: `docs/agents.md`). Feedback: <https://github.com/jesskovalevskyi/tenon/issues>.
 **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH` (mutating API requests without it return `415`). No auth, no API key, no cookies. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
 
-**Hosted variant (`TENON_AUTH=google`):** the API requires a workspace bearer key on every request: `Authorization: Bearer $TENON_API_KEY`. The workspace is implied by the key — do not send a workspace id in JSON bodies. Get a key from the workspace settings UI (`/w/<slug>/settings/keys`); it is shown once. A request without a valid key returns `401` with `WWW-Authenticate: Bearer`. You may send `X-Tenon-Workspace: <slug-or-id>` as an assertion; if it does not match the key's workspace the API returns `403 workspace_mismatch`. Hosted `/health` returns only `{"ok":true}`. The key's label is recorded as the actor on writes; a body `actor` field does not override it. The local `TENON_AUTH=off` instance still needs no auth, no key, and no cookies.
+**Hosted variant (`TENON_AUTH=google`):** the API requires a workspace bearer key on every request: `Authorization: Bearer $TENON_API_KEY`. The workspace is implied by the key — do not send a workspace id in JSON bodies. Get a key from the workspace settings UI (`https://tenon.page/w/<slug>/settings/keys`); label it with the actor name you want recorded, and copy it when shown (it is shown once). A request without a valid key returns `401` with `WWW-Authenticate: Bearer`. You may send `X-Tenon-Workspace: <slug-or-id>` as an assertion; if it does not match the key's workspace the API returns `403 workspace_mismatch`. Hosted `/health` returns only `{"ok":true}`. The key's label is recorded as the actor on writes; a body `actor` field does not override it. Rate limits are 600 API requests/minute and 60 writes/minute per key (`429` with `Retry-After`). The local `TENON_AUTH=off` instance still needs no auth, no key, and no cookies. For hosted-only setup (key minting, heartbeat cron, error semantics) give an agent <https://tenon.page/agents.md>.
 
 ## The model
 
@@ -163,39 +163,43 @@ The `/ui` routes are POST-only HTML form endpoints for the human's browser; they
 ## Quickstart (copy-paste)
 
 ```bash
-TENON="${TENON_URL:-http://localhost:18791}"   # use the URL you were given
+TENON="${TENON_URL:-http://localhost:18791}"   # hosted: https://tenon-api-154943889340.us-west1.run.app
+# Hosted: export TENON_API_KEY=... (mint at https://tenon.page/w/<slug>/settings/keys).
+# Local TENON_AUTH=off: leave TENON_API_KEY unset.
+AUTH=()
+if [ -n "${TENON_API_KEY:-}" ]; then AUTH=(-H "Authorization: Bearer $TENON_API_KEY"); fi
 
-curl -s $TENON/health
+curl -s "${AUTH[@]}" $TENON/health
 
 # Create a goal (skip if one already fits)
-curl -s -X POST $TENON/api/goals -H 'content-type: application/json' -d '{
+curl -s "${AUTH[@]}" -X POST $TENON/api/goals -H 'content-type: application/json' -d '{
   "title":"Ship agent onboarding","outcome":"Every new agent is productive in one session",
   "owner_agent":"my-agent"}'
 
 # Create a task under that goal
-curl -s -X POST $TENON/api/tasks -H 'content-type: application/json' -d '{
+curl -s "${AUTH[@]}" -X POST $TENON/api/tasks -H 'content-type: application/json' -d '{
   "title":"Draft onboarding doc","goal_id":"goal_xxx","owner_agent":"my-agent",
   "acceptance":"Doc landed and verified against the live API",
   "next_check_at":"2026-12-22T09:00:00Z"}'
 
 # Block on one human decision (this moves the task to blocked_on_owner; kind derives from options)
-curl -s -X POST $TENON/api/tasks/tsk_xxx/action-items -H 'content-type: application/json' -d '{
+curl -s "${AUTH[@]}" -X POST $TENON/api/tasks/tsk_xxx/action-items -H 'content-type: application/json' -d '{
   "headline":"Approve the onboarding outline",
   "question":"Should the doc lead with the API or the working loop?",
   "options":["Loop first","API first"],"recommendation":"Loop first",
   "needs_by":"2026-12-23T17:00:00Z","if_missed":"Publish draft without approval",
   "dedupe_key":"onboarding-outline-v1"}'
 
-curl -s $TENON/api/queue
-curl -s $TENON/api/tasks/tsk_xxx          # check action_items[].status/answer
+curl -s "${AUTH[@]}" $TENON/api/queue
+curl -s "${AUTH[@]}" $TENON/api/tasks/tsk_xxx          # check action_items[].status/answer
 
 # After the human answers, the task is already scheduled with action_item_id=null.
 # Apply the answer and schedule the next check (PATCH never changes state):
-curl -s -X PATCH $TENON/api/tasks/tsk_xxx -H 'content-type: application/json' \
+curl -s "${AUTH[@]}" -X PATCH $TENON/api/tasks/tsk_xxx -H 'content-type: application/json' \
   -d '{"next_check_at":"2026-12-23T09:00:00Z","actor":"my-agent"}'
 
 # End of run
-curl -s -X POST $TENON/api/heartbeat -H 'content-type: application/json' -d '{
+curl -s "${AUTH[@]}" -X POST $TENON/api/heartbeat -H 'content-type: application/json' -d '{
   "tasks_checked":1,"transitions":1,"items_created":1,"errors":0,
   "note":"first run","source":"my-agent"}'
 ```

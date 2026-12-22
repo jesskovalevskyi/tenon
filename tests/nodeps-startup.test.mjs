@@ -18,6 +18,7 @@ test('TENON_AUTH=off SQLite server starts without node_modules', async () => {
   try {
     fs.copyFileSync(path.join(ROOT, 'server.mjs'), path.join(dir, 'server.mjs'));
     fs.cpSync(path.join(ROOT, 'lib'), path.join(dir, 'lib'), { recursive: true });
+    fs.cpSync(path.join(ROOT, 'docs'), path.join(dir, 'docs'), { recursive: true });
     assert.equal(fs.existsSync(path.join(dir, 'node_modules')), false);
 
     const probe = net.createServer();

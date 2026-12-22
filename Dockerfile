@@ -10,6 +10,7 @@ RUN npm ci --omit=dev
 
 COPY server.mjs ./
 COPY lib ./lib
+COPY docs ./docs
 COPY scripts ./scripts
 
 USER node

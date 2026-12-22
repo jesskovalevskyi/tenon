@@ -65,6 +65,7 @@ test('TENON_SURFACE=api serves only /api/* and /health', async () => {
   try {
     assert.equal((await fetch(`${srv.base}/health`)).status, 200);
     assert.equal((await fetch(`${srv.base}/api/queue`)).status, 200);
+    assert.equal((await fetch(`${srv.base}/agents.md`)).status, 200);
     assert.equal((await fetch(`${srv.base}/`)).status, 404);
     assert.equal((await fetch(`${srv.base}/login`)).status, 404);
     assert.equal((await fetch(`${srv.base}/w/acme/`)).status, 404);
@@ -78,6 +79,7 @@ test('TENON_SURFACE=ui serves UI routes and 404s /api/*', async () => {
   try {
     assert.equal((await fetch(`${srv.base}/health`)).status, 200);
     assert.equal((await fetch(`${srv.base}/`)).status, 200);
+    assert.equal((await fetch(`${srv.base}/agents.md`)).status, 200);
     assert.equal((await fetch(`${srv.base}/api/queue`)).status, 404);
     assert.equal((await fetch(`${srv.base}/api/goals`)).status, 404);
   } finally {

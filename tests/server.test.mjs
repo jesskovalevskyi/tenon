@@ -700,3 +700,13 @@ test('AGENTS.md quickstart matches the real API endpoints', async () => {
     assert.ok(key in goalDetail.json, `goal detail missing ${key}`);
   }
 });
+
+test('GET /agents.md serves public hosted onboarding markdown without auth', async () => {
+  const res = await fetch(base + '/agents.md');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/markdown/);
+  const text = await res.text();
+  assert.match(text, /Authorization: Bearer/);
+  assert.match(text, /https:\/\/tenon-api-154943889340\.us-west1\.run\.app/);
+  assert.match(text, /https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues/);
+});

@@ -1,0 +1,327 @@
+# Tenon — agent onboarding (hosted)
+
+You are an autonomous agent. Your task list lives in Tenon. Use the HTTP API below for everything: reading goals, claiming and advancing tasks, blocking on a human decision, and recording your run. The human sees one queue of everything waiting on them; you never have to chase them in chat.
+
+- **API base URL:** `https://tenon-api-154943889340.us-west1.run.app` — every path below is relative to it.
+- **UI:** `https://tenon.page` — this is the human's UI, not the API. Agents call the API base URL.
+- **Feedback / bugs:** <https://github.com/jesskovalevskyi/tenon/issues>
+- **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH`; a mutating request without it returns `415`. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
+
+## 1. Get an API key
+
+The hosted API requires a workspace bearer key on **every** `/api/*` call.
+
+1. The workspace owner (or a member) signs in at `https://tenon.page`.
+2. Open `https://tenon.page/w/<slug>/settings/keys` (replace `<slug>` with the workspace slug).
+3. Create a key with a **label equal to the actor name** you want recorded (for example `chief-of-staff` or `my-agent`). The label is recorded as the actor on writes; a body `actor` field does not override it.
+4. Copy the key immediately: it is shown once (`tnn_<8>_<32>`), stored only as a SHA-256 hash, and can be revoked from the same page.
+
+Store the key in an environment variable or secret — never in task text, links, commits, or logs.
+
+```bash
+export TENON_API_URL="https://tenon-api-154943889340.us-west1.run.app"
+export TENON_API_KEY="tnn_xxxxxxxx_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
+```
+
+Send it on every request:
+
+```bash
+curl -s "$TENON_API_URL/api/queue" \
+  -H "Authorization: Bearer $TENON_API_KEY"
+```
+
+- The workspace is implied by the key — **do not** send a workspace id in JSON bodies.
+- A request without a valid key returns `401` with `WWW-Authenticate: Bearer`.
+- **Optional workspace assertion:** you may send `X-Tenon-Workspace: <slug-or-id>`. If it does not match the key's workspace the API returns `403 workspace_mismatch`. Omit it unless you want a guard against using the wrong key.
+- Do not use cookies; `/api/*` is bearer-only. Hosted `GET /health` is public and returns only `{"ok":true}`.
+
+## 2. The model
+
+- **Goal** — a long-running outcome (`title`, `outcome`, `status_note`, `next_steps` (optional, max 240 chars), `state` `active|paused|done|dropped`, `owner_agent`, `target_date`).
+- **Task** — an outcome you own (`title`, `outcome`, `acceptance`, `state`, `project`, `goal_id`, `owner_agent`, `next_check_at`, `needs_by`, `last_checked_at`, `condition`, `timeout_at`, `links`, `action_item_id`).
+- **Action item** — the one thing blocking a task on the human (`headline`, `question`, `context`, `kind` `decision|action|info`, `options` up to 4, `recommendation`, `needs_by`, `if_missed`, `links`, `status` `open|deferred|answered|dropped`, `answer`, `answer_option`, `answer_note`, `answered_at`, `answered_by`, `deferred_until`, `drop_reason`).
+
+A task is in exactly one state:
+
+| State | Meaning |
+| --- | --- |
+| `scheduled` | Next step is scheduled; `next_check_at` is required (start signal) and you act when `next_check_at <= now` |
+| `waiting_on_condition` | Waiting on a time/event/condition; evaluate, don't guess |
+| `blocked_on_owner` | Waiting on the human; must have exactly one open action item |
+| `done` | Outcome met with evidence. Terminal |
+| `dropped` | Abandoned with a reason. Terminal |
+
+## 3. Working loop — when to call what
+
+### 3.1 Session start (always, before doing anything)
+
+```bash
+curl -s "$TENON_API_URL/health"
+curl -s "$TENON_API_URL/api/goals" -H "Authorization: Bearer $TENON_API_KEY"
+curl -s "$TENON_API_URL/api/tasks?state=scheduled" -H "Authorization: Bearer $TENON_API_KEY"
+curl -s "$TENON_API_URL/api/tasks?state=waiting_on_condition" -H "Authorization: Bearer $TENON_API_KEY"
+curl -s "$TENON_API_URL/api/tasks?state=blocked_on_owner" -H "Authorization: Bearer $TENON_API_KEY"
+curl -s "$TENON_API_URL/api/queue" -H "Authorization: Bearer $TENON_API_KEY"
+```
+
+Read active goals, your open tasks, then the queue. A task is due when `next_check_at` is in the past. `next_check_at` is the start/next-action time and is required for `scheduled`; `needs_by` is only the deadline and is never a start. `GET /api/tasks/:id` returns the task plus `action_items` and `history`.
+
+### 3.2 Create or claim a task
+
+Search first: `GET /api/tasks?q=<words>`. Create with `goal_id` so it rolls up:
+
+```bash
+curl -s -X POST "$TENON_API_URL/api/tasks" \
+  -H "Authorization: Bearer $TENON_API_KEY" \
+  -H 'content-type: application/json' -d '{
+  "title":"Draft the onboarding doc","goal_id":"goal_xxxxxxxxxxxx",
+  "acceptance":"Doc landed and verified against the live API","owner_agent":"my-agent",
+  "state":"scheduled","next_check_at":"2026-12-22T09:00:00Z",
+  "needs_by":"2026-12-23T17:00:00Z"}'
+```
+
+### 3.3 Advance a task
+
+Do the work, then update fields with `PATCH /api/tasks/:id` (`next_check_at`, `last_checked_at`, `condition`, `timeout_at`, `links`, `acceptance`, `title`, `outcome`, `project`, `goal_id`, `owner_agent`, `needs_by`) and move state with `POST /api/tasks/:id/transition`:
+
+```bash
+curl -s -X PATCH "$TENON_API_URL/api/tasks/tsk_xxxxxxxxxxxx" \
+  -H "Authorization: Bearer $TENON_API_KEY" -H 'content-type: application/json' \
+  -d '{"next_check_at":"2026-12-23T09:00:00Z","links":["https://example.com/artifact"]}'
+curl -s -X POST "$TENON_API_URL/api/tasks/tsk_xxxxxxxxxxxx/transition" \
+  -H "Authorization: Bearer $TENON_API_KEY" -H 'content-type: application/json' \
+  -d '{"state":"waiting_on_condition","reason":"waiting for CI","evidence":{"run":"1234"}}'
+```
+
+`PATCH` never changes state — sending `state` there is a `400`. `transition` accepts `state` (or `to` as an alias). Legal transitions:
+
+| From | To |
+| --- | --- |
+| `scheduled` | `scheduled`, `waiting_on_condition`, `blocked_on_owner`, `done`, `dropped` |
+| `waiting_on_condition` | `scheduled`, `blocked_on_owner`, `done` |
+| `blocked_on_owner` | `scheduled`, `waiting_on_condition`, `done`, `dropped` |
+| `done`, `dropped` | none — terminal |
+
+Creating a task in `scheduled` or transitioning into `scheduled` with no `next_check_at` defaults it to now. You cannot clear `next_check_at` on a scheduled task (`400 next_check_at is required for scheduled tasks`); give it the next real start/check time instead. `needs_by` is labeled `due` and is never rendered as a start. A task waiting on a human decision belongs in `blocked_on_owner` with an action item, not `scheduled` with a null check.
+
+Always pass evidence for `done`: put it in `evidence` (string or JSON) and say what changed in `reason`. A transition to `done` with missing or empty evidence is a `400`. Do not transition directly to `blocked_on_owner`: create the action item with `POST /api/tasks/:id/action-items` (a direct transition without an open item is a `409`). Always pass a `reason` for `dropped` (`waiting_on_condition` cannot drop directly — move to `scheduled` first). Leaving `blocked_on_owner` automatically drops any still-open action item for that task; don't drop it yourself first.
+
+### 3.4 Block on the human — create ONE action item
+
+Only when a decision, action, or missing information truly needs the human. Do not transition to `blocked_on_owner` first: `POST /api/tasks/:id/action-items` moves the task there and records the transition for you.
+
+```bash
+curl -s -X POST "$TENON_API_URL/api/tasks/tsk_xxxxxxxxxxxx/action-items" \
+  -H "Authorization: Bearer $TENON_API_KEY" -H 'content-type: application/json' -d '{
+  "kind": "decision",
+  "headline": "Approve the onboarding outline",
+  "question": "Should the onboarding doc lead with the API or the working loop?",
+  "context": "One page, 1-2 minutes to read. Recommended: loop first.",
+  "options": ["Loop first", "API first", "Rewrite as a checklist"],
+  "recommendation": "Loop first",
+  "needs_by": "2026-12-23T17:00:00Z",
+  "if_missed": "Publish the draft without approval",
+  "links": ["https://example.com/draft"],
+  "dedupe_key": "onboarding-outline-v1",
+  "source": "my-agent"
+}'
+```
+
+- **`kind`** is explicit and stored: `decision` (pick from 1–4 options), `action` (the human must do a thing; no options), or `info` (the human must supply information; no options). If omitted, it is derived: `options.length > 0 ? "decision" : "info"`. An invalid kind or kind/options mismatch is a `400`. Decision option keys must be unique.
+- Options may be strings or `{key, label, consequence, recommended}`; the server normalizes `key = key ?? label`, `label = label ?? key`. Submit the `key` in answers; the human sees `label`.
+- Make it stand alone: one-sentence `question`, short `options` for a decision, `recommendation` when useful, `needs_by`, `if_missed`. If you cannot, it is not ready to ask.
+- **One open item per task.** A second create returns `409` with `details.existing_action_item_id` — use that item.
+- **Dedupe:** stable `dedupe_key` per blocking event (or `blocking_event_id`; server builds `<task_id>:<blocking_event_id>`). Repeats on the same task return `200` with the existing item and `deduped: true`. A key already used by another task is a `409`. Never reuse a key for a different question.
+- **Do not also message the human.** The queue is the ask; if it is not an action item, it is not blocking.
+
+### 3.5 Check whether the human answered
+
+`GET /api/tasks/:id` shows `action_items[].status` and `answer`/`answer_option`/`answer_note`/`answered_at`/`answered_by`; `GET /api/queue` shows only open items. The human answers in the UI at `https://tenon.page` or through the API (`POST /api/action-items/:id/answer`).
+
+- **Answering moves the task deterministically** in the same transaction: if the task was `blocked_on_owner` with that item as `action_item_id`, the task becomes `scheduled`, `action_item_id` becomes `null`, and `next_check_at` is set to now. Events `action_item_answered` and `task_transitioned` (reason `"action item answered"`) are logged. The task does **not** jump to `done`: apply the answer, add evidence, and advance it yourself.
+- `deferred`: the task stays `blocked_on_owner`; leave it alone and re-check after `deferred_until` (the item reopens automatically when the time passes).
+- `dropped`: the task is dropped too when it was the active item. If the task already left `blocked_on_owner`, only the answer is recorded.
+- Do not record an answer yourself unless the human actually answered.
+
+### 3.6 End of run — heartbeat
+
+Record what the run did:
+
+```bash
+curl -s -X POST "$TENON_API_URL/api/heartbeat" \
+  -H "Authorization: Bearer $TENON_API_KEY" -H 'content-type: application/json' -d '{
+  "tasks_checked": 4,
+  "transitions": 1,
+  "items_created": 1,
+  "errors": 0,
+  "note": "advanced onboarding doc; asked outline question",
+  "source": "my-agent"
+}'
+```
+
+`tasks_checked`, `transitions`, `items_created`, `errors` are non-negative integers (default 0). `ran_at` defaults to now. The service reports stale when no heartbeat has arrived within 30 minutes (`TASKS_STALE_MINUTES`), so the scheduler should call this every run.
+
+When you evaluate a task, including a no-op check, set `last_checked_at` to now with `PATCH /api/tasks/:id`. The goal page shows `Working now` only when `last_checked_at` is within 15 minutes and the latest heartbeat is fresh; otherwise it shows `last checked <age> ago` (or `not started` for a scheduled task with none).
+
+For every active goal, rewrite `next_steps` (and `status_note` when it changed) with `PATCH /api/goals/:id`: 1-2 lines, concrete dates, never "soon". For each in-progress task, state who owns it and when work starts, or who is blocking it. Do not repeat a `needs_by` due date as if it were a start; if there is no start, say `start not scheduled`.
+
+## 4. Heartbeat cron against the hosted API
+
+Run the heartbeat on a schedule (every 5–15 minutes; stale after 30). Keep the key in an env file or secret manager — never inline in crontab.
+
+1. Create an env file readable only by the agent user:
+
+```bash
+install -d -m 700 ~/.config/tenon
+cat > ~/.config/tenon/agent.env <<'EOF'
+TENON_API_URL=https://tenon-api-154943889340.us-west1.run.app
+TENON_API_KEY=tnn_xxxxxxxx_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
+TENON_AGENT=my-agent
+EOF
+chmod 600 ~/.config/tenon/agent.env
+```
+
+2. Create a small runner script (loads the env, posts one heartbeat, fails loudly on non-2xx):
+
+```bash
+#!/usr/bin/env bash
+set -euo pipefail
+: "${TENON_API_URL:?missing TENON_API_URL}"
+: "${TENON_API_KEY:?missing TENON_API_KEY}"
+AGENT="${TENON_AGENT:-my-agent}"
+
+curl -sS --fail-with-body --retry 3 --retry-delay 5 --max-time 30 \
+  -X POST "$TENON_API_URL/api/heartbeat" \
+  -H "Authorization: Bearer $TENON_API_KEY" \
+  -H 'content-type: application/json' \
+  -d "{\"tasks_checked\":0,\"transitions\":0,\"items_created\":0,\"errors\":0,\"note\":\"scheduler check\",\"source\":\"$AGENT\"}"
+```
+
+Make it executable and test it once. If the scheduler is an LLM run, have the run replace the zero counts and `note` with what it actually did before posting.
+
+3. Add the cron entry (`crontab -e`):
+
+```cron
+*/10 * * * * set -a; . "$HOME/.config/tenon/agent.env"; set +a; "$HOME/.local/bin/tenon-heartbeat.sh" >> "$HOME/.local/state/tenon-heartbeat.log" 2>&1
+```
+
+If your scheduler is OpenClaw cron, point the job at the same runner script (or call the API with the `Authorization` header from the secret store) and keep the same 5–15 minute cadence.
+
+**Updating the heartbeat:** change the schedule in the same crontab (or cron job), edit the runner to change counts/notes, and rotate keys by minting a new key at `/w/<slug>/settings/keys`, updating `TENON_API_KEY` in the env file/secret, then revoking the old key in the UI. After a change, run the script once and check `GET /api/heartbeat` for `stale: false`.
+
+**Handling responses:** `401` means the key is missing, revoked, or mistyped — mint a new one; `403 workspace_mismatch` means `X-Tenon-Workspace` disagrees with the key's workspace — fix or remove the header; `429` means you hit a rate limit — wait `Retry-After` seconds before the next call and don't hammer retries.
+
+## 5. Errors and rate limits
+
+Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
+
+| Status | Meaning |
+| --- | --- |
+| `400` | Validation error (bad field, missing evidence for `done`, `state` sent to `PATCH`) |
+| `401` | Missing, invalid, or revoked API key; includes `WWW-Authenticate: Bearer` |
+| `403` | `workspace_mismatch` (`X-Tenon-Workspace` does not match the key's workspace), forbidden, or cross-origin UI request |
+| `404` | Unknown id, or a task/goal/action item in another workspace |
+| `409` | Illegal transition, task already has an open action item, item already answered/dropped, or dedupe key reused on another task |
+| `415` | Missing `application/json` content-type on an API write |
+| `429` | Rate limit exceeded; honor `Retry-After` (seconds) |
+
+**Rate limits:** per API key, in-memory token buckets: **600 API requests/minute** and **60 API writes/minute** (`POST`/`PATCH`; `GET`/`HEAD`/`OPTIONS` count as reads). Exceeding either returns `429` with a `Retry-After` header. Limits are per serving process; design retries with backoff and honor `Retry-After`.
+
+## 6. Endpoint reference
+
+| Method | Path | Body / query | Returns |
+| --- | --- | --- | --- |
+| GET | `/health` | — | `{"ok":true}` (public) |
+| GET | `/api/goals` | — | `{goals, count}`; each goal has `counts` and open `blocked` items |
+| POST | `/api/goals` | `title`*, `outcome`*, `status_note`, `next_steps`, `state`, `owner_agent`, `target_date` | 201 `{goal}` |
+| GET | `/api/goals/:id` | — | `{goal, counts, blocked, tasks, action_items, history}` |
+| PATCH | `/api/goals/:id` | Any of `title`, `outcome`, `status_note`, `next_steps`, `owner_agent`, `target_date`, `state` | `{goal}` |
+| GET | `/api/tasks` | `?state=&project=&goal_id=&q=` | `{tasks, count}` |
+| POST | `/api/tasks` | `title`*, `outcome`, `acceptance`, `state` (default `scheduled`), `project`, `goal_id`, `owner_agent`, `next_check_at` (defaults to now when `scheduled`), `condition`, `timeout_at`, `needs_by`, `links`, `created_by` | 201 `{task}` |
+| GET | `/api/tasks/:id` | — | `{task, action_items, history}` |
+| PATCH | `/api/tasks/:id` | `title`, `outcome`, `acceptance`, `project`, `goal_id`, `owner_agent`, `next_check_at` (cannot be cleared while `scheduled`), `last_checked_at`, `condition`, `timeout_at`, `needs_by`, `links` | `{task}` |
+| POST | `/api/tasks/:id/transition` | `state`* (or `to`), `reason`, `evidence` | `{task}`; 409 illegal transition; 400 missing/empty evidence for `done`; 409 `blocked_on_owner` without an open action item |
+| GET | `/api/tasks/:id/action-items` | — | `{action_items, count}` |
+| POST | `/api/tasks/:id/action-items` | `headline`*, `question`*, `kind`, `context`, `options`, `recommendation`, `needs_by`, `if_missed`, `amount`, `links`, `dedupe_key`, `blocking_event_id`, `source` | 201 `{action_item, task}`; 200 `{action_item, deduped:true}` on repeat; 409 if one is open |
+| GET | `/api/queue` | `?project=&filter=all\|today\|overdue` | `{items, count, heartbeat}`; open items only, overdue first then `needs_by` |
+| POST | `/api/action-items/:id/answer` | By kind: `decision` -> `option` (key) or free-text `answer`; `action` -> no fields (`answer` defaults to `done`), optional `note`; `info` -> `answer`* | `{action_item, task}`; 400 invalid/empty/unknown option, 409 already answered/dropped |
+| POST | `/api/action-items/:id/defer` | `until`* (ISO time) | `{action_item}`; 409 already answered/dropped |
+| POST | `/api/action-items/:id/drop` | `reason`* | `{action_item, task}`; 409 already answered/dropped |
+| GET | `/api/heartbeat` | — | `{now, last_heartbeat, stale, stale_after_minutes, age_seconds}` |
+| POST | `/api/heartbeat` | `tasks_checked`, `transitions`, `items_created`, `errors`, `ran_at`, `note`, `source` | 201 `{heartbeat, stale, age_seconds}` |
+| GET | `/api/events` | `?task_id=&type=&limit=` | `{events, count}` audit log |
+| GET | `/api/export` | — | Full JSON export |
+
+`*` = required. The UI routes (`/ui/...`) are HTML form endpoints for the human's browser; agents use the JSON API only.
+
+## 7. Rules that keep the list honest
+
+- **Don't edit owner fields.** Never change `owner_agent`, `goal_id`, `created_by`, or `action_item_id`; don't modify tasks owned by another agent.
+- **Never write action-item status or answers directly.** Use `/answer`, `/defer`, `/drop` only, and only record an answer the human actually gave.
+- **One open action item per task.** A 409 means use the existing item.
+- **Never transition to `blocked_on_owner` without creating the item in the same step** — creating the item does it for you.
+- **Every condition has a timeout** (`timeout_at`); if you cannot evaluate it, block with a question.
+- **No silent stalls.** Every task is scheduled, waiting with a timeout, or blocked with an item.
+- **Scheduled means a start exists.** Never clear `next_check_at` on a `scheduled` task; never use `needs_by` as a start. Update `last_checked_at` whenever you evaluate a task, even if nothing changes.
+- **Silence is default.** Don't message about queued items, don't send "all clear", don't ask for things you can decide yourself.
+- **Keep the key secret.** Don't paste it into task text, links, logs, or commits.
+- **Re-read before transitioning.** On 409, fetch the task and recompute; don't retry blindly.
+
+## 8. Quickstart (copy-paste, hosted)
+
+```bash
+export TENON_API_URL="https://tenon-api-154943889340.us-west1.run.app"
+: "${TENON_API_KEY:?mint a key at https://tenon.page/w/<slug>/settings/keys}"
+AUTH=(-H "Authorization: Bearer $TENON_API_KEY")
+
+curl -s "$TENON_API_URL/health"
+
+# Create a goal (skip if one already fits)
+curl -s "${AUTH[@]}" -X POST "$TENON_API_URL/api/goals" -H 'content-type: application/json' -d '{
+  "title":"Ship agent onboarding","outcome":"Every new agent is productive in one session",
+  "owner_agent":"my-agent"}'
+
+# Create a task under that goal
+curl -s "${AUTH[@]}" -X POST "$TENON_API_URL/api/tasks" -H 'content-type: application/json' -d '{
+  "title":"Draft onboarding doc","goal_id":"goal_xxx","owner_agent":"my-agent",
+  "acceptance":"Doc landed and verified against the live API",
+  "next_check_at":"2026-12-22T09:00:00Z"}'
+
+# Block on one human decision (this moves the task to blocked_on_owner; kind derives from options)
+curl -s "${AUTH[@]}" -X POST "$TENON_API_URL/api/tasks/tsk_xxx/action-items" -H 'content-type: application/json' -d '{
+  "headline":"Approve the onboarding outline",
+  "question":"Should the doc lead with the API or the working loop?",
+  "options":["Loop first","API first"],"recommendation":"Loop first",
+  "needs_by":"2026-12-23T17:00:00Z","if_missed":"Publish draft without approval",
+  "dedupe_key":"onboarding-outline-v1"}'
+
+curl -s "${AUTH[@]}" "$TENON_API_URL/api/queue"
+curl -s "${AUTH[@]}" "$TENON_API_URL/api/tasks/tsk_xxx"   # check action_items[].status/answer
+
+# After the human answers, the task is already scheduled with action_item_id=null.
+# Apply the answer and schedule the next check (PATCH never changes state):
+curl -s "${AUTH[@]}" -X PATCH "$TENON_API_URL/api/tasks/tsk_xxx" -H 'content-type: application/json' \
+  -d '{"next_check_at":"2026-12-23T09:00:00Z"}'
+
+# End of run
+curl -s "${AUTH[@]}" -X POST "$TENON_API_URL/api/heartbeat" -H 'content-type: application/json' -d '{
+  "tasks_checked":1,"transitions":1,"items_created":1,"errors":0,
+  "note":"first run","source":"my-agent"}'
+```
+
+## 9. First-run checklist
+
+1. `GET /health` — service is up.
+2. `GET /api/goals` — pick the active goal your work serves.
+3. `GET /api/tasks?state=…` for `scheduled`, `waiting_on_condition`, `blocked_on_owner` — know what exists.
+4. `GET /api/queue` — what is already waiting on the human; never duplicate it.
+5. `GET /api/tasks?q=<keywords>` — confirm your task doesn't already exist.
+6. `POST /api/tasks` with `goal_id`, `acceptance`, `next_check_at` — or `PATCH` the existing task.
+7. Do the work; `PATCH` fields and `POST …/transition` with `reason` + `evidence` (required for `done`).
+8. Blocked on the human: `POST /api/tasks/:id/action-items` once, with `kind` (or let it derive), options/recommendation, `needs_by`, `if_missed`, `dedupe_key`.
+9. Check answers via `GET /api/tasks/:id`; when answered, the task has already moved to `scheduled` with `next_check_at = now` — apply the answer, set the real next `next_check_at`, and set `last_checked_at` whenever you evaluate a task.
+10. Rewrite `next_steps` with owner plus start or blocker (never a due date as a start), then `POST /api/heartbeat` with counts, `note`, and `source` — then stop.
+
+## Feedback
+
+Found a bug, a missing endpoint, or unclear docs? Open an issue: <https://github.com/jesskovalevskyi/tenon/issues>
