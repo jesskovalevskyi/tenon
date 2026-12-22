@@ -52,7 +52,8 @@ use.
 
 Tenon is provided "as is" and "as available", without warranties of any kind. We do not promise
 any particular uptime, that it will be free of errors, or that data will never be lost — keep your
-own copy of anything important; you can export workspace data at any time through `/api/export`.
+own copy of anything important; you can export your workspace's goals, tasks, action items,
+events and heartbeats at any time through `/api/export`.
 We may change, limit or discontinue features, and will give reasonable notice of a material change
 that affects you.
 
@@ -68,8 +69,9 @@ negligence or willful misconduct.
 ### Termination
 
 You can stop using Tenon at any time and ask us to delete your workspace or account. We may
-suspend or end access for a breach of these terms or if we stop offering the service. Sections on
-your content, liability and governing law survive termination.
+suspend or end access for a breach of these terms or if we stop offering the service. If we stop
+offering the service, we will give reasonable notice so you can export your data. Sections on your
+content, liability and governing law survive termination.
 
 ### Governing law
 
@@ -87,8 +89,8 @@ means you accept the updated terms.
 ### General
 
 If any provision of these terms is held unenforceable, the remaining provisions stay in effect. Our
-failure to enforce a provision is not a waiver. These terms are the entire agreement between you
-and us about the hosted service.
+failure to enforce a provision is not a waiver. These terms and the Privacy Policy are the entire
+agreement between you and us about the hosted service.
 
 ### Contact
 

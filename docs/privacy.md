@@ -19,7 +19,7 @@ items, answers, heartbeats, comments and event history. API keys are stored as a
 a short public prefix and label.
 
 **Invites.** When a workspace owner invites someone, we store the invitee's email address and
-role until the invite is accepted, revoked or expires, and we keep an audit record of the invite.
+role in the workspace's invite history, and we keep an audit record of the invite.
 
 **Technical data.** Our servers record the IP address, request ID, time and action for sign-in,
 sign-out, invite, key, member and workspace changes, together with the actor, target and metadata
@@ -56,7 +56,7 @@ sign-in. We disclose data otherwise only if the law requires it.
 
 ### How long we keep it
 
-We keep workspace data until you delete the workspace or ask us to delete it. We will complete a
+We keep workspace data until you ask us to delete the workspace or account. We will complete a
 deletion request within 30 days, apart from records we must keep for security or legal reasons.
 
 Sign-in sessions expire after 7 days and pending sign-in states after 10 minutes.
@@ -68,9 +68,9 @@ Google Cloud request logs are kept in Cloud Logging for up to 30 days.
 ### Your choices
 
 You can export your workspace's goals, tasks, action items, events and heartbeats at any time
-(`/api/export` with your API key), correct your workspace data in the app, or ask us for a copy of
-your account and membership data, or ask us to delete your account or workspace, by writing to the
-address below.
+(`/api/export` with your API key), correct workspace settings in the app, correct task and goal
+data through the API, or ask us for a copy of your account and membership data, or ask us to
+delete your account or workspace, by writing to the address below.
 
 If you are in the EEA or UK, you also have the right to access, correct, delete, restrict or object
 to our processing of your personal data, to receive a copy of it in a portable format, and to
