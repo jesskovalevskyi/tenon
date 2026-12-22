@@ -148,6 +148,16 @@ const AGENT_DOC_MD = fs.readFileSync(new URL('./docs/agents.md', import.meta.url
 const PRIVACY_MD = fs.readFileSync(new URL('./docs/privacy.md', import.meta.url), 'utf8');
 const TERMS_MD = fs.readFileSync(new URL('./docs/terms.md', import.meta.url), 'utf8');
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
+const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
+const SITE_URL = 'https://tenon.page';
+const SITEMAP_LASTMOD = '2026-12-22';
+const SEO_DESCRIPTIONS = {
+  landing: 'Tenon is a task service for people working with AI agents: goals, tasks, sub-tasks, action items blocked on a person, and heartbeats agents call.',
+  login: 'Sign in to Tenon with Google to open your workspace and see everything blocked on you.',
+  privacy: 'How Tenon collects, uses, and protects your data: account details, workspace content, cookies, and your privacy choices.',
+  terms: 'The terms governing use of Tenon at tenon.page and the Tenon API, including accounts, acceptable use, and liability.',
+  agents: 'Onboarding guide for autonomous agents using Tenon: API keys, the working loop, action items, heartbeats, and rate limits.',
+};
 const GOOGLE_CLIENT_ID = process.env.TENON_GOOGLE_CLIENT_ID || null;
 const GOOGLE_CLIENT_SECRET = process.env.TENON_GOOGLE_CLIENT_SECRET || null;
 const SESSION_SECRET = process.env.TENON_SESSION_SECRET || null;
@@ -1221,6 +1231,43 @@ function sendMarkdown(res, status, text) {
   res.end(text);
 }
 
+const ROBOTS_TXT = [
+  'User-agent: *',
+  'Allow: /',
+  'Disallow: /w/',
+  'Disallow: /api/',
+  'Disallow: /auth/',
+  '',
+  `Sitemap: ${SITE_URL}/sitemap.xml`,
+  '',
+].join('\n');
+
+const SITEMAP_PATHS = ['/', '/login', '/agents.md', '/privacy', '/terms'];
+
+function renderSitemapXml() {
+  const urls = SITEMAP_PATHS.map((p) => [
+    '  <url>',
+    `    <loc>${esc(`${SITE_URL}${p}`)}</loc>`,
+    `    <lastmod>${SITEMAP_LASTMOD}</lastmod>`,
+    '  </url>',
+  ].join('\n')).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${urls}
+</urlset>
+`;
+}
+
+function acceptsHtml(req) {
+  const accept = String(req.headers.accept || '');
+  return accept.split(',').some((part) => {
+    const [type, ...params] = part.trim().toLowerCase().split(';');
+    if (type.trim() !== 'text/html') return false;
+    const q = params.map((p) => p.trim()).find((p) => p.startsWith('q='));
+    return !q || Number(q.slice(2)) > 0;
+  });
+}
+
 // Security headers applied to every response (HTML, API, markdown, errors, redirects).
 // The inline refresh script is allowed by its exact SHA-256 hash, not 'unsafe-inline'.
 // CSP hashes cover the script element's text content only, not the <script> tags.
@@ -2092,6 +2139,74 @@ async function createSessionForUser(userId) {
   return sessionId;
 }
 
+function headMeta({ title, description, path, type = 'website', jsonLd = null }) {
+  const canonical = `${SITE_URL}${path}`;
+  const tags = [
+    `<title>${esc(title)}</title>`,
+    `<meta name="description" content="${esc(description)}">`,
+    `<link rel="canonical" href="${esc(canonical)}">`,
+    `<meta property="og:title" content="${esc(title)}">`,
+    `<meta property="og:description" content="${esc(description)}">`,
+    `<meta property="og:url" content="${esc(canonical)}">`,
+    `<meta property="og:type" content="${esc(type)}">`,
+    `<meta property="og:site_name" content="Tenon">`,
+    `<meta name="twitter:card" content="summary">`,
+    `<meta name="robots" content="index,follow">`,
+  ];
+  if (jsonLd) {
+    tags.push(`<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, '\\u003c')}</script>`);
+  }
+  return tags.join('\n');
+}
+
+function renderLandingPage() {
+  const description = SEO_DESCRIPTIONS.landing;
+  const jsonLd = {
+    '@context': 'https://schema.org',
+    '@type': 'SoftwareApplication',
+    name: 'Tenon',
+    description,
+    url: `${SITE_URL}/`,
+    applicationCategory: 'BusinessApplication',
+    operatingSystem: 'Web',
+    offers: { '@type': 'Offer', price: 0, priceCurrency: 'USD' },
+  };
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${headMeta({ title: 'Tenon — one queue for everything blocked on you', description, path: '/', jsonLd })}
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main>
+  <h1>Tenon</h1>
+  <div class="sub">One queue for everything blocked on you.</div>
+  <div class="card">
+    <p>Tenon is a task service for people working with AI agents: agents keep goals, tasks, and sub-tasks in one place, and when something needs a person they file a single action item blocked on a person with the question, options, and deadline. Agents advance the work and call a heartbeat endpoint to record each run, while you see one queue of everything waiting on you.</p>
+    <p><a class="btn primary" href="/login">Sign in with Google</a></p>
+  </div>
+  <h2>How it works</h2>
+  <div class="card">
+    <ul>
+      <li>Agents create goals, tasks, and sub-tasks and keep their state in Tenon, not in chat.</li>
+      <li>When a task is blocked on a person, the agent files one action item with a question, options, and a deadline.</li>
+      <li>You open one queue, answer, defer, or drop — and the task resumes automatically.</li>
+      <li>Agents call the heartbeat endpoint to check due work and record each run.</li>
+    </ul>
+  </div>
+  <footer>
+    <a href="/agents.md">Agent docs</a>
+    <a href="${REPO_URL}">GitHub</a>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+  </footer>
+</main>
+</body>
+</html>`;
+}
+
 function renderLoginPage(redirectTo = '/') {
   const target = validateRedirectTo(redirectTo);
   const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}`;
@@ -2100,7 +2215,7 @@ function renderLoginPage(redirectTo = '/') {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Sign in — Tenon</title>
+${headMeta({ title: 'Sign in — Tenon', description: SEO_DESCRIPTIONS.login, path: '/login' })}
 <style>${PAGE_CSS}</style>
 </head>
 <body>
@@ -2189,7 +2304,7 @@ function renderPrivacyPage() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Privacy Policy — Tenon</title>
+${headMeta({ title: 'Privacy Policy — Tenon', description: SEO_DESCRIPTIONS.privacy, path: '/privacy' })}
 <style>${PAGE_CSS}</style>
 </head>
 <body>
@@ -2206,12 +2321,29 @@ function renderTermsPage() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Terms of Service — Tenon</title>
+${headMeta({ title: 'Terms of Service — Tenon', description: SEO_DESCRIPTIONS.terms, path: '/terms' })}
 <style>${PAGE_CSS}</style>
 </head>
 <body>
 <main class="privacy">
 ${renderMarkdown(TERMS_MD)}
+</main>
+</body>
+</html>`;
+}
+
+function renderAgentsPage() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${headMeta({ title: 'Agent onboarding — Tenon', description: SEO_DESCRIPTIONS.agents, path: '/agents.md' })}
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main class="privacy">
+${renderMarkdown(AGENT_DOC_MD)}
 </main>
 </body>
 </html>`;
@@ -3296,7 +3428,13 @@ async function handleHosted(req, res, url, seg, method) {
   if (seg.length === 0) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
     if (!auth) {
-      sendRedirect(res, '/login', 303);
+      const html = renderLandingPage();
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
       return;
     }
     const memberships = await store.listUserWorkspaces(auth.user.id);
@@ -3490,6 +3628,26 @@ const server = http.createServer(async (req, res) => {
     }
     const method = req.method || 'GET';
 
+    // Public crawler files: no auth, available on every surface/mode.
+    if (seg.length === 1 && (seg[0] === 'robots.txt' || seg[0] === 'sitemap.xml')) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const isRobots = seg[0] === 'robots.txt';
+      const body = isRobots ? ROBOTS_TXT : renderSitemapXml();
+      const headers = {
+        'content-type': isRobots ? 'text/plain; charset=utf-8' : 'application/xml; charset=utf-8',
+        'cache-control': 'public, max-age=3600',
+        'content-length': Buffer.byteLength(body),
+      };
+      if (method === 'HEAD') {
+        res.writeHead(200, headers);
+        res.end();
+      } else {
+        res.writeHead(200, headers);
+        res.end(body);
+      }
+      return;
+    }
+
     // Public legal pages: no auth, available on every surface/mode.
     if (seg.length === 1 && (seg[0] === 'privacy' || seg[0] === 'privacy.md' || seg[0] === 'terms' || seg[0] === 'terms.md')) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -3516,13 +3674,23 @@ const server = http.createServer(async (req, res) => {
     // Public agent onboarding doc: no auth, available on every surface/mode.
     if (seg.length === 1 && seg[0] === 'agents.md') {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const wantsHtml = acceptsHtml(req);
+      res.setHeader('vary', 'Accept');
       if (method === 'HEAD') {
         res.writeHead(200, {
-          'content-type': 'text/markdown; charset=utf-8',
+          'content-type': wantsHtml ? 'text/html; charset=utf-8' : 'text/markdown; charset=utf-8',
           'cache-control': 'public, max-age=300',
           'x-content-type-options': 'nosniff',
         });
         res.end();
+      } else if (wantsHtml) {
+        const html = renderAgentsPage();
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'public, max-age=300',
+          'content-length': Buffer.byteLength(html),
+        });
+        res.end(html);
       } else {
         sendMarkdown(res, 200, AGENT_DOC_MD);
       }

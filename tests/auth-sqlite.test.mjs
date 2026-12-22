@@ -184,8 +184,11 @@ test('anonymous requests: hosted health, login page, redirects, API 401', async 
   assert.deepEqual(health.json, { ok: true });
 
   const root = await req('GET', '/');
-  assert.equal(root.status, 303);
-  assert.equal(root.location, '/login');
+  assert.equal(root.status, 200);
+  assert.match(root.headers.get('content-type'), /text\/html/);
+  assert.match(root.text, /<h1>Tenon<\/h1>/);
+  assert.match(root.text, /Sign in with Google/);
+  assertSecurityHeaders(root, 'landing /');
 
   const wsPage = await req('GET', '/w/acme/');
   assert.equal(wsPage.status, 303);

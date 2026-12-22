@@ -99,8 +99,9 @@ test('TENON_SURFACE=ui serves UI routes and 404s /api/*', async () => {
   try {
     assert.equal((await fetch(`${srv.base}/health`)).status, 200);
     const root = await fetch(`${srv.base}/`, { redirect: 'manual' });
-    assert.equal(root.status, 303);
-    assert.equal(root.headers.get('location'), '/login');
+    assert.equal(root.status, 200);
+    assert.match(root.headers.get('content-type'), /text\/html/);
+    assert.match(await root.text(), /<h1>Tenon<\/h1>/);
     assert.equal((await fetch(`${srv.base}/login`)).status, 200);
     assert.equal((await fetch(`${srv.base}/agents.md`)).status, 200);
     assert.equal((await fetch(`${srv.base}/terms`)).status, 200);
