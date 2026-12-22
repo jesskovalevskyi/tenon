@@ -381,6 +381,52 @@ test('hierarchy: done guard, last-child bump, drop cascade, counts invariants', 
   assert.equal(g2Detail.json.blocked.length, 0);
 });
 
+test('hierarchy: PATCH and transition responses include subtasks rollup for parents', async () => {
+  const goal = await makeGoal();
+  const parent = await makeTask({
+    goal_id: goal.id, title: uniq('ShapeParent'), next_check_at: iso(DAY),
+  });
+  const child = await makeTask({
+    title: uniq('ShapeChild'), parent_id: parent.id, next_check_at: iso(DAY),
+  });
+  const openRollup = {
+    total: 1, done: 0, dropped: 0, in_progress: 1, blocked_on_owner: 0, all_closed: false,
+  };
+
+  const detail = await api('GET', `/api/tasks/${parent.id}`);
+  assert.equal(detail.status, 200, detail.text);
+  assert.deepEqual(detail.json.task.subtasks, openRollup);
+
+  const renamed = uniq('ShapeParentRenamed');
+  let r = await api('PATCH', `/api/tasks/${parent.id}`, { title: renamed });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.task.title, renamed);
+  assert.deepEqual(r.json.task.subtasks, openRollup);
+
+  r = await api('POST', `/api/tasks/${parent.id}/transition`, {
+    state: 'waiting_on_condition', reason: 'shape test',
+  });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.task.state, 'waiting_on_condition');
+  assert.deepEqual(r.json.task.subtasks, openRollup);
+
+  // Leaf transition still returns subtasks: null.
+  r = await api('POST', `/api/tasks/${child.id}/transition`, {
+    state: 'done', evidence: 'child done', reason: 'finished',
+  });
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.json.task.subtasks, null);
+
+  // Transition response reflects the updated rollup after the child closes.
+  r = await api('POST', `/api/tasks/${parent.id}/transition`, {
+    state: 'done', evidence: 'all children done', reason: 'finished',
+  });
+  assert.equal(r.status, 200, r.text);
+  assert.deepEqual(r.json.task.subtasks, {
+    total: 1, done: 1, dropped: 0, in_progress: 0, blocked_on_owner: 0, all_closed: true,
+  });
+});
+
 test('hierarchy: goal page nesting, auto-expand, hints, breadcrumbs, all tasks tree order', async () => {
   const goal = await makeGoal({ title: uniq('Nested goal') });
   const parent = await makeTask({

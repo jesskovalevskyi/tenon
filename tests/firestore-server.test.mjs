@@ -166,3 +166,38 @@ test('workspace_id in PATCH body is rejected with 400', async () => {
   });
   assert.equal(patchGoal.status, 400);
 });
+
+test('PATCH and transition responses include subtasks rollup for parent tasks', async () => {
+  const goalRes = await api('POST', '/api/goals', { title: uniq('RollupGoal'), outcome: 'O' });
+  assert.equal(goalRes.status, 201, goalRes.text);
+  const parentRes = await api('POST', '/api/tasks', {
+    title: uniq('RollupParent'),
+    goal_id: goalRes.json.goal.id,
+    next_check_at: new Date(Date.now() + 86400_000).toISOString(),
+  });
+  assert.equal(parentRes.status, 201, parentRes.text);
+  const parent = parentRes.json.task;
+  const childRes = await api('POST', '/api/tasks', {
+    title: uniq('RollupChild'),
+    parent_id: parent.id,
+    next_check_at: new Date(Date.now() + 86400_000).toISOString(),
+  });
+  assert.equal(childRes.status, 201, childRes.text);
+
+  const expected = {
+    total: 1, done: 0, dropped: 0, in_progress: 1, blocked_on_owner: 0, all_closed: false,
+  };
+  const detail = await api('GET', `/api/tasks/${parent.id}`);
+  assert.equal(detail.status, 200, detail.text);
+  assert.deepEqual(detail.json.task.subtasks, expected);
+
+  const patch = await api('PATCH', `/api/tasks/${parent.id}`, { title: uniq('RollupParentRenamed') });
+  assert.equal(patch.status, 200, patch.text);
+  assert.deepEqual(patch.json.task.subtasks, expected);
+
+  const trans = await api('POST', `/api/tasks/${parent.id}/transition`, {
+    state: 'waiting_on_condition', reason: 'rollup shape',
+  });
+  assert.equal(trans.status, 200, trans.text);
+  assert.deepEqual(trans.json.task.subtasks, expected);
+});

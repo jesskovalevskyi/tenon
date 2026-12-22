@@ -1367,6 +1367,12 @@ async function handleGetTask(ws, id) {
   };
 }
 
+async function taskOutWithSubtasks(ws, row) {
+  if (!row) return null;
+  const childRows = typeof ws.listChildTasks === 'function' ? await ws.listChildTasks(row.id) : [];
+  return taskOut(row, subtasksRollup(childRows));
+}
+
 async function handlePatchTask(ws, id, body) {
   if (Object.prototype.hasOwnProperty.call(body, 'workspace_id')) {
     throw new HttpError(400, 'workspace_id cannot be changed');
@@ -1412,7 +1418,7 @@ async function handlePatchTask(ws, id, body) {
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'api';
   const updated = await ws.patchTask(id, { set, changedCols: changed, actor, now });
-  return { task: taskOut(updated) };
+  return { task: await taskOutWithSubtasks(ws, updated) };
 }
 
 async function handleTransition(ws, id, body) {
@@ -1455,7 +1461,7 @@ async function handleTransition(ws, id, body) {
   const updated = await ws.transitionTask(id, {
     target, nextCheckAt, actor, reason, evidence, now,
   });
-  return { task: taskOut(updated) };
+  return { task: await taskOutWithSubtasks(ws, updated) };
 }
 
 async function handleListTaskActionItems(ws, id) {
