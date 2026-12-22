@@ -2,6 +2,7 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -81,6 +82,20 @@ function assertSecurityHeaders(res, label) {
   assert.equal(res.headers.get('x-frame-options'), 'DENY', `${label}: X-Frame-Options`);
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${label}: nosniff`);
   assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${label}: Referrer-Policy`);
+}
+
+function assertCspMatchesInlineScript(res, label) {
+  const csp = res.headers.get('content-security-policy') || '';
+  const scripts = [...res.text.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.ok(scripts.length > 0, `${label}: expected an inline refresh script`);
+  for (const match of scripts) {
+    const expected = crypto.createHash('sha256').update(match[1], 'utf8').digest('base64');
+    assert.ok(csp.includes(`'sha256-${expected}'`), `${label}: CSP must allow the script's text content hash`);
+  }
+  // Guard against hashing the <script> wrapper instead of its content.
+  const wrapped = /<script>[\s\S]*?<\/script>/.exec(res.text)[0];
+  const wrappedHash = crypto.createHash('sha256').update(wrapped, 'utf8').digest('base64');
+  assert.ok(!csp.includes(`'sha256-${wrappedHash}'`), `${label}: CSP must not hash the script tags`);
 }
 
 async function startLogin(redirectTo = '/') {
@@ -276,6 +291,7 @@ test('invited user signs in, invite is claimed, cookie flags, chooser works', as
   assert.equal(acmePage.status, 200);
   assert.match(acmePage.text, /Goals/);
   assertSecurityHeaders(acmePage, '/w/acme/');
+  assertCspMatchesInlineScript(acmePage, '/w/acme/');
   assert.match(acmePage.text, /name="_csrf"/);
   assert.match(acmePage.text, /action="\/logout"/);
 
@@ -928,6 +944,10 @@ test('SQLite auth: audit trail covers sensitive actions and contains no secrets'
   ]) {
     assert.ok(actions.has(expected), `missing audit action ${expected}`);
   }
+  const removal = events.find((e) => e.action === 'member.remove');
+  assert.ok(removal, 'member.remove audit event present');
+  assert.equal(typeof removal.metadata.revoked_sessions, 'number');
+  assert.ok(removal.metadata.revoked_sessions >= 1, 'SQLite removeMember reports revoked sessions');
   for (const e of events) {
     assert.ok(e.id, 'audit event has id');
     assert.ok(e.created_at, 'audit event has timestamp');

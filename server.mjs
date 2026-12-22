@@ -665,7 +665,7 @@ function actionControls(item, returnPath, ctx = {}) {
   return `<div class="controls">${main}${more}</div>`;
 }
 
-const REFRESH_SCRIPT = `<script>
+const REFRESH_SCRIPT_BODY = `
 (function () {
   function busy() {
     var el = document.activeElement;
@@ -694,7 +694,8 @@ const REFRESH_SCRIPT = `<script>
     }
   }, true);
 })();
-</script>`;
+`;
+const REFRESH_SCRIPT = `<script>${REFRESH_SCRIPT_BODY}</script>`;
 
 async function renderPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
@@ -1117,7 +1118,8 @@ function sendMarkdown(res, status, text) {
 
 // Security headers applied to every response (HTML, API, markdown, errors, redirects).
 // The inline refresh script is allowed by its exact SHA-256 hash, not 'unsafe-inline'.
-const REFRESH_SCRIPT_SHA256 = crypto.createHash('sha256').update(REFRESH_SCRIPT, 'utf8').digest('base64');
+// CSP hashes cover the script element's text content only, not the <script> tags.
+const REFRESH_SCRIPT_SHA256 = crypto.createHash('sha256').update(REFRESH_SCRIPT_BODY, 'utf8').digest('base64');
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
   `script-src 'self' 'sha256-${REFRESH_SCRIPT_SHA256}'`,
