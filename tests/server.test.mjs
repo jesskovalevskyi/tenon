@@ -782,3 +782,31 @@ test('GET /privacy serves public HTML and /privacy.md serves markdown without au
   assert.equal(home.status, 200);
   assert.match(await home.text(), /<a href="\/privacy">Privacy<\/a>/);
 });
+
+test('GET /terms serves public HTML and /terms.md serves markdown without auth', async () => {
+  const res = await fetch(base + '/terms');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/html/);
+  const html = await res.text();
+  assert.match(html, /<title>Terms of Service — Tenon<\/title>/);
+  assert.match(html, /<h1>Terms of Service<\/h1>/);
+  assert.match(html, /22 December 2026/);
+  assert.match(html, /viacheslav@kovalevskyi\.com/);
+  assert.match(html, /<a href="\/privacy">Privacy Policy<\/a>/);
+
+  const md = await fetch(base + '/terms.md');
+  assert.equal(md.status, 200);
+  assert.match(md.headers.get('content-type'), /text\/markdown/);
+  const text = await md.text();
+  assert.match(text, /# Terms of Service/);
+  assert.match(text, /22 December 2026/);
+
+  const post = await fetch(base + '/terms', { method: 'POST' });
+  assert.equal(post.status, 405);
+  const put = await fetch(base + '/terms', { method: 'PUT' });
+  assert.equal(put.status, 405);
+
+  const home = await fetch(base + '/');
+  assert.equal(home.status, 200);
+  assert.match(await home.text(), /<a href="\/terms">Terms<\/a>/);
+});

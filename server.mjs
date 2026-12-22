@@ -145,6 +145,7 @@ if (!AUTH_ON && STORE_KIND === 'firestore' && !isLoopbackHost(HOST)) {
 const PUBLIC_URL = process.env.TENON_PUBLIC_URL ? String(process.env.TENON_PUBLIC_URL).replace(/\/+$/, '') : null;
 const AGENT_DOC_MD = fs.readFileSync(new URL('./docs/agents.md', import.meta.url), 'utf8');
 const PRIVACY_MD = fs.readFileSync(new URL('./docs/privacy.md', import.meta.url), 'utf8');
+const TERMS_MD = fs.readFileSync(new URL('./docs/terms.md', import.meta.url), 'utf8');
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
 const GOOGLE_CLIENT_ID = process.env.TENON_GOOGLE_CLIENT_ID || null;
 const GOOGLE_CLIENT_SECRET = process.env.TENON_GOOGLE_CLIENT_SECRET || null;
@@ -825,6 +826,7 @@ ${PAGE_CSS}
 
   <footer>
     <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
     <a href="/health">health</a>
     ${ctx.hosted ? '' : `<a href="/api/goals">goals JSON</a>
     <a href="/api/tasks">tasks JSON</a>
@@ -2109,6 +2111,7 @@ function renderLoginPage(redirectTo = '/') {
   </div>
   <footer>
     <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
   </footer>
 </main>
 </body>
@@ -2119,6 +2122,10 @@ function renderInlineMarkdown(text) {
   let s = esc(text);
   s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, href) => {
+    if (!/^(https?:\/\/|\/)/.test(href)) return match;
+    return `<a href="${href}">${label}</a>`;
+  });
   return s;
 }
 
@@ -2186,6 +2193,23 @@ function renderPrivacyPage() {
 <body>
 <main class="privacy">
 ${renderMarkdown(PRIVACY_MD)}
+</main>
+</body>
+</html>`;
+}
+
+function renderTermsPage() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terms of Service — Tenon</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main class="privacy">
+${renderMarkdown(TERMS_MD)}
 </main>
 </body>
 </html>`;
@@ -3423,10 +3447,12 @@ const server = http.createServer(async (req, res) => {
     }
     const method = req.method || 'GET';
 
-    // Public privacy policy: no auth, available on every surface/mode.
-    if (seg.length === 1 && (seg[0] === 'privacy' || seg[0] === 'privacy.md')) {
+    // Public legal pages: no auth, available on every surface/mode.
+    if (seg.length === 1 && (seg[0] === 'privacy' || seg[0] === 'privacy.md' || seg[0] === 'terms' || seg[0] === 'terms.md')) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-      const isMd = seg[0] === 'privacy.md';
+      const isMd = seg[0].endsWith('.md');
+      const isTerms = seg[0].startsWith('terms');
+      const md = isTerms ? TERMS_MD : PRIVACY_MD;
       if (method === 'HEAD') {
         res.writeHead(200, isMd
           ? {
@@ -3437,9 +3463,9 @@ const server = http.createServer(async (req, res) => {
           : { 'content-type': 'text/html; charset=utf-8' });
         res.end();
       } else if (isMd) {
-        sendMarkdown(res, 200, PRIVACY_MD);
+        sendMarkdown(res, 200, md);
       } else {
-        sendHtml(res, 200, renderPrivacyPage());
+        sendHtml(res, 200, isTerms ? renderTermsPage() : renderPrivacyPage());
       }
       return;
     }

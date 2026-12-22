@@ -402,6 +402,45 @@ test('public privacy page is unauthenticated; login and workspace link it', asyn
   assert.match(workspacePage.text, /<a href="\/privacy">Privacy<\/a>/);
 });
 
+test('public terms page is unauthenticated; login and workspace link it', async () => {
+  const page = await req('GET', '/terms');
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('content-type'), /text\/html/);
+  assert.match(page.text, /<title>Terms of Service — Tenon<\/title>/);
+  assert.match(page.text, /<h1>Terms of Service<\/h1>/);
+  assert.match(page.text, /22 December 2026/);
+  assert.match(page.text, /viacheslav@kovalevskyi\.com/);
+  assert.match(page.text, /<a href="\/privacy">Privacy Policy<\/a>/);
+  assert.match(page.text, /<li>break the law or help someone else do so;<\/li>/);
+
+  const head = await req('HEAD', '/terms');
+  assert.equal(head.status, 200);
+  const post = await req('POST', '/terms', { json: {} });
+  assert.equal(post.status, 405);
+  const put = await req('PUT', '/terms', { json: {} });
+  assert.equal(put.status, 405);
+
+  const md = await req('GET', '/terms.md');
+  assert.equal(md.status, 200);
+  assert.match(md.headers.get('content-type'), /text\/markdown/);
+  assert.match(md.text, /# Terms of Service/);
+  assert.match(md.text, /22 December 2026/);
+  const mdHead = await req('HEAD', '/terms.md');
+  assert.equal(mdHead.status, 200);
+  const mdPost = await req('POST', '/terms.md', { json: {} });
+  assert.equal(mdPost.status, 405);
+  const mdPut = await req('PUT', '/terms.md', { json: {} });
+  assert.equal(mdPut.status, 405);
+
+  const loginPage = await req('GET', '/login');
+  assert.equal(loginPage.status, 200);
+  assert.match(loginPage.text, /<a href="\/terms">Terms<\/a>/);
+
+  const workspacePage = await req('GET', '/w/acme/', { cookie: aliceCookie });
+  assert.equal(workspacePage.status, 200);
+  assert.match(workspacePage.text, /<a href="\/terms">Terms<\/a>/);
+});
+
 test('single-workspace user redirects from /; non-member gets 404', async () => {
   const { res } = await login('bob@example.com', { sub: 'sub_bob', name: 'Bob', redirectTo: '/' });
   assert.equal(res.status, 303, res.text);
