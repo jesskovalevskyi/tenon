@@ -112,7 +112,7 @@ function assertSecurityHeaders(res, label) {
   assert.match(csp, /frame-ancestors 'none'/, `${label}: CSP frame-ancestors`);
   assert.equal(res.headers.get('x-frame-options'), 'DENY', `${label}: X-Frame-Options`);
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${label}: nosniff`);
-  assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${label}: Referrer-Policy`);
+  assert.equal(res.headers.get('referrer-policy'), 'same-origin', `${label}: Referrer-Policy`);
 }
 
 async function login(email, { sub, name, redirectTo = '/', headers = {} } = {}) {
@@ -228,8 +228,23 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
     cookie: aliceCookie, form: { option: 'fast', return: '/w/acme/' },
   });
   assert.equal(noCsrf.status, 403);
+  const answerForm = { option: 'fast', return: '/w/acme/', _csrf: csrf };
+  const crossOrigin = await req('POST', '/w/acme/ui/action-items/act_acme/answer', {
+    cookie: aliceCookie, headers: { origin: 'https://evil.example' }, form: answerForm,
+  });
+  assert.equal(crossOrigin.status, 403);
+  const crossSite = await req('POST', '/w/acme/ui/action-items/act_acme/answer', {
+    cookie: aliceCookie, headers: { 'sec-fetch-site': 'cross-site' }, form: answerForm,
+  });
+  assert.equal(crossSite.status, 403);
+  const nullNoFetchSite = await req('POST', '/w/acme/ui/action-items/act_acme/answer', {
+    cookie: aliceCookie, headers: { origin: 'null' }, form: answerForm,
+  });
+  assert.equal(nullNoFetchSite.status, 403);
   const answered = await req('POST', '/w/acme/ui/action-items/act_acme/answer', {
-    cookie: aliceCookie, form: { option: 'fast', return: '/w/acme/', _csrf: csrf },
+    cookie: aliceCookie,
+    headers: { origin: 'null', 'sec-fetch-site': 'same-origin' },
+    form: answerForm,
   });
   assert.equal(answered.status, 303, answered.text);
   const acmeItem = await store.forWorkspace('ws_acme').getActionItemRow('act_acme');

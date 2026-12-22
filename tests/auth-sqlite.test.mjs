@@ -81,7 +81,7 @@ function assertSecurityHeaders(res, label) {
   assert.match(csp, /script-src 'self' 'sha256-/, `${label}: CSP hashed refresh script`);
   assert.equal(res.headers.get('x-frame-options'), 'DENY', `${label}: X-Frame-Options`);
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff', `${label}: nosniff`);
-  assert.equal(res.headers.get('referrer-policy'), 'no-referrer', `${label}: Referrer-Policy`);
+  assert.equal(res.headers.get('referrer-policy'), 'same-origin', `${label}: Referrer-Policy`);
 }
 
 function assertCspMatchesInlineScript(res, label) {

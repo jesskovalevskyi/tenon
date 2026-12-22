@@ -511,6 +511,49 @@ test('UI HTML forms: controls render, 303 + flash, return allowlist, same-origin
   assert.equal(actionAfter.json.action_items[0].answered_by, 'owner');
 });
 
+test('Origin: null is accepted for same-origin form POSTs, but only with Sec-Fetch-Site: same-origin', async () => {
+  const goal = (await api('POST', '/api/goals', {
+    title: uniq('Null origin goal'),
+    outcome: 'Check browser Origin: null handling',
+  })).json.goal;
+  const task = await makeTask({ goal_id: goal.id });
+  const item = (await makeItem(task.id, {
+    kind: 'decision',
+    headline: uniq('Null origin decision'),
+    options: ['A', 'B'],
+  })).json.action_item;
+  const form = { option: 'A', return: `/goals/${goal.id}` };
+
+  // Origin: null without Sec-Fetch-Site proof is rejected.
+  const nullNoFetchSite = await formPost(`/ui/action-items/${item.id}/answer`, form, {
+    headers: { origin: 'null' },
+  });
+  assert.equal(nullNoFetchSite.status, 403);
+  assert.match(nullNoFetchSite.text, /Cross-origin request rejected/);
+
+  // A real cross-site origin is still rejected.
+  const crossOrigin = await formPost(`/ui/action-items/${item.id}/answer`, form, {
+    headers: { origin: 'https://evil.example', 'sec-fetch-site': 'same-origin' },
+  });
+  assert.equal(crossOrigin.status, 403);
+
+  // Sec-Fetch-Site cross-site is still rejected even with Origin: null.
+  const crossSite = await formPost(`/ui/action-items/${item.id}/answer`, form, {
+    headers: { origin: 'null', 'sec-fetch-site': 'cross-site' },
+  });
+  assert.equal(crossSite.status, 403);
+
+  // Browser-shaped same-origin POST after a strict referrer policy succeeds.
+  const accepted = await formPost(`/ui/action-items/${item.id}/answer`, form, {
+    headers: { origin: 'null', 'sec-fetch-site': 'same-origin' },
+  });
+  assert.equal(accepted.status, 303, accepted.text);
+  assert.equal(accepted.headers.get('location'), `/goals/${goal.id}?flash=answered&item=${item.id}`);
+  const after = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(after.json.action_items[0].status, 'answered');
+  assert.equal(after.json.action_items[0].answer_option, 'A');
+});
+
 test('goal page keeps deferred items inline with active controls and dropped items under Closed', async () => {
   const goal = (await api('POST', '/api/goals', {
     title: uniq('Closed goal'),

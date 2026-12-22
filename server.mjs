@@ -1234,7 +1234,7 @@ const SECURITY_HEADERS = {
   'content-security-policy': CONTENT_SECURITY_POLICY,
   'x-frame-options': 'DENY',
   'x-content-type-options': 'nosniff',
-  'referrer-policy': 'no-referrer',
+  'referrer-policy': 'same-origin',
 };
 function applySecurityHeaders(res) {
   for (const [key, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(key, value);
@@ -1317,7 +1317,20 @@ function readFormBody(req) {
 
 function checkSameOrigin(req) {
   const origin = req.headers.origin;
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite !== undefined && fetchSite !== '' && fetchSite !== 'same-origin') {
+    throw new HttpError(403, 'Cross-origin request rejected');
+  }
   if (origin !== undefined && origin !== '') {
+    // Browsers serialize Origin as the literal string "null" in some same-origin
+    // form-POST contexts (e.g. strict referrer policies / opaque origins).
+    // Accept that only when Sec-Fetch-Site proves same-origin.
+    if (origin === 'null') {
+      if (fetchSite !== 'same-origin') {
+        throw new HttpError(403, 'Cross-origin request rejected');
+      }
+      return;
+    }
     let originHost = null;
     try {
       originHost = new URL(origin).host;
@@ -1328,10 +1341,6 @@ function checkSameOrigin(req) {
     if (!originHost || !host || originHost !== host) {
       throw new HttpError(403, 'Cross-origin request rejected');
     }
-  }
-  const fetchSite = req.headers['sec-fetch-site'];
-  if (fetchSite !== undefined && fetchSite !== '' && fetchSite !== 'same-origin') {
-    throw new HttpError(403, 'Cross-origin request rejected');
   }
 }
 
