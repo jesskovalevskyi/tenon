@@ -486,7 +486,13 @@ const PAGE_CSS = `
   .rec-badge { background: #dcfce7; color: #166534; border-radius: 999px; padding: 1px 7px; font-size: .7rem; font-weight: 700; }
   details.other, details.more { margin-top: 6px; }
   details.other summary, details.more summary { cursor: pointer; font-size: .85rem; font-weight: 600; color: #4b5563; margin: 0; }
-  textarea, input[type="text"] { width: 100%; padding: 8px; border: 1px solid #d1d5db; border-radius: 8px; font: inherit; }
+  textarea, input[type="text"], select { width: 100%; padding: 8px; border: 1px solid #d1d5db; border-radius: 8px; font: inherit; box-sizing: border-box; background: #fff; }
+  .add-task-form { display: flex; flex-direction: column; gap: 10px; }
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  .field { display: flex; flex-direction: column; gap: 4px; font-size: .85rem; font-weight: 600; color: #374151; }
+  .field-wide { grid-column: 1 / -1; }
+  .blocked-section { border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px 12px; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+  .blocked-section legend { font-size: .85rem; font-weight: 700; padding: 0 4px; }
   .action-form textarea { margin-bottom: 6px; }
   .more-body { margin-top: 6px; display: flex; flex-direction: column; gap: 6px; }
   .inline-form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 0; }
@@ -503,7 +509,7 @@ const PAGE_CSS = `
   }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -568,6 +574,16 @@ async function flashHtml(ws, url) {
     message = 'Choose a defer time between 1 and 720 hours';
   } else if (code === 'not_found') {
     message = 'Action item not found';
+  } else if (code === 'task_created') {
+    const taskId = url.searchParams.get('task');
+    const task = taskId ? await ws.getTaskRow(taskId) : null;
+    if (task) {
+      message = task.state === 'blocked_on_owner'
+        ? `Task added and blocked on owner: ${task.title}`
+        : `Task added: ${task.title}`;
+    } else {
+      message = 'Task added';
+    }
   } else {
     message = 'Could not update that item';
   }
@@ -820,7 +836,87 @@ ${REFRESH_SCRIPT}
 </html>`;
 }
 
-async function renderGoalPage(ws, goalRow, url, ctx = {}) {
+function renderGoalTaskForm(goal, tasks, ctx, values = {}) {
+  const base = ctx.base || '';
+  const fieldValue = (name, fallback = '') => {
+    const v = values[name];
+    if (v === undefined || v === null) return esc(fallback);
+    return esc(String(v));
+  };
+  const optionsValue = Array.isArray(values.options)
+    ? values.options.join('\n')
+    : (values.options === undefined || values.options === null ? '' : String(values.options));
+  const selectedParent = values.parent_id === undefined || values.parent_id === null
+    ? ''
+    : String(values.parent_id);
+  const selectedKind = values.kind === undefined || values.kind === null || values.kind === ''
+    ? 'decision'
+    : String(values.kind);
+  const parentCandidates = tasks.filter((t) => !t.parent_id && !TERMINAL_STATES.has(t.state));
+  const parentOptions = [
+    `<option value="">None (top-level task)</option>`,
+    ...parentCandidates.map((t) => `<option value="${esc(t.id)}"${selectedParent === t.id ? ' selected' : ''}>${esc(t.title)}</option>`),
+  ].join('');
+  const kindOptions = ACTION_ITEM_KINDS.map((kind) => (
+    `<option value="${esc(kind)}"${selectedKind === kind ? ' selected' : ''}>${esc(kind)}</option>`
+  )).join('');
+  return `<h2>Add task</h2>
+  <div class="card add-task-card">
+    <form method="post" action="${base}/goals/${encodeURIComponent(goal.id)}/tasks" class="add-task-form">
+      ${hiddenCsrf(ctx)}
+      <div class="form-grid">
+        <label class="field field-wide">Title
+          <input type="text" name="title" required maxlength="300" value="${fieldValue('title')}">
+        </label>
+        <label class="field field-wide">Outcome
+          <textarea name="outcome" rows="2" maxlength="4000">${fieldValue('outcome')}</textarea>
+        </label>
+        <label class="field field-wide">Acceptance
+          <textarea name="acceptance" rows="2" maxlength="4000">${fieldValue('acceptance')}</textarea>
+        </label>
+        <label class="field">Owner agent
+          <input type="text" name="owner_agent" maxlength="300" value="${fieldValue('owner_agent')}">
+        </label>
+        <label class="field">Parent task
+          <select name="parent_id">${parentOptions}</select>
+        </label>
+        <label class="field">Needs by
+          <input type="text" name="needs_by" placeholder="2026-12-23T17:00:00Z" value="${fieldValue('needs_by')}">
+        </label>
+        <label class="field">Next check at
+          <input type="text" name="next_check_at" placeholder="Defaults to now" value="${fieldValue('next_check_at')}">
+        </label>
+      </div>
+      <fieldset class="blocked-section">
+        <legend>Blocked on Slava (optional)</legend>
+        <div class="meta">Fill this in to create a queued action item on the new task in the same step.</div>
+        <div class="form-grid">
+          <label class="field field-wide">Headline
+            <input type="text" name="headline" maxlength="120" value="${fieldValue('headline')}">
+          </label>
+          <label class="field field-wide">Question
+            <textarea name="question" rows="2" maxlength="1000">${fieldValue('question')}</textarea>
+          </label>
+          <label class="field">Kind
+            <select name="kind">${kindOptions}</select>
+          </label>
+          <label class="field">Recommendation
+            <input type="text" name="recommendation" maxlength="4000" value="${fieldValue('recommendation')}">
+          </label>
+          <label class="field field-wide">Options (one per line, up to 4, decision only)
+            <textarea name="options" rows="3" maxlength="4000">${esc(optionsValue)}</textarea>
+          </label>
+          <label class="field">Needs by
+            <input type="text" name="blocked_needs_by" placeholder="2026-12-23T17:00:00Z" value="${fieldValue('blocked_needs_by')}">
+          </label>
+        </div>
+      </fieldset>
+      <button type="submit" class="btn primary">Add task</button>
+    </form>
+  </div>`;
+}
+
+async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const base = ctx.base || '';
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)) };
   const counts = await ws.goalCounts(goal.id);
@@ -828,6 +924,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}) {
   const inlineItems = await ws.goalInlineItems(goal.id);
   const hb = await ws.heartbeatStatus();
   const flash = await flashHtml(ws, url);
+  const errorBanner = opts.error ? `<div class="banner err">${esc(opts.error)}</div>` : '';
   const returnPath = `${base}/goals/${goal.id}`;
   const taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
   const rollups = subtasksRollupsForTasks(taskRows);
@@ -1044,6 +1141,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}) {
         ${tasksTable}
       </details>`
     : '';
+  const addTaskForm = renderGoalTaskForm(goal, allTasks, ctx, opts.values || {});
 
   return `<!doctype html>
 <html lang="en">
@@ -1060,6 +1158,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}) {
   <h1>${esc(goal.title)}</h1>
   <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span></div>
   ${flash}
+  ${errorBanner}
 
   <div class="card goal-detail">
     <div class="meta">Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}</div>
@@ -1069,6 +1168,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}) {
     <div class="progress">${progressLine(counts)}</div>
   </div>
 
+  ${addTaskForm}
   ${inProgressSection}
   ${closedDetails}
   ${allTasksDetails}
@@ -1259,10 +1359,11 @@ function sendRedirect(res, location, status = 303) {
   res.end();
 }
 
-function uiRedirect(res, returnPath, flash, itemId) {
+function uiRedirect(res, returnPath, flash, itemId, taskId) {
   const q = new URLSearchParams();
   if (flash) q.set('flash', flash);
   if (itemId) q.set('item', itemId);
+  if (taskId) q.set('task', taskId);
   const qs = q.toString();
   sendRedirect(res, qs ? `${returnPath}?${qs}` : returnPath);
 }
@@ -1551,12 +1652,7 @@ async function handleListTaskActionItems(ws, id) {
   return { action_items: items.map(actionItemOut), count: items.length };
 }
 
-async function handleCreateActionItem(ws, taskId, body) {
-  const task = await ws.getTaskRow(taskId);
-  if (!task) throw new HttpError(404, 'Task not found');
-  if (TERMINAL_STATES.has(task.state)) {
-    throw new HttpError(409, `Cannot add an action item to a task in state ${task.state}`);
-  }
+function validateActionItemFields(body) {
   const headline = requiredString(body, 'headline', 120);
   const question = requiredString(body, 'question', 1000);
   const rawOptions = optionalArray(body, 'options');
@@ -1585,6 +1681,30 @@ async function handleCreateActionItem(ws, taskId, body) {
     throw new HttpError(400, `${kind} items must not have options`);
   }
   const links = optionalArray(body, 'links');
+  return {
+    headline,
+    question,
+    options,
+    kind,
+    links,
+    context: optionalString(body, 'context'),
+    recommendation: optionalString(body, 'recommendation'),
+    needs_by: toIso(body.needs_by, 'needs_by'),
+    if_missed: optionalString(body, 'if_missed'),
+    amount: optionalNumber(body, 'amount'),
+    queue_task_id: optionalString(body, 'queue_task_id'),
+    source: optionalString(body, 'source') || 'api',
+  };
+}
+
+async function handleCreateActionItem(ws, taskId, body) {
+  const task = await ws.getTaskRow(taskId);
+  if (!task) throw new HttpError(404, 'Task not found');
+  if (TERMINAL_STATES.has(task.state)) {
+    throw new HttpError(409, `Cannot add an action item to a task in state ${task.state}`);
+  }
+  const fields = validateActionItemFields(body);
+  const { headline, question, options, kind, links } = fields;
   let dedupeKey = null;
   if (body.dedupe_key !== undefined && body.dedupe_key !== null && String(body.dedupe_key).trim()) {
     dedupeKey = String(body.dedupe_key).trim();
@@ -1602,17 +1722,17 @@ async function handleCreateActionItem(ws, taskId, body) {
     id,
     headline,
     question,
-    context: optionalString(body, 'context'),
+    context: fields.context,
     options: JSON.stringify(options),
     kind,
-    recommendation: optionalString(body, 'recommendation'),
-    needs_by: toIso(body.needs_by, 'needs_by'),
-    if_missed: optionalString(body, 'if_missed'),
-    amount: optionalNumber(body, 'amount'),
+    recommendation: fields.recommendation,
+    needs_by: fields.needs_by,
+    if_missed: fields.if_missed,
+    amount: fields.amount,
     links: JSON.stringify(links),
     dedupeKey,
-    queue_task_id: optionalString(body, 'queue_task_id'),
-    source: optionalString(body, 'source') || 'api',
+    queue_task_id: fields.queue_task_id,
+    source: fields.source,
     actor,
     now,
   });
@@ -2384,6 +2504,108 @@ async function handleLogout(req, res) {
   sendRedirect(res, '/login', 303);
 }
 
+function formOptionalTrimmed(form, field, maxLen = 4000) {
+  const raw = form[field];
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string') throw new HttpError(400, `${field} must be a string`);
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > maxLen) {
+    throw new HttpError(400, `${field} is too long (max ${maxLen} chars)`);
+  }
+  return trimmed;
+}
+
+function parseFormOptions(raw) {
+  if (raw === undefined || raw === null) return [];
+  const text = String(raw).trim();
+  if (!text) return [];
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      // Not JSON: fall through to one-per-line parsing.
+    }
+  }
+  return text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+}
+
+function parseBlockedSection(form) {
+  const pick = (...names) => {
+    for (const name of names) {
+      if (form[name] !== undefined) return form[name];
+    }
+    return undefined;
+  };
+  const rawHeadline = pick('headline', 'blocked_headline', 'action_headline');
+  const rawQuestion = pick('question', 'blocked_question', 'action_question');
+  const headline = typeof rawHeadline === 'string' ? rawHeadline.trim() : '';
+  const question = typeof rawQuestion === 'string' ? rawQuestion.trim() : '';
+  if (!headline && !question) return null;
+  const body = {
+    headline,
+    question,
+    kind: pick('kind', 'blocked_kind') ?? '',
+    options: parseFormOptions(pick('options', 'blocked_options')),
+    recommendation: pick('recommendation', 'blocked_recommendation') ?? null,
+    needs_by: pick('blocked_needs_by', 'action_needs_by', 'item_needs_by') ?? null,
+  };
+  // Validate before the task is created so a bad blocked section never leaves an orphan task.
+  validateActionItemFields(body);
+  return body;
+}
+
+async function createTaskFromGoalForm(ws, goalRow, form, auth) {
+  const actor = auth.user.email || auth.user.id;
+  const title = requiredString(form, 'title', 300);
+  const outcome = formOptionalTrimmed(form, 'outcome', 4000);
+  const acceptance = formOptionalTrimmed(form, 'acceptance', 4000);
+  const ownerAgent = formOptionalTrimmed(form, 'owner_agent', 300);
+  const parentRaw = form.parent_id;
+  let parentId = null;
+  if (typeof parentRaw === 'string' && parentRaw.trim()) {
+    parentId = parentRaw.trim();
+    const parent = await ws.getTaskRow(parentId);
+    if (!parent || (parent.goal_id ?? null) !== goalRow.id) {
+      throw new HttpError(400, 'Parent task must be in this goal');
+    }
+  }
+  const needsBy = toIso(form.needs_by, 'needs_by');
+  const now = nowIso();
+  const nextCheckAt = toIso(form.next_check_at, 'next_check_at') || now;
+  const blocked = parseBlockedSection(form);
+  const id = newId('tsk');
+  const row = await ws.createTask({
+    id,
+    fields: {
+      title,
+      outcome,
+      acceptance,
+      state: 'scheduled',
+      project: null,
+      goal_id: goalRow.id,
+      parent_id: parentId,
+      goal_id_provided: true,
+      project_provided: false,
+      owner_agent: ownerAgent,
+      next_check_at: nextCheckAt,
+      condition: null,
+      timeout_at: null,
+      needs_by: needsBy,
+      links: JSON.stringify([]),
+      last_checked_at: null,
+      created_by: actor,
+    },
+    actor,
+    now,
+  });
+  if (blocked) {
+    await handleCreateActionItem(ws, id, { ...blocked, source: 'ui', actor });
+  }
+  return row;
+}
+
 async function handleHostedActionForm(req, res, form, action, id, ws, ctx, auth) {
   const base = ctx.base;
   const returnPath = safeHostedReturnPath(form.return, `${base}/`);
@@ -2500,6 +2722,38 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       res.end();
     } else {
       sendHtml(res, 200, html);
+    }
+    return;
+  }
+
+  // Add task form: POST /w/:slug/goals/:id/tasks (also /w/:slug/ui/goals/:id/tasks)
+  const goalTaskGoalId = seg[2] === 'goals' && seg.length === 5 && seg[4] === 'tasks'
+    ? seg[3]
+    : seg[2] === 'ui' && seg[3] === 'goals' && seg.length === 6 && seg[5] === 'tasks'
+      ? seg[4]
+      : null;
+  if (goalTaskGoalId) {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const row = await ws.getGoalRow(goalTaskGoalId);
+    if (!row) {
+      sendHtml(res, 404, renderMessagePage('Not found', `No goal with id "${goalTaskGoalId}".`, { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    try {
+      const task = await createTaskFromGoalForm(ws, row, form, auth);
+      uiRedirect(res, `${base}/goals/${encodeURIComponent(row.id)}`, 'task_created', null, task.id);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        const html = await renderGoalPage(ws, row, url, ctx, { error: err.message, values: form });
+        sendHtml(res, 400, html);
+        return;
+      }
+      throw err;
     }
     return;
   }
