@@ -144,6 +144,7 @@ if (!AUTH_ON && STORE_KIND === 'firestore' && !isLoopbackHost(HOST)) {
 }
 const PUBLIC_URL = process.env.TENON_PUBLIC_URL ? String(process.env.TENON_PUBLIC_URL).replace(/\/+$/, '') : null;
 const AGENT_DOC_MD = fs.readFileSync(new URL('./docs/agents.md', import.meta.url), 'utf8');
+const PRIVACY_MD = fs.readFileSync(new URL('./docs/privacy.md', import.meta.url), 'utf8');
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
 const GOOGLE_CLIENT_ID = process.env.TENON_GOOGLE_CLIENT_ID || null;
 const GOOGLE_CLIENT_SECRET = process.env.TENON_GOOGLE_CLIENT_SECRET || null;
@@ -823,6 +824,7 @@ ${PAGE_CSS}
   </details>
 
   <footer>
+    <a href="/privacy">Privacy</a>
     <a href="/health">health</a>
     ${ctx.hosted ? '' : `<a href="/api/goals">goals JSON</a>
     <a href="/api/tasks">tasks JSON</a>
@@ -2105,6 +2107,85 @@ function renderLoginPage(redirectTo = '/') {
     <p>Tenon is invite-only. Sign in with the Google account that was invited.</p>
     <p><a class="btn primary" href="${esc(start)}">Sign in with Google</a></p>
   </div>
+  <footer>
+    <a href="/privacy">Privacy</a>
+  </footer>
+</main>
+</body>
+</html>`;
+}
+
+function renderInlineMarkdown(text) {
+  let s = esc(text);
+  s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  return s;
+}
+
+function renderMarkdown(md) {
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  const out = [];
+  let para = [];
+  let list = [];
+  const flushPara = () => {
+    if (para.length) {
+      out.push(`<p>${renderInlineMarkdown(para.join(' '))}</p>`);
+      para = [];
+    }
+  };
+  const flushList = () => {
+    if (list.length) {
+      out.push(`<ul>${list.map((li) => `<li>${renderInlineMarkdown(li)}</li>`).join('')}</ul>`);
+      list = [];
+    }
+  };
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) {
+      flushPara();
+      flushList();
+      continue;
+    }
+    const h = /^(#{1,6})\s+(.*)$/.exec(t);
+    if (h) {
+      flushPara();
+      flushList();
+      const level = h[1].length;
+      out.push(`<h${level}>${renderInlineMarkdown(h[2])}</h${level}>`);
+      continue;
+    }
+    if (/^(-{3,}|\*{3,})$/.test(t)) {
+      flushPara();
+      flushList();
+      out.push('<hr>');
+      continue;
+    }
+    const li = /^[-*]\s+(.*)$/.exec(t);
+    if (li) {
+      flushPara();
+      list.push(li[1]);
+      continue;
+    }
+    flushList();
+    para.push(t);
+  }
+  flushPara();
+  flushList();
+  return out.join('\n');
+}
+
+function renderPrivacyPage() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy Policy — Tenon</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main class="privacy">
+${renderMarkdown(PRIVACY_MD)}
 </main>
 </body>
 </html>`;
@@ -3341,6 +3422,27 @@ const server = http.createServer(async (req, res) => {
       throw new HttpError(400, 'Invalid URL encoding');
     }
     const method = req.method || 'GET';
+
+    // Public privacy policy: no auth, available on every surface/mode.
+    if (seg.length === 1 && (seg[0] === 'privacy' || seg[0] === 'privacy.md')) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const isMd = seg[0] === 'privacy.md';
+      if (method === 'HEAD') {
+        res.writeHead(200, isMd
+          ? {
+              'content-type': 'text/markdown; charset=utf-8',
+              'cache-control': 'public, max-age=300',
+              'x-content-type-options': 'nosniff',
+            }
+          : { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else if (isMd) {
+        sendMarkdown(res, 200, PRIVACY_MD);
+      } else {
+        sendHtml(res, 200, renderPrivacyPage());
+      }
+      return;
+    }
 
     // Public agent onboarding doc: no auth, available on every surface/mode.
     if (seg.length === 1 && seg[0] === 'agents.md') {

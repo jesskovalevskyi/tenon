@@ -757,3 +757,28 @@ test('GET /agents.md serves public hosted onboarding markdown without auth', asy
   assert.match(text, /https:\/\/tenon-api-154943889340\.us-west1\.run\.app/);
   assert.match(text, /https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues/);
 });
+
+test('GET /privacy serves public HTML and /privacy.md serves markdown without auth', async () => {
+  const res = await fetch(base + '/privacy');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/html/);
+  const html = await res.text();
+  assert.match(html, /<title>Privacy Policy — Tenon<\/title>/);
+  assert.match(html, /<h1>Privacy Policy<\/h1>/);
+  assert.match(html, /22 December 2026/);
+  assert.match(html, /viacheslav@kovalevskyi\.com/);
+
+  const md = await fetch(base + '/privacy.md');
+  assert.equal(md.status, 200);
+  assert.match(md.headers.get('content-type'), /text\/markdown/);
+  const text = await md.text();
+  assert.match(text, /# Privacy Policy/);
+  assert.match(text, /22 December 2026/);
+
+  const post = await fetch(base + '/privacy', { method: 'POST' });
+  assert.equal(post.status, 405);
+
+  const home = await fetch(base + '/');
+  assert.equal(home.status, 200);
+  assert.match(await home.text(), /<a href="\/privacy">Privacy<\/a>/);
+});

@@ -368,6 +368,40 @@ test('public agent onboarding doc is unauthenticated; hosted UI links docs and f
   assert.match(keysPage.text, /href="\/agents\.md"/);
 });
 
+test('public privacy page is unauthenticated; login and workspace link it', async () => {
+  const page = await req('GET', '/privacy');
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('content-type'), /text\/html/);
+  assert.match(page.text, /<title>Privacy Policy — Tenon<\/title>/);
+  assert.match(page.text, /<h1>Privacy Policy<\/h1>/);
+  assert.match(page.text, /22 December 2026/);
+  assert.match(page.text, /viacheslav@kovalevskyi\.com/);
+  assert.match(page.text, /<li><code>tenon_session<\/code> — your signed-in session\.<\/li>/);
+
+  const head = await req('HEAD', '/privacy');
+  assert.equal(head.status, 200);
+  const post = await req('POST', '/privacy', { json: {} });
+  assert.equal(post.status, 405);
+
+  const md = await req('GET', '/privacy.md');
+  assert.equal(md.status, 200);
+  assert.match(md.headers.get('content-type'), /text\/markdown/);
+  assert.match(md.text, /# Privacy Policy/);
+  assert.match(md.text, /22 December 2026/);
+  const mdHead = await req('HEAD', '/privacy.md');
+  assert.equal(mdHead.status, 200);
+  const mdPost = await req('POST', '/privacy.md', { json: {} });
+  assert.equal(mdPost.status, 405);
+
+  const loginPage = await req('GET', '/login');
+  assert.equal(loginPage.status, 200);
+  assert.match(loginPage.text, /<a href="\/privacy">Privacy<\/a>/);
+
+  const workspacePage = await req('GET', '/w/acme/', { cookie: aliceCookie });
+  assert.equal(workspacePage.status, 200);
+  assert.match(workspacePage.text, /<a href="\/privacy">Privacy<\/a>/);
+});
+
 test('single-workspace user redirects from /; non-member gets 404', async () => {
   const { res } = await login('bob@example.com', { sub: 'sub_bob', name: 'Bob', redirectTo: '/' });
   assert.equal(res.status, 303, res.text);
