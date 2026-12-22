@@ -376,7 +376,7 @@ test('public privacy page is unauthenticated; login and workspace link it', asyn
   assert.match(page.text, /<h1>Privacy Policy<\/h1>/);
   assert.match(page.text, /22 December 2026/);
   assert.match(page.text, /viacheslav@kovalevskyi\.com/);
-  assert.match(page.text, /<li><code>tenon_session<\/code> — your signed-in session\.<\/li>/);
+  assert.match(page.text, /<li><code>__Host-tenon_session<\/code> — your signed-in session\.<\/li>/);
 
   const head = await req('HEAD', '/privacy');
   assert.equal(head.status, 200);

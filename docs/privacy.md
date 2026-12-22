@@ -25,7 +25,7 @@ agent, URL, status). We use this to run the service, keep it secure and debug pr
 
 We set only the cookies needed to keep you signed in:
 
-- `tenon_session` — your signed-in session.
+- `__Host-tenon_session` — your signed-in session.
 - `__Host-tenon_oidc` — protects the Google sign-in round trip.
 
 Both are `HttpOnly`, `Secure` and `SameSite=Lax`. We use no analytics, no advertising and no
