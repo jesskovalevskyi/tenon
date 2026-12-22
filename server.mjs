@@ -69,10 +69,13 @@ import {
   optionalArray,
   optionalNumber,
   optionalDate,
+  optionalParentId,
   nonNegativeInt,
   goalOut,
   goalEventOut,
   taskOut,
+  subtasksRollup,
+  subtasksRollupsForTasks,
   actionItemOut,
   eventOut,
   heartbeatOut,
@@ -374,6 +377,20 @@ const PAGE_CSS = `
   .inline-item { margin-top: 10px; padding: 8px 0 0 10px; border-left: 3px solid #d97706; }
   .closed-task .title { text-decoration: line-through; }
   details { margin-top: 22px; }
+  details.subtasks { margin-top: 10px; }
+  details.subtasks > summary { font-size: .85rem; font-weight: 600; color: #374151; margin-bottom: 6px; }
+  .subtasks-body { margin-left: 16px; padding-left: 12px; border-left: 2px solid #e5e7eb; }
+  .task-child { margin-bottom: 8px; }
+  .task-child .title { font-size: .95rem; }
+  .breadcrumb { font-size: .78rem; color: #6b7280; margin-top: 2px; }
+  .breadcrumb a { color: #1d4ed8; text-decoration: none; }
+  .subtask-hint { font-size: .82rem; margin-top: 6px; }
+  .subtask-hint.blocked { color: #92400e; font-weight: 600; }
+  .subtask-hint.ready { color: #166534; font-weight: 600; }
+  .chevron { display: inline-block; margin-right: 2px; }
+  .task-child-row .task-title { padding-left: 26px; }
+  .task-child-row .task-title::before { content: "↳ "; color: #9ca3af; }
+  .closed-children { margin-top: 0; }
   summary { cursor: pointer; font-size: 1.05rem; font-weight: 600; margin-bottom: 8px; }
   .state-active { background: #dbeafe; color: #1e40af; }
   .state-paused { background: #fef3c7; color: #92400e; }
@@ -658,6 +675,10 @@ async function renderPage(ws, url, ctx = {}) {
               const due = item.needs_by
                 ? `<span class="goal-due ${item.overdue ? 'overdue' : ''}">needs by ${esc(fmtTime(item.needs_by))}</span>`
                 : '<span class="goal-due">no deadline</span>';
+              if (item.parent_title) {
+                const href = `${base}/goals/${encodeURIComponent(g.id)}#progress-task-${encodeURIComponent(item.task_id)}`;
+                return `<li><a class="goal-blocked-headline goal-blocked-child" href="${href}">${esc(item.parent_title)} &gt; ${esc(item.task_title || item.task_id)}</a> ${due}</li>`;
+              }
               return `<li><a class="goal-blocked-headline" href="${base}/#item-${esc(item.id)}">${esc(item.headline)}</a> ${due}</li>`;
             }).join('')}</ul>`
           : '<div class="meta">Nothing blocked on owner.</div>';
@@ -761,66 +782,113 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}) {
   const hb = await ws.heartbeatStatus();
   const flash = await flashHtml(ws, url);
   const returnPath = `${base}/goals/${goal.id}`;
-  const allTasks = (await ws.listTasksByGoal(goal.id, { mode: 'goalPage' })).map(taskOut);
+  const taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
+  const rollups = subtasksRollupsForTasks(taskRows);
+  const allTasks = taskRows.map((row) => taskOut(row, rollups.get(row.id) || null));
+
+  const taskById = new Map(allTasks.map((t) => [t.id, t]));
+  const childrenByParent = new Map();
+  for (const t of allTasks) {
+    if (!t.parent_id || !taskById.has(t.parent_id)) continue;
+    if (!childrenByParent.has(t.parent_id)) childrenByParent.set(t.parent_id, []);
+    childrenByParent.get(t.parent_id).push(t);
+  }
+  const childrenOf = (id) => childrenByParent.get(id) || [];
 
   const stateRank = { blocked_on_owner: 0, scheduled: 1, waiting_on_condition: 2 };
-  const inProgress = allTasks
+  const compareInProgress = (a, b) => {
+    const rank = stateRank[a.state] - stateRank[b.state];
+    if (rank) return rank;
+    const an = a.needs_by || '9999';
+    const bn = b.needs_by || '9999';
+    if (an !== bn) return an < bn ? -1 : 1;
+    const ac = a.next_check_at || '9999';
+    const bc = b.next_check_at || '9999';
+    if (ac !== bc) return ac < bc ? -1 : 1;
+    return String(b.created_at).localeCompare(String(a.created_at));
+  };
+  const compareTerminal = (a, b) =>
+    String(b.updated_at || b.created_at).localeCompare(String(a.updated_at || a.created_at));
+
+  const inProgressAll = allTasks
     .filter((t) => IN_PROGRESS_STATE_SET.has(t.state))
-    .sort((a, b) => {
-      const rank = stateRank[a.state] - stateRank[b.state];
-      if (rank) return rank;
-      const an = a.needs_by || '9999';
-      const bn = b.needs_by || '9999';
-      if (an !== bn) return an < bn ? -1 : 1;
-      const ac = a.next_check_at || '9999';
-      const bc = b.next_check_at || '9999';
-      if (ac !== bc) return ac < bc ? -1 : 1;
-      return String(b.created_at).localeCompare(String(a.created_at));
-    });
+    .sort(compareInProgress);
   const terminalTasks = allTasks
     .filter((t) => TERMINAL_STATES.has(t.state))
-    .sort((a, b) =>
-      String(b.updated_at || b.created_at).localeCompare(String(a.updated_at || a.created_at))
-    );
+    .sort(compareTerminal);
+  const inProgressRoots = inProgressAll.filter((t) => {
+    if (!t.parent_id || !taskById.has(t.parent_id)) return true;
+    return !IN_PROGRESS_STATE_SET.has(taskById.get(t.parent_id).state);
+  });
   const inlineByTask = new Map();
   for (const item of inlineItems) {
     if (!inlineByTask.has(item.task_id)) inlineByTask.set(item.task_id, item);
   }
   const nowMs = Date.now();
 
-  const inProgressHtml = inProgress.map((t) => {
-    const inlineItem = inlineByTask.get(t.id) || null;
-    let itemHtml = '';
-    if (t.state === 'blocked_on_owner') {
-      const item = inlineItem;
-      if (item && item.status === 'deferred') {
-        itemHtml = `<div class="inline-item" id="item-${esc(item.id)}">
+  const renderInlineItem = (t, inlineItem) => {
+    if (t.state !== 'blocked_on_owner') return '';
+    const item = inlineItem;
+    if (item && item.status === 'deferred') {
+      return `<div class="inline-item" id="item-${esc(item.id)}">
           <div class="headline">${esc(item.headline)}</div>
           <div class="meta">Deferred until ${esc(fmtTime(item.deferred_until))}</div>
           <div class="question">${esc(item.question)}</div>
           ${actionControls(item, returnPath, ctx)}
         </div>`;
-      } else if (item) {
-        const itemOverdue = Boolean(item.needs_by && Date.parse(item.needs_by) < nowMs);
-        itemHtml = `<div class="inline-item" id="item-${esc(item.id)}">
+    }
+    if (item) {
+      const itemOverdue = Boolean(item.needs_by && Date.parse(item.needs_by) < nowMs);
+      return `<div class="inline-item" id="item-${esc(item.id)}">
           <div class="headline">${esc(item.headline)}</div>
           <div class="meta">needs by <span class="goal-due ${itemOverdue ? 'overdue' : ''}">${esc(fmtTime(item.needs_by))}</span></div>
           <div class="question">${esc(item.question)}</div>
           ${actionControls(item, returnPath, ctx)}
         </div>`;
-      } else {
-        itemHtml = '<div class="meta">No open action item</div>';
-      }
     }
-    return `<div class="card task-item" id="progress-task-${esc(t.id)}">
+    return '<div class="meta">No open action item</div>';
+  };
+
+  const renderInProgressCard = (t, { isChild = false, parentTask = null } = {}) => {
+    const inlineItem = inlineByTask.get(t.id) || null;
+    const kids = childrenOf(t.id).slice().sort((a, b) => {
+      const at = TERMINAL_STATES.has(a.state) ? 1 : 0;
+      const bt = TERMINAL_STATES.has(b.state) ? 1 : 0;
+      if (at !== bt) return at - bt;
+      return at === 0 ? compareInProgress(a, b) : compareTerminal(a, b);
+    });
+    const sub = t.subtasks;
+    const hints = [];
+    if (kids.length && sub && sub.blocked_on_owner > 0) {
+      const n = sub.blocked_on_owner;
+      hints.push(`<div class="subtask-hint blocked">${n} sub-stor${n === 1 ? 'y' : 'ies'} blocked on owner</div>`);
+    }
+    if (kids.length && sub && sub.all_closed && !TERMINAL_STATES.has(t.state)) {
+      hints.push('<div class="subtask-hint ready">all sub-stories closed, ready to close</div>');
+    }
+    const detailsHtml = kids.length && sub
+      ? `<details class="subtasks"${kids.some((k) => k.state === 'blocked_on_owner') ? ' open' : ''}>
+          <summary><span class="chevron">▸</span> ${sub.done}/${sub.total} sub-stories done</summary>
+          <div class="subtasks-body">${kids.map((k) => renderInProgressCard(k, { isChild: true, parentTask: t })).join('')}</div>
+        </details>`
+      : '';
+    const breadcrumb = isChild && parentTask
+      ? `<div class="breadcrumb"><a href="#progress-task-${esc(parentTask.id)}">${esc(parentTask.title)}</a> &gt; <a href="#progress-task-${esc(t.id)}">${esc(t.title)}</a></div>`
+      : '';
+    return `<div class="card task-item${isChild ? ' task-child' : ''}${kids.length ? ' task-parent' : ''}" id="progress-task-${esc(t.id)}">
       <div class="row"><span class="title">${esc(t.title)}</span>${stateBadge(t.state)}</div>
+      ${breadcrumb}
       ${taskMetaLineHtml(t, inlineItem, hb)}
       ${t.acceptance ? `<div class="acceptance">Done means: ${esc(t.acceptance)}</div>` : ''}
-      ${itemHtml}
+      ${renderInlineItem(t, inlineItem)}
+      ${hints.join('')}
+      ${detailsHtml}
     </div>`;
-  }).join('');
+  };
 
-  const inProgressBody = inProgress.length
+  const inProgressHtml = inProgressRoots.map((t) => renderInProgressCard(t)).join('');
+
+  const inProgressBody = inProgressRoots.length
     ? inProgressHtml
     : `<div class="empty">${
         allTasks.length === 0
@@ -851,10 +919,18 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}) {
     </div>`;
   }).join('');
 
-  const closedTasksHtml = terminalTasks.map((t) => `<div class="card closed-item closed-task" id="closed-task-${esc(t.id)}">
+  const renderClosedCard = (t, isChild = false) => `<div class="card closed-item closed-task${isChild ? ' task-child' : ''}" id="closed-task-${esc(t.id)}">
     <div class="row"><span class="title">${esc(t.title)}</span>${stateBadge(t.state)}</div>
     <div class="meta">owner: ${esc(t.owner_agent || 'unassigned')} · updated ${esc(fmtTime(t.updated_at))}</div>
-  </div>`).join('');
+    ${t.subtasks ? `<div class="meta">${t.subtasks.done}/${t.subtasks.total} sub-stories done</div>` : ''}
+  </div>`;
+  const closedRoots = terminalTasks.filter((t) => !t.parent_id || !taskById.has(t.parent_id));
+  const closedTasksHtml = closedRoots.map((t) => {
+    const kids = childrenOf(t.id).slice().sort(compareTerminal);
+    return `${renderClosedCard(t, false)}${kids.length
+      ? `<div class="subtasks-body closed-children">${kids.map((k) => renderClosedCard(k, true)).join('')}</div>`
+      : ''}`;
+  }).join('');
 
   let closedSummary = null;
   if (counts.closed_tasks > 0 && counts.closed_items > 0) {
@@ -880,15 +956,32 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}) {
       </details>`
     : '';
 
+  const orderedTasks = [];
+  const seenTaskIds = new Set();
+  for (const root of allTasks.filter((t) => !t.parent_id || !taskById.has(t.parent_id))) {
+    if (seenTaskIds.has(root.id)) continue;
+    orderedTasks.push({ task: root, child: false });
+    seenTaskIds.add(root.id);
+    for (const kid of childrenOf(root.id)) {
+      if (seenTaskIds.has(kid.id)) continue;
+      orderedTasks.push({ task: kid, child: true });
+      seenTaskIds.add(kid.id);
+    }
+  }
+  for (const t of allTasks) {
+    if (seenTaskIds.has(t.id)) continue;
+    orderedTasks.push({ task: t, child: false });
+    seenTaskIds.add(t.id);
+  }
   const tasksTable = allTasks.length
     ? `<div class="table-wrap"><table class="task-table">
         <thead><tr>
           <th>Task</th><th>State</th><th>Owner</th><th>Needs by</th><th>Next check</th><th>Updated</th>
         </tr></thead>
-        <tbody>${allTasks.map((t) => {
+        <tbody>${orderedTasks.map(({ task: t, child }) => {
           const terminal = TERMINAL_STATES.has(t.state);
-          return `<tr class="task-row ${terminal ? 'muted' : ''}" id="task-${esc(t.id)}">
-            <td class="task-title">${esc(t.title)}</td>
+          return `<tr class="task-row ${terminal ? 'muted' : ''}${child ? ' task-child-row' : ''}" id="task-${esc(t.id)}">
+            <td class="task-title${child ? ' child' : ''}">${esc(t.title)}</td>
             <td>${stateBadge(t.state)}</td>
             <td>${esc(t.owner_agent || 'unassigned')}</td>
             <td>${esc(fmtTime(t.needs_by))}</td>
@@ -1148,13 +1241,14 @@ async function handleGetGoal(ws, id) {
   const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
   const tasks = await ws.listTasksByGoal(id, { mode: 'detail' });
+  const rollups = subtasksRollupsForTasks(tasks);
   const items = await ws.listActionItemsByGoal(id);
   const history = await ws.listGoalEvents(id, 200);
   return {
     goal: { ...goalOut(row), ...(await nextStepsFields(ws, row)) },
     counts: await ws.goalCounts(id),
     blocked: await ws.goalBlockedItems(id),
-    tasks: tasks.map(taskOut),
+    tasks: tasks.map((task) => taskOut(task, rollups.get(task.id) || null)),
     action_items: items.map(actionItemOut),
     history: history.map(goalEventOut),
   };
@@ -1196,8 +1290,22 @@ async function handleListTasks(ws, url) {
   const project = url.searchParams.get('project');
   const q = url.searchParams.get('q');
   const goalId = url.searchParams.get('goal_id');
-  const rows = await ws.listTasks({ state, project, goalId, q });
-  return { tasks: rows.map(taskOut), count: rows.length };
+  const parentRaw = url.searchParams.get('parent_id');
+  let parentId;
+  if (parentRaw !== null) parentId = parentRaw === 'null' ? null : parentRaw;
+  const rows = await ws.listTasks({ state, project, goalId, q, parentId });
+  const rollups = typeof ws.listChildTasksForParents === 'function'
+    ? await computeRollupsForTaskIds(ws, rows.map((r) => r.id))
+    : new Map();
+  return {
+    tasks: rows.map((row) => taskOut(row, rollups.get(row.id) || null)),
+    count: rows.length,
+  };
+}
+
+async function computeRollupsForTaskIds(ws, ids) {
+  const children = await ws.listChildTasksForParents(ids);
+  return subtasksRollupsForTasks(children);
 }
 
 async function handleCreateTask(ws, body) {
@@ -1207,6 +1315,7 @@ async function handleCreateTask(ws, body) {
     throw new HttpError(400, `state must be one of: ${STATES.join(', ')}`);
   }
   const goalId = await requireGoalExists(ws, body.goal_id);
+  const parentId = optionalParentId(body);
   const id = newId('tsk');
   const now = nowIso();
   let nextCheckAt = toIso(body.next_check_at, 'next_check_at');
@@ -1226,6 +1335,9 @@ async function handleCreateTask(ws, body) {
       state,
       project: optionalString(body, 'project'),
       goal_id: goalId,
+      parent_id: parentId ?? null,
+      goal_id_provided: body.goal_id !== undefined,
+      project_provided: body.project !== undefined,
       owner_agent: optionalString(body, 'owner_agent'),
       next_check_at: nextCheckAt,
       condition,
@@ -1246,10 +1358,12 @@ async function handleGetTask(ws, id) {
   if (!row) throw new HttpError(404, 'Task not found');
   const items = await ws.listActionItemsByTask(id);
   const history = await ws.listTaskEvents({ taskId: id, limit: 200 });
+  const childRows = typeof ws.listChildTasks === 'function' ? await ws.listChildTasks(id) : [];
   return {
-    task: taskOut(row),
+    task: taskOut(row, subtasksRollup(childRows)),
     action_items: items.map(actionItemOut),
     history: history.map(eventOut),
+    children: childRows.map((child) => taskOut(child)),
   };
 }
 
@@ -1273,6 +1387,9 @@ async function handlePatchTask(ws, id, body) {
   if (body.acceptance !== undefined) add('acceptance', optionalString(body, 'acceptance'));
   if (body.project !== undefined) add('project', optionalString(body, 'project'));
   if (body.goal_id !== undefined) add('goal_id', await requireGoalExists(ws, body.goal_id));
+  if (Object.prototype.hasOwnProperty.call(body, 'parent_id')) {
+    add('parent_id', optionalParentId(body));
+  }
   if (body.owner_agent !== undefined) add('owner_agent', optionalString(body, 'owner_agent'));
   if (body.next_check_at !== undefined) {
     const nextCheckAt = toIso(body.next_check_at, 'next_check_at');
@@ -2762,6 +2879,7 @@ const server = http.createServer(async (req, res) => {
       }
       const payload = { error: err.message };
       if (err.details !== undefined) payload.details = err.details;
+      if (err.code !== undefined) payload.code = err.code;
       sendJson(res, err.status, payload);
     } else {
       console.error('[tasks-service] unhandled error:', err);

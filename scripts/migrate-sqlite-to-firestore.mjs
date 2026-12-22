@@ -51,6 +51,8 @@ export function validateExport(data) {
   for (const t of data.tasks) dup('task', taskIds, t.id);
   for (const i of data.action_items) dup('action_item', itemIds, i.id);
 
+  const taskById = new Map(data.tasks.map((t) => [t.id, t]));
+  const childCounts = new Map();
   for (const t of data.tasks) {
     if (t.goal_id !== null && t.goal_id !== undefined && t.goal_id !== '' && !goalIds.has(t.goal_id)) {
       errors.push(`task ${t.id} references unknown goal_id ${t.goal_id}`);
@@ -58,6 +60,29 @@ export function validateExport(data) {
     if (t.action_item_id && !itemIds.has(t.action_item_id)) {
       errors.push(`task ${t.id} references unknown action_item_id ${t.action_item_id}`);
     }
+    if (t.parent_id !== null && t.parent_id !== undefined) {
+      if (typeof t.parent_id !== 'string' || !t.parent_id.trim()) {
+        errors.push(`task ${t.id} has invalid parent_id`);
+      } else if (t.parent_id === t.id) {
+        errors.push(`task ${t.id} cannot be its own parent`);
+      } else {
+        const parent = taskById.get(t.parent_id);
+        if (!parent) {
+          errors.push(`task ${t.id} references unknown parent_id ${t.parent_id}`);
+        } else {
+          if (parent.parent_id) {
+            errors.push(`task ${t.id} exceeds max depth 2 (parent ${t.parent_id} is itself a child)`);
+          }
+          if ((parent.goal_id ?? null) !== (t.goal_id ?? null)) {
+            errors.push(`task ${t.id} parent ${t.parent_id} is in a different goal`);
+          }
+          childCounts.set(t.parent_id, (childCounts.get(t.parent_id) || 0) + 1);
+        }
+      }
+    }
+  }
+  for (const [parentId, count] of childCounts.entries()) {
+    if (count > 50) errors.push(`task ${parentId} has more than 50 children`);
   }
   for (const i of data.action_items) {
     if (!taskIds.has(i.task_id)) errors.push(`action_item ${i.id} references unknown task_id ${i.task_id}`);

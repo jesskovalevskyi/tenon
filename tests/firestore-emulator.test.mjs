@@ -190,3 +190,75 @@ test('Firestore emulator: direct adapter calls with omitted optional fields writ
   await clearEmulator(store.db);
   await store.close();
 });
+
+test('Firestore emulator: hierarchy parent_id query, blocked parent_title, drop cascade', { skip }, async () => {
+  const store = await createFirestoreStore({ projectId });
+  await store.init();
+  await clearEmulator(store.db);
+  const seed = await seedEmulatorWorkspace(store, {
+    id: `ws_hier_emu_${Date.now().toString(16)}`,
+    slug: `hier-emu-${Date.now().toString(16)}`,
+  });
+  const { ws, id: wid, goalId } = seed;
+  const now = nowIso();
+  const fields = (extra = {}) => ({
+    title: 'Task', outcome: null, acceptance: null, state: 'scheduled', project: 'p1',
+    goal_id: goalId, parent_id: null, owner_agent: null, next_check_at: now,
+    condition: null, timeout_at: null, needs_by: null, links: '[]', last_checked_at: null,
+    created_by: 'api', ...extra,
+  });
+  const parent = await ws.createTask({
+    id: `${wid}_parent`, fields: fields({ title: 'Hierarchy parent' }), actor: 'api', now,
+  });
+  const child = await ws.createTask({
+    id: `${wid}_child`, fields: fields({ title: 'Hierarchy child', parent_id: parent.id }), actor: 'api', now,
+  });
+
+  // New query: where parent_id ==.
+  const children = await ws.listChildTasks(parent.id);
+  assert.deepEqual(children.map((c) => c.id), [child.id]);
+  const byParent = await ws.listTasks({ parentId: parent.id });
+  assert.deepEqual(byParent.map((t) => t.id), [child.id]);
+
+  const itemId = `${wid}_child_item`;
+  await ws.createActionItem(child.id, {
+    id: itemId, headline: 'Hierarchy child decision', question: 'Which?', context: null,
+    options: JSON.stringify([{ key: 'a', label: 'A' }, { key: 'b', label: 'B' }]),
+    kind: 'decision', recommendation: null, needs_by: null, if_missed: null, amount: null,
+    links: '[]', dedupeKey: `${wid}_hier_dedupe`, queue_task_id: null, source: 'api', actor: 'api', now,
+  });
+
+  const queue = await ws.queueRows({});
+  const queueEntry = queue.find((e) => e.id === itemId);
+  assert.ok(queueEntry);
+  assert.equal(queueEntry.parent_id, parent.id);
+  const blocked = await ws.goalBlockedItems(goalId);
+  const blockedEntry = blocked.find((b) => b.id === itemId);
+  assert.equal(blockedEntry.parent_title, 'Hierarchy parent');
+  assert.equal(blockedEntry.task_title, 'Hierarchy child');
+
+  const exported = await ws.exportData();
+  assert.equal(exported.tasks.find((t) => t.id === child.id).parent_id, parent.id);
+  assert.equal(exported.tasks.find((t) => t.id === parent.id).parent_id, null);
+
+  await ws.transitionTask(parent.id, { target: 'dropped', actor: 'api', reason: 'abandoned', now });
+  assert.equal((await ws.getTaskRow(child.id)).state, 'dropped');
+  const droppedItem = await ws.getActionItemRow(itemId);
+  assert.equal(droppedItem.status, 'dropped');
+  assert.equal(droppedItem.drop_reason, 'parent dropped');
+  assert.equal((await ws.queueRows({})).some((e) => e.id === itemId), false);
+
+  const summary = await ws.readSummary();
+  const tasks = await ws.listTasks({});
+  const remainingQueue = await ws.queueRows({});
+  assert.equal(summary.counts.tasks, tasks.length);
+  assert.equal(summary.counts.by_state.dropped, tasks.filter((t) => t.state === 'dropped').length);
+  assert.equal(summary.counts.queue, remainingQueue.length);
+  assert.equal(remainingQueue.some((e) => e.id === itemId), false);
+  const counts = await ws.goalCounts(goalId);
+  assert.equal(counts.tasks_done + counts.tasks_in_progress + counts.tasks_dropped, counts.tasks_total);
+  assert.equal(counts.closed_tasks + counts.tasks_in_progress, counts.tasks_total);
+
+  await clearEmulator(store.db);
+  await store.close();
+});
