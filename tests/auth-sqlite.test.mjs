@@ -204,6 +204,9 @@ test('anonymous requests: hosted health, login page, redirects, API 401', async 
   const loginPage = await req('GET', '/login');
   assert.equal(loginPage.status, 200);
   assert.match(loginPage.text, /\/auth\/google\/start/);
+  assert.match(loginPage.text, /personal workspace/i);
+  assert.match(loginPage.text, /Sign in with Google/);
+  assert.doesNotMatch(loginPage.text, /invite-only/i);
   assertSecurityHeaders(loginPage, '/login');
   assertSecurityHeaders(health, '/health');
 
@@ -223,21 +226,14 @@ test('anonymous requests: hosted health, login page, redirects, API 401', async 
   assert.equal(oldUi.status, 404);
 });
 
-test('non-invited Google account gets 403; OIDC state is single-use', async () => {
-  const logs = [];
-  const origLog = console.log;
-  console.log = (...args) => { logs.push(args.map(String).join(' ')); };
-  let result;
-  try {
-    result = await login('eve@example.com', { sub: 'sub_eve' });
-  } finally {
-    console.log = origLog;
-  }
-  const { res, state } = result;
+test('unverified Google account gets 403 and is audited; OIDC state is single-use', async () => {
+  const { state, oidcCookie } = await startLogin('/');
+  const res = await completeLogin(state, {
+    sub: 'sub_eve', email: 'eve@example.com', email_verified: false, name: 'Eve',
+  }, { oidcCookie });
   assert.equal(res.status, 403, res.text);
   assert.match(res.text, /Not invited/i);
   assert.equal(cookiePairFrom(res), null);
-  assert.ok(!logs.some((line) => line.includes('eve@example.com')), 'denial logs must not contain the email');
   const denied = (await store.listAuditEvents(null, { limit: 50 }))
     .find((e) => e.action === 'auth.login_denied');
   assert.ok(denied, 'denied login is audited');
@@ -845,9 +841,10 @@ test('SQLite auth: expired invites are not pending, not auto-claimed, and can be
   assert.ok(oldInvite.expires_at, 'invite stores expires_at');
   assert.equal((await store.listPendingInvitesByEmail('late@example.com', { now })).length, 0);
 
-  // Login must not auto-claim an expired invite.
-  const { res: denied } = await login('late@example.com', { sub: 'sub_late' });
-  assert.equal(denied.status, 403, denied.text);
+  // Login must not auto-claim an expired invite; open signup gives a personal workspace.
+  const { res: signup } = await login('late@example.com', { sub: 'sub_late' });
+  assert.equal(signup.status, 303, signup.text);
+  assert.equal(signup.location, '/w/late/');
   assert.equal((await store.listInvites('ws_exp')).find((i) => i.id === 'inv_old_late').accepted_at, null);
 
   // Cleanup marks it expired; a fresh invite to the same address is then allowed.

@@ -2107,7 +2107,7 @@ function renderLoginPage(redirectTo = '/') {
 <main>
   <h1>Sign in to Tenon</h1>
   <div class="card">
-    <p>Tenon is invite-only. Sign in with the Google account that was invited.</p>
+    <p>Sign in with Google to open your workspace. New accounts get a personal workspace automatically; if you were invited to a workspace, you'll join it instead.</p>
     <p><a class="btn primary" href="${esc(start)}">Sign in with Google</a></p>
     <p>By signing in, you agree to the <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.</p>
   </div>
@@ -2258,6 +2258,44 @@ function renderNotInvitedPage() {
 </main>
 </body>
 </html>`;
+}
+
+function personalWorkspaceIdentity(claims, email) {
+  const local = String(email).split('@')[0] || '';
+  const words = local.split(/[^a-zA-Z0-9]+/).filter(Boolean);
+  const fallbackName = words.length
+    ? words.map((w) => w[0].toUpperCase() + w.slice(1).toLowerCase()).join(' ')
+    : 'Workspace';
+  const rawName = claims && typeof claims.name === 'string' ? claims.name.trim() : '';
+  const name = (rawName || fallbackName).slice(0, WORKSPACE_NAME_MAX);
+  const base = local.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'workspace';
+  const slugBase = base.slice(0, WORKSPACE_SLUG_MAX).replace(/-+$/g, '') || 'workspace';
+  return { name, slugBase };
+}
+
+async function createPersonalWorkspace(user, email, claims) {
+  const { name, slugBase } = personalWorkspaceIdentity(claims, email);
+  const id = newId('ws');
+  for (let n = 1; n <= 1000; n++) {
+    const suffix = n === 1 ? '' : `-${n}`;
+    const trimmed = slugBase.slice(0, Math.max(1, WORKSPACE_SLUG_MAX - suffix.length)).replace(/-+$/g, '');
+    const slug = `${trimmed || 'workspace'}${suffix}`;
+    try {
+      const created = await store.createWorkspace({
+        id,
+        name,
+        slug,
+        createdBy: 'signup',
+        ownerUserId: user.id,
+        now: nowIso(),
+      });
+      return created.workspace;
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 409 && err.code === 'slug_taken') continue;
+      throw err;
+    }
+  }
+  throw new HttpError(500, 'Could not allocate a workspace slug');
 }
 
 function hostedPageShell(title, bodyHtml, ctx, { refresh = false } = {}) {
@@ -2440,7 +2478,7 @@ async function renderInvitesPage(workspace, ctx) {
     : '<div class="empty">No invites yet.</div>';
   return hostedPageShell('Invites', `
     <h1>Invites</h1>
-    <div class="sub">Workspace ${esc(workspace.name)} · invite-only onboarding · invites expire after 14 days</div>
+    <div class="sub">Workspace ${esc(workspace.name)} · invites expire after 14 days</div>
     <div class="card">
       <form method="post" action="${ctx.base}/invites" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         ${hiddenCsrf(ctx)}
@@ -2575,15 +2613,18 @@ async function handleGoogleCallback(req, res, url) {
     }
   }
   const memberships = await store.listUserWorkspaces(user.id);
+  let redirectTo = validateRedirectTo(stateRow.redirect_to || '/');
   if (memberships.length === 0) {
-    console.log(`[auth] login rejected (not invited): ${emailFingerprint(email, SESSION_SECRET)}`);
+    // Open signup: a Google account with no memberships gets a personal workspace.
+    const workspace = await createPersonalWorkspace(user, email, claims);
     await auditEvent(req, {
-      action: 'auth.login_denied',
-      target: `email:${emailFingerprint(email, SESSION_SECRET)}`,
-      metadata: { reason: 'not_invited' },
+      workspaceId: workspace.id,
+      actor: email,
+      action: 'workspace.create',
+      target: workspace.id,
+      metadata: { name: workspace.name, slug: workspace.slug, via: 'google_signup' },
     });
-    sendHtml(res, 403, renderNotInvitedPage());
-    return;
+    redirectTo = `/w/${encodeURIComponent(workspace.slug)}/`;
   }
   const sessionId = await createSessionForUser(user.id);
   appendSetCookie(res, sessionCookieHeader(sessionId, SESSION_SECRET));
@@ -2593,7 +2634,7 @@ async function handleGoogleCallback(req, res, url) {
     target: user.id,
     metadata: { via: 'google' },
   });
-  sendRedirect(res, validateRedirectTo(stateRow.redirect_to || '/'), 303);
+  sendRedirect(res, redirectTo, 303);
 }
 
 async function handleLogout(req, res) {

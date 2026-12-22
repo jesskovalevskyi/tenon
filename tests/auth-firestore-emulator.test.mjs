@@ -28,7 +28,7 @@ process.env.TENON_GOOGLE_CLIENT_ID = 'test-client-id';
 process.env.TENON_GOOGLE_CLIENT_SECRET = 'test-client-secret';
 process.env.TENON_SESSION_SECRET = 'test-session-secret-0123456789abcdef0123456789abcdef';
 process.env.TENON_PUBLIC_URL = 'http://tenon.test';
-process.env.TENON_ALLOWED_EMAILS = 'alice@example.com,pending@example.com';
+process.env.TENON_ALLOWED_EMAILS = 'alice@example.com,pending@example.com,newbie@example.com,collide@example.com';
 process.env.PORT = '0';
 process.env.HOST = '127.0.0.1';
 
@@ -187,6 +187,8 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   assertSecurityHeaders(anonApi, '/api/queue 401');
   const loginPage = await req('GET', '/login');
   assert.equal(loginPage.status, 200);
+  assert.match(loginPage.text, /personal workspace/i);
+  assert.doesNotMatch(loginPage.text, /invite-only/i);
   assertSecurityHeaders(loginPage, '/login');
 
   // Bob is invited to ws_bob but is not on TENON_ALLOWED_EMAILS: 403 and invite stays pending.
@@ -329,6 +331,46 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   const denied = audit.find((e) => e.action === 'auth.login_denied');
   assert.ok(denied);
   assert.ok(!JSON.stringify(denied).includes('bob@example.com'));
+});
+
+test('Firestore auth: open signup creates a personal workspace, owner membership, slug suffix', { skip }, async () => {
+  await ensureServer();
+  const now = new Date().toISOString();
+  await store.createWorkspace({
+    id: 'ws_collide', name: 'Collide Existing', slug: 'collide', createdBy: 'cli', now,
+  });
+
+  const newbieRes = await login('newbie@example.com', { sub: 'sub_newbie', name: 'New Bie' });
+  assert.equal(newbieRes.status, 303, newbieRes.text);
+  assert.equal(newbieRes.location, '/w/newbie/');
+  const newbieCookie = cookiePairFrom(newbieRes);
+  assert.ok(newbieCookie);
+
+  const newbie = await store.getUserByEmail('newbie@example.com');
+  assert.ok(newbie);
+  const memberships = await store.listUserWorkspaces(newbie.id);
+  assert.equal(memberships.length, 1);
+  assert.equal(memberships[0].role, 'owner');
+  assert.equal(memberships[0].workspace.slug, 'newbie');
+  assert.equal(memberships[0].workspace.name, 'New Bie');
+  const page = await req('GET', '/w/newbie/', { cookie: newbieCookie });
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /Goals/);
+  const audit = await store.listAuditEvents(null, { limit: 500 });
+  const created = audit.find((e) => e.action === 'workspace.create'
+    && e.workspace_id === memberships[0].workspace_id);
+  assert.ok(created, 'workspace creation is audited in Firestore');
+  assert.equal(created.metadata.via, 'google_signup');
+  assert.equal(created.metadata.slug, 'newbie');
+
+  const collideRes = await login('collide@example.com', { sub: 'sub_collide', name: 'Collide New' });
+  assert.equal(collideRes.status, 303, collideRes.text);
+  assert.equal(collideRes.location, '/w/collide-2/');
+  const collide = await store.getUserByEmail('collide@example.com');
+  const collideMemberships = await store.listUserWorkspaces(collide.id);
+  assert.equal(collideMemberships.length, 1);
+  assert.equal(collideMemberships[0].workspace.slug, 'collide-2');
+  assert.equal(collideMemberships[0].role, 'owner');
 });
 
 test('Firestore auth: OIDC callback requires the browser binding cookie', { skip }, async () => {

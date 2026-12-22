@@ -4,7 +4,7 @@
 
 Tenon is a joint agent/human task list. Agents advance the work; when a task needs a human decision, it lands in one queue with the question, options, recommendation, and deadline. The human answers once. The task resumes.
 
-> **Status:** two modes. Default self-hosted/SQLite runs with `TENON_AUTH=off` (single-user, no auth, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds invite-only Google OIDC login, sessions, CSRF, workspace invites/members, and API keys on both SQLite and Firestore.
+> **Status:** two modes. Default self-hosted/SQLite runs with `TENON_AUTH=off` (single-user, no auth, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds Google OIDC login (new accounts get a personal workspace), sessions, CSRF, workspace invites/members, and API keys on both SQLite and Firestore.
 >
 > **Agent onboarding (hosted):** <https://tenon.page/agents.md> — public, no auth; served from `docs/agents.md` at `GET /agents.md`. Feedback: <https://github.com/jesskovalevskyi/tenon/issues>.
 
@@ -235,7 +235,7 @@ Coverage includes kind validation/derivation, option normalization, answer valid
 
 ## Hosted auth (Phase 1)
 
-Set `TENON_AUTH=google` for invite-only Google OIDC login. Required env vars:
+Set `TENON_AUTH=google` for Google OIDC login. Required env vars:
 
 - `TENON_GOOGLE_CLIENT_ID`, `TENON_GOOGLE_CLIENT_SECRET` — Google OAuth client (authorized redirect URI: `${TENON_PUBLIC_URL}/auth/google/callback`).
 - `TENON_SESSION_SECRET` — HMAC secret for signing session cookies (long random string).
@@ -244,7 +244,7 @@ Set `TENON_AUTH=google` for invite-only Google OIDC login. Required env vars:
 - `TENON_OIDC_ISSUER` — OIDC issuer URL. Default `https://accounts.google.com` (override only for testing).
 - `TENON_SURFACE` — `all` (default), `api` (only `/api/*` + `/health`), or `ui` (UI routes only; `/api/*` 404).
 
-Auth flow: `/login` → `/auth/google/start` (PKCE + state + nonce, state single-use, 10-minute TTL, bound to the browser by a `__Host-tenon_oidc` cookie) → `/auth/google/callback` (requires the binding cookie and `email_verified === true`, stores only `sub`/`email`/`name`). Non-invited emails get 403. Sessions are hashed in the store, use the `__Host-tenon_session` cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, 7-day expiry), and UI POSTs require a `_csrf` hidden field plus same-origin checks; expired-session POSTs return a 401 page. Logout revokes the session. Invites expire after 14 days and expired invites are not pending (no auto-claim). Sensitive actions append audit events; see [docs/security.md](./docs/security.md).
+Auth flow: `/login` → `/auth/google/start` (PKCE + state + nonce, state single-use, 10-minute TTL, bound to the browser by a `__Host-tenon_oidc` cookie) → `/auth/google/callback` (requires the binding cookie and `email_verified === true`, stores only `sub`/`email`/`name`). A Google account with no memberships gets a personal workspace (name from the Google name or title-cased email local part; slug from the lowercased local part, suffixed `-2`, `-3`, … on collision) and an owner membership; if `TENON_ALLOWED_EMAILS` is set, emails outside it still get 403. Sessions are hashed in the store, use the `__Host-tenon_session` cookie (`HttpOnly`, `Secure`, `SameSite=Lax`, 7-day expiry), and UI POSTs require a `_csrf` hidden field plus same-origin checks; expired-session POSTs return a 401 page. Logout revokes the session. Invites expire after 14 days and expired invites are not pending (no auto-claim). Sensitive actions append audit events; see [docs/security.md](./docs/security.md).
 
 Onboarding:
 
@@ -341,4 +341,4 @@ The current M0 service is a skeleton. M1 enforces the full rules; M2 wires the h
 - [docs/security.md](./docs/security.md) — security hardening, audit events, secret rotation runbook, supply-chain notes
 - [GitHub issues](https://github.com/jesskovalevskyi/tenon/issues) — feedback and bug reports
 
-Self-hosted default runs `TENON_AUTH=off` (single-user, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds invite-only Google OIDC auth, sessions/CSRF, invites, and workspace-scoped API keys on SQLite or Firestore.
+Self-hosted default runs `TENON_AUTH=off` (single-user, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds Google OIDC auth (open signup with a personal workspace), sessions/CSRF, invites, and workspace-scoped API keys on SQLite or Firestore.
