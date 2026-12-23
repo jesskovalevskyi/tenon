@@ -107,6 +107,9 @@ export function registerWorkLogSuite({
     assert.match(page.text, /<h1>Work log<\/h1>/);
     assert.match(page.text, new RegExp(`href="${base}/work-log"`));
     assert.match(page.text, new RegExp(`href="${base}/next-work"`));
+    assert.match(page.text, new RegExp(`<a href="${base}/work-log" aria-current="page">Work log</a>`));
+    assert.match(page.text, /<details class="overflow-menu">/);
+    assert.match(page.text, /<a href="\/agents\.md">Agent docs<\/a>/);
     assert.match(page.text, /Dec 21, 2026/);
     assert.match(page.text, /Dec 20, 2026/);
     assert.match(page.text, /Dec 21 15:00 UTC/);
@@ -141,6 +144,7 @@ export function registerWorkLogSuite({
     const page = await req('GET', `${base}/next-work`, { cookie });
     assert.equal(page.status, 200, page.text);
     assert.match(page.text, /<h1>Next work<\/h1>/);
+    assert.match(page.text, new RegExp(`<a href="${base}/next-work" aria-current="page">Next work</a>`));
     assert.match(page.text, /Do it now/);
     assert.match(page.text, /Jan 2 10:00 UTC/);
     assert.match(page.text, /Jan 3 10:00 UTC/);
