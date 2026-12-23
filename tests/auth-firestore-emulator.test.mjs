@@ -486,6 +486,101 @@ test('Firestore auth: anonymous unknown slug, expired-session POST, logout revoc
   assert.ok(aliceCookie);
 });
 
+test('Firestore auth: hosted export includes account, membership, invites created, and workspace content', { skip }, async () => {
+  await ensureServer();
+  const now = new Date().toISOString();
+
+  await seedTaskAndItem(store.forWorkspace('ws_acme'), {
+    taskId: 'tsk_fs_export_acme', itemId: 'act_fs_export_acme', title: 'Acme FS export task',
+  });
+  await seedTaskAndItem(store.forWorkspace('ws_beta'), {
+    taskId: 'tsk_fs_export_beta', itemId: 'act_fs_export_beta', title: 'Beta FS secret task',
+  });
+
+  const invitesPage = await req('GET', '/w/acme/invites', { cookie: aliceCookie });
+  assert.equal(invitesPage.status, 200, invitesPage.text);
+  const csrf = csrfFrom(invitesPage.text);
+  const created = await req('POST', '/w/acme/invites', {
+    cookie: aliceCookie,
+    form: { email: 'fs-export-invitee@example.com', role: 'member', _csrf: csrf },
+  });
+  assert.equal(created.status, 303, created.text);
+  await store.createInvite('ws_acme', {
+    id: 'inv_fs_export_by_id', email: 'fs-export-by-id@example.com', role: 'member',
+    invitedBy: aliceUser.id, now,
+  });
+  await store.createInvite('ws_acme', {
+    id: 'inv_fs_export_other', email: 'fs-other-invitee@example.com', role: 'member',
+    invitedBy: 'someone-else@example.com', now,
+  });
+  await store.createInvite('ws_beta', {
+    id: 'inv_fs_export_beta', email: 'fs-beta-invitee@example.com', role: 'member',
+    invitedBy: 'alice@example.com', now,
+  });
+
+  const page = await req('GET', '/w/acme/', { cookie: aliceCookie });
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /href="\/w\/acme\/export"/);
+
+  const exp = await req('GET', '/w/acme/export', { cookie: aliceCookie });
+  assert.equal(exp.status, 200, exp.text);
+  assert.match(exp.headers.get('content-type'), /application\/json/);
+  assert.match(exp.headers.get('content-disposition') || '', /attachment; filename="tenon-export-acme\.json"/);
+  assert.equal(exp.headers.get('cache-control'), 'no-store');
+  assert.equal(exp.json.workspace.id, 'ws_acme');
+  assert.equal(exp.json.workspace.name, 'Acme');
+  assert.equal(exp.json.workspace.slug, 'acme');
+  assert.equal(exp.json.account.id, aliceUser.id);
+  assert.equal(exp.json.account.email, 'alice@example.com');
+  assert.equal(exp.json.account.name, 'Alice');
+  assert.equal(exp.json.membership.workspace_id, 'ws_acme');
+  assert.equal(exp.json.membership.user_id, aliceUser.id);
+  assert.equal(exp.json.membership.role, 'owner');
+
+  const inviteEmails = exp.json.invites_created.map((i) => i.email).sort();
+  assert.deepEqual(inviteEmails, ['fs-export-by-id@example.com', 'fs-export-invitee@example.com']);
+
+  assert.ok(exp.json.tasks.some((t) => t.id === 'tsk_fs_export_acme'));
+  assert.ok(exp.json.action_items.some((it) => it.id === 'act_fs_export_acme'));
+  assert.ok(exp.json.tasks.every((t) => t.id !== 'tsk_fs_export_beta'));
+  assert.ok(exp.json.action_items.every((it) => it.id !== 'act_fs_export_beta'));
+  assert.ok(Array.isArray(exp.json.goals) && Array.isArray(exp.json.goal_events));
+  assert.ok(Array.isArray(exp.json.task_events) && Array.isArray(exp.json.heartbeats));
+
+  const raw = JSON.stringify(exp.json);
+  assert.doesNotMatch(raw, /key_hash|csrf_token/);
+  assert.doesNotMatch(raw, /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/, 'full API key must never be exported');
+  assert.ok(!raw.includes('sub_alice'));
+  assert.ok(!raw.includes('Beta FS secret task'));
+  assert.ok(!raw.includes('fs-beta-invitee@example.com'));
+  assert.ok(!raw.includes('fs-other-invitee@example.com'));
+
+  const nonmember = await store.upsertUser({
+    googleSub: 'sub_fs_export_nonmember', email: 'fs-export-nonmember@example.com', name: 'Nonmember', now,
+  });
+  const nmSessionId = 'emulator-export-nonmember-session';
+  await store.createSession({
+    idHash: hashSessionId(nmSessionId),
+    userId: nonmember.id,
+    csrfToken: 'nm-csrf',
+    createdAt: now,
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  const nmCookie = `${SESSION_COOKIE}=${buildSessionCookieValue(nmSessionId, process.env.TENON_SESSION_SECRET)}`;
+
+  const anon = await req('GET', '/w/acme/export');
+  assert.equal(anon.status, 303);
+  assert.match(anon.location, /^\/login\?redirect_to=/);
+  const nonMember = await req('GET', '/w/acme/export', { cookie: nmCookie });
+  assert.equal(nonMember.status, 404);
+  assert.ok(!nonMember.text.includes('alice@example.com'));
+  const post = await req('POST', '/w/acme/export', { cookie: aliceCookie, json: {} });
+  assert.equal(post.status, 405);
+  const head = await req('HEAD', '/w/acme/export', { cookie: aliceCookie });
+  assert.equal(head.status, 200);
+  assert.equal(head.text, '');
+});
+
 test('Firestore auth: invite UI, CSRF on all forms, member roles, last-owner guard', { skip }, async () => {
   await ensureServer();
 

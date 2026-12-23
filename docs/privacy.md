@@ -82,10 +82,11 @@ Google Cloud request logs are kept in Cloud Logging for up to 30 days.
 
 ### Your choices
 
-You can export your workspace's goals, tasks, action items, events and heartbeats at any time
-(`/api/export` with your API key), correct workspace settings in the app, correct task and goal
-data through the API, or ask us for a copy of your account and membership data, or ask us to
-delete your account or workspace, by writing to the address below.
+You can export your account details, your membership, invites you created, and your workspace's
+goals, tasks, action items, events and heartbeats at any time from the Export link in the
+workspace, or via `/api/export` with your API key. You can correct workspace settings in the app,
+correct task and goal data through the API, or ask us to delete your account or workspace, by
+writing to the address below.
 
 If you are in the EEA or UK, you also have the right to access, correct, delete, restrict or object
 to our processing of your personal data, to receive a copy of it in a portable format, and to

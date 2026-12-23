@@ -677,6 +677,7 @@ function hostedNavHtml(ctx) {
     <a href="${base}/work-log">work log</a>
     <a href="${base}/next-work">next work</a>
     <a href="${base}/settings/keys">keys</a>
+    <a href="${base}/export">export</a>
     ${ownerLinks}
     <a href="/agents.md">agent docs</a>
     <a href="${FEEDBACK_URL}" target="_blank" rel="noopener">feedback</a>
@@ -2442,6 +2443,58 @@ async function handleExport(ws, workspace) {
   };
 }
 
+// Personal data export for a signed-in member of one workspace. Everything is
+// scoped to the caller: their own account, their membership in this workspace,
+// invites they created here, and this workspace's content. Never include API
+// keys, sessions, other members, other users, or data from other workspaces.
+function inviteCreatedByUser(invite, user) {
+  const by = String(invite?.invited_by || '').trim().toLowerCase();
+  if (!by) return false;
+  const email = String(user?.email || '').trim().toLowerCase();
+  const id = String(user?.id || '').trim().toLowerCase();
+  return Boolean((email && by === email) || (id && by === id));
+}
+
+async function buildUserExport({ ws, workspace, user, membership }) {
+  const data = await ws.exportData();
+  const invites = await store.listInvites(workspace.id);
+  return {
+    exported_at: nowIso(),
+    version: SERVICE_VERSION,
+    account: {
+      id: user.id,
+      email: user.email ?? null,
+      name: user.name ?? null,
+      created_at: user.created_at ?? null,
+      last_login_at: user.last_login_at ?? null,
+    },
+    workspace: { id: workspace.id, name: workspace.name, slug: workspace.slug },
+    membership: {
+      workspace_id: membership.workspace_id ?? workspace.id,
+      user_id: membership.user_id ?? user.id,
+      role: membership.role,
+      created_at: membership.created_at ?? null,
+    },
+    invites_created: invites.filter((inv) => inviteCreatedByUser(inv, user)).map((inv) => ({
+      id: inv.id,
+      email: inv.email,
+      role: inv.role,
+      invited_by: inv.invited_by ?? null,
+      created_at: inv.created_at ?? null,
+      expires_at: inv.expires_at ?? null,
+      expired_at: inv.expired_at ?? null,
+      accepted_at: inv.accepted_at ?? null,
+      revoked_at: inv.revoked_at ?? null,
+    })),
+    goals: data.goals.map(goalOut),
+    goal_events: data.goal_events.map(goalEventOut),
+    tasks: data.tasks.map(taskOut),
+    action_items: data.action_items.map(actionItemOut),
+    task_events: data.task_events.map(eventOut),
+    heartbeats: data.heartbeats.map(heartbeatOut),
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Hosted auth: Google OIDC, sessions, CSRF, invites, keys (spec v2 §3)
 // ---------------------------------------------------------------------------
@@ -3670,6 +3723,23 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       base,
       actor: auth.user.email || auth.user.id,
     });
+    return;
+  }
+
+  // /w/:slug/export — signed-in member's own data export (account, membership,
+  // invites they created, and this workspace's content). Session-authenticated
+  // so a person does not need to create or know about an API key.
+  if (seg[2] === 'export' && seg.length === 3) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const payload = await buildUserExport({ ws, workspace, user: auth.user, membership: member });
+    const body = JSON.stringify(payload, null, 2);
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-disposition': `attachment; filename="tenon-export-${workspace.slug}.json"`,
+      'content-length': Buffer.byteLength(body),
+    });
+    res.end(method === 'HEAD' ? undefined : body);
     return;
   }
 

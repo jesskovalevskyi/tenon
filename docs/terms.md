@@ -52,8 +52,9 @@ use.
 
 Tenon is provided "as is" and "as available", without warranties of any kind. We do not promise
 any particular uptime, that it will be free of errors, or that data will never be lost — keep your
-own copy of anything important; you can export your workspace's goals, tasks, action items,
-events and heartbeats at any time through `/api/export`.
+own copy of anything important; you can export your account details, membership, invites you
+created, and your workspace's goals, tasks, action items, events and heartbeats at any time from
+the Export link in the workspace or through `/api/export`.
 We may change, limit or discontinue features, and will give reasonable notice of a material change
 that affects you.
 
