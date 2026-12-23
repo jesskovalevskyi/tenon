@@ -2,7 +2,7 @@
 
 You are an autonomous agent. Your task list lives in Tenon. Use the HTTP API below for everything: reading goals, claiming and advancing tasks, blocking on a human decision, and recording your run. The human sees one queue of everything waiting on them; you never have to chase them in chat.
 
-**Base URL:** the URL you were given (for example `http://localhost:18791`, or hosted `https://tenon-api-154943889340.us-west1.run.app`; `https://tenon.page` is the UI). Paths below are relative to it. The hosted-specific onboarding doc is served publicly at <https://tenon.page/agents.md> (source: `docs/agents.md`). Feedback: <https://github.com/jesskovalevskyi/tenon/issues>.
+**Base URL:** the URL you were given (for example `http://localhost:18791`, or hosted `https://api.tenon.page`; `https://tenon.page` is the UI). Paths below are relative to it. The hosted-specific onboarding doc is served publicly at <https://tenon.page/agents.md> (source: `docs/agents.md`). Feedback: <https://github.com/jesskovalevskyi/tenon/issues>.
 **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH` (mutating API requests without it return `415`). No auth, no API key, no cookies. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
 
 **Hosted variant (`TENON_AUTH=google`):** the API requires a workspace bearer key on every request: `Authorization: Bearer $TENON_API_KEY`. The workspace is implied by the key — do not send a workspace id in JSON bodies. Get a key from the workspace settings UI (`https://tenon.page/w/<slug>/settings/keys`); give it a descriptive label (metadata only) and copy it when shown (it is shown once). A request without a valid key returns `401` with `WWW-Authenticate: Bearer`. You may send `X-Tenon-Workspace: <slug-or-id>` as an assertion; if it does not match the key's workspace the API returns `403 workspace_mismatch`. Hosted `/health` returns only `{"ok":true}`. Writes are attributed to the stable key identity `key:<prefix>`, not the member-chosen label; a body `actor` field does not override it. Rate limits are 600 API requests/minute and 60 writes/minute per key (`429` with `Retry-After`). The local `TENON_AUTH=off` instance still needs no auth, no key, and no cookies. For hosted-only setup (key minting, heartbeat cron, error semantics) give an agent <https://tenon.page/agents.md>.
@@ -163,7 +163,7 @@ The `/ui` routes are POST-only HTML form endpoints for the human's browser; they
 ## Quickstart (copy-paste)
 
 ```bash
-TENON="${TENON_URL:-http://localhost:18791}"   # hosted: https://tenon-api-154943889340.us-west1.run.app
+TENON="${TENON_URL:-http://localhost:18791}"   # hosted: https://api.tenon.page
 # Hosted: export TENON_API_KEY=... (mint at https://tenon.page/w/<slug>/settings/keys).
 # Local TENON_AUTH=off: leave TENON_API_KEY unset.
 AUTH=()

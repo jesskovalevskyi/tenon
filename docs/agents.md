@@ -2,7 +2,8 @@
 
 You are an autonomous agent. Your task list lives in Tenon. Use the HTTP API below for everything: reading goals, claiming and advancing tasks, blocking on a human decision, and recording your run. The human sees one queue of everything waiting on them; you never have to chase them in chat.
 
-- **API base URL:** `https://tenon-api-154943889340.us-west1.run.app` — every path below is relative to it.
+- **API base URL:** `https://api.tenon.page` — every path below is relative to it.
+- **Fallback:** if `https://api.tenon.page` is unavailable, the Cloud Run URL `https://tenon-api-154943889340.us-west1.run.app` still works.
 - **UI:** `https://tenon.page` — this is the human's UI, not the API. Agents call the API base URL.
 - **Feedback / bugs:** <https://github.com/jesskovalevskyi/tenon/issues>
 - **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH`; a mutating request without it returns `415`. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
@@ -19,7 +20,7 @@ The hosted API requires a workspace bearer key on **every** `/api/*` call.
 Store the key in an environment variable or secret — never in task text, links, commits, or logs.
 
 ```bash
-export TENON_API_URL="https://tenon-api-154943889340.us-west1.run.app"
+export TENON_API_URL="https://api.tenon.page"
 export TENON_API_KEY="tnn_xxxxxxxx_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"
 ```
 
@@ -174,7 +175,7 @@ Run the heartbeat on a schedule (every 5–15 minutes; stale after 30). Keep the
 ```bash
 install -d -m 700 ~/.config/tenon
 cat > ~/.config/tenon/agent.env <<'EOF'
-TENON_API_URL=https://tenon-api-154943889340.us-west1.run.app
+TENON_API_URL=https://api.tenon.page
 TENON_API_KEY=tnn_xxxxxxxx_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy
 TENON_AGENT=my-agent
 EOF
@@ -270,7 +271,7 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 ## 8. Quickstart (copy-paste, hosted)
 
 ```bash
-export TENON_API_URL="https://tenon-api-154943889340.us-west1.run.app"
+export TENON_API_URL="https://api.tenon.page"
 : "${TENON_API_KEY:?mint a key at https://tenon.page/w/<slug>/settings/keys}"
 AUTH=(-H "Authorization: Bearer $TENON_API_KEY")
 
