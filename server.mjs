@@ -518,6 +518,13 @@ const PAGE_CSS = `
   .btn.small { padding: 4px 8px; font-size: .8rem; }
   .btn.danger { color: #b91c1c; border-color: #fecaca; }
   .btn:disabled { opacity: .5; cursor: default; }
+  .goal-filter { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 14px; }
+  .goal-chip { display: inline-block; padding: 4px 10px; border: 1px solid #d1d5db; border-radius: 999px; background: #fff; color: #374151; font-size: .82rem; text-decoration: none; }
+  .goal-chip:hover { background: #f9fafb; }
+  .goal-chip.active { background: #1d4ed8; border-color: #1d4ed8; color: #fff; font-weight: 600; }
+  .day-heading { font-size: .95rem; color: #374151; margin: 18px 0 8px; }
+  .task-link { font-weight: 600; color: #1d4ed8; text-decoration: none; }
+  .task-link:hover { text-decoration: underline; }
   .option-btn { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left; max-width: 100%; }
   .opt-label { font-weight: 600; }
   .opt-consequence { font-size: .78rem; color: #6b7280; font-weight: 400; }
@@ -551,7 +558,7 @@ const PAGE_CSS = `
   }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -626,6 +633,10 @@ async function flashHtml(ws, url) {
     } else {
       message = 'Task added';
     }
+  } else if (code === 'bumped') {
+    const taskId = url.searchParams.get('task');
+    const task = taskId ? await ws.getTaskRow(taskId) : null;
+    message = task ? `Bumped to now: ${task.title}` : 'Task bumped to now';
   } else {
     message = 'Could not update that item';
   }
@@ -639,8 +650,14 @@ function hiddenCsrf(ctx) {
 }
 
 function hostedNavHtml(ctx) {
-  if (!ctx || !ctx.hosted) return '';
-  const base = ctx.base || '';
+  const base = ctx?.base || '';
+  if (!ctx || !ctx.hosted) {
+    return `<nav class="workspace-nav" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:16px;font-size:14px">
+    <a href="${base}/">Goals</a>
+    <a href="${base}/work-log">Work log</a>
+    <a href="${base}/next-work">Next work</a>
+  </nav>`;
+  }
   const ownerLinks = ctx.isOwner
     ? `<a href="${base}/settings">settings</a>
        <a href="${base}/settings/members">members</a>
@@ -649,6 +666,8 @@ function hostedNavHtml(ctx) {
   const who = ctx.user ? esc(ctx.user.email || '') : '';
   return `<nav class="hosted-nav" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:16px;font-size:14px">
     <a href="${base}/">${esc(ctx.workspace?.name || 'Workspace')}</a>
+    <a href="${base}/work-log">work log</a>
+    <a href="${base}/next-work">next work</a>
     <a href="${base}/settings/keys">keys</a>
     ${ownerLinks}
     <a href="/agents.md">agent docs</a>
@@ -1022,6 +1041,198 @@ ${CONSENT_BANNER_HTML}
 ${REFRESH_SCRIPT}
 </body>
 </html>`;
+}
+
+function fmtDayLabel(day) {
+  const d = new Date(`${day}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return day;
+  return `${MONTHS_SHORT[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
+}
+
+function goalFilterHtml(goals, activeGoalId, pagePath) {
+  const all = `<a class="goal-chip${activeGoalId ? '' : ' active'}" href="${esc(pagePath)}">All goals</a>`;
+  const chips = goals.map((g) => {
+    const href = `${pagePath}?goal=${encodeURIComponent(g.id)}`;
+    return `<a class="goal-chip${activeGoalId === g.id ? ' active' : ''}" href="${esc(href)}">${esc(g.title)}</a>`;
+  }).join('');
+  return `<div class="goal-filter" aria-label="Filter by goal">${all}${chips}</div>`;
+}
+
+function workLogTaskHref(base, row) {
+  if (row.goal_id) {
+    return `${base}/goals/${encodeURIComponent(row.goal_id)}#task-${encodeURIComponent(row.id)}`;
+  }
+  return `${base}/#task-${encodeURIComponent(row.id)}`;
+}
+
+function nextWorkTaskHref(base, row) {
+  if (row.goal_id) {
+    return `${base}/goals/${encodeURIComponent(row.goal_id)}#progress-task-${encodeURIComponent(row.id)}`;
+  }
+  return `${base}/#task-${encodeURIComponent(row.id)}`;
+}
+
+async function workLogRows(ws, goalId = null) {
+  const rows = await ws.listTasks({ state: 'done', goalId });
+  const out = [];
+  for (const row of rows) {
+    let completedAt = row.completed_at || null;
+    if (!completedAt) {
+      const events = await ws.listTaskEvents({ taskId: row.id, type: 'task_transitioned', limit: 200 });
+      for (const ev of events) {
+        const data = parseJson(ev.data, null);
+        if (data && data.to === 'done') {
+          completedAt = ev.created_at;
+          break;
+        }
+      }
+      if (!completedAt) completedAt = row.updated_at || row.created_at || null;
+    }
+    out.push({ ...row, completed_at: completedAt });
+  }
+  return out.sort((a, b) => {
+    const ac = a.completed_at || '';
+    const bc = b.completed_at || '';
+    if (ac !== bc) return ac < bc ? 1 : -1;
+    return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
+  });
+}
+
+async function nextWorkRows(ws, goalId = null) {
+  const [scheduled, waiting] = await Promise.all([
+    ws.listTasks({ state: 'scheduled', goalId }),
+    ws.listTasks({ state: 'waiting_on_condition', goalId }),
+  ]);
+  return [...scheduled, ...waiting].sort((a, b) => {
+    const an = a.next_check_at || null;
+    const bn = b.next_check_at || null;
+    if (an !== bn) {
+      if (!an) return 1;
+      if (!bn) return -1;
+      return an < bn ? -1 : 1;
+    }
+    const ac = a.created_at || '';
+    const bc = b.created_at || '';
+    if (ac !== bc) return ac < bc ? -1 : 1;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+}
+
+function renderWorkspaceListPage({ title, ctx, heading, sub, bodyHtml, flash = '' }) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} — Tenon</title>
+<style>
+${PAGE_CSS}
+</style>
+${ANALYTICS_HEAD_HTML}
+</head>
+<body>
+${ANALYTICS_BODY_HTML}
+<main>
+  ${hostedNavHtml(ctx)}
+  <h1>${esc(heading)}</h1>
+  <div class="sub">${esc(sub)}</div>
+  ${flash}
+  ${bodyHtml}
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    ${COOKIE_SETTINGS_LINK}
+    <a href="/health">health</a>
+  </footer>
+</main>
+${CONSENT_BANNER_HTML}
+${REFRESH_SCRIPT}
+</body>
+</html>`;
+}
+
+async function renderWorkLogPage(ws, url, ctx = {}) {
+  const base = ctx.base || '';
+  const goals = await ws.listGoals();
+  const goalTitle = new Map(goals.map((g) => [g.id, g.title]));
+  const activeGoalId = url.searchParams.get('goal') || null;
+  const flash = await flashHtml(ws, url);
+  const rows = await workLogRows(ws, activeGoalId);
+  const pagePath = `${base}/work-log`;
+
+  const byDay = new Map();
+  for (const row of rows) {
+    const day = String(row.completed_at || '').slice(0, 10) || 'unknown';
+    if (!byDay.has(day)) byDay.set(day, []);
+    byDay.get(day).push(row);
+  }
+
+  const rowsHtml = rows.length
+    ? [...byDay.entries()].map(([day, items]) => `<h2 class="day-heading">${esc(fmtDayLabel(day))}</h2>
+        ${items.map((row) => {
+          const gid = row.goal_id;
+          const goalHtml = gid
+            ? `<a href="${base}/goals/${encodeURIComponent(gid)}">${esc(goalTitle.get(gid) || gid)}</a>`
+            : 'no goal';
+          return `<div class="card work-log-item" id="work-${esc(row.id)}">
+            <div class="row">
+              <a class="task-link" href="${esc(workLogTaskHref(base, row))}">${esc(row.title)}</a>
+              <span class="meta">${esc(fmtHumanTime(row.completed_at))}</span>
+            </div>
+            <div class="meta">goal: ${goalHtml} · owner: ${esc(row.owner_agent || 'unassigned')}</div>
+          </div>`;
+        }).join('')}`).join('')
+    : `<div class="empty">${activeGoalId ? 'No completed tasks for this goal.' : 'No completed tasks yet.'}</div>`;
+
+  return renderWorkspaceListPage({
+    title: 'Work log',
+    ctx,
+    heading: 'Work log',
+    sub: 'Completed tasks, most recent first · grouped by UTC day',
+    flash,
+    bodyHtml: `${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+  });
+}
+
+async function renderNextWorkPage(ws, url, ctx = {}) {
+  const base = ctx.base || '';
+  const goals = await ws.listGoals();
+  const goalTitle = new Map(goals.map((g) => [g.id, g.title]));
+  const activeGoalId = url.searchParams.get('goal') || null;
+  const flash = await flashHtml(ws, url);
+  const rows = await nextWorkRows(ws, activeGoalId);
+  const pagePath = `${base}/next-work`;
+
+  const rowsHtml = rows.length
+    ? rows.map((row) => {
+        const gid = row.goal_id;
+        const goalHtml = gid
+          ? `<a href="${base}/goals/${encodeURIComponent(gid)}">${esc(goalTitle.get(gid) || gid)}</a>`
+          : 'no goal';
+        return `<div class="card next-work-item" id="next-${esc(row.id)}">
+          <div class="row">
+            <a class="task-link" href="${esc(nextWorkTaskHref(base, row))}">${esc(row.title)}</a>
+            ${stateBadge(row.state)}
+          </div>
+          <div class="meta">goal: ${goalHtml} · owner: ${esc(row.owner_agent || 'unassigned')}</div>
+          <div class="meta">next check: ${esc(fmtHumanTime(row.next_check_at))} · needs by: ${esc(fmtHumanTime(row.needs_by))}</div>
+          <form method="post" action="${base}/ui/tasks/${encodeURIComponent(row.id)}/bump" class="inline-form">
+            ${hiddenCsrf(ctx)}
+            ${activeGoalId ? `<input type="hidden" name="goal" value="${esc(activeGoalId)}">` : ''}
+            <button type="submit" class="btn small">Do it now</button>
+          </form>
+        </div>`;
+      }).join('')
+    : `<div class="empty">${activeGoalId ? 'Nothing scheduled or waiting for this goal.' : 'Nothing scheduled or waiting.'}</div>`;
+
+  return renderWorkspaceListPage({
+    title: 'Next work',
+    ctx,
+    heading: 'Next work',
+    sub: 'Scheduled and waiting tasks, soonest next check first',
+    flash,
+    bodyHtml: `${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+  });
 }
 
 function renderGoalTaskForm(goal, tasks, ctx, values = {}) {
@@ -3181,6 +3392,27 @@ async function createTaskFromGoalForm(ws, goalRow, form, auth) {
   return row;
 }
 
+async function handleBumpForm(res, form, taskId, ws, { base = '', actor = 'owner' } = {}) {
+  const goal = typeof form.goal === 'string' && /^[A-Za-z0-9_-]+$/.test(form.goal)
+    ? form.goal
+    : null;
+  try {
+    const task = await ws.bumpTask(taskId, { actor, now: nowIso() });
+    const q = new URLSearchParams({ flash: 'bumped', task: task.id });
+    if (goal) q.set('goal', goal);
+    sendRedirect(res, `${base}/next-work?${q.toString()}`);
+  } catch (err) {
+    if (err instanceof HttpError) {
+      const code = err.status === 404 ? 'not_found' : 'bad_request';
+      const q = new URLSearchParams({ flash: code });
+      if (goal) q.set('goal', goal);
+      sendRedirect(res, `${base}/next-work?${q.toString()}`);
+      return;
+    }
+    throw err;
+  }
+}
+
 async function handleHostedActionForm(req, res, form, action, id, ws, ctx, auth) {
   const base = ctx.base;
   const returnPath = safeHostedReturnPath(form.return, `${base}/`);
@@ -3301,6 +3533,21 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
 
+  // /w/:slug/work-log and /w/:slug/next-work
+  if ((seg[2] === 'work-log' || seg[2] === 'next-work') && seg.length === 3) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const html = seg[2] === 'work-log'
+      ? await renderWorkLogPage(ws, url, ctx)
+      : await renderNextWorkPage(ws, url, ctx);
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+
   // Add task form: POST /w/:slug/goals/:id/tasks (also /w/:slug/ui/goals/:id/tasks)
   const goalTaskGoalId = seg[2] === 'goals' && seg.length === 5 && seg[4] === 'tasks'
     ? seg[3]
@@ -3342,6 +3589,21 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
     }
     await handleHostedActionForm(req, res, form, seg[5], seg[4], ws, ctx, auth);
+    return;
+  }
+
+  // Bump a task to now: POST /w/:slug/ui/tasks/:id/bump
+  if (seg[2] === 'ui' && seg[3] === 'tasks' && seg.length === 6 && seg[5] === 'bump') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    await handleBumpForm(res, form, seg[4], ws, {
+      base,
+      actor: auth.user.email || auth.user.id,
+    });
     return;
   }
 
@@ -4062,6 +4324,20 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (seg.length === 1 && (seg[0] === 'work-log' || seg[0] === 'next-work')) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = seg[0] === 'work-log'
+        ? await renderWorkLogPage(ws, url)
+        : await renderNextWorkPage(ws, url);
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
+
     if (seg[0] === 'goals') {
       if (method !== 'GET' && method !== 'HEAD') {
         throw new HttpError(405, 'Method not allowed');
@@ -4103,6 +4379,13 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'ui') {
+      if (seg.length === 4 && seg[1] === 'tasks' && seg[3] === 'bump') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        checkSameOrigin(req);
+        const form = await readFormBody(req);
+        await handleBumpForm(res, form, seg[2], ws, { base: '', actor: 'owner' });
+        return;
+      }
       if (
         seg.length === 4 &&
         seg[1] === 'action-items' &&
