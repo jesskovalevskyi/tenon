@@ -16,9 +16,11 @@ node scripts/release.mjs \
   [--smoke-route /path=200]...
 ```
 
-The QA report path is read as a file; the script checks that the report contains the exact
-verdict string. For prod the script also checks that the sha equals `origin/main` (Jess merged
-it) and refuses to run from a working tree with local edits.
+The QA report path is read as a file; the script requires a `Verdict:` line that equals the
+given verdict (`SHIP` or `SHIP WITH KNOWN ISSUES`) and requires the report's `Commit:` line to
+cover the release sha (either the sha itself, or a commit the merge brought in). For prod the
+script also checks that the sha equals `origin/main` (Jess merged it) and refuses to run from a
+working tree with local edits.
 
 What it does:
 
@@ -30,16 +32,17 @@ What it does:
    preserved) and waits for both new revisions to be Ready.
 4. Runs the smoke checks: API `/health` returns `{"ok":true}`, anonymous `/api/queue` returns
    401, UI `/` and `/login` return 200, `/agents.md` returns 200, plus any `--smoke-route`
-   entries; then checks Cloud Run logs for `severity>=ERROR` since the deploy started.
+   entries; then checks Cloud Run logs for `severity>=ERROR` since the deploy started. A smoke
+   check or log query that cannot be completed fails the release (fail closed).
 5. Writes the release record to the devops workspace (`releases/<YYYY-MM-DD>-<short-sha>.md`,
    with `-staging` for staging). Default directory is
    `~/.openclaw/workspace/devops/releases`; override with `--record-dir` or
    `TENON_RELEASES_DIR`.
 
 The record already contains the rollback target and the exact rollback command. If a check
-fails, the script exits 2 and prints that command; `--rollback-on-fail` makes it update both
-services back to the previous image automatically. The script never pushes, merges, or changes
-IAM/billing/DNS/env.
+fails, the script exits 2 and prints that command; `--rollback-on-fail` makes it update any
+services it already changed back to the previous image automatically. The script never pushes, merges, or
+changes IAM/billing/DNS/env.
 
 ## Dry run
 

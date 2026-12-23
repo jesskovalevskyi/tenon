@@ -7,9 +7,11 @@
 //   node scripts/release.mjs --env staging --sha <sha>   # test the pipeline
 //   node scripts/release.mjs --sha <sha> --qa-report ... --dry-run
 //
-// Gates (prod): the commit must equal origin/main (Jess merged it) and the QA
-// report must contain the given SHIP / SHIP WITH KNOWN ISSUES verdict. Staging
-// skips both gates so the script itself can be exercised without a QA report.
+// Gates (prod): the commit must equal origin/main (Jess merged it), the QA
+// report's Verdict line must equal the given SHIP / SHIP WITH KNOWN ISSUES
+// verdict, and the report must cover the release commit (or a commit merged
+// into it). Staging skips both gates so the script itself can be exercised
+// without a QA report.
 //
 // Steps: pre-flight (clean worktree at the sha, rollback image exists) ->
 // build image tagged with the short sha -> update tenon-ui and tenon-api in
@@ -27,6 +29,7 @@ import {
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const PROJECT = 'gen-lang-client-0666974601';
 const REGION = 'us-west1';
@@ -56,25 +59,72 @@ const ENVS = {
 
 const QA_VERDICTS = ['SHIP', 'SHIP WITH KNOWN ISSUES'];
 
-function parseArgs(argv) {
+const BOOLEAN_FLAGS = new Set(['dryRun', 'rollbackOnFail', 'forceRecord', 'help']);
+const VALUE_FLAGS = new Set(['env', 'sha', 'qaReport', 'qaVerdict', 'recordDir', 'smokeRoute']);
+
+export function parseArgs(argv) {
   const out = { routes: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (!a.startsWith('--')) throw new Error(`unexpected argument: ${a}`);
     const eq = a.indexOf('=');
-    const key = (eq === -1 ? a.slice(2) : a.slice(2, eq)).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-    if (eq !== -1) {
-      out[key] = a.slice(eq + 1);
-    } else if (['dryRun', 'rollbackOnFail', 'allowUnmerged', 'help'].includes(key)) {
+    const rawKey = eq === -1 ? a.slice(2) : a.slice(2, eq);
+    const key = rawKey.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    const inline = eq === -1 ? undefined : a.slice(eq + 1);
+    if (key === 'smokeRoute') {
+      const v = inline === undefined ? argv[++i] : inline;
+      if (v === undefined || v === '') throw new Error('--smoke-route needs a value');
+      out.routes.push(v);
+      continue;
+    }
+    if (BOOLEAN_FLAGS.has(key)) {
+      if (inline !== undefined) throw new Error(`--${rawKey} does not take a value`);
       out[key] = true;
+    } else if (VALUE_FLAGS.has(key)) {
+      const v = inline === undefined ? argv[++i] : inline;
+      if (v === undefined || v === '') throw new Error(`--${rawKey} needs a value`);
+      out[key] = v;
     } else {
-      const v = argv[++i];
-      if (v === undefined) throw new Error(`--${key} needs a value`);
-      if (key === 'smokeRoute') out.routes.push(v);
-      else out[key] = v;
+      throw new Error(`unknown option: --${rawKey}`);
     }
   }
   return out;
+}
+
+export function extractQaVerdict(reportText) {
+  const match = reportText.match(/^\s*\**Verdict\**\s*:\s*(.+)$/im);
+  if (!match) return null;
+  const cleaned = match[1].replace(/[*_`]/g, '').trim().toUpperCase();
+  return [...QA_VERDICTS].sort((a, b) => b.length - a.length)
+    .find((v) => cleaned.startsWith(v)) || null;
+}
+
+export function checkQaVerdict(reportText, requested) {
+  const found = extractQaVerdict(reportText);
+  if (!found) {
+    throw new Error('gate: QA report has no recognized Verdict line (expected "Verdict: SHIP" or "Verdict: SHIP WITH KNOWN ISSUES")');
+  }
+  if (found !== requested) {
+    throw new Error(`gate: QA report verdict is "${found}", not "${requested}"`);
+  }
+}
+
+export function parseSmokeRoute(route) {
+  const i = route.lastIndexOf('=');
+  if (i !== -1 && /^[1-5]\d\d$/.test(route.slice(i + 1))) {
+    return { path: route.slice(0, i), status: Number(route.slice(i + 1)) };
+  }
+  return { path: route, status: 200 };
+}
+
+export function validateRoutes(routes) {
+  return routes.map((r) => {
+    const parsed = parseSmokeRoute(r);
+    if (!parsed.path.startsWith('/')) {
+      throw new Error(`--smoke-route must start with "/": ${r}`);
+    }
+    return parsed;
+  });
 }
 
 function sh(cmd, args, { cwd, dryRun = false, stream = false, input } = {}) {
@@ -112,6 +162,31 @@ function git(args, cwd) {
   return read('git', args, { cwd });
 }
 
+// The QA report may name the tested commit (the branch tip) while Jess merges it
+// with a merge commit, so accept either the release sha itself or one of its
+// direct parents (the two sides of the merge).
+export function qaReportCoversCommit(reportText, fullSha, cwd) {
+  const tokens = new Set();
+  for (const line of reportText.split(/\r?\n/)) {
+    const m = line.match(/\bCommits?\s*:\s*(.*)$/i);
+    if (!m) continue;
+    for (const tok of m[1].matchAll(/\b[0-9a-f]{7,40}\b/gi)) tokens.add(tok[0].toLowerCase());
+  }
+  if (tokens.size === 0) return false;
+  const parents = git(['rev-list', '--parents', '-n', '1', fullSha], cwd).split(/\s+/).slice(1);
+  for (const tok of tokens) {
+    let sha;
+    try {
+      sha = git(['rev-parse', '--verify', `${tok}^{commit}`], cwd);
+    } catch {
+      continue;
+    }
+    if (sha === fullSha) return true;
+    if (parents.includes(sha)) return true;
+  }
+  return false;
+}
+
 function serviceState(service) {
   const raw = read('gcloud', [
     'run', 'services', 'describe', service,
@@ -124,6 +199,14 @@ function serviceState(service) {
     image: json.spec?.template?.spec?.containers?.[0]?.image || '',
     ready: ready?.status === 'True',
   };
+}
+
+function safeServiceState(service, fallback) {
+  try {
+    return serviceState(service);
+  } catch {
+    return fallback;
+  }
 }
 
 function imageDigest(image) {
@@ -184,9 +267,8 @@ function rollbackCommand(env, image) {
   return `${flag(env.uiService)}, then ${flag(env.apiService)}`;
 }
 
-function writeRecord({ recordDir, envName, env, args, fullSha, shortSha, subject, image, digest, before, after, smoke, logErrors, rollbackImage, dryRun, status, notes }) {
-  const date = new Date().toISOString().slice(0, 10);
-  const file = path.join(recordDir, `${date}-${shortSha}${env.recordSuffix}.md`);
+function writeRecord({ recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image, digest, before, after, smoke, logErrors, rollbackImage, dryRun, status, notes, preflight }) {
+  const file = path.join(recordDir, `${recordDate}-${shortSha}${env.recordSuffix}.md`);
   if (!dryRun && existsSync(file) && !args.forceRecord) {
     throw new Error(`release record already exists: ${file} (pass --force-record to overwrite)`);
   }
@@ -202,7 +284,7 @@ function writeRecord({ recordDir, envName, env, args, fullSha, shortSha, subject
     ...smoke.map((s) => `- ${s.name}: ${s.ok ? 'OK' : 'FAIL'} (${s.detail})`),
     `- ERROR logs since deploy: ${logErrors === null ? 'not checked' : logErrors}`,
     `Rollback: \`${rollbackImage}\` — \`${rollbackCommand(env, rollbackImage)}\``,
-    `Pre-flight: merged sha ${fullSha === git(['ls-remote', 'origin', 'refs/heads/main']).split(/\s+/)[0] ? 'equals origin/main' : 'not origin/main (staging only)'}; clean worktree at the commit; rollback image exists.`,
+    `Pre-flight: ${preflight}; clean worktree at the commit; rollback image exists.`,
     `Notes / gaps: ${notes || 'none recorded by script — fill in what was not verified.'}`,
     '',
   ];
@@ -233,11 +315,14 @@ async function main() {
   if (env.requireMerged) git(['fetch', 'origin', 'main'], repoRoot);
   const fullSha = git(['rev-parse', '--verify', `${args.sha}^{commit}`], repoRoot);
   const shortSha = fullSha.slice(0, 7);
-  if (env.requireMerged) {
-    const remoteMain = git(['ls-remote', 'origin', 'refs/heads/main'], repoRoot).split(/\s+/)[0];
-    if (remoteMain !== fullSha) {
-      throw new Error(`gate: ${shortSha} is not origin/main (${remoteMain.slice(0, 7)}); Jess must merge first or pass --env staging`);
-    }
+  let remoteMain = '';
+  try {
+    remoteMain = git(['ls-remote', 'origin', 'refs/heads/main'], repoRoot).split(/\s+/)[0];
+  } catch {
+    if (env.requireMerged) throw new Error('gate: could not read origin/main from the remote');
+  }
+  if (env.requireMerged && remoteMain !== fullSha) {
+    throw new Error(`gate: ${shortSha} is not origin/main (${remoteMain.slice(0, 7)}); Jess must merge first or pass --env staging`);
   }
   if (git(['status', '--porcelain'], repoRoot)) {
     throw new Error('gate: working tree has local edits; run from a clean checkout (the script creates its own worktree at the sha)');
@@ -252,9 +337,21 @@ async function main() {
     const reportPath = path.resolve(repoRoot, args.qaReport);
     if (!existsSync(reportPath)) throw new Error(`gate: QA report not found: ${reportPath}`);
     const reportText = readFileSync(reportPath, 'utf8');
-    if (!reportText.includes(args.qaVerdict)) {
-      throw new Error(`gate: QA report does not contain verdict "${args.qaVerdict}"`);
+    checkQaVerdict(reportText, args.qaVerdict);
+    if (!qaReportCoversCommit(reportText, fullSha, repoRoot)) {
+      throw new Error(`gate: QA report does not cover ${shortSha} (no Commit line matching the release or a commit it merged)`);
     }
+  }
+  const routes = validateRoutes(args.routes);
+  const preflight = fullSha === remoteMain
+    ? 'merged sha equals origin/main'
+    : (env.requireMerged ? 'merged sha does not equal origin/main' : 'not origin/main (staging only)');
+
+  const recordDir = args.recordDir || process.env.TENON_RELEASES_DIR || path.join(homedir(), '.openclaw/workspace/devops/releases');
+  const recordDate = new Date().toISOString().slice(0, 10);
+  const recordFile = path.join(recordDir, `${recordDate}-${shortSha}${env.recordSuffix}.md`);
+  if (!dryRun && existsSync(recordFile) && !args.forceRecord) {
+    throw new Error(`release record already exists: ${recordFile} (pass --force-record to overwrite)`);
   }
 
   const subject = git(['log', '-1', '--format=%s', fullSha], repoRoot);
@@ -286,11 +383,11 @@ async function main() {
     console.log(`[dry-run] would: gcloud run services update ${env.uiService} --image ${image} ...`);
     console.log(`[dry-run] would: gcloud run services update ${env.apiService} --image ${image} ...`);
     console.log(`[dry-run] would smoke: ${env.apiBase}/health, ${env.apiBase}/api/queue (401), ${env.uiBase}/, ${env.uiBase}/login, ${env.uiBase}/agents.md`);
-    for (const r of args.routes) console.log(`[dry-run] would smoke route: ${r}`);
+    for (const r of routes) console.log(`[dry-run] would smoke route: ${r.path} -> ${r.status}`);
     writeRecord({
-      recordDir: args.recordDir || process.env.TENON_RELEASES_DIR || path.join(homedir(), '.openclaw/workspace/devops/releases'),
+      recordDir, recordDate,
       envName, env, args, fullSha, shortSha, subject, image, digest: '', before, after: before,
-      smoke, logErrors, rollbackImage, dryRun: true, status: 'DRY RUN', notes: '',
+      smoke, logErrors, rollbackImage, dryRun: true, status: 'DRY RUN', notes: '', preflight,
     });
     console.log('dry-run complete: no build, update or record written');
     return 0;
@@ -307,6 +404,9 @@ async function main() {
       '--project', PROJECT, '--region', REGION, worktree,
     ], { stream: true });
     buildOk = true;
+  } catch (err) {
+    console.error(`build failed: ${err.message}`);
+    return 2;
   } finally {
     try { git(['worktree', 'remove', '--force', worktree], repoRoot); } catch { /* best effort */ }
     rmSync(worktree, { recursive: true, force: true });
@@ -317,23 +417,38 @@ async function main() {
 
   // --- update both services in place ---
   const deployStart = new Date().toISOString();
-  for (const svc of [env.uiService, env.apiService]) {
-    sh('gcloud', [
-      'run', 'services', 'update', svc, '--image', image,
-      '--project', PROJECT, '--region', REGION, '--quiet',
-    ]);
-  }
-  let after;
+  const updatedServices = [];
   try {
-    after = {
-      ui: await waitForRevision(env.uiService, before.ui.revision),
-      api: await waitForRevision(env.apiService, before.api.revision),
-    };
+    for (const svc of [env.uiService, env.apiService]) {
+      sh('gcloud', [
+        'run', 'services', 'update', svc, '--image', image,
+        '--project', PROJECT, '--region', REGION, '--quiet',
+      ]);
+      updatedServices.push(svc);
+    }
   } catch (err) {
-    status = 'FAILED (revision not ready)';
+    status = 'FAILED (service update)';
     failed = true;
     console.error(err.message);
-    after = { ui: serviceState(env.uiService), api: serviceState(env.apiService) };
+  }
+  let after;
+  if (!failed) {
+    try {
+      after = {
+        ui: await waitForRevision(env.uiService, before.ui.revision),
+        api: await waitForRevision(env.apiService, before.api.revision),
+      };
+    } catch (err) {
+      status = 'FAILED (revision not ready)';
+      failed = true;
+      console.error(err.message);
+    }
+  }
+  if (!after) {
+    after = {
+      ui: safeServiceState(env.uiService, before.ui),
+      api: safeServiceState(env.apiService, before.api),
+    };
   }
 
   // --- smoke ---
@@ -344,10 +459,9 @@ async function main() {
       { name: 'ui /', url: `${env.uiBase}/`, status: 200 },
       { name: 'ui /login', url: `${env.uiBase}/login`, status: 200 },
       { name: 'ui /agents.md', url: `${env.uiBase}/agents.md`, status: 200 },
-      ...args.routes.map((r) => {
-        const [p, s] = r.split('=');
-        return { name: `extra ${p}`, url: `${env.uiBase}${p}`, status: Number(s || 200) };
-      }),
+      ...routes.map((r) => ({
+        name: `extra ${r.path}`, url: `${env.uiBase}${r.path}`, status: r.status,
+      })),
     ];
     for (const check of checks) {
       let result;
@@ -382,31 +496,47 @@ async function main() {
         console.log('OK   error logs since deploy: 0');
       }
     } catch (err) {
-      console.log(`warning: could not read logs: ${err.message}`);
+      failed = true;
+      console.log(`FAIL could not read logs: ${err.message}`);
+      smoke.push({ name: 'ERROR logs since deploy', ok: false, detail: `could not read logs: ${err.message}` });
       logErrors = null;
     }
   }
   if (failed) status = status.startsWith('FAILED') ? status : 'FAILED (smoke)';
 
   // --- rollback on failure if requested ---
+  let rollbackOk = false;
+  let rollbackError = '';
   if (failed && args.rollbackOnFail) {
-    console.log('rolling back both services to ' + rollbackImage);
-    for (const svc of [env.uiService, env.apiService]) {
-      sh('gcloud', [
-        'run', 'services', 'update', svc, '--image', rollbackImage,
-        '--project', PROJECT, '--region', REGION, '--quiet',
-      ]);
+    if (updatedServices.length === 0) {
+      console.log('no service was updated; rollback not needed');
+      rollbackOk = true;
+    } else {
+      console.log('rolling back updated services to ' + rollbackImage);
+      try {
+        for (const svc of updatedServices) {
+          sh('gcloud', [
+            'run', 'services', 'update', svc, '--image', rollbackImage,
+            '--project', PROJECT, '--region', REGION, '--quiet',
+          ]);
+        }
+        rollbackOk = true;
+      } catch (err) {
+        rollbackError = err.message;
+        console.error(`rollback failed: ${err.message}`);
+      }
     }
-    status += ' — rolled back to ' + rollbackImage;
+    status += rollbackOk ? ' — rolled back to ' + rollbackImage : ' — rollback FAILED';
   }
 
-  const recordDir = args.recordDir || process.env.TENON_RELEASES_DIR || path.join(homedir(), '.openclaw/workspace/devops/releases');
   const notes = failed
-    ? `Release failed; ${args.rollbackOnFail ? 'rolled back automatically' : `rollback command: ${rollbackCommand(env, rollbackImage)}`}`
+    ? (rollbackOk
+      ? `Release failed; rolled back automatically to ${rollbackImage}`
+      : `Release failed; ${args.rollbackOnFail ? `automatic rollback failed: ${rollbackError}` : `rollback command: ${rollbackCommand(env, rollbackImage)}`}`)
     : 'none recorded by script — fill in what was not verified.';
   writeRecord({
-    recordDir, envName, env, args, fullSha, shortSha, subject, image, digest,
-    before, after, smoke, logErrors, rollbackImage, dryRun, status, notes,
+    recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image, digest,
+    before, after, smoke, logErrors, rollbackImage, dryRun, status, notes, preflight,
   });
 
   if (failed) {
@@ -417,7 +547,11 @@ async function main() {
   return 0;
 }
 
-main().then((code) => process.exit(code)).catch((err) => {
-  console.error(`error: ${err.message}`);
-  process.exit(1);
-});
+const invokedDirectly = process.argv[1]
+  && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (invokedDirectly) {
+  main().then((code) => process.exit(code)).catch((err) => {
+    console.error(`error: ${err.message}`);
+    process.exit(1);
+  });
+}
