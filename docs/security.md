@@ -31,7 +31,16 @@ Date: 2026-12-22. Source review: `security/reviews/tenon-hosted-pentest-2026-12-
 - **Security headers (T12):** every HTML/API/redirect response carries
   `Strict-Transport-Security`, a `Content-Security-Policy` (`default-src 'self'`;
   the inline refresh script is allowed by SHA-256 hash), `X-Frame-Options: DENY`,
-  `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+  `X-Content-Type-Options: nosniff`, and `Referrer-Policy: same-origin`.
+- **Same-origin enforcement (T12):** mutating requests reject any
+  `Sec-Fetch-Site` other than `same-origin`, and a present `Origin` must match the
+  request `Host`. Some same-origin form POST contexts (opaque origins or strict
+  referrer policies) send the literal `Origin: null`; the server accepts that only
+  when `Sec-Fetch-Site: same-origin` is also present. The check remains safe
+  because every state-changing browser form also carries the per-session `_csrf`
+  token verified with a constant-time comparison, and the session cookie is
+  `SameSite=Lax`. `Referrer-Policy: same-origin` sends full URLs only to the same
+  origin and no referrer to other origins.
 - **Log hygiene (T13):** auth-denial logs use an HMAC fingerprint of the email, not the
   address.
 
