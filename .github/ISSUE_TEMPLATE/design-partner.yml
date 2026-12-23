@@ -1,0 +1,58 @@
+name: Design partner application
+description: Apply to try Tenon as one of 3 to 5 design partners and give four weeks of feedback.
+title: "Design partner: "
+labels: ["design-partner"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for your interest in Tenon. Tenon is a joint agent/human task list: agents advance tasks, and anything that needs a human lands in one queue with the question, options, a recommendation and a deadline.
+
+        The first cohort is invite-only and limited to 3 to 5 design partners. This issue is public. Please do not include private information such as email addresses, credentials or customer names.
+
+        Fill in the four questions below. We review new issues within 48 hours and reply here.
+  - type: input
+    id: stack
+    attributes:
+      label: "1. What agents and tools do you run, and on what stack?"
+      placeholder: "e.g. OpenClaw, Claude Code, Codex, Cursor; local or hosted; OS"
+    validations:
+      required: true
+  - type: input
+    id: projects
+    attributes:
+      label: "2. How many projects or agent sessions do you run at once?"
+      placeholder: "e.g. 3 projects, 2 agents each"
+    validations:
+      required: true
+  - type: textarea
+    id: blocked
+    attributes:
+      label: "3. What gets blocked on you most often, and how do you handle it today?"
+      placeholder: "e.g. approve spend, pick an option, answer scope questions, send email"
+    validations:
+      required: true
+  - type: input
+    id: timezone
+    attributes:
+      label: "4. What timezone are you in, and can you give 30 minutes a week for four weeks?"
+      placeholder: "e.g. Europe/Berlin; yes, 30 minutes a week"
+    validations:
+      required: true
+  - type: checkboxes
+    id: fit
+    attributes:
+      label: "Quick fit check"
+      options:
+        - label: "I run two or more concurrent agents or projects."
+          required: true
+        - label: "I have a recurring human-decision blocker each week."
+          required: true
+        - label: "I am willing to self-host now or wait for a hosted invite."
+          required: true
+        - label: "I understand this issue is public and I have not included private information."
+          required: true
+  - type: markdown
+    attributes:
+      value: |
+        We will reply here within 48 hours. If we invite you to a 15-minute call, we will ask for an email by DM, not in this public issue.
