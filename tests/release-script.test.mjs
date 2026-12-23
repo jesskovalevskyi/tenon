@@ -21,6 +21,9 @@ test('parseArgs: prod arguments and boolean flags', () => {
   assert.equal(args.rollbackOnFail, true);
   assert.equal(args.forceRecord, true);
   assert.deepEqual(args.routes, []);
+
+  const optedOut = parseArgs(['--sha', 'abc1234', '--no-rollback-on-fail']);
+  assert.equal(optedOut.noRollbackOnFail, true);
 });
 
 test('parseArgs: smoke-route works with space and equals forms', () => {
@@ -60,6 +63,14 @@ test('extractQaVerdict: only reads the Verdict line, rejects negations', () => {
   assert.equal(extractQaVerdict('Verdict: NO SHIP'), null);
   assert.equal(extractQaVerdict('Verdict: DO NOT SHIP'), null);
   assert.equal(extractQaVerdict('This report says SHIP in the body only'), null);
+  assert.equal(extractQaVerdict('Verdict: SHIPPING'), null);
+  assert.equal(extractQaVerdict('Verdict: SHIPPED'), null);
+  assert.equal(extractQaVerdict('Verdict: SHIP WITH KNOWN ISSUES'), 'SHIP WITH KNOWN ISSUES');
+  assert.equal(extractQaVerdict('- Verdict: SHIP'), 'SHIP');
+  assert.equal(extractQaVerdict('* Verdict: SHIP WITH KNOWN ISSUES'), 'SHIP WITH KNOWN ISSUES');
+  assert.equal(extractQaVerdict('## Verdict: SHIP'), 'SHIP');
+  assert.equal(extractQaVerdict('### **Verdict:** SHIP'), 'SHIP');
+  assert.equal(extractQaVerdict('- **Verdict:** SHIP — S1 closed'), 'SHIP');
 });
 
 test('checkQaVerdict: exact verdict required', () => {
@@ -67,6 +78,7 @@ test('checkQaVerdict: exact verdict required', () => {
   assert.doesNotThrow(() => checkQaVerdict('Verdict: SHIP WITH KNOWN ISSUES\n', 'SHIP WITH KNOWN ISSUES'));
   assert.throws(() => checkQaVerdict('Verdict: SHIP WITH KNOWN ISSUES\n', 'SHIP'), /verdict is/);
   assert.throws(() => checkQaVerdict('Verdict: NO SHIP\n', 'SHIP'), /no recognized Verdict/);
+  assert.throws(() => checkQaVerdict('Verdict: SHIPPING\n', 'SHIP'), /no recognized Verdict/);
   assert.throws(() => checkQaVerdict('No verdict here\n', 'SHIP'), /no recognized Verdict/);
 });
 
@@ -106,6 +118,12 @@ test('qaReportCoversCommit: accepts the tested branch tip merged by a merge comm
     assert.equal(qaReportCoversCommit(`Date: 2026-12-23 · Commit: \`${featureSha.slice(0, 7)}\` · Spec: x`, mergeSha, dir), true);
     assert.equal(qaReportCoversCommit(`Commit: ${mergeSha}`, mergeSha, dir), true);
     assert.equal(qaReportCoversCommit(`Commit: ${featureSha.slice(0, 7)}`, featureSha, dir), true);
+
+    // A single-parent commit only covers itself: its parent is not accepted.
+    assert.equal(qaReportCoversCommit(`Commit: ${baseSha.slice(0, 7)}`, mainSha, dir), false);
+    assert.equal(qaReportCoversCommit(`Commit: ${baseSha.slice(0, 7)}`, featureSha, dir), false);
+    assert.equal(qaReportCoversCommit(`Commit: ${mainSha.slice(0, 7)}`, mainSha, dir), true);
+    assert.equal(qaReportCoversCommit(`Commit: ${featureSha.slice(0, 7)}`, mainSha, dir), false);
 
     writeFileSync(path.join(dir, 'd'), 'd');
     g('add', 'd');

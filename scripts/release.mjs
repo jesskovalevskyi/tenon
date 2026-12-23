@@ -9,14 +9,18 @@
 //
 // Gates (prod): the commit must equal origin/main (Jess merged it), the QA
 // report's Verdict line must equal the given SHIP / SHIP WITH KNOWN ISSUES
-// verdict, and the report must cover the release commit (or a commit merged
-// into it). Staging skips both gates so the script itself can be exercised
-// without a QA report.
+// verdict, and the report must cover the release commit (the exact sha, or
+// one of its direct parents when the release commit is a merge). Staging
+// skips both gates so the script itself can be exercised without a QA report.
 //
 // Steps: pre-flight (clean worktree at the sha, rollback image exists) ->
 // build image tagged with the short sha -> update tenon-ui and tenon-api in
 // place -> wait for both revisions to be ready -> smoke checks -> write the
-// release record to the devops workspace.
+// release record to the devops workspace. On any failure after the build
+// starts (build, update, readiness, smoke, logs) the record is still written;
+// a partial update is rolled back by default (opt out with
+// --no-rollback-on-fail) and the rolled-back revisions are verified Ready and
+// smoke-tested again.
 //
 // The script never pushes, merges, changes IAM/billing/DNS or edits env.
 // Dry-run prints every mutating command and performs read-only pre-flight only.
@@ -59,7 +63,9 @@ const ENVS = {
 
 const QA_VERDICTS = ['SHIP', 'SHIP WITH KNOWN ISSUES'];
 
-const BOOLEAN_FLAGS = new Set(['dryRun', 'rollbackOnFail', 'forceRecord', 'help']);
+const BOOLEAN_FLAGS = new Set([
+  'dryRun', 'rollbackOnFail', 'noRollbackOnFail', 'forceRecord', 'help',
+]);
 const VALUE_FLAGS = new Set(['env', 'sha', 'qaReport', 'qaVerdict', 'recordDir', 'smokeRoute']);
 
 export function parseArgs(argv) {
@@ -92,11 +98,13 @@ export function parseArgs(argv) {
 }
 
 export function extractQaVerdict(reportText) {
-  const match = reportText.match(/^\s*\**Verdict\**\s*:\s*(.+)$/im);
+  const match = reportText.match(
+    /^\s*(?:[-*+]\s+|#{1,6}\s+)?[*_`]*Verdict[*_`]*\s*:\s*(.+)$/im,
+  );
   if (!match) return null;
   const cleaned = match[1].replace(/[*_`]/g, '').trim().toUpperCase();
   return [...QA_VERDICTS].sort((a, b) => b.length - a.length)
-    .find((v) => cleaned.startsWith(v)) || null;
+    .find((v) => new RegExp(`^${v}\\b`).test(cleaned)) || null;
 }
 
 export function checkQaVerdict(reportText, requested) {
@@ -163,8 +171,9 @@ function git(args, cwd) {
 }
 
 // The QA report may name the tested commit (the branch tip) while Jess merges it
-// with a merge commit, so accept either the release sha itself or one of its
-// direct parents (the two sides of the merge).
+// with a merge commit, so accept either the release sha itself or, when the
+// release commit is a merge (2+ parents), one of its direct parents. A
+// single-parent commit only covers itself.
 export function qaReportCoversCommit(reportText, fullSha, cwd) {
   const tokens = new Set();
   for (const line of reportText.split(/\r?\n/)) {
@@ -174,6 +183,7 @@ export function qaReportCoversCommit(reportText, fullSha, cwd) {
   }
   if (tokens.size === 0) return false;
   const parents = git(['rev-list', '--parents', '-n', '1', fullSha], cwd).split(/\s+/).slice(1);
+  const isMerge = parents.length >= 2;
   for (const tok of tokens) {
     let sha;
     try {
@@ -182,7 +192,7 @@ export function qaReportCoversCommit(reportText, fullSha, cwd) {
       continue;
     }
     if (sha === fullSha) return true;
-    if (parents.includes(sha)) return true;
+    if (isMerge && parents.includes(sha)) return true;
   }
   return false;
 }
@@ -265,6 +275,36 @@ async function fetchCheck(check) {
 function rollbackCommand(env, image) {
   const flag = (svc) => `gcloud run services update ${svc} --image ${image} --project ${PROJECT} --region ${REGION}`;
   return `${flag(env.uiService)}, then ${flag(env.apiService)}`;
+}
+
+function smokeChecks(env, routes) {
+  return [
+    { name: 'api /health', url: `${env.apiBase}/health`, status: 200, json: (b) => b?.ok === true },
+    { name: 'anon /api/queue', url: `${env.apiBase}/api/queue`, status: 401 },
+    { name: 'ui /', url: `${env.uiBase}/`, status: 200 },
+    { name: 'ui /login', url: `${env.uiBase}/login`, status: 200 },
+    { name: 'ui /agents.md', url: `${env.uiBase}/agents.md`, status: 200 },
+    ...routes.map((r) => ({
+      name: `extra ${r.path}`, url: `${env.uiBase}${r.path}`, status: r.status,
+    })),
+  ];
+}
+
+async function runSmoke(env, routes, smoke, prefix = '') {
+  let ok = true;
+  for (const check of smokeChecks(env, routes)) {
+    let result;
+    try {
+      result = await fetchCheck(check);
+    } catch (err) {
+      result = { ...check, ok: false, detail: err.message };
+    }
+    result.name = `${prefix}${result.name}`;
+    smoke.push(result);
+    console.log(`${result.ok ? 'OK  ' : 'FAIL'} ${result.name}: ${result.detail}`);
+    if (!result.ok) ok = false;
+  }
+  return ok;
 }
 
 function writeRecord({ recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image, digest, before, after, smoke, logErrors, rollbackImage, dryRun, status, notes, preflight }) {
@@ -376,6 +416,7 @@ async function main() {
   let logErrors = null;
   let status = 'OK';
   let failed = false;
+  const rollbackOnFail = !args.noRollbackOnFail;
 
   if (dryRun) {
     console.log('[dry-run] would: create clean worktree at ' + fullSha);
@@ -398,6 +439,7 @@ async function main() {
   rmSync(worktree, { recursive: true, force: true });
   git(['worktree', 'add', '--detach', worktree, fullSha], repoRoot);
   let buildOk = false;
+  let buildError = '';
   try {
     sh('gcloud', [
       'builds', 'submit', '--tag', image,
@@ -405,13 +447,22 @@ async function main() {
     ], { stream: true });
     buildOk = true;
   } catch (err) {
+    buildError = err.message;
     console.error(`build failed: ${err.message}`);
-    return 2;
   } finally {
     try { git(['worktree', 'remove', '--force', worktree], repoRoot); } catch { /* best effort */ }
     rmSync(worktree, { recursive: true, force: true });
   }
-  if (!buildOk) throw new Error('build failed');
+  if (!buildOk) {
+    const notes = `Release failed: image build failed; no service was updated. ${buildError}`.trim();
+    writeRecord({
+      recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image,
+      digest: '', before, after: before, smoke, logErrors, rollbackImage, dryRun: false,
+      status: 'FAILED (build)', notes, preflight,
+    });
+    console.error(`release FAILED (build). no service was updated; rollback target remains ${rollbackImage}`);
+    return 2;
+  }
   const digest = imageDigest(image);
   console.log(`built ${image}${digest ? ` (${digest})` : ''}`);
 
@@ -453,27 +504,7 @@ async function main() {
 
   // --- smoke ---
   if (!failed) {
-    const checks = [
-      { name: 'api /health', url: `${env.apiBase}/health`, status: 200, json: (b) => b?.ok === true },
-      { name: 'anon /api/queue', url: `${env.apiBase}/api/queue`, status: 401 },
-      { name: 'ui /', url: `${env.uiBase}/`, status: 200 },
-      { name: 'ui /login', url: `${env.uiBase}/login`, status: 200 },
-      { name: 'ui /agents.md', url: `${env.uiBase}/agents.md`, status: 200 },
-      ...routes.map((r) => ({
-        name: `extra ${r.path}`, url: `${env.uiBase}${r.path}`, status: r.status,
-      })),
-    ];
-    for (const check of checks) {
-      let result;
-      try {
-        result = await fetchCheck(check);
-      } catch (err) {
-        result = { ...check, ok: false, detail: err.message };
-      }
-      smoke.push(result);
-      console.log(`${result.ok ? 'OK  ' : 'FAIL'} ${check.name}: ${result.detail}`);
-      if (!result.ok) failed = true;
-    }
+    if (!await runSmoke(env, routes, smoke)) failed = true;
 
     // Revision logs: no ERROR entries since the deploy started.
     try {
@@ -504,15 +535,19 @@ async function main() {
   }
   if (failed) status = status.startsWith('FAILED') ? status : 'FAILED (smoke)';
 
-  // --- rollback on failure if requested ---
+  // --- rollback on failure (default; opt out with --no-rollback-on-fail) ---
   let rollbackOk = false;
   let rollbackError = '';
-  if (failed && args.rollbackOnFail) {
+  if (failed && rollbackOnFail) {
     if (updatedServices.length === 0) {
       console.log('no service was updated; rollback not needed');
       rollbackOk = true;
     } else {
-      console.log('rolling back updated services to ' + rollbackImage);
+      console.log(`rolling back updated services to ${rollbackImage} (default on partial failure; --no-rollback-on-fail disables)`);
+      const preRollback = {
+        ui: safeServiceState(env.uiService, before.ui),
+        api: safeServiceState(env.apiService, before.api),
+      };
       try {
         for (const svc of updatedServices) {
           sh('gcloud', [
@@ -525,14 +560,47 @@ async function main() {
         rollbackError = err.message;
         console.error(`rollback failed: ${err.message}`);
       }
+      if (rollbackOk) {
+        // Verify the rolled-back revisions are Ready before trusting them.
+        const rolledBack = { ...preRollback };
+        try {
+          for (const svc of updatedServices) {
+            const key = svc === env.uiService ? 'ui' : 'api';
+            rolledBack[key] = await waitForRevision(svc, preRollback[key].revision);
+          }
+          after = rolledBack;
+        } catch (err) {
+          rollbackOk = false;
+          rollbackError = `rolled-back revision not ready: ${err.message}`;
+          console.error(`rollback verification failed: ${err.message}`);
+        }
+      }
+      if (rollbackOk) {
+        console.log('re-running smoke checks against rolled-back revisions');
+        if (!await runSmoke(env, routes, smoke, 'rollback: ')) {
+          rollbackOk = false;
+          rollbackError = 'rolled-back smoke checks failed';
+          console.error('rollback verification failed: smoke checks failed');
+        }
+      }
+      if (!rollbackOk) {
+        after = {
+          ui: safeServiceState(env.uiService, before.ui),
+          api: safeServiceState(env.apiService, before.api),
+        };
+      }
     }
-    status += rollbackOk ? ' — rolled back to ' + rollbackImage : ' — rollback FAILED';
+    status += updatedServices.length === 0
+      ? ' — no service update to roll back'
+      : (rollbackOk ? ` — rolled back to ${rollbackImage} (verified)` : ' — rollback FAILED');
   }
 
   const notes = failed
-    ? (rollbackOk
-      ? `Release failed; rolled back automatically to ${rollbackImage}`
-      : `Release failed; ${args.rollbackOnFail ? `automatic rollback failed: ${rollbackError}` : `rollback command: ${rollbackCommand(env, rollbackImage)}`}`)
+    ? (updatedServices.length === 0
+      ? 'Release failed before any service was updated; rollback not needed'
+      : rollbackOk
+      ? `Release failed; rolled back automatically to ${rollbackImage}; rolled-back revisions Ready and smoke re-run OK`
+      : `Release failed; ${rollbackOnFail ? `automatic rollback failed: ${rollbackError}` : `rollback skipped (--no-rollback-on-fail); rollback command: ${rollbackCommand(env, rollbackImage)}`}`)
     : 'none recorded by script — fill in what was not verified.';
   writeRecord({
     recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image, digest,
@@ -540,7 +608,13 @@ async function main() {
   });
 
   if (failed) {
-    console.error(`release FAILED. rollback: ${rollbackCommand(env, rollbackImage)}`);
+    console.error(
+      updatedServices.length === 0
+        ? `release FAILED. no service was updated; rollback target remains ${rollbackImage}`
+        : rollbackOnFail
+        ? `release FAILED. ${rollbackOk ? `rolled back to ${rollbackImage} (verified)` : `rollback FAILED: ${rollbackError}`}. rollback command: ${rollbackCommand(env, rollbackImage)}`
+        : `release FAILED. rollback skipped (--no-rollback-on-fail). rollback command: ${rollbackCommand(env, rollbackImage)}`,
+    );
     return 2;
   }
   console.log(`release ${shortSha} to ${envName} OK`);

@@ -18,9 +18,9 @@ node scripts/release.mjs \
 
 The QA report path is read as a file; the script requires a `Verdict:` line that equals the
 given verdict (`SHIP` or `SHIP WITH KNOWN ISSUES`) and requires the report's `Commit:` line to
-cover the release sha (either the sha itself, or a commit the merge brought in). For prod the
-script also checks that the sha equals `origin/main` (Jess merged it) and refuses to run from a
-working tree with local edits.
+cover the release sha (the exact sha, or — only when the release commit is a merge with 2+
+parents — one of its direct parents). For prod the script also checks that the sha equals
+`origin/main` (Jess merged it) and refuses to run from a working tree with local edits.
 
 What it does:
 
@@ -40,9 +40,15 @@ What it does:
    `TENON_RELEASES_DIR`.
 
 The record already contains the rollback target and the exact rollback command. If a check
-fails, the script exits 2 and prints that command; `--rollback-on-fail` makes it update any
-services it already changed back to the previous image automatically. The script never pushes, merges, or
-changes IAM/billing/DNS/env.
+fails, the script exits 2 and prints that command. **Rollback on partial failure is the
+default**: when a service update, readiness wait, smoke check or log check fails after the
+build, the script updates any services it already changed back to the previous image, waits
+for the rolled-back revisions to be Ready, re-runs the smoke checks against them, and records
+the rolled-back revisions in the record's `Revisions:` line. Pass `--no-rollback-on-fail` to
+opt out and leave the failed revision in place (the record and error output then print the
+rollback command instead). A failed image build still writes a `FAILED (build)` record and
+exits 2, with no service updated. The script never pushes, merges, or changes
+IAM/billing/DNS/env.
 
 ## Dry run
 
@@ -68,7 +74,8 @@ against the staging URLs, and writes a `-staging` release record.
 
 ## Rollback
 
-Use the rollback target from the release record:
+Automatic rollback is on by default for partial failures (see above). For a manual rollback,
+use the rollback target from the release record:
 
 ```sh
 gcloud run services update tenon-ui --image <previous-image> \
@@ -77,4 +84,4 @@ gcloud run services update tenon-api --image <previous-image> \
   --project gen-lang-client-0666974601 --region us-west1
 ```
 
-Then re-run the smoke checks and write an incident note.
+Then wait for both revisions to be Ready, re-run the smoke checks, and write an incident note.
