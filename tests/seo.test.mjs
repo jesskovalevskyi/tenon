@@ -120,7 +120,7 @@ test('anonymous GET / serves a public landing page with CTA, links, and JSON-LD'
   assert.equal(ld['@type'], 'SoftwareApplication');
   assert.equal(ld.name, 'Tenon');
   assert.ok(ld.description && ld.description.length > 20);
-  assert.equal(ld.url, 'https://tenon.page/');
+  assert.equal(ld.url, 'http://tenon.test/');
   assert.ok(ld.applicationCategory);
   assert.ok(ld.operatingSystem);
   assert.equal(ld.offers.price, 0);
@@ -157,7 +157,7 @@ test('head metadata is present and unique across /, /login, /privacy, /terms, /a
     descriptions.add(description);
 
     const canonical = (/<link rel="canonical" href="([^"]+)">/.exec(html) || [])[1];
-    const expectedCanonical = `https://tenon.page${page.path}`;
+    const expectedCanonical = `http://tenon.test${page.path}`;
     assert.equal(canonical, expectedCanonical, `${page.path}: canonical`);
     assert.equal(metaContent(html, 'property', 'og:title'), title, `${page.path}: og:title`);
     assert.equal(metaContent(html, 'property', 'og:description'), description, `${page.path}: og:description`);
@@ -189,7 +189,7 @@ test('robots.txt and sitemap.xml are public with the expected content', async ()
   assert.match(robots.text, /^Disallow: \/w\/$/m);
   assert.match(robots.text, /^Disallow: \/api\/$/m);
   assert.match(robots.text, /^Disallow: \/auth\/$/m);
-  assert.match(robots.text, /^Sitemap: https:\/\/tenon\.page\/sitemap\.xml$/m);
+  assert.match(robots.text, /^Sitemap: http:\/\/tenon\.test\/sitemap\.xml$/m);
   assert.equal((await req('HEAD', '/robots.txt')).status, 200);
   assert.equal((await req('POST', '/robots.txt')).status, 405);
 
@@ -201,11 +201,11 @@ test('robots.txt and sitemap.xml are public with the expected content', async ()
   assert.match(sitemap.text, /<urlset xmlns="http:\/\/www\.sitemaps\.org\/schemas\/sitemap\/0\.9">/);
   const locs = [...sitemap.text.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
   assert.deepEqual(locs, [
-    'https://tenon.page/',
-    'https://tenon.page/login',
-    'https://tenon.page/agents.md',
-    'https://tenon.page/privacy',
-    'https://tenon.page/terms',
+    'http://tenon.test/',
+    'http://tenon.test/login',
+    'http://tenon.test/agents.md',
+    'http://tenon.test/privacy',
+    'http://tenon.test/terms',
   ]);
   const lastmods = [...sitemap.text.matchAll(/<lastmod>([^<]+)<\/lastmod>/g)].map((m) => m[1]);
   assert.equal(lastmods.length, 5);

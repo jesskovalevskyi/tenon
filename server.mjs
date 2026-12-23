@@ -165,7 +165,9 @@ const PUBLIC_ASSETS = Object.assign(Object.create(null), {
 });
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
 const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
-const SITE_URL = 'https://tenon.page';
+// Canonical/OG/sitemap/robots URLs follow TENON_PUBLIC_URL so staging does not
+// advertise the production origin. Default remains the public production site.
+const SITE_URL = PUBLIC_URL || 'https://tenon.page';
 const SITEMAP_LASTMOD = '2026-12-22';
 const SEO_DESCRIPTIONS = {
   landing: 'Tenon is a task service for people working with AI agents: goals, tasks, sub-tasks, action items blocked on a person, and heartbeats agents call.',
@@ -508,6 +510,12 @@ const PAGE_CSS = `
   .task-table .task-title { font-weight: 600; }
   .task-row.muted { opacity: .55; }
   .task-row.muted .task-title { font-weight: 500; text-decoration: line-through; }
+  .privacy pre { background: #0f172a; color: #e5e7eb; padding: 10px 12px; border-radius: 8px; overflow-x: auto; font-size: .82rem; line-height: 1.4; }
+  .privacy pre code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .privacy code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .9em; }
+  .privacy table { border-collapse: collapse; width: 100%; margin: 10px 0; font-size: .88rem; }
+  .privacy th, .privacy td { border: 1px solid #e5e7eb; padding: 6px 8px; text-align: left; vertical-align: top; }
+  .privacy th { background: #f3f4f6; }
   .controls { margin-top: 10px; display: flex; flex-direction: column; gap: 6px; }
   .action-form { margin: 0; }
   .option-list { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -2457,14 +2465,37 @@ ${CONSENT_BANNER_HTML}
 }
 
 function renderInlineMarkdown(text) {
-  let s = esc(text);
+  // Protect inline code spans first so their contents are never treated as
+  // emphasis, links, or autolinks.
+  const codeSpans = [];
+  let s = String(text).replace(/`([^`]+)`/g, (match, code) => {
+    codeSpans.push(code);
+    return `\u0000CODE${codeSpans.length - 1}\u0000`;
+  });
+  s = esc(s);
   s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+  // Markdown autolinks: <https://example.com/path>
+  s = s.replace(/&lt;(https?:\/\/[^\s<>]+)&gt;/g, (match, url) => `<a href="${url}">${url}</a>`);
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, href) => {
     if (!/^(https?:\/\/|\/)/.test(href)) return match;
     return `<a href="${href}">${label}</a>`;
   });
+  s = s.replace(/\u0000CODE(\d+)\u0000/g, (match, i) => `<code>${esc(codeSpans[Number(i)])}</code>`);
   return s;
+}
+
+function splitTableRow(line) {
+  let t = line.trim();
+  if (t.startsWith('|')) t = t.slice(1);
+  if (t.endsWith('|')) t = t.slice(0, -1);
+  return t.split('|').map((cell) => cell.trim());
+}
+
+function isTableSeparator(line) {
+  const t = line.trim();
+  if (!t.includes('|') || !t.includes('-')) return false;
+  const cells = splitTableRow(t);
+  return cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
 }
 
 function renderMarkdown(md) {
@@ -2484,11 +2515,46 @@ function renderMarkdown(md) {
       list = [];
     }
   };
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     const t = line.trim();
     if (!t) {
       flushPara();
       flushList();
+      continue;
+    }
+    if (t.startsWith('```')) {
+      flushPara();
+      flushList();
+      const code = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith('```')) {
+        code.push(lines[i]);
+        i += 1;
+      }
+      out.push(`<pre><code>${esc(code.join('\n'))}</code></pre>`);
+      continue;
+    }
+    if (t.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+      flushPara();
+      flushList();
+      const header = splitTableRow(t);
+      const rows = [];
+      i += 2;
+      while (i < lines.length) {
+        const rowLine = lines[i].trim();
+        if (!rowLine || !rowLine.includes('|') || rowLine.startsWith('```')) {
+          i -= 1;
+          break;
+        }
+        rows.push(splitTableRow(rowLine));
+        i += 1;
+      }
+      const thead = `<thead><tr>${header.map((cell) => `<th>${renderInlineMarkdown(cell)}</th>`).join('')}</tr></thead>`;
+      const tbody = rows.length
+        ? `<tbody>${rows.map((row) => `<tr>${row.map((cell) => `<td>${renderInlineMarkdown(cell)}</td>`).join('')}</tr>`).join('')}</tbody>`
+        : '';
+      out.push(`<table>${thead}${tbody}</table>`);
       continue;
     }
     const h = /^(#{1,6})\s+(.*)$/.exec(t);
