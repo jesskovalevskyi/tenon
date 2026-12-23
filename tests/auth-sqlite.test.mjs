@@ -286,6 +286,21 @@ test('invited user signs in, invite is claimed, cookie flags, chooser works', as
   assert.match(root.text, /\/w\/beta\//);
   assert.match(root.text, /alice@example\.com/);
 
+  // Chooser rows are real links with a whole-row tap target; the goal-card
+  // stretched-link overlay must stay scoped to .goal-card so it cannot cover
+  // other rows.
+  assert.match(root.text, /<a class="chooser-link" href="\/w\/acme\/">/);
+  assert.match(root.text, /<a class="chooser-link" href="\/w\/beta\/">/);
+  assert.doesNotMatch(root.text, /<a class="goal-title"[^>]*href="\/w\//);
+  const chooserOverlaySelectors = (root.text.match(/[^{}]*\.goal-title::after\s*\{/g) || [])
+    .map((s) => s.trim());
+  assert.ok(chooserOverlaySelectors.length > 0, 'expected scoped overlay rule');
+  for (const selector of chooserOverlaySelectors) {
+    assert.match(selector, /^\.goal-card \.goal-title::after\s*\{$/);
+  }
+  assert.match(root.text, /\.chooser-row \{ position: relative;/);
+  assert.match(root.text, /\.chooser-link \{ display: block;/);
+
   const acmePage = await req('GET', '/w/acme/', { cookie: aliceCookie });
   assert.equal(acmePage.status, 200);
   assert.match(acmePage.text, /Goals/);

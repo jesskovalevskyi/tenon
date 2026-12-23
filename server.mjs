@@ -413,8 +413,13 @@ const PAGE_CSS = `
   .goal-card { position: relative; cursor: pointer; }
   .goal-card:hover, .goal-card:focus-within { border-color: #93c5fd; box-shadow: 0 2px 8px rgba(37,99,235,.12); background: #f8fafc; }
   .goal-title { font-weight: 700; font-size: 1.05rem; color: inherit; text-decoration: none; }
-  .goal-title::after { content: ""; position: absolute; inset: 0; border-radius: 12px; }
-  .goal-title:focus-visible::after { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+  .goal-card .goal-title::after { content: ""; position: absolute; inset: 0; border-radius: 12px; }
+  .goal-card .goal-title:focus-visible::after { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+  .chooser-list { list-style: none; padding: 0; margin: 0; }
+  .chooser-row { position: relative; margin: 8px 0; }
+  .chooser-link { display: block; padding: 10px 12px; border-radius: 8px; color: inherit; text-decoration: none; }
+  .chooser-link:hover, .chooser-link:focus-visible { background: #f3f4f6; text-decoration: underline; }
+  .chooser-name { display: block; font-weight: 700; font-size: 1.05rem; }
   .goal-card a:not(.goal-title) { position: relative; z-index: 1; }
   a.goal-title:hover { text-decoration: underline; color: #1d4ed8; }
   .status-note { margin: 8px 0 6px; white-space: pre-line; }
@@ -2451,9 +2456,11 @@ ${refresh ? REFRESH_SCRIPT : ''}
 
 async function renderChooserPage(auth) {
   const memberships = await store.listUserWorkspaces(auth.user.id);
-  const items = memberships.map((m) => `<li style="margin:8px 0">
-    <a class="goal-title" href="/w/${encodeURIComponent(m.workspace.slug)}/">${esc(m.workspace.name)}</a>
-    <span class="meta">${esc(m.workspace.slug)} · ${esc(m.role)}</span>
+  const items = memberships.map((m) => `<li class="chooser-row">
+    <a class="chooser-link" href="/w/${encodeURIComponent(m.workspace.slug)}/">
+      <span class="chooser-name">${esc(m.workspace.name)}</span>
+      <span class="meta">${esc(m.workspace.slug)} · ${esc(m.role)}</span>
+    </a>
   </li>`).join('');
   return `<!doctype html>
 <html lang="en">
@@ -2467,7 +2474,7 @@ async function renderChooserPage(auth) {
 <main>
   <h1>Your workspaces</h1>
   <div class="sub">Signed in as ${esc(auth.user.email || '')}</div>
-  <div class="card"><ul style="list-style:none;padding:0">${items}</ul></div>
+  <div class="card"><ul class="chooser-list">${items}</ul></div>
   <form method="post" action="/logout" style="margin-top:16px">
     ${hiddenCsrf({ csrf: auth.session.csrf_token })}
     <button type="submit" class="btn small">Sign out</button>

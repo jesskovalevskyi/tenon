@@ -299,10 +299,10 @@ test('home goal card: stretched link, Next line, and 24h freshness suffix', asyn
   );
   // Stretched-link CSS and inner-link elevation.
   assert.match(home, /\.goal-card \{ position: relative; cursor: pointer; \}/);
-  assert.match(home, /\.goal-title::after \{ content: ""; position: absolute; inset: 0; border-radius: 12px; \}/);
+  assert.match(home, /\.goal-card \.goal-title::after \{ content: ""; position: absolute; inset: 0; border-radius: 12px; \}/);
   assert.match(home, /\.goal-card a:not\(\.goal-title\) \{ position: relative; z-index: 1; \}/);
   assert.match(home, /\.goal-card:hover, \.goal-card:focus-within/);
-  assert.match(home, /\.goal-title:focus-visible::after \{ outline: 2px solid #1d4ed8; outline-offset: 2px; \}/);
+  assert.match(home, /\.goal-card \.goal-title:focus-visible::after \{ outline: 2px solid #1d4ed8; outline-offset: 2px; \}/);
   // Queue cards stay non-clickable.
   assert.doesNotMatch(home, /\.queue-item[^{]*\{[^}]*cursor: pointer/);
 
