@@ -27,7 +27,7 @@ function assertGaPage(res, label) {
   assert.match(body, /window\.dataLayer = window\.dataLayer \|\| \[\]/);
   assert.match(
     body,
-    /gtag\('consent', 'default', \{ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',analytics_storage:'denied'\}\)/,
+    /gtag\('consent', 'default', \{ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',ad_personalization:'denied',analytics_storage:'denied'\}\)/,
     `${label}: Consent Mode v2 default`,
   );
   assert.ok(body.includes(`gtag('config', '${GA_ID}')`), `${label}: measurement id configured`);

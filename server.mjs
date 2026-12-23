@@ -751,7 +751,7 @@ const GA_ID = (() => {
 const GTM_SCRIPT_BODY = GTM_ID ? `
 window.dataLayer = window.dataLayer || [];
 function gtag(){dataLayer.push(arguments);}
-gtag('consent', 'default', {ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',analytics_storage:'denied'});
+gtag('consent', 'default', {ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',ad_personalization:'denied',analytics_storage:'denied'});
 (function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
 new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
 j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
@@ -762,7 +762,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
 const GA_SCRIPT_BODY = GA_ID ? `
 window.dataLayer = window.dataLayer || [];
 function gtag(){dataLayer.push(arguments);}
-gtag('consent', 'default', {ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',analytics_storage:'denied'});
+gtag('consent', 'default', {ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',ad_personalization:'denied',analytics_storage:'denied'});
 gtag('js', new Date());
 gtag('config', '${GA_ID}');
 ` : null;
@@ -797,6 +797,9 @@ const CONSENT_BANNER_HTML = (GTM_ID || GA_ID)
     <a href="/privacy">Privacy</a>
   </div>
 </section>`
+  : '';
+const COOKIE_SETTINGS_LINK = (GTM_ID || GA_ID)
+  ? '<a href="/privacy" data-cookie-settings>Cookie settings</a>'
   : '';
 const CONSENT_JS = `(function () {
   'use strict';
@@ -967,7 +970,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
-    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
+    ${COOKIE_SETTINGS_LINK}
     <a href="/health">health</a>
     ${ctx.hosted ? '' : `<a href="/api/goals">goals JSON</a>
     <a href="/api/tasks">tasks JSON</a>
@@ -1323,7 +1326,7 @@ ${ANALYTICS_BODY_HTML}
 
   <footer>
     <a href="${base}/">goals</a>
-    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
+    ${COOKIE_SETTINGS_LINK}
     ${ctx.hosted ? '' : `<a href="/api/goals/${encodeURIComponent(goal.id)}">goal JSON</a>`}
     <a href="/health">health</a>
   </footer>
@@ -2358,7 +2361,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="${REPO_URL}">GitHub</a>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
-    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
+    ${COOKIE_SETTINGS_LINK}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -2390,7 +2393,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
-    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
+    ${COOKIE_SETTINGS_LINK}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -2478,7 +2481,7 @@ ${renderMarkdown(PRIVACY_MD)}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
-    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
+    ${COOKIE_SETTINGS_LINK}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -2503,7 +2506,7 @@ ${renderMarkdown(TERMS_MD)}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
-    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
+    ${COOKIE_SETTINGS_LINK}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}

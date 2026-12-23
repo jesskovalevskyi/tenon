@@ -33,6 +33,7 @@ test('unset: no analytics snippet, no noscript, CSP exactly unchanged', async ()
     assert.doesNotMatch(page.text, /<noscript><iframe/, `${label}: no noscript iframe`);
     assert.doesNotMatch(page.text, /tenon-consent-banner/, `${label}: no consent banner`);
     assert.doesNotMatch(page.text, /\/assets\/consent\.js/, `${label}: no consent script`);
+    assert.doesNotMatch(page.text, /data-cookie-settings/, `${label}: no cookie settings link`);
     assert.equal(page.headers.get('content-security-policy'), expectedCsp, `${label}: CSP unchanged`);
   }
   assert.equal(workspace.headers.get('content-security-policy'), expectedCsp, 'workspace: CSP unchanged');
@@ -40,4 +41,5 @@ test('unset: no analytics snippet, no noscript, CSP exactly unchanged', async ()
   assert.doesNotMatch(workspace.text, /<noscript><iframe/, 'workspace: no noscript iframe');
   assert.doesNotMatch(workspace.text, /tenon-consent-banner/, 'workspace: no consent banner');
   assert.doesNotMatch(workspace.text, /\/assets\/consent\.js/, 'workspace: no consent script');
+  assert.doesNotMatch(workspace.text, /data-cookie-settings/, 'workspace: no cookie settings link');
 });

@@ -24,7 +24,7 @@ function assertGtmPage(res, label) {
   assert.ok(body.includes(`'${GTM_ID}'`), `${label}: container id in snippet`);
   assert.match(
     body,
-    /gtag\('consent', 'default', \{ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',analytics_storage:'denied'\}\)/,
+    /gtag\('consent', 'default', \{ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',ad_personalization:'denied',analytics_storage:'denied'\}\)/,
     `${label}: Consent Mode v2 default`,
   );
   assert.ok(
