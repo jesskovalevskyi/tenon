@@ -42,16 +42,17 @@ advertising cookies and no other third-party tracking.
 
 To sign you in, show your workspaces, store and sync your tasks, record heartbeats your agents
 send, and keep the service secure and working. We also measure how the site is used — pages
-viewed, approximate location from IP address, browser and device — to improve it. We do not sell
-your data, we do not use it for advertising, and we do not train models on it.
+viewed, approximate location derived from a shortened IP address, browser and device — to improve
+it. We do not sell your data, we do not use it for advertising, and we do not train models on it.
 
 **Analytics.** We use Google Tag Manager (container `GTM-53TVQKXN`) to load Google Analytics 4.
 Tag Manager receives the page URL, the referrer and cookie identifiers in order to load Analytics.
 Google Analytics receives the page URL, a shortened IP address, browser and device information and
-cookie identifiers, and processes it on our behalf. Where required, we use Google Analytics only
-with your consent; you can accept or decline analytics cookies in the cookie banner and change
-your choice at any time through the Cookie settings link. You can also block these cookies in your
-browser, or use Google's
+cookie identifiers, and processes it on our behalf. Where required, we set analytics cookies only
+with your consent; before you consent, Google Analytics runs without analytics cookies. You can
+accept or decline analytics cookies in the cookie banner and change your choice at any time
+through the Cookie settings link. You can also block these cookies in your browser, or use
+Google's
 [Analytics opt-out browser add-on](https://tools.google.com/dlpage/gaoptout).
 
 If you are in the EEA or UK, we process account and workspace data to perform our contract with

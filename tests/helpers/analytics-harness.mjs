@@ -65,7 +65,7 @@ export async function startAnalyticsHarness(prefix, env = {}) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 
-  return { req, login, close };
+  return { req, login, close, store };
 }
 
 export function directive(csp, name) {

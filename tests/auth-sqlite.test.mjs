@@ -396,6 +396,8 @@ test('public privacy page is unauthenticated; workspace links it', async () => {
   assert.match(page.text, /Google Tag Manager \(container <code>GTM-53TVQKXN<\/code>\)/);
   assert.match(page.text, /<code>_ga<\/code>/);
   assert.match(page.text, /<code>_ga_&lt;GA4 measurement ID&gt;<\/code>/);
+  assert.match(page.text, /Where required, we set analytics cookies only with your consent; before you consent, Google Analytics runs without analytics cookies\./);
+  assert.match(page.text, /approximate location derived from a shortened IP address/);
   assert.match(page.text, /cookie banner/);
   assert.match(page.text, /Cookie settings link/);
   assert.match(page.text, /Analytics opt-out browser add-on/);

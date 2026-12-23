@@ -818,8 +818,25 @@ const CONSENT_JS = `(function () {
       window.gtag('consent', 'update', {analytics_storage: value});
     }
   }
+  function clearAnalyticsCookies() {
+    try {
+      var raw = document.cookie ? document.cookie.split(';') : [];
+      var host = window.location && window.location.hostname ? window.location.hostname : '';
+      for (var i = 0; i < raw.length; i++) {
+        var name = raw[i].split('=')[0].trim();
+        if (name === '_ga' || name.indexOf('_ga_') === 0) {
+          document.cookie = name + '=; Max-Age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+          if (host) {
+            document.cookie = name + '=; Max-Age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; domain=' + host;
+            document.cookie = name + '=; Max-Age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/; domain=.' + host;
+          }
+        }
+      }
+    } catch (e) {}
+  }
   var choice = stored();
   if (choice === 'granted') updateConsent('granted');
+  if (choice === 'denied') clearAnalyticsCookies();
   function init() {
     var banner = document.getElementById('tenon-consent-banner');
     if (banner) {
@@ -834,6 +851,7 @@ const CONSENT_JS = `(function () {
       if (necessary) necessary.addEventListener('click', function () {
         save('denied');
         updateConsent('denied');
+        clearAnalyticsCookies();
         banner.hidden = true;
       });
     }
@@ -1353,7 +1371,13 @@ ${ANALYTICS_BODY_HTML}
   <a class="back" href="/">← All goals</a>
   <h1>Not found</h1>
   <div class="card"><p>${esc(message)}</p></div>
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    ${COOKIE_SETTINGS_LINK}
+  </footer>
 </main>
+${CONSENT_BANNER_HTML}
 </body>
 </html>`;
 }
@@ -2528,7 +2552,13 @@ ${ANALYTICS_HEAD_HTML}
 ${ANALYTICS_BODY_HTML}
 <main class="privacy">
 ${renderMarkdown(AGENT_DOC_MD)}
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    ${COOKIE_SETTINGS_LINK}
+  </footer>
 </main>
+${CONSENT_BANNER_HTML}
 </body>
 </html>`;
 }
@@ -2548,7 +2578,13 @@ ${ANALYTICS_BODY_HTML}
 <main>
   <h1>${esc(title)}</h1>
   <div class="card"><p>${esc(message)}</p><p><a href="${esc(link)}">${esc(linkLabel)}</a></p></div>
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    ${COOKIE_SETTINGS_LINK}
+  </footer>
 </main>
+${CONSENT_BANNER_HTML}
 </body>
 </html>`;
 }
@@ -2575,7 +2611,13 @@ ${ANALYTICS_BODY_HTML}
 <main>
   <h1>Not invited</h1>
   <div class="card"><p>This Google account is not invited to Tenon. Ask the workspace owner for an invite.</p></div>
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    ${COOKIE_SETTINGS_LINK}
+  </footer>
 </main>
+${CONSENT_BANNER_HTML}
 </body>
 </html>`;
 }
@@ -2633,7 +2675,13 @@ ${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx)}
   ${bodyHtml}
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    ${COOKIE_SETTINGS_LINK}
+  </footer>
 </main>
+${CONSENT_BANNER_HTML}
 ${refresh ? REFRESH_SCRIPT : ''}
 </body>
 </html>`;
@@ -2666,7 +2714,13 @@ ${ANALYTICS_BODY_HTML}
     ${hiddenCsrf({ csrf: auth.session.csrf_token })}
     <button type="submit" class="btn small">Sign out</button>
   </form>
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    ${COOKIE_SETTINGS_LINK}
+  </footer>
 </main>
+${CONSENT_BANNER_HTML}
 </body>
 </html>`;
 }

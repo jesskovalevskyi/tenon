@@ -771,6 +771,8 @@ test('GET /privacy serves public HTML and /privacy.md serves markdown without au
   assert.match(html, /Google Tag Manager \(container <code>GTM-53TVQKXN<\/code>\)/);
   assert.match(html, /<code>_ga<\/code>/);
   assert.match(html, /<code>_ga_&lt;GA4 measurement ID&gt;<\/code>/);
+  assert.match(html, /Where required, we set analytics cookies only with your consent; before you consent, Google Analytics runs without analytics cookies\./);
+  assert.match(html, /approximate location derived from a shortened IP address/);
   assert.match(html, /cookie banner/);
   assert.match(html, /Cookie settings link/);
   assert.match(html, /Analytics opt-out browser add-on/);
