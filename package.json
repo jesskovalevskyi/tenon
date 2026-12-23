@@ -10,7 +10,8 @@
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test",
-    "migrate:dry-run": "node scripts/migrate-sqlite-to-firestore.mjs --dry-run"
+    "migrate:dry-run": "node scripts/migrate-sqlite-to-firestore.mjs --dry-run",
+    "release": "node scripts/release.mjs"
   },
   "dependencies": {
     "@google-cloud/firestore": "9.4.1",
