@@ -768,6 +768,10 @@ test('GET /privacy serves public HTML and /privacy.md serves markdown without au
   assert.match(html, /22 December 2026/);
   assert.match(html, /viacheslav@kovalevskyi\.com/);
   assert.match(html, /<p><strong>Invites\.<\/strong> When a workspace owner invites someone/);
+  assert.match(html, /Google Tag Manager \(container <code>GTM-53TVQKXN<\/code>\)/);
+  assert.match(html, /<code>_ga<\/code>/);
+  assert.match(html, /Analytics opt-out browser add-on/);
+  assert.match(html, /Google Analytics 4/);
   assert.match(html, /Standard Contractual Clauses/);
   assert.match(html, /within 30 days/);
 

@@ -1,0 +1,74 @@
+// GTM branch: TENON_GTM_ID set renders the container snippet on every HTML page
+// and adds the container origins plus the inline script hash to the CSP.
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { startAnalyticsHarness, directive } from './helpers/analytics-harness.mjs';
+
+const GTM_ID = 'GTM-53TVQKXN';
+const { req, login, close } = await startAnalyticsHarness('gtm', { TENON_GTM_ID: GTM_ID });
+after(close);
+
+function assertGtmPage(res, label) {
+  assert.equal(res.status, 200, `${label}: status`);
+  const html = res.text;
+  const csp = res.headers.get('content-security-policy') || '';
+
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)]
+    .map((m) => m[1])
+    .filter((body) => body.includes('gtm.start'));
+  assert.equal(scripts.length, 1, `${label}: exactly one GTM inline script`);
+  const body = scripts[0];
+  assert.match(body, /dataLayer/);
+  assert.match(body, /https:\/\/www\.googletagmanager\.com\/gtm\.js\?id=/);
+  assert.ok(body.includes(`'${GTM_ID}'`), `${label}: container id in snippet`);
+  assert.ok(html.indexOf(`<script>${body}</script>`) < html.indexOf('</head>'), `${label}: script in head`);
+
+  const expectedHash = crypto.createHash('sha256').update(body, 'utf8').digest('base64');
+  const scriptSrc = directive(csp, 'script-src');
+  assert.ok(scriptSrc.includes(`'sha256-${expectedHash}'`), `${label}: CSP hashes the GTM inline script`);
+  assert.ok(scriptSrc.includes('https://www.googletagmanager.com'), `${label}: script-src allows GTM`);
+  assert.doesNotMatch(scriptSrc, /unsafe-inline/, `${label}: no unsafe-inline`);
+  assert.match(csp, /script-src 'self' 'sha256-[^']+' 'sha256-[^']+' https:\/\/www\.googletagmanager\.com/, `${label}: refresh + GTM hashes`);
+
+  const connectSrc = directive(csp, 'connect-src');
+  assert.ok(connectSrc.includes('https://www.googletagmanager.com'), `${label}: connect-src GTM`);
+  assert.ok(connectSrc.includes('https://*.google-analytics.com'), `${label}: connect-src GA`);
+  assert.ok(connectSrc.includes('https://*.analytics.google.com'), `${label}: connect-src GA analytics`);
+  const imgSrc = directive(csp, 'img-src');
+  assert.ok(imgSrc.includes('https://www.googletagmanager.com'), `${label}: img-src GTM`);
+  assert.ok(imgSrc.includes('https://*.google-analytics.com'), `${label}: img-src GA`);
+  assert.ok(imgSrc.includes("'self' data:"), `${label}: img-src keeps existing sources`);
+  assert.equal(directive(csp, 'frame-src'), 'frame-src https://www.googletagmanager.com', `${label}: frame-src`);
+
+  assert.match(
+    html,
+    new RegExp(`<body>\\s*<noscript><iframe src="https://www\\.googletagmanager\\.com/ns\\.html\\?id=${GTM_ID}" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>`),
+    `${label}: noscript iframe right after body`,
+  );
+  assert.doesNotMatch(html, /gtag\/js/, `${label}: GTM branch does not also render gtag.js`);
+}
+
+test('GTM snippet, noscript, and CSP are present on /, /login, /privacy', async () => {
+  for (const [path, label] of [['/', 'landing'], ['/login', 'login'], ['/privacy', 'privacy']]) {
+    assertGtmPage(await req('GET', path), label);
+  }
+});
+
+test('GTM snippet, noscript, and CSP are present on a workspace page and error page', async () => {
+  const { res } = await login('gtm.user@example.com', { sub: 'sub_gtm', name: 'Gtm User' });
+  assert.equal(res.status, 303, res.text);
+  assert.equal(res.location, '/w/gtm-user/');
+  const cookie = res.setCookies.find((c) => c.startsWith('__Host-tenon_session=')).split(';')[0];
+
+  const workspace = await req('GET', '/w/gtm-user/', { cookie });
+  assertGtmPage(workspace, 'workspace');
+
+  const missing = await req('GET', '/w/no-such-workspace/', { cookie });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.match(missing.text, /<h1>Not found<\/h1>/);
+  assert.match(missing.text, /<noscript><iframe src="https:\/\/www\.googletagmanager\.com\/ns\.html\?id=GTM-53TVQKXN"/);
+  const csp = missing.headers.get('content-security-policy') || '';
+  assert.ok(directive(csp, 'script-src').includes('https://www.googletagmanager.com'), 'error page CSP allows GTM');
+});

@@ -283,6 +283,11 @@ Environment:
 - `TENON_SURFACE` - `all` (default), `api`, or `ui`.
 - `X-Tenon-Workspace` - optional request header in auth-off mode selecting a workspace id or slug (unknown -> 404); in auth mode it must match the API key's workspace (mismatch -> 403).
 
+Analytics (optional, both modes):
+
+- `TENON_GTM_ID` - Google Tag Manager container id, e.g. `GTM-53TVQKXN`. When set, every HTML page renders the standard GTM `<script>` in `<head>` and the `<noscript>` iframe right after `<body>`, and the CSP allows the container's origins plus the inline snippet's SHA-256 hash. Invalid ids (not matching `^GTM-[A-Z0-9]+$`) are ignored.
+- `TENON_GA_ID` - GA4 measurement id, e.g. `G-KB6HLT4G03`. Used only when `TENON_GTM_ID` is not set: renders gtag.js plus an inline `gtag('config', ...)` with the same CSP/hash approach. If both are set, only the GTM snippet is rendered (the container loads GA4 itself), so page views are never double-counted.
+
 Firestore layout (spec v2 §5): all tenant data lives under `workspaces/{workspaceId}/...` (`goals`, `tasks`, `action_items`, `task_events`, `goal_events`, `heartbeats`, `members`, `invites`, `state/summary`). Deterministic lock documents replace SQLite uniqueness: `slugs/{slug}`, `user_emails/{email}`, `workspaces/{wid}/invite_locks/{emailHash}`, `workspaces/{wid}/action_item_locks/{dedupeKeyHash}`, and `workspaces/{wid}/task_open_locks/{taskId}`. `workspaces/{wid}/state/summary` is the denormalized read model (queue capped at 50, goals capped at 100) updated in the same transaction as each mutation; `version` increments on every summary write. Mutations that carry invariants (answer/create/defer/drop action item, task transition, heartbeat, invite claim, last-owner guard, workspace create) run in Firestore transactions. `reconcileSummary` recomputes goal counts and the summary from data and logs `summary_reconciled` when it repairs drift.
 
 Composite indexes and deny-all rules live in `firestore.indexes.json` and `firestore.rules` (deploy in Phase 2). `GET /api/export` adds a top-level `workspace` object; all other response shapes are unchanged.

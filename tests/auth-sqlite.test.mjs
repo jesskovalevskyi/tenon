@@ -393,6 +393,10 @@ test('public privacy page is unauthenticated; workspace links it', async () => {
   assert.match(page.text, /<li><code>__Host-tenon_session<\/code> — your signed-in session\.<\/li>/);
   assert.match(page.text, /<p><strong>Invites\.<\/strong> When a workspace owner invites someone/);
   assert.match(page.text, /SHA-256 hash/);
+  assert.match(page.text, /Google Tag Manager \(container <code>GTM-53TVQKXN<\/code>\)/);
+  assert.match(page.text, /<code>_ga<\/code>/);
+  assert.match(page.text, /Analytics opt-out browser add-on/);
+  assert.match(page.text, /Google Analytics 4/);
   assert.match(page.text, /Standard Contractual Clauses/);
   assert.match(page.text, /within 30 days/);
   assert.match(page.text, /California residents/);

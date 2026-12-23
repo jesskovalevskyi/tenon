@@ -731,6 +731,51 @@ const REFRESH_SCRIPT_BODY = `
 `;
 const REFRESH_SCRIPT = `<script>${REFRESH_SCRIPT_BODY}</script>`;
 
+// Optional analytics. GTM takes precedence over GA so a container that already
+// loads GA4 never double-counts page views. Invalid ids are ignored (treated as unset).
+const GTM_ID = (() => {
+  const raw = String(process.env.TENON_GTM_ID || '').trim();
+  if (!raw) return null;
+  return /^GTM-[A-Z0-9]+$/.test(raw) ? raw : null;
+})();
+const GA_ID = (() => {
+  const raw = String(process.env.TENON_GA_ID || '').trim();
+  if (!raw) return null;
+  return /^G-[A-Z0-9]+$/.test(raw) ? raw : null;
+})();
+
+const GTM_SCRIPT_BODY = GTM_ID ? `
+(function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
+new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
+j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
+'https://www.googletagmanager.com/gtm.js?id='+i+dl;f.parentNode.insertBefore(j,f);
+})(window,document,'script','dataLayer','${GTM_ID}');
+` : null;
+
+const GA_SCRIPT_BODY = GA_ID ? `
+window.dataLayer = window.dataLayer || [];
+function gtag(){dataLayer.push(arguments);}
+gtag('js', new Date());
+gtag('config', '${GA_ID}');
+` : null;
+
+const GTM_SCRIPT_SHA256 = GTM_SCRIPT_BODY
+  ? crypto.createHash('sha256').update(GTM_SCRIPT_BODY, 'utf8').digest('base64')
+  : null;
+const GA_SCRIPT_SHA256 = GA_SCRIPT_BODY
+  ? crypto.createHash('sha256').update(GA_SCRIPT_BODY, 'utf8').digest('base64')
+  : null;
+
+const ANALYTICS_HEAD_HTML = GTM_ID
+  ? `<script>${GTM_SCRIPT_BODY}</script>`
+  : GA_ID
+    ? `<script async src="https://www.googletagmanager.com/gtag/js?id=${GA_ID}"></script>
+<script>${GA_SCRIPT_BODY}</script>`
+    : '';
+const ANALYTICS_BODY_HTML = GTM_ID
+  ? `<noscript><iframe src="https://www.googletagmanager.com/ns.html?id=${GTM_ID}" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>`
+  : '';
+
 async function renderPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
   const hb = await ws.heartbeatStatus();
@@ -820,8 +865,10 @@ async function renderPage(ws, url, ctx = {}) {
 <style>
 ${PAGE_CSS}
 </style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx)}
   <h1>Goals</h1>
@@ -1170,8 +1217,10 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(goal.title)} — Tenon</title>
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx)}
   <a class="back" href="${base}/">← All goals</a>
@@ -1212,8 +1261,10 @@ function renderNotFoundPage(message) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Not found — Tenon</title>
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main>
   <a class="back" href="/">← All goals</a>
   <h1>Not found</h1>
@@ -1277,15 +1328,33 @@ function acceptsHtml(req) {
 // The inline refresh script is allowed by its exact SHA-256 hash, not 'unsafe-inline'.
 // CSP hashes cover the script element's text content only, not the <script> tags.
 const REFRESH_SCRIPT_SHA256 = crypto.createHash('sha256').update(REFRESH_SCRIPT_BODY, 'utf8').digest('base64');
-const CONTENT_SECURITY_POLICY = [
-  "default-src 'self'",
-  `script-src 'self' 'sha256-${REFRESH_SCRIPT_SHA256}'`,
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data:",
-  "frame-ancestors 'none'",
-  "base-uri 'none'",
-  "form-action 'self'",
-].join('; ');
+const CONTENT_SECURITY_POLICY = (() => {
+  const directives = [
+    "default-src 'self'",
+    `script-src 'self' 'sha256-${REFRESH_SCRIPT_SHA256}'`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+  ];
+  if (GTM_ID) {
+    directives[1] += ` 'sha256-${GTM_SCRIPT_SHA256}' https://www.googletagmanager.com`;
+    directives[3] += ' https://www.googletagmanager.com https://*.google-analytics.com';
+  } else if (GA_ID) {
+    directives[1] += ` 'sha256-${GA_SCRIPT_SHA256}' https://www.googletagmanager.com`;
+    directives[3] += ' https://www.googletagmanager.com https://*.google-analytics.com';
+  }
+  directives.push(
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+  );
+  if (GTM_ID || GA_ID) {
+    directives.push('connect-src https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com');
+  }
+  if (GTM_ID) {
+    directives.push('frame-src https://www.googletagmanager.com');
+  }
+  return directives.join('; ');
+})();
 const SECURITY_HEADERS = {
   'strict-transport-security': 'max-age=31536000; includeSubDomains',
   'content-security-policy': CONTENT_SECURITY_POLICY,
@@ -2183,8 +2252,10 @@ function renderLandingPage() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ${headMeta({ title: 'Tenon — one queue for everything blocked on you', description, path: '/', jsonLd })}
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main>
   <h1>Tenon</h1>
   <div class="sub">One queue for everything blocked on you.</div>
@@ -2222,8 +2293,10 @@ function renderLoginPage(redirectTo = '/') {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ${headMeta({ title: 'Sign in — Tenon', description: SEO_DESCRIPTIONS.login, path: '/login' })}
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main>
   <h1>Sign in to Tenon</h1>
   <div class="card">
@@ -2311,8 +2384,10 @@ function renderPrivacyPage() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ${headMeta({ title: 'Privacy Policy — Tenon', description: SEO_DESCRIPTIONS.privacy, path: '/privacy' })}
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main class="privacy">
 ${renderMarkdown(PRIVACY_MD)}
 </main>
@@ -2328,8 +2403,10 @@ function renderTermsPage() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ${headMeta({ title: 'Terms of Service — Tenon', description: SEO_DESCRIPTIONS.terms, path: '/terms' })}
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main class="privacy">
 ${renderMarkdown(TERMS_MD)}
 </main>
@@ -2345,8 +2422,10 @@ function renderAgentsPage() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ${headMeta({ title: 'Agent onboarding — Tenon', description: SEO_DESCRIPTIONS.agents, path: '/agents.md' })}
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main class="privacy">
 ${renderMarkdown(AGENT_DOC_MD)}
 </main>
@@ -2362,8 +2441,10 @@ function renderMessagePage(title, message, { link = '/login', linkLabel = 'Sign 
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} — Tenon</title>
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main>
   <h1>${esc(title)}</h1>
   <div class="card"><p>${esc(message)}</p><p><a href="${esc(link)}">${esc(linkLabel)}</a></p></div>
@@ -2387,8 +2468,10 @@ function renderNotInvitedPage() {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Not invited — Tenon</title>
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main>
   <h1>Not invited</h1>
   <div class="card"><p>This Google account is not invited to Tenon. Ask the workspace owner for an invite.</p></div>
@@ -2443,8 +2526,10 @@ function hostedPageShell(title, bodyHtml, ctx, { refresh = false } = {}) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} — Tenon</title>
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx)}
   ${bodyHtml}
@@ -2469,8 +2554,10 @@ async function renderChooserPage(auth) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Workspaces — Tenon</title>
 <style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
 </head>
 <body>
+${ANALYTICS_BODY_HTML}
 <main>
   <h1>Your workspaces</h1>
   <div class="sub">Signed in as ${esc(auth.user.email || '')}</div>

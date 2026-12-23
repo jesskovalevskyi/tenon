@@ -1,4 +1,3 @@
-
 Effective date: 22 December 2026 · Operator: Viacheslav Kovalevskyi · Contact: viacheslav@kovalevskyi.com
 
 ---
@@ -28,19 +27,28 @@ to run the service, keep it secure and debug problems.
 
 ### Cookies
 
-We set only the cookies needed to keep you signed in:
+We set the cookies needed to keep you signed in:
 
 - `__Host-tenon_session` — your signed-in session.
 - `__Host-tenon_oidc` — protects the Google sign-in round trip.
 
-Both are `HttpOnly`, `Secure` and `SameSite=Lax`. We use no analytics, no advertising and no
-third-party tracking cookies.
+Both are `HttpOnly`, `Secure` and `SameSite=Lax`.
+
+We also use Google Tag Manager and Google Analytics to understand how the site is used. Those set
+their own cookies (`_ga`, `_ga_<container>`). We use no advertising cookies and no other
+third-party tracking.
 
 ### How we use it
 
 To sign you in, show your workspaces, store and sync your tasks, record heartbeats your agents
-send, and keep the service secure and working. We do not sell your data, we do not use it for
-advertising, and we do not train models on it.
+send, and keep the service secure and working. We also measure how the site is used — pages
+viewed, approximate location from IP address, browser and device — to improve it. We do not sell
+your data, we do not use it for advertising, and we do not train models on it.
+
+**Analytics.** We use Google Tag Manager (container `GTM-53TVQKXN`) to load Google Analytics 4.
+Google Analytics receives the page URL, a shortened IP address, browser and device information and
+cookie identifiers, and processes it on our behalf. You can block these cookies in your browser, or
+use Google's [Analytics opt-out browser add-on](https://tools.google.com/dlpage/gaoptout).
 
 If you are in the EEA or UK, we process account and workspace data to perform our contract with
 you, and security and audit data on the basis of our legitimate interests in keeping the service
@@ -51,8 +59,9 @@ applicable).
 ### Who we share it with
 
 Only our infrastructure provider, Google Cloud (Cloud Run, Firestore, Secret Manager, Cloud
-Logging), which processes the data on our behalf in the `us-west1` region, and Google Identity for
-sign-in. We disclose data otherwise only if the law requires it.
+Logging), which processes the data on our behalf in the `us-west1` region; Google Identity for
+sign-in; and Google Tag Manager and Google Analytics for the usage measurement described above. We
+disclose data otherwise only if the law requires it.
 
 ### How long we keep it
 
