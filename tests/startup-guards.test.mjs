@@ -46,6 +46,24 @@ function importServer(overrides = {}) {
   }
 }
 
+test('Dockerfile copies every directory server.mjs reads at startup', () => {
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'server.mjs'), 'utf8');
+  const dirs = new Set();
+  for (const m of serverSrc.matchAll(/fs\.readFileSync\(\s*new URL\('\.\/([^/']+)\/[^']*',\s*import\.meta\.url\)/g)) {
+    dirs.add(m[1]);
+  }
+  assert.ok(dirs.size >= 2, `expected startup asset dirs, got ${[...dirs].join(', ')}`);
+  assert.ok(dirs.has('docs') && dirs.has('skills'), `expected docs and skills, got ${[...dirs].join(', ')}`);
+
+  const dockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile'), 'utf8');
+  const dockerignore = fs.readFileSync(path.join(ROOT, '.dockerignore'), 'utf8');
+  const ignored = dockerignore.split('\n').map((line) => line.trim());
+  for (const dir of dirs) {
+    assert.match(dockerfile, new RegExp(`^COPY\\s+${dir}\\s+\\./${dir}\\s*$`, 'm'), `Dockerfile must copy ${dir}`);
+    assert.ok(!ignored.includes(dir) && !ignored.includes(`${dir}/`), `.dockerignore must not exclude ${dir}`);
+  }
+});
+
 test('startup guard: auth-off refuses hosted indicators even with TENON_DEV_INSECURE=1', () => {
   for (const [label, overrides, pattern] of [
     ['K_SERVICE', { TENON_AUTH: 'off', TENON_DEV_INSECURE: '1', K_SERVICE: 'tenon-api' }, /K_SERVICE/],
