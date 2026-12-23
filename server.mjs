@@ -521,6 +521,10 @@ const PAGE_CSS = `
   .closed-meta { color: #6b7280; font-size: .8rem; margin-top: 3px; }
   footer { margin: 24px 0 8px; color: #6b7280; font-size: .8rem; }
   footer a { color: #4b5563; margin-right: 10px; }
+  .consent-banner { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; background: #fff; border-top: 1px solid #d1d5db; box-shadow: 0 -2px 8px rgba(0,0,0,.08); font-size: .85rem; }
+  .consent-banner[hidden] { display: none; }
+  .consent-banner p { margin: 0; flex: 1 1 260px; }
+  .consent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   @media (max-width: 520px) {
     body { padding: 10px; }
     .row { flex-direction: column; gap: 4px; }
@@ -745,6 +749,9 @@ const GA_ID = (() => {
 })();
 
 const GTM_SCRIPT_BODY = GTM_ID ? `
+window.dataLayer = window.dataLayer || [];
+function gtag(){dataLayer.push(arguments);}
+gtag('consent', 'default', {ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',analytics_storage:'denied'});
 (function(w,d,s,l,i){w[l]=w[l]||[];w[l].push({'gtm.start':
 new Date().getTime(),event:'gtm.js'});var f=d.getElementsByTagName(s)[0],
 j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
@@ -755,6 +762,7 @@ j=d.createElement(s),dl=l!='dataLayer'?'&l='+l:'';j.async=true;j.src=
 const GA_SCRIPT_BODY = GA_ID ? `
 window.dataLayer = window.dataLayer || [];
 function gtag(){dataLayer.push(arguments);}
+gtag('consent', 'default', {ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',analytics_storage:'denied'});
 gtag('js', new Date());
 gtag('config', '${GA_ID}');
 ` : null;
@@ -766,15 +774,84 @@ const GA_SCRIPT_SHA256 = GA_SCRIPT_BODY
   ? crypto.createHash('sha256').update(GA_SCRIPT_BODY, 'utf8').digest('base64')
   : null;
 
-const ANALYTICS_HEAD_HTML = GTM_ID
+const CONSENT_SCRIPT_TAG = (GTM_ID || GA_ID)
+  ? '<script src="/assets/consent.js"></script>'
+  : '';
+
+const ANALYTICS_HEAD_HTML = (GTM_ID
   ? `<script>${GTM_SCRIPT_BODY}</script>`
   : GA_ID
-    ? `<script async src="https://www.googletagmanager.com/gtag/js?id=${GA_ID}"></script>
-<script>${GA_SCRIPT_BODY}</script>`
-    : '';
+    ? `<script>${GA_SCRIPT_BODY}</script>
+<script async src="https://www.googletagmanager.com/gtag/js?id=${GA_ID}"></script>`
+    : '') + (CONSENT_SCRIPT_TAG ? `\n${CONSENT_SCRIPT_TAG}` : '');
 const ANALYTICS_BODY_HTML = GTM_ID
   ? `<noscript><iframe src="https://www.googletagmanager.com/ns.html?id=${GTM_ID}" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>`
   : '';
+
+const CONSENT_BANNER_HTML = (GTM_ID || GA_ID)
+  ? `<section class="consent-banner" id="tenon-consent-banner" role="region" aria-label="Cookie consent">
+  <p>We use Google Analytics to understand how this site is used. You can accept or keep only the cookies needed to sign in.</p>
+  <div class="consent-actions">
+    <button type="button" class="btn primary" data-consent="granted">Accept analytics</button>
+    <button type="button" class="btn" data-consent="denied">Necessary only</button>
+    <a href="/privacy">Privacy</a>
+  </div>
+</section>`
+  : '';
+const CONSENT_JS = `(function () {
+  'use strict';
+  var KEY = 'tenon_consent';
+  function stored() {
+    try { return window.localStorage.getItem(KEY); } catch (e) { return null; }
+  }
+  function save(value) {
+    try { window.localStorage.setItem(KEY, value); } catch (e) {}
+  }
+  function clear() {
+    try { window.localStorage.removeItem(KEY); } catch (e) {}
+  }
+  function updateConsent(value) {
+    if (typeof window.gtag === 'function') {
+      window.gtag('consent', 'update', {analytics_storage: value});
+    }
+  }
+  var choice = stored();
+  if (choice === 'granted') updateConsent('granted');
+  function init() {
+    var banner = document.getElementById('tenon-consent-banner');
+    if (banner) {
+      if (choice === 'granted' || choice === 'denied') banner.hidden = true;
+      var accept = banner.querySelector('[data-consent="granted"]');
+      var necessary = banner.querySelector('[data-consent="denied"]');
+      if (accept) accept.addEventListener('click', function () {
+        save('granted');
+        updateConsent('granted');
+        banner.hidden = true;
+      });
+      if (necessary) necessary.addEventListener('click', function () {
+        save('denied');
+        updateConsent('denied');
+        banner.hidden = true;
+      });
+    }
+    var links = document.querySelectorAll('[data-cookie-settings]');
+    for (var i = 0; i < links.length; i++) {
+      links[i].addEventListener('click', function (event) {
+        if (!banner) return;
+        event.preventDefault();
+        clear();
+        choice = null;
+        banner.hidden = false;
+      });
+    }
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
+`;
 
 async function renderPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
@@ -890,6 +967,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
     <a href="/health">health</a>
     ${ctx.hosted ? '' : `<a href="/api/goals">goals JSON</a>
     <a href="/api/tasks">tasks JSON</a>
@@ -898,6 +976,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/api/export">export JSON</a>`}
   </footer>
 </main>
+${CONSENT_BANNER_HTML}
 ${REFRESH_SCRIPT}
 </body>
 </html>`;
@@ -1244,10 +1323,12 @@ ${ANALYTICS_BODY_HTML}
 
   <footer>
     <a href="${base}/">goals</a>
+    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
     ${ctx.hosted ? '' : `<a href="/api/goals/${encodeURIComponent(goal.id)}">goal JSON</a>`}
     <a href="/health">health</a>
   </footer>
 </main>
+${CONSENT_BANNER_HTML}
 ${REFRESH_SCRIPT}
 </body>
 </html>`;
@@ -2277,8 +2358,10 @@ ${ANALYTICS_BODY_HTML}
     <a href="${REPO_URL}">GitHub</a>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
   </footer>
 </main>
+${CONSENT_BANNER_HTML}
 </body>
 </html>`;
 }
@@ -2307,8 +2390,10 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
   </footer>
 </main>
+${CONSENT_BANNER_HTML}
 </body>
 </html>`;
 }
@@ -2390,7 +2475,13 @@ ${ANALYTICS_HEAD_HTML}
 ${ANALYTICS_BODY_HTML}
 <main class="privacy">
 ${renderMarkdown(PRIVACY_MD)}
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
+  </footer>
 </main>
+${CONSENT_BANNER_HTML}
 </body>
 </html>`;
 }
@@ -2409,7 +2500,13 @@ ${ANALYTICS_HEAD_HTML}
 ${ANALYTICS_BODY_HTML}
 <main class="privacy">
 ${renderMarkdown(TERMS_MD)}
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    <a href="/privacy#cookies" data-cookie-settings>Cookie settings</a>
+  </footer>
 </main>
+${CONSENT_BANNER_HTML}
 </body>
 </html>`;
 }
@@ -3739,6 +3836,19 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, headers);
         res.end(body);
       }
+      return;
+    }
+
+    // Public consent banner script: same-origin, no auth, available on every surface/mode.
+    if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'consent.js') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const headers = {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': Buffer.byteLength(CONSENT_JS),
+      };
+      res.writeHead(200, headers);
+      res.end(method === 'HEAD' ? undefined : CONSENT_JS);
       return;
     }
 

@@ -31,9 +31,13 @@ test('unset: no analytics snippet, no noscript, CSP exactly unchanged', async ()
     assert.doesNotMatch(page.text, /googletagmanager/, `${label}: no GTM`);
     assert.doesNotMatch(page.text, /google-analytics/, `${label}: no GA`);
     assert.doesNotMatch(page.text, /<noscript><iframe/, `${label}: no noscript iframe`);
+    assert.doesNotMatch(page.text, /tenon-consent-banner/, `${label}: no consent banner`);
+    assert.doesNotMatch(page.text, /\/assets\/consent\.js/, `${label}: no consent script`);
     assert.equal(page.headers.get('content-security-policy'), expectedCsp, `${label}: CSP unchanged`);
   }
   assert.equal(workspace.headers.get('content-security-policy'), expectedCsp, 'workspace: CSP unchanged');
   assert.doesNotMatch(workspace.text, /googletagmanager/, 'workspace: no GTM');
   assert.doesNotMatch(workspace.text, /<noscript><iframe/, 'workspace: no noscript iframe');
+  assert.doesNotMatch(workspace.text, /tenon-consent-banner/, 'workspace: no consent banner');
+  assert.doesNotMatch(workspace.text, /\/assets\/consent\.js/, 'workspace: no consent script');
 });

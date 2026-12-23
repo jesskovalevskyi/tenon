@@ -765,11 +765,14 @@ test('GET /privacy serves public HTML and /privacy.md serves markdown without au
   const html = await res.text();
   assert.match(html, /<title>Privacy Policy — Tenon<\/title>/);
   assert.match(html, /<h1>Privacy Policy<\/h1>/);
-  assert.match(html, /22 December 2026/);
+  assert.match(html, /23 December 2026/);
   assert.match(html, /viacheslav@kovalevskyi\.com/);
   assert.match(html, /<p><strong>Invites\.<\/strong> When a workspace owner invites someone/);
   assert.match(html, /Google Tag Manager \(container <code>GTM-53TVQKXN<\/code>\)/);
   assert.match(html, /<code>_ga<\/code>/);
+  assert.match(html, /<code>_ga_&lt;GA4 measurement ID&gt;<\/code>/);
+  assert.match(html, /cookie banner/);
+  assert.match(html, /Cookie settings link/);
   assert.match(html, /Analytics opt-out browser add-on/);
   assert.match(html, /Google Analytics 4/);
   assert.match(html, /Standard Contractual Clauses/);
@@ -780,7 +783,7 @@ test('GET /privacy serves public HTML and /privacy.md serves markdown without au
   assert.match(md.headers.get('content-type'), /text\/markdown/);
   const text = await md.text();
   assert.match(text, /# Privacy Policy/);
-  assert.match(text, /22 December 2026/);
+  assert.match(text, /23 December 2026/);
 
   const post = await fetch(base + '/privacy', { method: 'POST' });
   assert.equal(post.status, 405);

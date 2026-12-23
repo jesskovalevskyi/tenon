@@ -22,6 +22,15 @@ function assertGtmPage(res, label) {
   assert.match(body, /dataLayer/);
   assert.match(body, /https:\/\/www\.googletagmanager\.com\/gtm\.js\?id=/);
   assert.ok(body.includes(`'${GTM_ID}'`), `${label}: container id in snippet`);
+  assert.match(
+    body,
+    /gtag\('consent', 'default', \{ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',analytics_storage:'denied'\}\)/,
+    `${label}: Consent Mode v2 default`,
+  );
+  assert.ok(
+    body.indexOf("gtag('consent', 'default'") < body.indexOf("'gtm.start'"),
+    `${label}: consent default pushed before gtm.js`,
+  );
   assert.ok(html.indexOf(`<script>${body}</script>`) < html.indexOf('</head>'), `${label}: script in head`);
 
   const expectedHash = crypto.createHash('sha256').update(body, 'utf8').digest('base64');
@@ -47,12 +56,37 @@ function assertGtmPage(res, label) {
     `${label}: noscript iframe right after body`,
   );
   assert.doesNotMatch(html, /gtag\/js/, `${label}: GTM branch does not also render gtag.js`);
+
+  assert.match(html, /id="tenon-consent-banner"/, `${label}: consent banner markup`);
+  assert.match(
+    html,
+    /We use Google Analytics to understand how this site is used\. You can accept or keep only the cookies needed to sign in\./,
+    `${label}: consent banner text`,
+  );
+  assert.match(html, />Accept analytics<\/button>/, `${label}: accept button`);
+  assert.match(html, />Necessary only<\/button>/, `${label}: necessary button`);
+  assert.match(html, /<a href="\/privacy">Privacy<\/a>/, `${label}: privacy link`);
+  assert.match(html, /<script src="\/assets\/consent\.js"><\/script>/, `${label}: external consent script`);
+  assert.match(html, /data-cookie-settings>Cookie settings<\/a>/, `${label}: cookie settings link`);
 }
 
-test('GTM snippet, noscript, and CSP are present on /, /login, /privacy', async () => {
-  for (const [path, label] of [['/', 'landing'], ['/login', 'login'], ['/privacy', 'privacy']]) {
+test('GTM snippet, noscript, and CSP are present on /, /login, /privacy, /terms', async () => {
+  for (const [path, label] of [['/', 'landing'], ['/login', 'login'], ['/privacy', 'privacy'], ['/terms', 'terms']]) {
     assertGtmPage(await req('GET', path), label);
   }
+});
+
+test('GET /assets/consent.js is served as JavaScript with the consent logic', async () => {
+  const res = await req('GET', '/assets/consent.js');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'application/javascript; charset=utf-8');
+  assert.match(res.text, /tenon_consent/);
+  assert.match(res.text, /gtag\('consent', 'update'/);
+  assert.match(res.text, /Accept analytics|data-consent/);
+  const head = await req('HEAD', '/assets/consent.js');
+  assert.equal(head.status, 200);
+  const post = await req('POST', '/assets/consent.js');
+  assert.equal(post.status, 405);
 });
 
 test('GTM snippet, noscript, and CSP are present on a workspace page and error page', async () => {

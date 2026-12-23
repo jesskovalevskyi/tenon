@@ -25,7 +25,16 @@ function assertGaPage(res, label) {
   assert.equal(inline.length, 1, `${label}: one inline gtag config script`);
   const body = inline[0];
   assert.match(body, /window\.dataLayer = window\.dataLayer \|\| \[\]/);
+  assert.match(
+    body,
+    /gtag\('consent', 'default', \{ad_storage:'denied',ad_user_data:'denied',ad_merchant_center:'denied',analytics_storage:'denied'\}\)/,
+    `${label}: Consent Mode v2 default`,
+  );
   assert.ok(body.includes(`gtag('config', '${GA_ID}')`), `${label}: measurement id configured`);
+  assert.ok(
+    html.indexOf(`<script>${body}</script>`) < html.indexOf(`<script async src="https://www.googletagmanager.com/gtag/js?id=${GA_ID}">`),
+    `${label}: consent default before gtag.js loader`,
+  );
 
   const expectedHash = crypto.createHash('sha256').update(body, 'utf8').digest('base64');
   const scriptSrc = directive(csp, 'script-src');
@@ -43,10 +52,14 @@ function assertGaPage(res, label) {
 
   assert.doesNotMatch(html, /<noscript><iframe/, `${label}: no GTM noscript iframe`);
   assert.doesNotMatch(html, /gtm\.js\?id=/, `${label}: no GTM snippet`);
+
+  assert.match(html, /id="tenon-consent-banner"/, `${label}: consent banner markup`);
+  assert.match(html, /<script src="\/assets\/consent\.js"><\/script>/, `${label}: external consent script`);
+  assert.match(html, /data-cookie-settings>Cookie settings<\/a>/, `${label}: cookie settings link`);
 }
 
-test('GA4 gtag snippet and CSP are present on /, /login, /privacy', async () => {
-  for (const [path, label] of [['/', 'landing'], ['/login', 'login'], ['/privacy', 'privacy']]) {
+test('GA4 gtag snippet and CSP are present on /, /login, /privacy, /terms', async () => {
+  for (const [path, label] of [['/', 'landing'], ['/login', 'login'], ['/privacy', 'privacy'], ['/terms', 'terms']]) {
     assertGaPage(await req('GET', path), label);
   }
 });

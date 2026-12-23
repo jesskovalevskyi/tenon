@@ -1,4 +1,4 @@
-Effective date: 22 December 2026 · Operator: Viacheslav Kovalevskyi · Contact: viacheslav@kovalevskyi.com
+Effective date: 23 December 2026 · Operator: Viacheslav Kovalevskyi · Contact: viacheslav@kovalevskyi.com
 
 ---
 
@@ -35,8 +35,8 @@ We set the cookies needed to keep you signed in:
 Both are `HttpOnly`, `Secure` and `SameSite=Lax`.
 
 We also use Google Tag Manager and Google Analytics to understand how the site is used. Those set
-their own cookies (`_ga`, `_ga_<container>`). We use no advertising cookies and no other
-third-party tracking.
+their own cookies: `_ga` and `_ga_<GA4 measurement ID>`, each kept for up to 2 years. We use no
+advertising cookies and no other third-party tracking.
 
 ### How we use it
 
@@ -46,13 +46,18 @@ viewed, approximate location from IP address, browser and device — to improve 
 your data, we do not use it for advertising, and we do not train models on it.
 
 **Analytics.** We use Google Tag Manager (container `GTM-53TVQKXN`) to load Google Analytics 4.
+Tag Manager receives the page URL, the referrer and cookie identifiers in order to load Analytics.
 Google Analytics receives the page URL, a shortened IP address, browser and device information and
-cookie identifiers, and processes it on our behalf. You can block these cookies in your browser, or
-use Google's [Analytics opt-out browser add-on](https://tools.google.com/dlpage/gaoptout).
+cookie identifiers, and processes it on our behalf. Where required, we use Google Analytics only
+with your consent; you can accept or decline analytics cookies in the cookie banner and change
+your choice at any time through the Cookie settings link. You can also block these cookies in your
+browser, or use Google's
+[Analytics opt-out browser add-on](https://tools.google.com/dlpage/gaoptout).
 
 If you are in the EEA or UK, we process account and workspace data to perform our contract with
-you, and security and audit data on the basis of our legitimate interests in keeping the service
-secure. Data is stored in the United States; where we transfer personal data from the EEA or UK,
+you, security and audit data on the basis of our legitimate interests in keeping the service
+secure, and analytics data on the basis of your consent where required and otherwise on our
+legitimate interests in understanding how the site is used. Data is stored in the United States; where we transfer personal data from the EEA or UK,
 we rely on the European Commission's Standard Contractual Clauses (and the UK Addendum where
 applicable).
 
