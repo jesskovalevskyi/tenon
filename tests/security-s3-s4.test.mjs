@@ -190,6 +190,11 @@ test('Dockerfile pins base digest, drops scripts, installs without lifecycle scr
   assert.match(securityDoc, /0 known/);
   assert.match(securityDoc, /tenon-session-secret/);
   assert.match(securityDoc, /rotation/i);
+  assert.match(securityDoc, /Referrer-Policy: same-origin/);
+  assert.doesNotMatch(securityDoc, /no-referrer/i);
+  assert.match(securityDoc, /Origin: null/);
+  assert.match(securityDoc, /Sec-Fetch-Site: same-origin/);
+  assert.match(securityDoc, /CSRF|_csrf/);
   const agentsDoc = fs.readFileSync(path.join(ROOT, 'docs/agents.md'), 'utf8');
   assert.match(agentsDoc, /key:<prefix>/);
   assert.doesNotMatch(agentsDoc, /label is recorded as the actor/i);
