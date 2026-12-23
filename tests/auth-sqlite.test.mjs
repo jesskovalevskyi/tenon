@@ -730,6 +730,106 @@ test('API key mint (shown once), list, bearer auth, actor attribution, revoke', 
   assert.equal(afterRevoke.headers.get('www-authenticate'), 'Bearer');
 });
 
+test('SQLite auth: hosted export includes account, membership, invites created, and workspace content', async () => {
+  const alice = await store.getUserByEmail('alice@example.com');
+  const now = new Date().toISOString();
+
+  // Seed content in Acme (caller's workspace) and Beta (must not leak).
+  seedTaskAndItem(store.forWorkspace('ws_acme'), {
+    taskId: 'tsk_export_acme', itemId: 'act_export_acme', title: 'Acme export task',
+  });
+  seedTaskAndItem(store.forWorkspace('ws_beta'), {
+    taskId: 'tsk_export_beta', itemId: 'act_export_beta', title: 'Beta secret task',
+  });
+
+  // Alice creates an invite via the UI (invited_by = alice@example.com).
+  const invitesPage = await req('GET', '/w/acme/invites', { cookie: aliceCookie });
+  const csrf = csrfFrom(invitesPage.text);
+  const created = await req('POST', '/w/acme/invites', {
+    cookie: aliceCookie,
+    form: { email: 'export-invitee@example.com', role: 'member', _csrf: csrf },
+  });
+  assert.equal(created.status, 303, created.text);
+  // An invite attributed to Alice's user id is also hers.
+  await store.createInvite('ws_acme', {
+    id: 'inv_export_by_id', email: 'export-by-id@example.com', role: 'member',
+    invitedBy: alice.id, now,
+  });
+  // Another person's invite in Acme and Alice's invite in Beta are not hers in Acme.
+  await store.createInvite('ws_acme', {
+    id: 'inv_export_other', email: 'other-invitee@example.com', role: 'member',
+    invitedBy: 'someone-else@example.com', now,
+  });
+  await store.createInvite('ws_beta', {
+    id: 'inv_export_beta', email: 'beta-invitee@example.com', role: 'member',
+    invitedBy: 'alice@example.com', now,
+  });
+
+  // Hosted UI exposes the Export link for members.
+  const page = await req('GET', '/w/acme/', { cookie: aliceCookie });
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /href="\/w\/acme\/export"/);
+
+  const exp = await req('GET', '/w/acme/export', { cookie: aliceCookie });
+  assert.equal(exp.status, 200, exp.text);
+  assert.match(exp.headers.get('content-type'), /application\/json/);
+  assert.match(exp.headers.get('content-disposition') || '', /attachment; filename="tenon-export-acme\.json"/);
+  assert.equal(exp.headers.get('cache-control'), 'no-store');
+  assert.equal(exp.json.workspace.id, 'ws_acme');
+  assert.equal(exp.json.workspace.name, 'Acme');
+  assert.equal(exp.json.workspace.slug, 'acme');
+
+  // Account fields.
+  assert.equal(exp.json.account.id, alice.id);
+  assert.equal(exp.json.account.email, 'alice@example.com');
+  assert.equal(exp.json.account.name, 'Alice');
+  assert.equal(exp.json.account.created_at, alice.created_at);
+  assert.equal(exp.json.account.last_login_at, alice.last_login_at);
+
+  // Membership: caller's own membership only.
+  assert.equal(exp.json.membership.workspace_id, 'ws_acme');
+  assert.equal(exp.json.membership.user_id, alice.id);
+  assert.equal(exp.json.membership.role, 'owner');
+  assert.ok(exp.json.membership.created_at);
+
+  // Invites Alice created in this workspace, matched by email or user id.
+  const inviteEmails = exp.json.invites_created.map((i) => i.email).sort();
+  assert.deepEqual(inviteEmails, ['export-by-id@example.com', 'export-invitee@example.com']);
+  for (const inv of exp.json.invites_created) {
+    assert.ok(inv.invited_by === 'alice@example.com' || inv.invited_by === alice.id);
+  }
+
+  // Workspace content is present and workspace-scoped.
+  assert.ok(exp.json.tasks.some((t) => t.id === 'tsk_export_acme'));
+  assert.ok(exp.json.action_items.some((it) => it.id === 'act_export_acme'));
+  assert.ok(exp.json.tasks.every((t) => t.id !== 'tsk_export_beta'));
+  assert.ok(exp.json.action_items.every((it) => it.id !== 'act_export_beta'));
+  assert.ok(Array.isArray(exp.json.goals) && Array.isArray(exp.json.goal_events));
+  assert.ok(Array.isArray(exp.json.task_events) && Array.isArray(exp.json.heartbeats));
+
+  // No secrets or cross-workspace data.
+  const raw = JSON.stringify(exp.json);
+  assert.doesNotMatch(raw, /key_hash|csrf_token/);
+  assert.doesNotMatch(raw, /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/, 'full API key must never be exported');
+  assert.ok(!raw.includes('sub_alice'), 'internal Google subject is not exported');
+  assert.ok(!raw.includes('Beta secret task'));
+  assert.ok(!raw.includes('beta-invitee@example.com'));
+  assert.ok(!raw.includes('other-invitee@example.com'));
+
+  // Anonymous gets the login redirect; a non-member gets 404; writes are rejected.
+  const anon = await req('GET', '/w/acme/export');
+  assert.equal(anon.status, 303);
+  assert.match(anon.location, /^\/login\?redirect_to=/);
+  const nonMember = await req('GET', '/w/acme/export', { cookie: bobCookie });
+  assert.equal(nonMember.status, 404);
+  assert.ok(!nonMember.text.includes('alice@example.com'));
+  const post = await req('POST', '/w/acme/export', { cookie: aliceCookie, json: {} });
+  assert.equal(post.status, 405);
+  const head = await req('HEAD', '/w/acme/export', { cookie: aliceCookie });
+  assert.equal(head.status, 200);
+  assert.equal(head.text, '');
+});
+
 test('owner invites, member roles, non-owner 403, last-owner guard', async () => {
   const invitesPage = await req('GET', '/w/acme/invites', { cookie: aliceCookie });
   assert.equal(invitesPage.status, 200);
