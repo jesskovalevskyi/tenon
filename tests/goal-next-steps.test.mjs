@@ -335,6 +335,12 @@ test('home goal card: stretched link, Next line, and 24h freshness suffix', asyn
 
 test('goal page: In progress ordering, inline action, collapsed Closed and All tasks', async () => {
   const goal = await makeGoal();
+  const now = Date.now();
+  const scheduledStart = new Date(now + 2 * 60 * 60 * 1000).toISOString();
+  const scheduledDueDate = new Date(now + 24 * 60 * 60 * 1000);
+  const scheduledDue = scheduledDueDate.toISOString();
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const scheduledDueDay = `${months[scheduledDueDate.getUTCMonth()]} ${scheduledDueDate.getUTCDate()}`;
   const blocked = await makeTask({
     title: uniq('Blocked task'),
     goal_id: goal.id,
@@ -356,8 +362,8 @@ test('goal page: In progress ordering, inline action, collapsed Closed and All t
   const scheduled = await makeTask({
     title: uniq('Scheduled task'),
     goal_id: goal.id,
-    needs_by: '2026-12-23T00:00:00Z',
-    next_check_at: '2026-12-23T01:00:00Z',
+    needs_by: scheduledDue,
+    next_check_at: scheduledStart,
   });
   const waiting = await makeTask({
     title: uniq('Waiting task'),
@@ -393,7 +399,7 @@ test('goal page: In progress ordering, inline action, collapsed Closed and All t
   // Row details and inline action controls on the blocked task row.
   assert.match(inProgressHtml, new RegExp(`id="progress-task-${blocked.id}"`));
   assert.match(inProgressHtml, /owner: agent-b · waiting on owner: Inline headline.*\(by Dec 22\)/);
-  assert.match(inProgressHtml, /starts in .* UTC\) · due Dec 23/);
+  assert.match(inProgressHtml, new RegExp(`starts in .* UTC\\) · due ${scheduledDueDay}`));
   assert.match(inProgressHtml, /waiting on: CI green · check Dec 24/);
   assert.match(inProgressHtml, /not started/);
   assert.match(inProgressHtml, /Done means: Blocked acceptance/);
