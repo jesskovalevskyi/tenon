@@ -756,6 +756,27 @@ test('GET /agents.md serves public hosted onboarding markdown without auth', asy
   assert.match(text, /Authorization: Bearer/);
   assert.match(text, /https:\/\/api\.tenon\.page/);
   assert.match(text, /https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues/);
+  assert.match(text, /\/skill\.md/);
+});
+
+test('GET /skill.md serves the installable skill markdown byte-identical to the repo file', async () => {
+  const res = await fetch(base + '/skill.md');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/markdown/);
+  assert.match(res.headers.get('cache-control'), /public/);
+  const body = Buffer.from(await res.arrayBuffer());
+  const file = fs.readFileSync(new URL('../skills/tenon/SKILL.md', import.meta.url));
+  assert.ok(body.equals(file), 'served bytes match skills/tenon/SKILL.md');
+  const text = body.toString('utf8');
+  assert.match(text, /^---\nname: tenon\n/);
+  assert.match(text, /https:\/\/tenon-api-154943889340\.us-west1\.run\.app/);
+  assert.match(text, /api\.tenon\.page/);
+
+  const head = await fetch(base + '/skill.md', { method: 'HEAD' });
+  assert.equal(head.status, 200);
+  assert.match(head.headers.get('content-type'), /text\/markdown/);
+  const post = await fetch(base + '/skill.md', { method: 'POST', body: '{}' });
+  assert.equal(post.status, 405);
 });
 
 test('GET /privacy serves public HTML and /privacy.md serves markdown without auth', async () => {

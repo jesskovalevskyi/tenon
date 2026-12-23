@@ -102,6 +102,7 @@ test('anonymous GET / serves a public landing page with CTA, links, and JSON-LD'
   assert.match(html, /heartbeat endpoint/i);
   assert.match(html, /<a class="btn primary" href="\/login">Sign in with Google<\/a>/);
   assert.match(html, /href="\/agents\.md"/);
+  assert.match(html, /href="\/skill\.md"/);
   assert.match(html, /href="https:\/\/github\.com\/jesskovalevskyi\/tenon"/);
   assert.match(html, /href="\/privacy"/);
   assert.match(html, /href="\/terms"/);

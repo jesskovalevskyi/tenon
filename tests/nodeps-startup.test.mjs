@@ -19,6 +19,7 @@ test('TENON_AUTH=off SQLite server starts without node_modules', async () => {
     fs.copyFileSync(path.join(ROOT, 'server.mjs'), path.join(dir, 'server.mjs'));
     fs.cpSync(path.join(ROOT, 'lib'), path.join(dir, 'lib'), { recursive: true });
     fs.cpSync(path.join(ROOT, 'docs'), path.join(dir, 'docs'), { recursive: true });
+    fs.cpSync(path.join(ROOT, 'skills'), path.join(dir, 'skills'), { recursive: true });
     assert.equal(fs.existsSync(path.join(dir, 'node_modules')), false);
 
     const probe = net.createServer();
@@ -66,8 +67,10 @@ test('TENON_AUTH=off SQLite server starts without node_modules', async () => {
       }
       assert.doesNotMatch(err, /ERR_MODULE_NOT_FOUND|Cannot find package/);
     } finally {
-      child.kill('SIGTERM');
-      await new Promise((resolve) => child.once('exit', resolve));
+      if (child.exitCode === null) {
+        child.kill('SIGTERM');
+        await new Promise((resolve) => child.once('exit', resolve));
+      }
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

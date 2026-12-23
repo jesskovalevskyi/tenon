@@ -145,6 +145,7 @@ if (!AUTH_ON && STORE_KIND === 'firestore' && !isLoopbackHost(HOST)) {
 }
 const PUBLIC_URL = process.env.TENON_PUBLIC_URL ? String(process.env.TENON_PUBLIC_URL).replace(/\/+$/, '') : null;
 const AGENT_DOC_MD = fs.readFileSync(new URL('./docs/agents.md', import.meta.url), 'utf8');
+const SKILL_MD = fs.readFileSync(new URL('./skills/tenon/SKILL.md', import.meta.url), 'utf8');
 const PRIVACY_MD = fs.readFileSync(new URL('./docs/privacy.md', import.meta.url), 'utf8');
 const TERMS_MD = fs.readFileSync(new URL('./docs/terms.md', import.meta.url), 'utf8');
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
@@ -2382,6 +2383,7 @@ ${ANALYTICS_BODY_HTML}
   </div>
   <footer>
     <a href="/agents.md">Agent docs</a>
+    <a href="/skill.md">Skill</a>
     <a href="${REPO_URL}">GitHub</a>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
@@ -3954,6 +3956,22 @@ const server = http.createServer(async (req, res) => {
         res.end(html);
       } else {
         sendMarkdown(res, 200, AGENT_DOC_MD);
+      }
+      return;
+    }
+
+    // Public agent-install skill: no auth, available on every surface/mode.
+    if (seg.length === 1 && seg[0] === 'skill.md') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      if (method === 'HEAD') {
+        res.writeHead(200, {
+          'content-type': 'text/markdown; charset=utf-8',
+          'cache-control': 'public, max-age=300',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end();
+      } else {
+        sendMarkdown(res, 200, SKILL_MD);
       }
       return;
     }

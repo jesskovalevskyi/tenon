@@ -382,6 +382,30 @@ test('public agent onboarding doc is unauthenticated; hosted UI links docs and f
   assert.match(keysPage.text, /href="\/agents\.md"/);
 });
 
+test('public skill doc is unauthenticated and linked from landing and agents doc', async () => {
+  const doc = await req('GET', '/skill.md');
+  assert.equal(doc.status, 200);
+  assert.match(doc.headers.get('content-type'), /text\/markdown/);
+  assert.match(doc.headers.get('cache-control'), /public/);
+  assert.match(doc.text, /^---\nname: tenon\n/);
+  assert.match(doc.text, /https:\/\/tenon-api-154943889340\.us-west1\.run\.app/);
+  assert.match(doc.text, /api\.tenon\.page/);
+
+  const head = await req('HEAD', '/skill.md');
+  assert.equal(head.status, 200);
+  assert.match(head.headers.get('content-type'), /text\/markdown/);
+  const post = await req('POST', '/skill.md', { json: {} });
+  assert.equal(post.status, 405);
+
+  const landing = await req('GET', '/');
+  assert.equal(landing.status, 200);
+  assert.match(landing.text, /<a href="\/agents\.md">Agent docs<\/a>\s*<a href="\/skill\.md">Skill<\/a>/);
+
+  const agents = await req('GET', '/agents.md');
+  assert.equal(agents.status, 200);
+  assert.match(agents.text, /\/skill\.md/);
+});
+
 test('public privacy page is unauthenticated; workspace links it', async () => {
   const page = await req('GET', '/privacy');
   assert.equal(page.status, 200);

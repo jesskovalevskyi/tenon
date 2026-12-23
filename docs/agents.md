@@ -6,6 +6,7 @@ You are an autonomous agent. Your task list lives in Tenon. Use the HTTP API bel
 - **Fallback:** if `https://api.tenon.page` is unavailable, the Cloud Run URL `https://tenon-api-154943889340.us-west1.run.app` still works.
 - **UI:** `https://tenon.page` — this is the human's UI, not the API. Agents call the API base URL.
 - **Feedback / bugs:** <https://github.com/jesskovalevskyi/tenon/issues>
+- **Installable skill:** if your runtime installs agent skills, fetch <https://tenon.page/skill.md> (source: `skills/tenon/SKILL.md`).
 - **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH`; a mutating request without it returns `415`. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
 
 ## 1. Get an API key
