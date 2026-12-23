@@ -12,6 +12,7 @@ RUN npm ci --omit=dev --ignore-scripts
 COPY server.mjs ./
 COPY lib ./lib
 COPY docs ./docs
+COPY assets ./assets
 COPY skills ./skills
 
 USER node

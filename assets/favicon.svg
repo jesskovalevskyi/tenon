@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="Tenon">
+  <title>Tenon</title>
+  <rect width="64" height="64" rx="14" fill="#0F172A"/>
+  <!-- mortised block (amber) with a notch on its left edge -->
+  <path d="M33 16 H55 V48 H33 V40 H41 V24 H33 Z" fill="#F5A524"/>
+  <!-- tenon block (white) with a peg that enters the notch -->
+  <path d="M9 16 H31 V24 H39 V40 H31 V48 H9 Z" fill="#F8FAFC"/>
+</svg>

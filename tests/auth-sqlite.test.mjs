@@ -186,7 +186,7 @@ test('anonymous requests: hosted health, login page, redirects, API 401', async 
   const root = await req('GET', '/');
   assert.equal(root.status, 200);
   assert.match(root.headers.get('content-type'), /text\/html/);
-  assert.match(root.text, /<h1>Tenon<\/h1>/);
+  assert.match(root.text, /<h1[^>]*>Tenon<\/h1>/);
   assert.match(root.text, /Sign in with Google/);
   assertSecurityHeaders(root, 'landing /');
 

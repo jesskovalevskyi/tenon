@@ -95,7 +95,7 @@ test('anonymous GET / serves a public landing page with CTA, links, and JSON-LD'
   assertSecurityHeaders(res, 'landing /');
 
   const html = res.text;
-  assert.match(html, /<h1>Tenon<\/h1>/);
+  assert.match(html, /<h1[^>]*>Tenon<\/h1>/);
   assert.match(html, /task service for people working with AI agents/i);
   assert.match(html, /goals, tasks, and sub-tasks/i);
   assert.match(html, /action item blocked on a person/i);
@@ -227,5 +227,5 @@ test('signed-in GET / still redirects to the user workspace; landing stays publi
 
   const anon = await req('GET', '/');
   assert.equal(anon.status, 200);
-  assert.match(anon.text, /<h1>Tenon<\/h1>/);
+  assert.match(anon.text, /<h1[^>]*>Tenon<\/h1>/);
 });

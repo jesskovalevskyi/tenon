@@ -148,6 +148,21 @@ const AGENT_DOC_MD = fs.readFileSync(new URL('./docs/agents.md', import.meta.url
 const SKILL_MD = fs.readFileSync(new URL('./skills/tenon/SKILL.md', import.meta.url), 'utf8');
 const PRIVACY_MD = fs.readFileSync(new URL('./docs/privacy.md', import.meta.url), 'utf8');
 const TERMS_MD = fs.readFileSync(new URL('./docs/terms.md', import.meta.url), 'utf8');
+// Brand assets: hand-written SVGs plus generated ICO/PNG, served from memory.
+const ASSET_FAVICON_SVG = fs.readFileSync(new URL('./assets/favicon.svg', import.meta.url));
+const ASSET_FAVICON_ICO = fs.readFileSync(new URL('./assets/favicon.ico', import.meta.url));
+const ASSET_APPLE_TOUCH_ICON = fs.readFileSync(new URL('./assets/apple-touch-icon.png', import.meta.url));
+const ASSET_LOGO_SVG = fs.readFileSync(new URL('./assets/logo.svg', import.meta.url));
+const FAVICON_LINKS = `<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="theme-color" content="#0F172A">`;
+const PUBLIC_ASSETS = Object.assign(Object.create(null), {
+  'favicon.svg': { body: ASSET_FAVICON_SVG, type: 'image/svg+xml; charset=utf-8' },
+  'favicon.ico': { body: ASSET_FAVICON_ICO, type: 'image/x-icon' },
+  'apple-touch-icon.png': { body: ASSET_APPLE_TOUCH_ICON, type: 'image/png' },
+  'logo.svg': { body: ASSET_LOGO_SVG, type: 'image/svg+xml; charset=utf-8' },
+});
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
 const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
 const SITE_URL = 'https://tenon.page';
@@ -403,6 +418,10 @@ const PAGE_CSS = `
   h1 { font-size: 1.35rem; margin: 0 0 4px; }
   h2 { font-size: 1.05rem; margin: 22px 0 8px; display: flex; align-items: center; gap: 8px; }
   .sub { color: #6b7280; font-size: .85rem; margin-bottom: 12px; }
+  .brand { margin: 0 0 14px; }
+  .brand a { display: inline-block; }
+  .brand img { display: block; width: 190px; height: auto; }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   .banner { padding: 10px 12px; border-radius: 10px; margin: 10px 0; font-size: .9rem; }
   .banner.stale { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; font-weight: 600; }
   .banner.err { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; font-weight: 600; }
@@ -960,6 +979,7 @@ async function renderPage(ws, url, ctx = {}) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
 <title>Goals — Tenon</title>
 <style>
 ${PAGE_CSS}
@@ -1316,6 +1336,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
 <title>${esc(goal.title)} — Tenon</title>
 <style>${PAGE_CSS}</style>
 ${ANALYTICS_HEAD_HTML}
@@ -1362,6 +1383,7 @@ function renderNotFoundPage(message) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
 <title>Not found — Tenon</title>
 <style>${PAGE_CSS}</style>
 ${ANALYTICS_HEAD_HTML}
@@ -2325,6 +2347,7 @@ async function createSessionForUser(userId) {
 function headMeta({ title, description, path, type = 'website', jsonLd = null }) {
   const canonical = `${SITE_URL}${path}`;
   const tags = [
+    FAVICON_LINKS,
     `<title>${esc(title)}</title>`,
     `<meta name="description" content="${esc(description)}">`,
     `<link rel="canonical" href="${esc(canonical)}">`,
@@ -2340,6 +2363,10 @@ function headMeta({ title, description, path, type = 'website', jsonLd = null })
     tags.push(`<script type="application/ld+json">${JSON.stringify(jsonLd).replace(/</g, '\\u003c')}</script>`);
   }
   return tags.join('\n');
+}
+
+function brandHeaderHtml() {
+  return `<header class="brand"><a href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a></header>`;
 }
 
 function renderLandingPage() {
@@ -2366,7 +2393,8 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
-  <h1>Tenon</h1>
+  ${brandHeaderHtml()}
+  <h1 class="sr-only">Tenon</h1>
   <div class="sub">One queue for everything blocked on you.</div>
   <div class="card">
     <p>Tenon is a task service for people working with AI agents: agents keep goals, tasks, and sub-tasks in one place, and when something needs a person they file a single action item blocked on a person with the question, options, and deadline. Agents advance the work and call a heartbeat endpoint to record each run, while you see one queue of everything waiting on you.</p>
@@ -2410,6 +2438,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
+  ${brandHeaderHtml()}
   <h1>Sign in to Tenon</h1>
   <div class="card">
     <p>Sign in with Google to open your workspace. New accounts get a personal workspace automatically; if you were invited to a workspace, you'll join it instead.</p>
@@ -2503,6 +2532,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main class="privacy">
+${brandHeaderHtml()}
 ${renderMarkdown(PRIVACY_MD)}
   <footer>
     <a href="/privacy">Privacy</a>
@@ -2528,6 +2558,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main class="privacy">
+${brandHeaderHtml()}
 ${renderMarkdown(TERMS_MD)}
   <footer>
     <a href="/privacy">Privacy</a>
@@ -2553,6 +2584,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main class="privacy">
+${brandHeaderHtml()}
 ${renderMarkdown(AGENT_DOC_MD)}
   <footer>
     <a href="/privacy">Privacy</a>
@@ -2571,6 +2603,7 @@ function renderMessagePage(title, message, { link = '/login', linkLabel = 'Sign 
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
 <title>${esc(title)} — Tenon</title>
 <style>${PAGE_CSS}</style>
 ${ANALYTICS_HEAD_HTML}
@@ -2604,6 +2637,7 @@ function renderNotInvitedPage() {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
 <title>Not invited — Tenon</title>
 <style>${PAGE_CSS}</style>
 ${ANALYTICS_HEAD_HTML}
@@ -2668,6 +2702,7 @@ function hostedPageShell(title, bodyHtml, ctx, { refresh = false } = {}) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
 <title>${esc(title)} — Tenon</title>
 <style>${PAGE_CSS}</style>
 ${ANALYTICS_HEAD_HTML}
@@ -2702,6 +2737,7 @@ async function renderChooserPage(auth) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
 <title>Workspaces — Tenon</title>
 <style>${PAGE_CSS}</style>
 ${ANALYTICS_HEAD_HTML}
@@ -3895,6 +3931,22 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, headers);
         res.end(body);
       }
+      return;
+    }
+
+    // Public brand assets: no auth, available on every surface/mode.
+    const publicAsset = seg.length === 1
+      ? PUBLIC_ASSETS[seg[0]]
+      : null;
+    if (publicAsset) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const headers = {
+        'content-type': publicAsset.type,
+        'cache-control': 'public, max-age=86400',
+        'content-length': publicAsset.body.length,
+      };
+      res.writeHead(200, headers);
+      res.end(method === 'HEAD' ? undefined : publicAsset.body);
       return;
     }
 
