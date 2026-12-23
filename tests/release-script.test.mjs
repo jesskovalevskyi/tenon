@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   checkQaVerdict, extractQaVerdict, parseArgs, parseSmokeRoute,
   qaReportCoversCommit, validateRoutes,
@@ -73,13 +74,51 @@ test('extractQaVerdict: only reads the Verdict line, rejects negations', () => {
   assert.equal(extractQaVerdict('- **Verdict:** SHIP — S1 closed'), 'SHIP');
 });
 
+test('extractQaVerdict: accepts APPROVE-wrapped QA verdicts, rejects FIX FIRST and NO SHIP', () => {
+  assert.equal(extractQaVerdict('Verdict: APPROVE (SHIP)'), 'SHIP');
+  assert.equal(extractQaVerdict('Verdict: APPROVE / SHIP'), 'SHIP');
+  assert.equal(extractQaVerdict('Verdict: APPROVE - SHIP'), 'SHIP');
+  assert.equal(extractQaVerdict('Verdict: APPROVE — SHIP'), 'SHIP');
+  assert.equal(extractQaVerdict('Verdict: **APPROVE / SHIP**'), 'SHIP');
+  assert.equal(extractQaVerdict('Verdict: APPROVE (SHIP WITH KNOWN ISSUES)'), 'SHIP WITH KNOWN ISSUES');
+  assert.equal(extractQaVerdict('Verdict: APPROVE / SHIP WITH KNOWN ISSUES'), 'SHIP WITH KNOWN ISSUES');
+  assert.equal(extractQaVerdict('Verdict: FIX FIRST'), null);
+  assert.equal(extractQaVerdict('Verdict: APPROVE / FIX FIRST'), null);
+  assert.equal(extractQaVerdict('Verdict: APPROVE / NO SHIP'), null);
+  assert.equal(extractQaVerdict('Verdict: APPROVE'), null);
+  assert.equal(extractQaVerdict('Verdict: APPROVED SHIP'), null);
+});
+
 test('checkQaVerdict: exact verdict required', () => {
   assert.doesNotThrow(() => checkQaVerdict('Verdict: SHIP\n', 'SHIP'));
   assert.doesNotThrow(() => checkQaVerdict('Verdict: SHIP WITH KNOWN ISSUES\n', 'SHIP WITH KNOWN ISSUES'));
+  assert.doesNotThrow(() => checkQaVerdict('Verdict: APPROVE / SHIP\n', 'SHIP'));
+  assert.doesNotThrow(() => checkQaVerdict('Verdict: APPROVE (SHIP)\n', 'SHIP'));
+  assert.doesNotThrow(() => checkQaVerdict('Verdict: APPROVE - SHIP\n', 'SHIP'));
   assert.throws(() => checkQaVerdict('Verdict: SHIP WITH KNOWN ISSUES\n', 'SHIP'), /verdict is/);
+  assert.throws(() => checkQaVerdict('Verdict: APPROVE (SHIP WITH KNOWN ISSUES)\n', 'SHIP'), /verdict is/);
   assert.throws(() => checkQaVerdict('Verdict: NO SHIP\n', 'SHIP'), /no recognized Verdict/);
+  assert.throws(() => checkQaVerdict('Verdict: FIX FIRST\n', 'SHIP'), /no recognized Verdict/);
   assert.throws(() => checkQaVerdict('Verdict: SHIPPING\n', 'SHIP'), /no recognized Verdict/);
   assert.throws(() => checkQaVerdict('No verdict here\n', 'SHIP'), /no recognized Verdict/);
+});
+
+test('real QA reports (favicon, decisions): APPROVE / SHIP passes and Commit covers the release', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(testDir, '..');
+  const fixtures = path.join(testDir, 'fixtures', 'qa');
+  for (const name of ['tsk_ea56c1f88b33.md', 'tsk_9dc722fa8da9.md']) {
+    const reportText = readFileSync(path.join(fixtures, name), 'utf8');
+    assert.match(reportText, /^Verdict: \*\*APPROVE \/ SHIP\*\*$/m);
+    assert.equal(extractQaVerdict(reportText), 'SHIP');
+    assert.doesNotThrow(() => checkQaVerdict(reportText, 'SHIP'));
+    assert.throws(() => checkQaVerdict(reportText, 'SHIP WITH KNOWN ISSUES'), /verdict is/);
+    assert.equal(
+      qaReportCoversCommit(reportText, '3518d8f6e982be9d7ae20af996694c89202894b7', repoRoot),
+      true,
+      `${name}: Commit line must cover 3518d8f`,
+    );
+  }
 });
 
 test('qaReportCoversCommit: accepts the tested branch tip merged by a merge commit, rejects an unrelated commit', () => {

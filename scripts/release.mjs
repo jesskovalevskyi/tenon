@@ -8,8 +8,10 @@
 //   node scripts/release.mjs --sha <sha> --qa-report ... --dry-run
 //
 // Gates (prod): the commit must equal origin/main (Jess merged it), the QA
-// report's Verdict line must equal the given SHIP / SHIP WITH KNOWN ISSUES
-// verdict, and the report must cover the release commit (the exact sha, or
+// report's Verdict line must resolve to the given SHIP / SHIP WITH KNOWN ISSUES
+// verdict (plain SHIP or APPROVE-wrapped forms like "APPROVE / SHIP",
+// "APPROVE (SHIP)", "APPROVE - SHIP"; NO SHIP / FIX FIRST are rejected), and the
+// report must cover the release commit (the exact sha, or
 // one of its direct parents when the release commit is a merge). Staging
 // skips both gates so the script itself can be exercised without a QA report.
 //
@@ -102,9 +104,22 @@ export function extractQaVerdict(reportText) {
     /^\s*(?:[-*+]\s+|#{1,6}\s+)?[*_`]*Verdict[*_`]*\s*:\s*(.+)$/im,
   );
   if (!match) return null;
-  const cleaned = match[1].replace(/[*_`]/g, '').trim().toUpperCase();
+  const cleaned = match[1]
+    .replace(/[*_`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
+
+  // QA writes both plain "SHIP" and APPROVE-wrapped forms:
+  //   APPROVE (SHIP), APPROVE / SHIP, APPROVE - SHIP
+  // A bare "APPROVE" or any other leading word (NO SHIP, FIX FIRST, DO NOT
+  // SHIP) is not a ship verdict.
+  const wrapped = cleaned.match(
+    /^APPROVE\s*(?:\(\s*|\s*[\/\-–—:|]\s*)(SHIP(?:\s+WITH\s+KNOWN\s+ISSUES)?)\s*\)?(?=$|[\s.,;:–—-])/,
+  );
+  const candidate = wrapped ? wrapped[1] : cleaned;
   return [...QA_VERDICTS].sort((a, b) => b.length - a.length)
-    .find((v) => new RegExp(`^${v}\\b`).test(cleaned)) || null;
+    .find((v) => new RegExp(`^${v}\\b`).test(candidate)) || null;
 }
 
 export function checkQaVerdict(reportText, requested) {

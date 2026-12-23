@@ -16,10 +16,13 @@ node scripts/release.mjs \
   [--smoke-route /path=200]...
 ```
 
-The QA report path is read as a file; the script requires a `Verdict:` line that equals the
+The QA report path is read as a file; the script requires a `Verdict:` line that resolves to the
 given verdict (`SHIP` or `SHIP WITH KNOWN ISSUES`) and requires the report's `Commit:` line to
 cover the release sha (the exact sha, or — only when the release commit is a merge with 2+
-parents — one of its direct parents). For prod the script also checks that the sha equals
+parents — one of its direct parents). Plain `SHIP` is accepted, as are the APPROVE-wrapped forms
+QA writes: `APPROVE (SHIP)`, `APPROVE / SHIP` and `APPROVE - SHIP`. `NO SHIP`, `FIX FIRST` and
+other non-ship verdicts are rejected; `SHIP WITH KNOWN ISSUES` must still be requested
+explicitly with `--qa-verdict "SHIP WITH KNOWN ISSUES"`. For prod the script also checks that the sha equals
 `origin/main` (Jess merged it) and refuses to run from a working tree with local edits.
 
 What it does:
