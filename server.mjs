@@ -420,9 +420,27 @@ const PAGE_CSS = `
   h1 { font-size: 1.35rem; margin: 0 0 4px; }
   h2 { font-size: 1.05rem; margin: 22px 0 8px; display: flex; align-items: center; gap: 8px; }
   .sub { color: #6b7280; font-size: .85rem; margin-bottom: 12px; }
-  .brand { margin: 0 0 14px; }
-  .brand a { display: inline-block; }
-  .brand img { display: block; width: 190px; height: auto; }
+  .site-header { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; margin: 0 0 18px; padding: 0 0 10px; border-bottom: 1px solid #e5e7eb; }
+  .site-brand { display: inline-block; flex: 0 0 auto; }
+  .site-brand img { display: block; width: 170px; height: auto; }
+  .site-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+  .site-tabs a { display: inline-block; padding: 7px 10px; border-radius: 8px; border-bottom: 3px solid transparent; color: #475569; font-size: .92rem; font-weight: 600; text-decoration: none; }
+  .site-tabs a:hover { color: #0F172A; background: #eef2f7; }
+  .site-tabs a[aria-current="page"] { color: #0F172A; background: #fff; border-bottom-color: #F5A524; }
+  .overflow-menu { position: relative; margin: 0 0 0 auto; }
+  .overflow-toggle { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 7px 12px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #0F172A; font-size: .88rem; font-weight: 600; }
+  .overflow-toggle::-webkit-details-marker { display: none; }
+  .overflow-toggle::after { content: "▾"; font-size: .75rem; color: #475569; }
+  .overflow-menu[open] .overflow-toggle::after { content: "▴"; }
+  .overflow-panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 100; min-width: 210px; display: flex; flex-direction: column; padding: 6px; background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; box-shadow: 0 10px 28px rgba(15,23,42,.16); }
+  .overflow-panel a, .overflow-panel .menu-user, .overflow-panel .menu-workspace { display: block; padding: 8px 10px; border-radius: 8px; color: #0F172A; font-size: .88rem; text-decoration: none; }
+  .overflow-panel a:hover { background: #f1f5f9; }
+  .overflow-panel .menu-workspace { color: #0F172A; font-weight: 700; border-top: 1px solid #e5e7eb; border-radius: 0; margin-top: 4px; padding-top: 8px; word-break: break-word; }
+  .overflow-panel .menu-user { color: #6b7280; font-size: .78rem; border-radius: 0; padding-top: 0; padding-bottom: 8px; border-bottom: 1px solid #e5e7eb; margin-bottom: 4px; word-break: break-all; }
+  .menu-form { margin: 0; }
+  .menu-button { width: 100%; text-align: left; padding: 8px 10px; border: 0; border-radius: 8px; background: transparent; color: #0F172A; font: inherit; font-size: .88rem; cursor: pointer; }
+  .menu-button:hover { background: #f1f5f9; }
+  .site-header a:focus-visible, .site-header summary:focus-visible, .site-header button:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
   .banner { padding: 10px 12px; border-radius: 10px; margin: 10px 0; font-size: .9rem; }
   .banner.stale { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; font-weight: 600; }
@@ -563,6 +581,11 @@ const PAGE_CSS = `
   @media (max-width: 520px) {
     body { padding: 10px; }
     .row { flex-direction: column; gap: 4px; }
+    .site-brand img { width: 140px; }
+    .site-tabs { order: 3; width: 100%; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
+    .site-tabs a { white-space: nowrap; }
+    .overflow-menu { margin-left: auto; }
+    .overflow-panel { left: auto; right: 0; }
   }
 `;
 
@@ -657,36 +680,63 @@ function hiddenCsrf(ctx) {
   return ctx && ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : '';
 }
 
-function hostedNavHtml(ctx) {
+function siteHeaderHtml({ tabs, active = '', menu = '' }) {
+  const tabHtml = tabs.map((tab) => (
+    `<a href="${esc(tab.href)}"${tab.id === active ? ' aria-current="page"' : ''}>${esc(tab.label)}</a>`
+  )).join('\n    ');
+  const menuHtml = menu
+    ? `<details class="overflow-menu">
+    <summary class="overflow-toggle">More</summary>
+    <div class="overflow-panel">
+      ${menu}
+    </div>
+  </details>`
+    : '';
+  return `<header class="site-header">
+  <a class="site-brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
+  <nav class="site-tabs" aria-label="Primary">
+    ${tabHtml}
+  </nav>
+  ${menuHtml}
+</header>`;
+}
+
+function hostedNavHtml(ctx, active = '') {
   const base = ctx?.base || '';
+  const tabs = [
+    { id: 'goals', href: `${base}/`, label: 'Goals' },
+    { id: 'work-log', href: `${base}/work-log`, label: 'Work log' },
+    { id: 'next-work', href: `${base}/next-work`, label: 'Next work' },
+  ];
+  if (ctx?.hosted) {
+    tabs.push({
+      id: 'settings',
+      href: ctx.isOwner ? `${base}/settings` : `${base}/settings/keys`,
+      label: 'Settings',
+    });
+  }
   if (!ctx || !ctx.hosted) {
-    return `<nav class="workspace-nav" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:16px;font-size:14px">
-    <a href="${base}/">Goals</a>
-    <a href="${base}/work-log">Work log</a>
-    <a href="${base}/next-work">Next work</a>
-  </nav>`;
+    const menu = `<a href="/agents.md">Agent docs</a>
+      <a href="${FEEDBACK_URL}" target="_blank" rel="noopener">Feedback</a>`;
+    return siteHeaderHtml({ tabs, active, menu });
   }
   const ownerLinks = ctx.isOwner
-    ? `<a href="${base}/settings">settings</a>
-       <a href="${base}/settings/members">members</a>
-       <a href="${base}/invites">invites</a>`
+    ? `<a href="${base}/settings/members">Members</a>
+      <a href="${base}/invites">Invites</a>`
     : '';
   const who = ctx.user ? esc(ctx.user.email || '') : '';
-  return `<nav class="hosted-nav" style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:16px;font-size:14px">
-    <a href="${base}/">${esc(ctx.workspace?.name || 'Workspace')}</a>
-    <a href="${base}/work-log">work log</a>
-    <a href="${base}/next-work">next work</a>
-    <a href="${base}/settings/keys">keys</a>
-    <a href="${base}/export">export</a>
-    ${ownerLinks}
-    <a href="/agents.md">agent docs</a>
-    <a href="${FEEDBACK_URL}" target="_blank" rel="noopener">feedback</a>
-    <span style="margin-left:auto">${who}</span>
-    <form method="post" action="/logout" style="display:inline">
+  const menu = `${ownerLinks}
+    <a href="${base}/settings/keys">API keys</a>
+    <a href="${base}/export">Export data</a>
+    <a href="/agents.md">Agent docs</a>
+    <a href="${FEEDBACK_URL}" target="_blank" rel="noopener">Feedback</a>
+    <span class="menu-workspace">${esc(ctx.workspace?.name || 'Workspace')}</span>
+    <span class="menu-user">${who}</span>
+    <form method="post" action="/logout" class="menu-form">
       ${hiddenCsrf(ctx)}
-      <button type="submit" class="btn small">Sign out</button>
-    </form>
-  </nav>`;
+      <button type="submit" class="menu-button">Sign out</button>
+    </form>`;
+  return siteHeaderHtml({ tabs, active, menu });
 }
 
 function actionControls(item, returnPath, ctx = {}) {
@@ -1017,7 +1067,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
-  ${hostedNavHtml(ctx)}
+  ${hostedNavHtml(ctx, 'goals')}
   <h1>Goals</h1>
   <div class="sub">Answer, defer, or drop items · refreshed every 60s · other edits stay in chat</div>
   ${banner}
@@ -1127,7 +1177,7 @@ async function nextWorkRows(ws, goalId = null) {
   });
 }
 
-function renderWorkspaceListPage({ title, ctx, heading, sub, bodyHtml, flash = '' }) {
+function renderWorkspaceListPage({ title, ctx, heading, sub, bodyHtml, flash = '', active = '' }) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1142,7 +1192,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
-  ${hostedNavHtml(ctx)}
+  ${hostedNavHtml(ctx, active)}
   <h1>${esc(heading)}</h1>
   <div class="sub">${esc(sub)}</div>
   ${flash}
@@ -1196,6 +1246,7 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
   return renderWorkspaceListPage({
     title: 'Work log',
     ctx,
+    active: 'work-log',
     heading: 'Work log',
     sub: 'Completed tasks, most recent first · grouped by UTC day',
     flash,
@@ -1237,6 +1288,7 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
   return renderWorkspaceListPage({
     title: 'Next work',
     ctx,
+    active: 'next-work',
     heading: 'Next work',
     sub: 'Scheduled and waiting tasks, soonest next check first',
     flash,
@@ -1564,7 +1616,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
-  ${hostedNavHtml(ctx)}
+  ${hostedNavHtml(ctx, 'goals')}
   <a class="back" href="${base}/">← All goals</a>
   <h1>${esc(goal.title)}</h1>
   <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span></div>
@@ -1611,6 +1663,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
+  ${brandHeaderHtml()}
   <a class="back" href="/">← All goals</a>
   <h1>Not found</h1>
   <div class="card"><p>${esc(message)}</p></div>
@@ -2637,8 +2690,15 @@ function headMeta({ title, description, path, type = 'website', jsonLd = null })
   return tags.join('\n');
 }
 
-function brandHeaderHtml() {
-  return `<header class="brand"><a href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a></header>`;
+function brandHeaderHtml(active = '') {
+  return siteHeaderHtml({
+    tabs: [
+      { id: 'home', href: '/', label: 'Home' },
+      { id: 'agents', href: '/agents.md', label: 'Agent docs' },
+      { id: 'skill', href: '/skill.md', label: 'Skill' },
+    ],
+    active,
+  });
 }
 
 function renderLandingPage() {
@@ -2665,7 +2725,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
-  ${brandHeaderHtml()}
+  ${brandHeaderHtml('home')}
   <h1 class="sr-only">Tenon</h1>
   <div class="sub">One queue for everything blocked on you.</div>
   <div class="card">
@@ -2682,8 +2742,6 @@ ${ANALYTICS_BODY_HTML}
     </ul>
   </div>
   <footer>
-    <a href="/agents.md">Agent docs</a>
-    <a href="/skill.md">Skill</a>
     <a href="${REPO_URL}">GitHub</a>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
@@ -2914,7 +2972,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main class="privacy">
-${brandHeaderHtml()}
+${brandHeaderHtml('agents')}
 ${renderMarkdown(AGENT_DOC_MD)}
   <footer>
     <a href="/privacy">Privacy</a>
@@ -2941,6 +2999,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
+  ${brandHeaderHtml()}
   <h1>${esc(title)}</h1>
   <div class="card"><p>${esc(message)}</p><p><a href="${esc(link)}">${esc(linkLabel)}</a></p></div>
   <footer>
@@ -2975,6 +3034,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
+  ${brandHeaderHtml()}
   <h1>Not invited</h1>
   <div class="card"><p>This Google account is not invited to Tenon. Ask the workspace owner for an invite.</p></div>
   <footer>
@@ -3026,7 +3086,7 @@ async function createPersonalWorkspace(user, email, claims) {
   throw new HttpError(500, 'Could not allocate a workspace slug');
 }
 
-function hostedPageShell(title, bodyHtml, ctx, { refresh = false } = {}) {
+function hostedPageShell(title, bodyHtml, ctx, { refresh = false, active = '' } = {}) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -3040,7 +3100,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
-  ${hostedNavHtml(ctx)}
+  ${hostedNavHtml(ctx, active)}
   ${bodyHtml}
   <footer>
     <a href="/privacy">Privacy</a>
@@ -3075,6 +3135,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main>
+  ${brandHeaderHtml()}
   <h1>Your workspaces</h1>
   <div class="sub">Signed in as ${esc(auth.user.email || '')}</div>
   <div class="card"><ul class="chooser-list">${items}</ul></div>
@@ -3113,7 +3174,7 @@ function renderSettingsPage(workspace, ctx, { error = null, values = null } = {}
       </form>
       <p class="meta">Changing the slug changes the workspace URL. Existing links to the old slug will stop working.</p>
     </div>
-  `, ctx);
+  `, ctx, { active: 'settings' });
 }
 
 async function renderKeysPage(workspace, ctx, { createdKey = null } = {}) {
@@ -3158,7 +3219,7 @@ async function renderKeysPage(workspace, ctx, { createdKey = null } = {}) {
       </form>
     </div>
     ${table}
-  `, ctx);
+  `, ctx, { active: 'settings' });
 }
 
 async function renderMembersPage(workspace, ctx) {
@@ -3193,7 +3254,7 @@ async function renderMembersPage(workspace, ctx) {
       <thead><tr><th>Email</th><th>Name</th><th>Role</th><th></th></tr></thead>
       <tbody>${rows.join('')}</tbody>
     </table></div>
-  `, ctx);
+  `, ctx, { active: 'settings' });
 }
 
 async function renderInvitesPage(workspace, ctx) {
@@ -3239,7 +3300,7 @@ async function renderInvitesPage(workspace, ctx) {
       </form>
     </div>
     ${table}
-  `, ctx);
+  `, ctx, { active: 'settings' });
 }
 
 async function handleGoogleStart(req, res, url) {

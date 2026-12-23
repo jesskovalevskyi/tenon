@@ -132,11 +132,13 @@ test('landing, /login and docs pages link the favicons in <head> and the logo in
     assert.match(html, /<link rel="apple-touch-icon" href="\/apple-touch-icon\.png">/, `${page.label}: apple-touch-icon link`);
     assert.match(html, /<meta name="theme-color" content="#0F172A">/, `${page.label}: theme-color`);
 
+    assert.match(html, /<header class="site-header">/, `${page.label}: site header`);
     assert.match(
       html,
-      /<header class="brand"><a href="\/" aria-label="Tenon home"><img src="\/logo\.svg" alt="" width="240" height="64"><\/a><\/header>/,
-      `${page.label}: brand header with logo.svg`
+      /<a class="site-brand" href="\/" aria-label="Tenon home"><img src="\/logo\.svg" alt="" width="240" height="64"><\/a>/,
+      `${page.label}: brand link with logo.svg`
     );
+    assert.match(html, /<nav class="site-tabs" aria-label="Primary">/, `${page.label}: primary tabs`);
 
     // Every icon/logo href in the page resolves to a served asset.
     const hrefs = [...html.matchAll(/<(?:link|img)[^>]+(?:href|src)="(\/[^"]+\.(?:svg|ico|png))"/g)].map((m) => m[1]);
@@ -152,4 +154,17 @@ test('docs markdown is unchanged and does not get HTML asset markup', async () =
   const md = await req('GET', '/agents.md');
   assert.match(md.headers.get('content-type'), /text\/markdown/);
   assert.doesNotMatch(md.text, /favicon\.svg/, 'markdown stays clean');
+});
+
+test('public header marks the current tab and keeps secondary links in the footer', async () => {
+  const landing = await req('GET', '/');
+  assert.match(landing.text, /<a href="\/" aria-current="page">Home<\/a>/);
+  assert.match(landing.text, /<a href="\/agents\.md">Agent docs<\/a>/);
+  assert.match(landing.text, /<a href="\/skill\.md">Skill<\/a>/);
+  assert.doesNotMatch(landing.text, /class="overflow-menu"/);
+  assert.match(landing.text, /<footer>[\s\S]*<a href="\/privacy">Privacy<\/a>/);
+
+  const agents = await req('GET', '/agents.md', { headers: { accept: 'text/html' } });
+  assert.match(agents.text, /<a href="\/agents\.md" aria-current="page">Agent docs<\/a>/);
+  assert.doesNotMatch(agents.text, /<a href="\/" aria-current="page">Home<\/a>/);
 });
