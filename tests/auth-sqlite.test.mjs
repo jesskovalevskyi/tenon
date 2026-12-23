@@ -580,29 +580,29 @@ test('CSRF on UI forms; answer attributes actor from session email', async () =>
   const ws = store.forWorkspace('ws_acme');
   seedTaskAndItem(ws, { taskId: 'tsk_csrf', itemId: 'act_csrf' });
 
-  const page = await req('GET', '/w/acme/', { cookie: aliceCookie });
+  const page = await req('GET', '/w/acme/decisions', { cookie: aliceCookie });
   assert.equal(page.status, 200);
   const csrf = csrfFrom(page.text);
   assert.match(page.text, /action="\/w\/acme\/ui\/action-items\/act_csrf\/answer"/);
 
   const noToken = await req('POST', '/w/acme/ui/action-items/act_csrf/answer', {
     cookie: aliceCookie,
-    form: { option: 'fast', return: '/w/acme/' },
+    form: { option: 'fast', return: '/w/acme/decisions' },
   });
   assert.equal(noToken.status, 403);
 
   const badToken = await req('POST', '/w/acme/ui/action-items/act_csrf/answer', {
     cookie: aliceCookie,
-    form: { option: 'fast', return: '/w/acme/', _csrf: 'wrong' },
+    form: { option: 'fast', return: '/w/acme/decisions', _csrf: 'wrong' },
   });
   assert.equal(badToken.status, 403);
 
   const ok = await req('POST', '/w/acme/ui/action-items/act_csrf/answer', {
     cookie: aliceCookie,
-    form: { option: 'fast', return: '/w/acme/', _csrf: csrf },
+    form: { option: 'fast', return: '/w/acme/decisions', _csrf: csrf },
   });
   assert.equal(ok.status, 303, ok.text);
-  assert.match(ok.location, /^\/w\/acme\/\?flash=answered&item=act_csrf$/);
+  assert.match(ok.location, /^\/w\/acme\/decisions\?flash=answered&item=act_csrf$/);
 
   const item = await ws.getActionItemRow('act_csrf');
   assert.equal(item.status, 'answered');

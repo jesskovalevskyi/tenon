@@ -417,11 +417,11 @@ test('blocked on Slava: creates the action item in the same request, task lands 
   assert.equal(queued.task_id, taskId);
   assert.equal(queued.task_state, 'blocked_on_owner');
 
-  // UI queue includes the item and the goal page renders it inline under the nested task.
-  const home = await req('GET', '/w/ui/', { cookie: aliceCookie });
-  assert.equal(home.status, 200, home.text);
-  assert.match(home.text, /Approve the blocked child plan/);
-  assert.match(home.text, new RegExp(`/w/ui/ui/action-items/${item.id}/answer`));
+  // Decisions tab includes the item and the goal page renders it inline under the nested task.
+  const decisions = await req('GET', '/w/ui/decisions', { cookie: aliceCookie });
+  assert.equal(decisions.status, 200, decisions.text);
+  assert.match(decisions.text, /Approve the blocked child plan/);
+  assert.match(decisions.text, new RegExp(`/w/ui/ui/action-items/${item.id}/answer`));
 
   const goalPage = await req('GET', `/w/ui/goals/goal_ui?flash=task_created&task=${taskId}`, { cookie: aliceCookie });
   assert.equal(goalPage.status, 200, goalPage.text);

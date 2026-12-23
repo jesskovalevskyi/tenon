@@ -221,16 +221,16 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   await seedTaskAndItem(store.forWorkspace('ws_acme'), { taskId: 'tsk_acme', itemId: 'act_acme', title: 'Acme' });
   await seedTaskAndItem(store.forWorkspace('ws_beta'), { taskId: 'tsk_beta', itemId: 'act_beta', title: 'Beta' });
 
-  // CSRF answer on Acme page.
-  const acmePage = await req('GET', '/w/acme/', { cookie: aliceCookie });
+  // CSRF answer on the Decisions tab.
+  const acmePage = await req('GET', '/w/acme/decisions', { cookie: aliceCookie });
   assert.equal(acmePage.status, 200);
   assert.match(acmePage.text, /\/w\/acme\/ui\/action-items\/act_acme\/answer/);
   const csrf = csrfFrom(acmePage.text);
   const noCsrf = await req('POST', '/w/acme/ui/action-items/act_acme/answer', {
-    cookie: aliceCookie, form: { option: 'fast', return: '/w/acme/' },
+    cookie: aliceCookie, form: { option: 'fast', return: '/w/acme/decisions' },
   });
   assert.equal(noCsrf.status, 403);
-  const answerForm = { option: 'fast', return: '/w/acme/', _csrf: csrf };
+  const answerForm = { option: 'fast', return: '/w/acme/decisions', _csrf: csrf };
   const crossOrigin = await req('POST', '/w/acme/ui/action-items/act_acme/answer', {
     cookie: aliceCookie, headers: { origin: 'https://evil.example' }, form: answerForm,
   });

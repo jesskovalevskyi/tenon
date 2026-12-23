@@ -7,7 +7,8 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createFakeOidc } from './helpers/fake-oidc.mjs';
+import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
+import { SESSION_COOKIE, OIDC_COOKIE } from '../lib/auth.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-favicon-'));
 const fake = createFakeOidc();
@@ -37,10 +38,54 @@ after(async () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function req(method, pathname, { headers = {} } = {}) {
-  const res = await fetch(base + pathname, { method, headers, redirect: 'manual' });
+async function req(method, pathname, { cookie, headers = {} } = {}) {
+  const h = { ...headers };
+  if (cookie) h.cookie = cookie;
+  const res = await fetch(base + pathname, { method, headers: h, redirect: 'manual' });
   const buf = Buffer.from(await res.arrayBuffer());
-  return { status: res.status, headers: res.headers, text: buf.toString('utf8'), buf };
+  return {
+    status: res.status,
+    headers: res.headers,
+    text: buf.toString('utf8'),
+    buf,
+    location: res.headers.get('location'),
+    setCookies: res.headers.getSetCookie ? res.headers.getSetCookie() : [res.headers.get('set-cookie')].filter(Boolean),
+  };
+}
+
+// Two workspaces owned by the same person so `/` renders the chooser, plus a
+// goal and a task to reach the workspace detail pages.
+await store.createWorkspace({
+  id: 'ws_fav', name: 'Favicon Co', slug: 'fav', ownerEmail: 'fav@example.com',
+  createdBy: 'cli', now: new Date().toISOString(),
+});
+await store.createWorkspace({
+  id: 'ws_fav_two', name: 'Second Co', slug: 'fav-two', ownerEmail: 'fav@example.com',
+  createdBy: 'cli', now: new Date().toISOString(),
+});
+const favWs = store.forWorkspace('ws_fav');
+await favWs.createGoal({
+  id: 'goal_fav', title: 'Favicon goal', outcome: 'Every page has icons', status_note: null,
+  next_steps: null, state: 'active', owner_agent: 'agent-fav', target_date: null,
+  actor: 'seed', now: new Date().toISOString(),
+});
+
+async function loginCookie(email) {
+  const start = await req('GET', `/auth/google/start?redirect_to=${encodeURIComponent('/w/fav/')}`);
+  assert.equal(start.status, 302, 'login start redirects');
+  const state = stateFromAuthUrl(start.location);
+  const rawOidc = start.setCookies.find((c) => c.startsWith(`${OIDC_COOKIE}=`));
+  assert.ok(rawOidc, 'login start sets OIDC cookie');
+  fake.setClaimsForState(state, {
+    sub: `sub_${email}`, email, email_verified: true, name: 'Favicon Tester',
+  });
+  const cb = await req('GET', `/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`, {
+    headers: { cookie: rawOidc.split(';')[0] },
+  });
+  assert.equal(cb.status, 303, 'login callback redirects');
+  const rawSession = cb.setCookies.find((c) => c.startsWith(`${SESSION_COOKIE}=`));
+  assert.ok(rawSession, 'login callback sets session cookie');
+  return rawSession.split(';')[0];
 }
 
 const ASSETS = [
@@ -168,3 +213,51 @@ test('public header marks the current tab and keeps secondary links in the foote
   assert.match(agents.text, /<a href="\/agents\.md" aria-current="page">Agent docs<\/a>/);
   assert.doesNotMatch(agents.text, /<a href="\/" aria-current="page">Home<\/a>/);
 });
+
+test('every HTML route links the favicon and apple-touch-icon', async () => {
+  const cookie = await loginCookie('fav@example.com');
+
+  const routes = [
+    // public pages
+    { path: '/', label: 'landing' },
+    { path: '/login', label: '/login' },
+    { path: '/privacy', label: '/privacy' },
+    { path: '/terms', label: '/terms' },
+    { path: '/agents.md', label: '/agents.md (HTML)', headers: { accept: 'text/html' } },
+    // chooser
+    { path: '/', label: 'workspace chooser', cookie },
+    // workspace pages
+    { path: '/w/fav/', label: 'workspace goals', cookie },
+    { path: '/w/fav/decisions', label: 'workspace decisions', cookie },
+    { path: '/w/fav/work-log', label: 'workspace work log', cookie },
+    { path: '/w/fav/next-work', label: 'workspace next work', cookie },
+    { path: '/w/fav/goals/goal_fav', label: 'workspace goal detail', cookie },
+    { path: '/w/fav/settings', label: 'workspace settings', cookie },
+    { path: '/w/fav/settings/keys', label: 'workspace API keys', cookie },
+    { path: '/w/fav/settings/members', label: 'workspace members', cookie },
+    { path: '/w/fav/invites', label: 'workspace invites', cookie },
+    // error pages
+    { path: '/w/fav/goals/goal_missing', label: 'missing goal 404', cookie, status: 404 },
+    { path: '/w/no-such-workspace/', label: 'missing workspace 404', cookie, status: 404 },
+    {
+      path: '/w/fav/ui/action-items/act_missing/answer',
+      label: 'session expired 401',
+      method: 'POST',
+      status: 401,
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    },
+  ];
+
+  for (const route of routes) {
+    const res = await req(route.method || 'GET', route.path, {
+      cookie: route.cookie,
+      headers: route.headers || {},
+    });
+    assert.equal(res.status, route.status || 200, `${route.label}: status`);
+    assert.match(res.headers.get('content-type') || '', /text\/html/, `${route.label}: html`);
+    assert.match(res.text, /<link rel="icon" href="\/favicon\.svg" type="image\/svg\+xml">/, `${route.label}: svg icon`);
+    assert.match(res.text, /<link rel="icon" href="\/favicon\.ico" sizes="any">/, `${route.label}: ico icon`);
+    assert.match(res.text, /<link rel="apple-touch-icon" href="\/apple-touch-icon\.png">/, `${route.label}: apple-touch-icon`);
+  }
+});
+

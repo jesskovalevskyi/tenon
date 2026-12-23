@@ -86,6 +86,22 @@ await createTask('tsk_next_alpha_second', {
   next_check_at: '2030-01-04T10:00:00.000Z',
 });
 
+await createTask('tsk_decisions', {
+  title: 'Decision task', goal_id: 'goal_alpha', owner_agent: 'agent-a',
+  next_check_at: '2030-01-01T10:00:00.000Z',
+});
+await ws.createActionItem('tsk_decisions', {
+  id: 'act_decisions_overdue', headline: 'Pick the release date',
+  question: 'When should we ship?', context: null,
+  options: JSON.stringify([
+    { key: 'friday', label: 'Friday', recommended: true },
+    { key: 'monday', label: 'Monday' },
+  ]),
+  kind: 'decision', recommendation: 'Friday', needs_by: '2020-01-01T00:00:00.000Z',
+  if_missed: null, amount: null, links: '[]', dedupeKey: null, queue_task_id: null,
+  source: 'seed', actor: 'seed', now: T0,
+});
+
 test('local work log: nav, day grouping, done time, goal filter, empty state', async () => {
   const page = await req('GET', '/work-log');
   assert.equal(page.status, 200, page.text);
@@ -163,3 +179,42 @@ test('local next work: ordering, fields, filter, Do it now form and bump', async
   assert.ok(laterAfter > 0);
   assert.ok(alphaAfter > 0 && laterAfter < alphaAfter, 'bumped row moves to the top');
 });
+
+test('local decisions: nav tab, active state, queue item fields, controls and answer redirect', async () => {
+  const page = await req('GET', '/decisions');
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /<h1>Decisions<\/h1>/);
+
+  const navStart = page.text.indexOf('<nav class="site-tabs"');
+  const nav = page.text.slice(navStart, page.text.indexOf('</nav>', navStart));
+  const hrefs = [...nav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(hrefs.slice(0, 4), ['/', '/decisions', '/work-log', '/next-work']);
+  assert.match(nav, /<a href="\/decisions" aria-current="page">Decisions<\/a>/);
+
+  assert.match(page.text, /id="item-act_decisions_overdue"/);
+  assert.match(page.text, /Pick the release date/);
+  assert.match(page.text, /task: Decision task/);
+  assert.match(page.text, /Due 2020-01-01 00:00 UTC/);
+  assert.match(page.text, /class="badge overdue-badge">Overdue<\/span>/);
+  assert.match(page.text, /action="\/ui\/action-items\/act_decisions_overdue\/answer"/);
+  assert.match(page.text, /name="option" value="friday"/);
+  assert.match(page.text, /name="return" value="\/decisions"/);
+
+  // Goals shows goals and links to Decisions without duplicating the queue list.
+  const goals = await req('GET', '/');
+  assert.match(goals.text, /href="\/decisions"/);
+  assert.doesNotMatch(goals.text, /id="item-act_decisions_overdue"/);
+  assert.doesNotMatch(goals.text, /action="\/ui\/action-items\/act_decisions_overdue\/answer"/);
+
+  const answered = await req('POST', '/ui/action-items/act_decisions_overdue/answer', {
+    headers: { origin: base },
+    form: { option: 'friday', return: '/decisions' },
+  });
+  assert.equal(answered.status, 303, answered.text);
+  assert.equal(answered.location, '/decisions?flash=answered&item=act_decisions_overdue');
+
+  const after = await req('GET', answered.location);
+  assert.match(after.text, /Answered: Pick the release date — Friday/);
+  assert.doesNotMatch(after.text, /id="item-act_decisions_overdue"/);
+});
+

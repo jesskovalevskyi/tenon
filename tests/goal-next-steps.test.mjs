@@ -294,7 +294,7 @@ test('home goal card: stretched link, Next line, and 24h freshness suffix', asyn
   assert.match(
     home,
     new RegExp(
-      `<a class="goal-blocked-headline" href="/#item-${item.id}">${item.headline}</a>`
+      `<a class="goal-blocked-headline" href="/decisions#item-${item.id}">${item.headline}</a>`
     )
   );
   // Stretched-link CSS and inner-link elevation.

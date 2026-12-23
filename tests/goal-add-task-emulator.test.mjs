@@ -244,10 +244,10 @@ test('Firestore goal add-task: auth/CSRF, validation, nested sub-task, blocked q
   assert.equal(queued.task_id, blockedTaskId);
   assert.equal(queued.task_state, 'blocked_on_owner');
 
-  const home = await req('GET', '/w/ui/', { cookie: aliceCookie });
-  assert.equal(home.status, 200, home.text);
-  assert.match(home.text, /Approve Firestore child plan/);
-  assert.match(home.text, new RegExp(`/w/ui/ui/action-items/${item.id}/answer`));
+  const decisions = await req('GET', '/w/ui/decisions', { cookie: aliceCookie });
+  assert.equal(decisions.status, 200, decisions.text);
+  assert.match(decisions.text, /Approve Firestore child plan/);
+  assert.match(decisions.text, new RegExp(`/w/ui/ui/action-items/${item.id}/answer`));
 
   // Member still cannot use owner-only routes.
   assert.equal((await req('GET', '/w/ui/invites', { cookie: bobCookie })).status, 403);

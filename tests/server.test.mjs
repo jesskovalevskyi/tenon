@@ -406,13 +406,16 @@ test('UI HTML forms: controls render, 303 + flash, return allowlist, same-origin
   assert.match(goalHtml, /name="reason"/);
   assert.match(goalHtml, /<details class="more">/);
 
-  // Home page shows controls in the queue and a compact anchor link on the goal card.
+  // Decisions tab shows the queue item and controls; the Goals page links to it
+  // from the compact goal card without duplicating the full queue list.
+  const decisionsHtml = await (await fetch(`${base}/decisions`)).text();
+  assert.match(decisionsHtml, new RegExp(`id="item-${item.id}"`));
+  assert.match(decisionsHtml, new RegExp(`/ui/action-items/${item.id}/answer`));
+  assert.equal((decisionsHtml.match(new RegExp(`id="item-${item.id}"`, 'g')) || []).length, 1);
   const homeHtml = await (await fetch(`${base}/`)).text();
-  assert.match(homeHtml, new RegExp(`id="item-${item.id}"`));
-  assert.match(homeHtml, new RegExp(`href="/#item-${item.id}"`));
-  assert.match(homeHtml, new RegExp(`/ui/action-items/${item.id}/answer`));
-  // No duplicate forms/ids in the compact goal card.
-  assert.equal((homeHtml.match(new RegExp(`id="item-${item.id}"`, 'g')) || []).length, 1);
+  assert.match(homeHtml, new RegExp(`href="/decisions#item-${item.id}"`));
+  assert.match(homeHtml, /href="\/decisions"/);
+  assert.doesNotMatch(homeHtml, new RegExp(`id="item-${item.id}"`));
 
   // GET /ui never mutates.
   const getUi = await fetch(`${base}/ui/action-items/${item.id}/answer`, { redirect: 'manual' });
@@ -452,9 +455,9 @@ test('UI HTML forms: controls render, 303 + flash, return allowlist, same-origin
   assert.match(flashHtml, /option: Fast path/);
   assert.match(flashHtml, /0 blocked on owner/);
 
-  // Home queue drops the item.
-  const homeAfter = await (await fetch(`${base}/`)).text();
-  assert.doesNotMatch(homeAfter, new RegExp(`id="item-${item.id}"`));
+  // Decisions queue drops the item.
+  const decisionsAfter = await (await fetch(`${base}/decisions`)).text();
+  assert.doesNotMatch(decisionsAfter, new RegExp(`id="item-${item.id}"`));
 
   // Re-posting the same answer redirects with already_answered and a friendly flash.
   const repeat = await formPost(`/ui/action-items/${item.id}/answer`, {

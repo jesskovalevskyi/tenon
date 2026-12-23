@@ -88,6 +88,22 @@ export function registerWorkLogSuite({
         actor: 'seed', now: T0,
       });
 
+      await createTask('tsk_decisions', {
+        title: 'Decision task', goal_id: 'goal_alpha', owner_agent: 'agent-a',
+        next_check_at: '2030-01-01T10:00:00.000Z',
+      });
+      await ws.createActionItem('tsk_decisions', {
+        id: 'act_decisions_overdue', headline: 'Pick the release date',
+        question: 'When should we ship?', context: 'One line of context.',
+        options: JSON.stringify([
+          { key: 'friday', label: 'Friday', recommended: true },
+          { key: 'monday', label: 'Monday' },
+        ]),
+        kind: 'decision', recommendation: 'Friday', needs_by: '2020-01-01T00:00:00.000Z',
+        if_missed: 'Ship without a date', amount: null, links: '[]', dedupeKey: null,
+        queue_task_id: null, source: 'seed', actor: 'seed', now: T0,
+      });
+
       const cookie = await loginCookie(ownerEmail);
       assert.ok(cookie, 'owner login produced a session cookie');
       return { ws, cookie };
@@ -231,6 +247,56 @@ export function registerWorkLogSuite({
     const later = afterPage.text.indexOf('Next later');
     const alphaSecond = afterPage.text.indexOf('Next alpha second');
     assert.ok(later > 0 && alphaSecond > 0 && later < alphaSecond, 'bumped row moves to the top');
+  });
+
+  test('hosted decisions tab: nav order, active state, queue item fields and answer controls', async () => {
+    await setup();
+    const { cookie } = await setup();
+
+    const page = await req('GET', `${base}/decisions`, { cookie });
+    assert.equal(page.status, 200, page.text);
+    assert.match(page.text, /<h1>Decisions<\/h1>/);
+
+    const navStart = page.text.indexOf('<nav class="site-tabs"');
+    const navEnd = page.text.indexOf('</nav>', navStart);
+    const nav = page.text.slice(navStart, navEnd);
+    const hrefs = [...nav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
+    assert.deepEqual(hrefs.slice(0, 4), [
+      `${base}/`, `${base}/decisions`, `${base}/work-log`, `${base}/next-work`,
+    ]);
+    assert.match(nav, new RegExp(`<a href="${base}/decisions" aria-current="page">Decisions</a>`));
+    assert.doesNotMatch(nav, new RegExp(`<a href="${base}/" aria-current="page">Goals</a>`));
+
+    assert.match(page.text, /id="item-act_decisions_overdue"/);
+    assert.match(page.text, /Pick the release date/);
+    assert.match(page.text, /task: Decision task/);
+    assert.match(page.text, /Due 2020-01-01 00:00 UTC/);
+    assert.match(page.text, /class="badge overdue-badge">Overdue<\/span>/);
+    assert.match(page.text, new RegExp(`/w/${slug}/ui/action-items/act_decisions_overdue/answer`));
+    assert.match(page.text, /name="option" value="friday"/);
+    assert.match(page.text, new RegExp(`name="return" value="${base}/decisions"`));
+    assert.match(page.text, /Other answer…/);
+
+    // Goals is the goals list now, with a compact link to Decisions instead of the full queue.
+    const goals = await req('GET', `${base}/`, { cookie });
+    assert.equal(goals.status, 200, goals.text);
+    assert.match(goals.text, new RegExp(`href="${base}/decisions"`));
+    assert.match(goals.text, /2 open items waiting on you/);
+    assert.doesNotMatch(goals.text, /id="item-act_decisions_overdue"/);
+    assert.doesNotMatch(goals.text, new RegExp(`/w/${slug}/ui/action-items/act_decisions_overdue/answer`));
+
+    // Answering from Decisions returns to the Decisions tab with a flash and removes the item.
+    const csrf = csrfFrom(page.text);
+    const answered = await req('POST', `${base}/ui/action-items/act_decisions_overdue/answer`, {
+      cookie,
+      form: { _csrf: csrf, option: 'friday', return: `${base}/decisions` },
+    });
+    assert.equal(answered.status, 303, answered.text);
+    assert.equal(answered.location, `${base}/decisions?flash=answered&item=act_decisions_overdue`);
+    const after = await req('GET', answered.location, { cookie });
+    assert.equal(after.status, 200, after.text);
+    assert.match(after.text, /Answered: Pick the release date — Friday/);
+    assert.doesNotMatch(after.text, /id="item-act_decisions_overdue"/);
   });
 
   test('hosted work log / next work: membership only, member allowed, non-member 404', async () => {

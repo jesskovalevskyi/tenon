@@ -705,6 +705,7 @@ function hostedNavHtml(ctx, active = '') {
   const base = ctx?.base || '';
   const tabs = [
     { id: 'goals', href: `${base}/`, label: 'Goals' },
+    { id: 'decisions', href: `${base}/decisions`, label: 'Decisions' },
     { id: 'work-log', href: `${base}/work-log`, label: 'Work log' },
     { id: 'next-work', href: `${base}/next-work`, label: 'Next work' },
   ];
@@ -972,6 +973,34 @@ const CONSENT_JS = `(function () {
 })();
 `;
 
+function queueItemHtml(item, returnPath, ctx = {}) {
+  const rec = item.recommendation ? `<div class="rec">Recommendation: ${esc(item.recommendation)}</div>` : '';
+  const overdueBadge = item.overdue ? '<span class="badge overdue-badge">Overdue</span> ' : '';
+  const deadline = item.needs_by
+    ? `<div class="deadline ${item.overdue ? 'overdue' : ''}">${overdueBadge}Due ${esc(fmtTime(item.needs_by))} · ${esc(fmtDuration(item.time_left_seconds))}</div>`
+    : `<div class="deadline">${overdueBadge}No deadline</div>`;
+  return `<div class="card queue-item ${item.overdue ? 'is-overdue' : ''}" id="item-${esc(item.id)}">
+    <div class="headline">${esc(item.headline)}</div>
+    <div class="meta">${esc(item.project || 'no project')} · task: ${esc(item.task_title || item.task_id)}</div>
+    <div class="question">${esc(item.question)}</div>
+    ${item.context ? `<div class="context">${esc(item.context)}</div>` : ''}
+    ${rec}
+    ${deadline}
+    ${linkListHtml(item.links)}
+    ${actionControls(item, returnPath, ctx)}
+  </div>`;
+}
+
+function heartbeatBanner(hb) {
+  return hb.stale
+    ? `<div class="banner stale">${
+        hb.last_heartbeat
+          ? `Chief of Staff has not checked since ${esc(fmtTime(hb.last_heartbeat.ran_at))} (${esc(fmtAge(hb.age_seconds))}).`
+          : 'Chief of Staff has not checked yet — no heartbeat recorded.'
+      }</div>`
+    : `<div class="banner ok">Chief of Staff checked ${esc(fmtAge(hb.age_seconds))} (${esc(fmtTime(hb.last_heartbeat.ran_at))}).</div>`;
+}
+
 async function renderPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
   const hb = await ws.heartbeatStatus();
@@ -982,13 +1011,7 @@ async function renderPage(ws, url, ctx = {}) {
   for (const row of goalRows) goals.push(await goalWithRollup(ws, row));
   const tasks = await ws.listAllTasksOrdered();
 
-  const banner = hb.stale
-    ? `<div class="banner stale">${
-        hb.last_heartbeat
-          ? `Chief of Staff has not checked since ${esc(fmtTime(hb.last_heartbeat.ran_at))} (${esc(fmtAge(hb.age_seconds))}).`
-          : 'Chief of Staff has not checked yet — no heartbeat recorded.'
-      }</div>`
-    : `<div class="banner ok">Chief of Staff checked ${esc(fmtAge(hb.age_seconds))} (${esc(fmtTime(hb.last_heartbeat.ran_at))}).</div>`;
+  const banner = heartbeatBanner(hb);
 
   const goalsHtml = goals.length
     ? goals.map((g) => {
@@ -1001,7 +1024,7 @@ async function renderPage(ws, url, ctx = {}) {
                 const href = `${base}/goals/${encodeURIComponent(g.id)}#progress-task-${encodeURIComponent(item.task_id)}`;
                 return `<li><a class="goal-blocked-headline goal-blocked-child" href="${href}">${esc(item.parent_title)} &gt; ${esc(item.task_title || item.task_id)}</a> ${due}</li>`;
               }
-              return `<li><a class="goal-blocked-headline" href="${base}/#item-${esc(item.id)}">${esc(item.headline)}</a> ${due}</li>`;
+              return `<li><a class="goal-blocked-headline" href="${base}/decisions#item-${esc(item.id)}">${esc(item.headline)}</a> ${due}</li>`;
             }).join('')}</ul>`
           : '<div class="meta">Nothing blocked on owner.</div>';
         return `<div class="card goal-card" id="goal-${esc(g.id)}">
@@ -1017,25 +1040,6 @@ async function renderPage(ws, url, ctx = {}) {
         </div>`;
       }).join('')
     : '<div class="empty">No active goals yet.</div>';
-
-  const queueHtml = queue.length
-    ? queue.map((item) => {
-        const rec = item.recommendation ? `<div class="rec">Recommendation: ${esc(item.recommendation)}</div>` : '';
-        const deadline = item.needs_by
-          ? `<div class="deadline ${item.overdue ? 'overdue' : ''}">Due ${esc(fmtTime(item.needs_by))} · ${esc(fmtDuration(item.time_left_seconds))}</div>`
-          : '<div class="deadline">No deadline</div>';
-        return `<div class="card queue-item ${item.overdue ? 'is-overdue' : ''}" id="item-${esc(item.id)}">
-          <div class="headline">${esc(item.headline)}</div>
-          <div class="meta">${esc(item.project || 'no project')} · task: ${esc(item.task_title)}</div>
-          <div class="question">${esc(item.question)}</div>
-          ${item.context ? `<div class="context">${esc(item.context)}</div>` : ''}
-          ${rec}
-          ${deadline}
-          ${linkListHtml(item.links)}
-          ${actionControls(item, `${base}/`, ctx)}
-        </div>`;
-      }).join('')
-    : `<div class="empty">Nothing is waiting on you. Chief of Staff checked ${esc(fmtAge(hb.age_seconds))}.</div>`;
 
   const tasksHtml = tasks.length
     ? tasks.map((t) => {
@@ -1076,8 +1080,10 @@ ${ANALYTICS_BODY_HTML}
   <h2>Active goals <span class="count">${goals.length}</span></h2>
   ${goalsHtml}
 
-  <h2>Blocked on owner <span class="count">${queue.length}</span></h2>
-  ${queueHtml}
+  <div class="card decisions-cta">
+    <a class="goal-title" href="${base}/decisions">Decisions <span class="count">${queue.length}</span></a>
+    <div class="meta">${queue.length ? `${queue.length} open ${queue.length === 1 ? 'item' : 'items'} waiting on you` : 'Nothing is waiting on you'} · answer, defer, or drop items on the Decisions tab</div>
+  </div>
 
   <details>
     <summary>All tasks <span class="count">${tasks.length}</span></summary>
@@ -1183,6 +1189,7 @@ function renderWorkspaceListPage({ title, ctx, heading, sub, bodyHtml, flash = '
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
 <title>${esc(title)} — Tenon</title>
 <style>
 ${PAGE_CSS}
@@ -1293,6 +1300,26 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
     sub: 'Scheduled and waiting tasks, soonest next check first',
     flash,
     bodyHtml: `${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+  });
+}
+
+async function renderDecisionsPage(ws, url, ctx = {}) {
+  const base = ctx.base || '';
+  const hb = await ws.heartbeatStatus();
+  const queue = await ws.queueRows({ filter: 'all' });
+  const flash = await flashHtml(ws, url);
+  const banner = heartbeatBanner(hb);
+  const itemsHtml = queue.length
+    ? queue.map((item) => queueItemHtml(item, `${base}/decisions`, ctx)).join('')
+    : `<div class="empty">Nothing is waiting on you. Chief of Staff checked ${esc(fmtAge(hb.age_seconds))}.</div>`;
+  return renderWorkspaceListPage({
+    title: 'Decisions',
+    ctx,
+    active: 'decisions',
+    heading: 'Decisions',
+    sub: 'Everything waiting on you · answer, defer, or drop · refreshed every 60s',
+    flash,
+    bodyHtml: `${banner}<h2>Open queue <span class="count">${queue.length}</span></h2>${itemsHtml}`,
   });
 }
 
@@ -1885,6 +1912,7 @@ function requireJsonContentType(req) {
 function safeReturnPath(value) {
   if (typeof value !== 'string') return '/';
   if (value === '/') return '/';
+  if (value === '/decisions') return value;
   if (/^\/goals\/[A-Za-z0-9_-]+$/.test(value)) return value;
   return '/';
 }
@@ -3713,12 +3741,14 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
 
-  // /w/:slug/work-log and /w/:slug/next-work
-  if ((seg[2] === 'work-log' || seg[2] === 'next-work') && seg.length === 3) {
+  // /w/:slug/decisions, /w/:slug/work-log and /w/:slug/next-work
+  if ((seg[2] === 'decisions' || seg[2] === 'work-log' || seg[2] === 'next-work') && seg.length === 3) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-    const html = seg[2] === 'work-log'
-      ? await renderWorkLogPage(ws, url, ctx)
-      : await renderNextWorkPage(ws, url, ctx);
+    const html = seg[2] === 'decisions'
+      ? await renderDecisionsPage(ws, url, ctx)
+      : seg[2] === 'work-log'
+        ? await renderWorkLogPage(ws, url, ctx)
+        : await renderNextWorkPage(ws, url, ctx);
     if (method === 'HEAD') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end();
@@ -4521,11 +4551,13 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (seg.length === 1 && (seg[0] === 'work-log' || seg[0] === 'next-work')) {
+    if (seg.length === 1 && (seg[0] === 'decisions' || seg[0] === 'work-log' || seg[0] === 'next-work')) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-      const html = seg[0] === 'work-log'
-        ? await renderWorkLogPage(ws, url)
-        : await renderNextWorkPage(ws, url);
+      const html = seg[0] === 'decisions'
+        ? await renderDecisionsPage(ws, url)
+        : seg[0] === 'work-log'
+          ? await renderWorkLogPage(ws, url)
+          : await renderNextWorkPage(ws, url);
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();
