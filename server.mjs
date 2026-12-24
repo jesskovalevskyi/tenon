@@ -582,6 +582,27 @@ const PAGE_CSS = `
   .closed-item { border-left: 4px solid #d1d5db; opacity: .88; }
   .closed-item .headline { font-weight: 600; }
   .closed-meta { color: #6b7280; font-size: .8rem; margin-top: 3px; }
+  .ctx-block { margin-top: 8px; padding-top: 8px; border-top: 1px solid #f1f2f4; }
+  .ctx-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; font-size: .85rem; }
+  .ctx-card-line { margin-top: 4px; }
+  .ctx-label { font-weight: 700; color: #374151; }
+  .ctx-ref { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .82rem; background: #f1f5f9; border: 1px solid #e5e7eb; border-radius: 6px; padding: 1px 6px; overflow-wrap: anywhere; }
+  .ctx-badge { background: #e5e7eb; color: #374151; }
+  .ctx-none { color: #6b7280; }
+  .ctx-help { margin: 6px 0 0; color: #6b7280; font-size: .82rem; }
+  .ctx-help a { color: #1d4ed8; }
+  .ctx-edit { margin-top: 6px; }
+  .ctx-edit > summary { font-size: .82rem; font-weight: 600; color: #1d4ed8; margin: 0; }
+  .ctx-form { margin-top: 8px; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+  .ctx-form .field { flex: 1 1 260px; }
+  .ctx-form input[type="text"] { width: 100%; }
+  .ctx-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .ctx-error { width: 100%; color: #b91c1c; font-size: .82rem; font-weight: 600; }
+  .ctx-form .hint { width: 100%; color: #6b7280; font-size: .8rem; margin: 0; }
+  .ctx-block :focus-visible, .ctx-card-line :focus-visible, .ctx-form .btn:focus-visible, .ctx-edit > summary:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
+  @media (max-width: 520px) {
+    .ctx-form .btn, .ctx-edit > summary, .ctx-line a { min-height: 44px; display: inline-flex; align-items: center; }
+  }
   footer { margin: 24px 0 8px; color: #6b7280; font-size: .8rem; }
   footer a { color: #4b5563; margin-right: 10px; }
   .consent-banner { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; background: #fff; border-top: 1px solid #d1d5db; box-shadow: 0 -2px 8px rgba(0,0,0,.08); font-size: .85rem; }
@@ -725,7 +746,7 @@ const PAGE_CSS = `
   }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -804,6 +825,10 @@ async function flashHtml(ws, url) {
     const taskId = url.searchParams.get('task');
     const task = taskId ? await ws.getTaskRow(taskId) : null;
     message = task ? `Bumped to now: ${task.title}` : 'Task bumped to now';
+  } else if (code === 'context_saved') {
+    message = 'Context4 context saved.';
+  } else if (code === 'context_removed') {
+    message = 'Context4 context removed.';
   } else {
     message = 'Could not update that item';
   }
@@ -1242,6 +1267,7 @@ async function renderPage(ws, url, ctx = {}) {
             <span class="badge state-${esc(g.state)}">${esc(g.state)}</span>
           </div>
           <div class="meta">${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}</div>
+          ${g.context_ref ? `<div class="ctx-line ctx-card-line"><span class="ctx-label">Context4</span><code class="ctx-ref">${esc(g.context_ref)}</code><span class="badge ctx-badge">Not verified</span></div>` : ''}
           ${g.status_note ? `<p class="status-note">${esc(g.status_note)}</p>` : ''}
           ${nextStepsHtml(g)}
           <div class="progress">${progressLine(g.counts)}</div>
@@ -1668,6 +1694,63 @@ function renderGoalTaskForm(goal, tasks, ctx, values = {}) {
   </div>`;
 }
 
+const CONTEXT_HELP_SET = 'Tenon stores this link but does not read Context4, so it cannot confirm the pack exists or that your agent can open it. If it is missing or unreadable, agents continue without it.';
+const CONTEXT_HELP_ABSENT = 'Optional. Paste a Context4 pack link so agents load the same background before working this goal.';
+const CONTEXT_HINT = "Use login/context-id or paste the pack's context4.ai link. Context4 ids are case-sensitive.";
+const CONTEXT_ERR = "That does not look like a Context4 link. Use login/context-id or paste the pack's context4.ai link.";
+const CONTEXT_REF_PART_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+// Build the Context4 viewer URL from a stored canonical ref (login/context-id).
+// Returns null for a stored value that does not parse; the UI then shows the raw
+// text with no outbound link rather than guessing a URL.
+function contextRefViewerUrl(ref) {
+  if (typeof ref !== 'string') return null;
+  const parts = ref.split('/');
+  if (parts.length !== 2) return null;
+  const [login, contextId] = parts;
+  if (!CONTEXT_REF_PART_RE.test(login) || !CONTEXT_REF_PART_RE.test(contextId)) return null;
+  return `https://context4.ai/view-context?id=${encodeURIComponent(contextId)}&owner=${encodeURIComponent(login)}`;
+}
+
+function contextBlockHtml(goal, ctx, opts = {}) {
+  const base = ctx.base || '';
+  const ref = typeof goal.context_ref === 'string' && goal.context_ref ? goal.context_ref : null;
+  const hasRef = Boolean(ref);
+  const error = opts.contextError ? CONTEXT_ERR : null;
+  const value = opts.contextValue !== undefined ? opts.contextValue : (ref || '');
+  const describedBy = error ? 'ctx-ref-hint ctx-ref-error' : 'ctx-ref-hint';
+  const viewerUrl = hasRef ? contextRefViewerUrl(ref) : null;
+  const line = hasRef
+    ? `<span class="ctx-label">Context4 context</span>
+        <code class="ctx-ref">${esc(ref)}</code>
+        <span class="badge ctx-badge">Not verified</span>
+        ${viewerUrl ? `<a href="${esc(viewerUrl)}" target="_blank" rel="noopener noreferrer">Open in Context4<span class="sr-only"> (opens in new tab)</span></a>` : ''}`
+    : `<span class="ctx-label">Context4 context</span>
+        <span class="ctx-none">Not linked</span>`;
+  const errorHtml = error
+    ? `\n          <p class="ctx-error" id="ctx-ref-error" role="alert">${esc(error)}</p>`
+    : '';
+  return `<div class="ctx-block">
+      <div class="ctx-line">
+        ${line}
+      </div>
+      <p class="ctx-help">${esc(hasRef ? CONTEXT_HELP_SET : CONTEXT_HELP_ABSENT)}</p>
+      <details class="ctx-edit"${error ? ' open' : ''}><summary>${hasRef ? 'Edit context link' : 'Link a context'}</summary>
+        <form class="ctx-form" method="post" action="${base}/goals/${encodeURIComponent(goal.id)}">
+          ${hiddenCsrf(ctx)}
+          <label class="field">Context4 link
+            <input type="text" name="context_ref" id="ctx-ref-input" maxlength="200" placeholder="login/context-id" value="${esc(value)}" aria-describedby="${describedBy}"${error ? ' aria-invalid="true" autofocus' : ''}>
+          </label>${errorHtml}
+          <div class="ctx-actions">
+            <button type="submit" name="action" value="save" class="btn">Save context</button>
+            <button type="submit" name="action" value="clear" class="btn danger">Remove link</button>
+          </div>
+          <p class="hint" id="ctx-ref-hint">${esc(CONTEXT_HINT)}</p>
+        </form>
+      </details>
+    </div>`;
+}
+
 async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const base = ctx.base || '';
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)) };
@@ -1921,6 +2004,7 @@ ${ANALYTICS_BODY_HTML}
     ${goal.status_note ? `<p class="status-note">${esc(goal.status_note)}</p>` : '<p class="meta">No status note yet.</p>'}
     ${nextStepsHtml(goal)}
     <div class="progress">${progressLine(counts)}</div>
+    ${contextBlockHtml(goal, ctx, opts)}
   </div>
 
   ${addTaskForm}
@@ -4093,6 +4177,25 @@ async function handleHostedActionForm(req, res, form, action, id, ws, ctx, auth)
   }
 }
 
+async function handleGoalContextForm(res, form, row, ws, ctx, url, { actor = 'owner' } = {}) {
+  const base = ctx.base || '';
+  const intent = String(form.action || 'save');
+  const raw = String(form.context_ref ?? '');
+  const nextValue = intent === 'clear' ? null : raw;
+  try {
+    const result = await handlePatchGoal(ws, row.id, { context_ref: nextValue, actor });
+    const flash = result.goal.context_ref ? 'context_saved' : 'context_removed';
+    uiRedirect(res, `${base}/goals/${encodeURIComponent(row.id)}`, flash);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 400) {
+      const html = await renderGoalPage(ws, row, url, ctx, { contextError: true, contextValue: raw });
+      sendHtml(res, 400, html);
+      return;
+    }
+    throw err;
+  }
+}
+
 async function handleHostedUi(req, res, url, seg, method, auth) {
   // Anonymous callers always get the login redirect (or session-expired page on POST)
   // before the workspace is resolved, so an anonymous request cannot distinguish an
@@ -4146,6 +4249,20 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
 
   // /w/:slug/goals/:id
   if (seg[2] === 'goals' && seg.length === 4) {
+    if (method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      const row = await ws.getGoalRow(seg[3]);
+      if (!row) {
+        sendHtml(res, 404, renderMessagePage('Not found', `No goal with id "${seg[3]}".`, { link: `${base}/`, linkLabel: 'Back' }));
+        return;
+      }
+      await handleGoalContextForm(res, form, row, ws, ctx, url, { actor });
+      return;
+    }
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
     const row = await ws.getGoalRow(seg[3]);
     if (!row) {
@@ -5026,6 +5143,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'goals') {
+      if (seg.length === 2 && method === 'POST') {
+        checkSameOrigin(req);
+        const form = await readFormBody(req);
+        const row = await ws.getGoalRow(seg[1]);
+        if (!row) {
+          sendHtml(res, 404, renderNotFoundPage(`No goal with id "${seg[1]}".`));
+          return;
+        }
+        await handleGoalContextForm(res, form, row, ws, {}, url, { actor: 'owner' });
+        return;
+      }
       if (method !== 'GET' && method !== 'HEAD') {
         throw new HttpError(405, 'Method not allowed');
       }
