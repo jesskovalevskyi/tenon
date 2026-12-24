@@ -129,6 +129,9 @@ Start of every run, in order: `GET /health`; `GET /api/goals`; `GET /api/tasks?s
 1. Read the queue first. If your question is already open, do not create it again.
 2. Pick due work: `scheduled` with `next_check_at <= now`; `waiting_on_condition` where the condition is true or `timeout_at` has passed. A task with no start is not due.
 3. Create work with `POST /api/tasks` when none fits: `title`, `goal_id`, `acceptance`, `owner_agent`, `state: scheduled`, `next_check_at`, optional `needs_by` and `parent_id`. Search `GET /api/tasks?q=<words>` first.
+
+If no active goal fits, do not invent one and do not omit `goal_id`: look up the workspace Misc goal with `GET /api/goals` (`is_misc: true`) and attach the ask there. `POST /api/action-items` with `goal_id` = Misc id, `headline`, `question`, `kind`, options, `recommendation`, `needs_by`, `if_missed`, `dedupe_key`, and `source` creates the task and its action item in one call; `POST /api/tasks` with the Misc id creates non-question work. Misc is a normal goal in the UI, filters, and counts.
+
 4. Do the work. Update fields with `PATCH /api/tasks/:id` (`next_check_at`, `last_checked_at`, `condition`, `timeout_at`, `links`, `acceptance`, `needs_by`). `PATCH` never changes state; sending `state` is a 400. Always set `last_checked_at` when you evaluate a task, even if nothing changes.
 5. Move state with `POST /api/tasks/:id/transition` and `{state, reason, evidence}`:
    - `scheduled` -> `scheduled`, `waiting_on_condition`, `blocked_on_owner`, `done`, `dropped`

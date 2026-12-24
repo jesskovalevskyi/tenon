@@ -137,8 +137,8 @@ test('admin ensure-workspace and reconcile work on Firestore and SQLite', async 
   summary.counts.goals = 99;
   fake.__set('workspaces/ws_dev/state/summary', summary);
   const reconciled = await runReconcile(store, { workspace: 'dev' });
-  assert.equal(reconciled.counts.goals, 1);
-  assert.equal((await ws.readSummary()).counts.goals, 1);
+  assert.equal(reconciled.counts.goals, 2);
+  assert.equal((await ws.readSummary()).counts.goals, 2);
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-admin-reconcile-'));
   try {

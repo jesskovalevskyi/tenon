@@ -162,8 +162,8 @@ test('migration apply preserves ids/timestamps/fields, writes locks, and is idem
   assert.ok(legacyTeDocs.every(([, v]) => v.workspace_id === 'ws_mig'));
   assert.ok(teDocs.some(([, v]) => v.type === 'summary_reconciled'), 'drift repair logged');
   const geDocs = Object.entries(taskEvents).filter(([k]) => k.startsWith('workspaces/ws_mig/goal_events/'));
-  assert.equal(geDocs.length, 1);
-  assert.equal(geDocs[0][1].legacy_id, 1);
+  assert.equal(geDocs.length, 2);
+  assert.equal(geDocs.find(([, v]) => v.legacy_id === 1)[1].legacy_id, 1);
   assert.ok(fake.__get('workspaces/ws_mig/goal_events/ge_000000000001'));
   const hbDocs = Object.entries(taskEvents).filter(([k]) => k.startsWith('workspaces/ws_mig/heartbeats/'));
   assert.equal(hbDocs.length, 1);
@@ -178,7 +178,7 @@ test('migration apply preserves ids/timestamps/fields, writes locks, and is idem
 
   // Summary and goal counts recomputed from data.
   const summary = await ws.readSummary();
-  assert.equal(summary.counts.goals, 1);
+  assert.equal(summary.counts.goals, 2);
   assert.equal(summary.counts.tasks, 1);
   assert.equal(summary.counts.by_state.blocked_on_owner, 1);
   assert.equal(summary.counts.open_action_items, 1);
@@ -263,7 +263,7 @@ test('migration dry-run and apply from a live SQLite database', async () => {
     assert.equal(cli.status, 0, cli.stderr);
     const plan = JSON.parse(cli.stdout);
     assert.equal(plan.valid, true);
-    assert.equal(plan.counts.goals, 1);
+    assert.equal(plan.counts.goals, 2);
     assert.equal(plan.counts.tasks, 1);
     assert.equal(plan.counts.action_items, 1);
     assert.equal(plan.counts.heartbeats, 1);

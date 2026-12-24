@@ -26,7 +26,7 @@ test('Firestore emulator: 13-table CRUD, locks, transactions, summary, export', 
   assert.ok(await store.resolveWorkspace(seed.slug));
   const summary0 = await ws.readSummary();
   assert.equal(summary0.counts.tasks, 1);
-  assert.equal(summary0.counts.goals, 1);
+  assert.equal(summary0.counts.goals, 2);
   assert.equal(summary0.queue.length, 1);
   assert.ok(await ws.getGoalRow(goalId));
   assert.ok(await ws.getTaskRow(taskId));
@@ -106,7 +106,7 @@ test('Firestore emulator: 13-table CRUD, locks, transactions, summary, export', 
   const exported = await ws.exportData();
   assert.equal(exported.tasks.length, 1);
   assert.equal(exported.action_items.length, 1);
-  assert.equal(exported.goals.length, 2);
+  assert.equal(exported.goals.length, 3);
   assert.ok(exported.task_events.length >= 5);
   assert.ok(exported.goal_events.length >= 1);
   // Seed helper posts one heartbeat and the defer/reopen test posts another.

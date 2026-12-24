@@ -127,8 +127,8 @@ test('workspace isolation and per-workspace dedupe locks', async () => {
   assert.ok(fake.__get('workspaces/ws_b/task_open_locks/tsk_b'));
 
   // Lists, queue and export are path-scoped.
-  assert.deepEqual((await a.ws.listGoals()).map((g) => g.id), ['goal_a']);
-  assert.deepEqual((await b.ws.listGoals()).map((g) => g.id), ['goal_b']);
+  assert.deepEqual((await a.ws.listGoals()).map((g) => g.id), ['goal_a', 'goal_misc_ws_a']);
+  assert.deepEqual((await b.ws.listGoals()).map((g) => g.id), ['goal_b', 'goal_misc_ws_b']);
   assert.deepEqual((await a.ws.listTasks({})).map((t) => t.id), ['tsk_a']);
   assert.deepEqual((await b.ws.listTasks({})).map((t) => t.id), ['tsk_b']);
   assert.deepEqual((await a.ws.queueRows({})).map((i) => i.id), ['act_a']);
@@ -521,11 +521,12 @@ test('documents mirror workspace_id, use ISO timestamps, and carry spec fields',
   const summary = fake.__get('workspaces/ws_model/state/summary');
   assert.equal(typeof summary.counts.tasks, 'number');
   assert.equal(summary.counts.tasks_total, undefined);
-  assert.equal(summary.counts.goals, 1);
+  assert.equal(summary.counts.goals, 2);
   assert.equal(summary.queue_overflow, false);
   assert.equal(summary.goals_overflow, false);
-  assert.equal(summary.goals[0].next_steps, 'explicit');
-  assert.equal(typeof summary.goals[0].created_at, 'string');
+  const gmEntry = summary.goals.find((g) => g.id === 'gm');
+  assert.equal(gmEntry.next_steps, 'explicit');
+  assert.equal(typeof gmEntry.created_at, 'string');
   assert.equal(summary.queue[0].goal_id, 'gm');
   assert.ok(Array.isArray(summary.queue[0].options));
   assert.ok(Array.isArray(summary.queue[0].links));
@@ -546,9 +547,9 @@ test('goals overflow flag and summary goal cap', async () => {
   const summary = await ws.readSummary();
   assert.equal(summary.goals.length, 100);
   assert.equal(summary.goals_overflow, true);
-  assert.equal(summary.counts.goals, 101);
+  assert.equal(summary.counts.goals, 102);
   const goals = await ws.listGoalsSummary();
-  assert.equal(goals.length, 101);
+  assert.equal(goals.length, 102);
   assert.equal(goals[0].counts.tasks_total, 0);
 });
 
@@ -580,10 +581,11 @@ test('goals summary blocked arrays use overflow query when queue cap is hit', as
   assert.equal(summary.counts.queue, 55);
   const goals = await ws.listGoalsSummary();
   const fresh = await ws.goalBlockedItems('g_ov');
-  assert.equal(goals.length, 1);
-  assert.equal(goals[0].blocked.length, 55);
+  assert.equal(goals.length, 2);
+  const ovGoal = goals.find((g) => g.id === 'g_ov');
+  assert.equal(ovGoal.blocked.length, 55);
   assert.equal(fresh.length, 55);
-  assert.deepEqual(goals[0].blocked.map((i) => i.id), fresh.map((i) => i.id));
+  assert.deepEqual(ovGoal.blocked.map((i) => i.id), fresh.map((i) => i.id));
 });
 
 test('heartbeat only advances, reopens deferred before writing, and reads do not reopen', async () => {

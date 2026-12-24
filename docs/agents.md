@@ -82,6 +82,8 @@ curl -s -X POST "$TENON_API_URL/api/tasks" \
   "needs_by":"2026-12-23T17:00:00Z"}'
 ```
 
+No goal fits a one-off ask? Use the workspace Misc goal: find it with `GET /api/goals` (`is_misc: true`) and attach explicitly with `POST /api/action-items` and `goal_id` = that id (one call: task plus action item), or `POST /api/tasks` with the Misc id then `POST /api/tasks/:id/action-items`. `goal_id` is still required; never omit it and never invent a goal for a one-off. Use `POST /api/action-items` only for Misc; for a task under a real goal use `POST /api/tasks/:id/action-items`. Do not rename or repurpose Misc.
+
 ### 3.3 Advance a task
 
 Do the work, then update fields with `PATCH /api/tasks/:id` (`next_check_at`, `last_checked_at`, `condition`, `timeout_at`, `links`, `acceptance`, `title`, `outcome`, `project`, `goal_id`, `owner_agent`, `needs_by`) and move state with `POST /api/tasks/:id/transition`:
@@ -245,6 +247,7 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 | POST | `/api/tasks/:id/transition` | `state`* (or `to`), `reason`, `evidence` | `{task}`; 409 illegal transition; 400 missing/empty evidence for `done`; 409 `blocked_on_owner` without an open action item |
 | GET | `/api/tasks/:id/action-items` | — | `{action_items, count}` |
 | POST | `/api/tasks/:id/action-items` | `headline`*, `question`*, `kind`, `context`, `options`, `recommendation`, `needs_by`, `if_missed`, `amount`, `links`, `dedupe_key`, `blocking_event_id`, `source` | 201 `{action_item, task}`; 200 `{action_item, deduped:true}` on repeat; 409 if one is open |
+| POST | `/api/action-items` | `goal_id`* (workspace Misc goal id), `headline`*, `question`*, `kind`, `context`, `options`, `recommendation`, `needs_by`, `if_missed`, `amount`, `links`, `dedupe_key`, `source`, `task_title`, `acceptance`, `owner_agent`, `project` | 201 `{action_item, task, goal}`; 200 with `deduped:true` on repeat; 400 `goal_id_required` or `use_task_action_items` |
 | GET | `/api/queue` | `?project=&filter=all\|today\|overdue` | `{items, count, heartbeat}`; open items only, overdue first then `needs_by` |
 | POST | `/api/action-items/:id/answer` | By kind: `decision` -> `option` (key) or free-text `answer`; `action` -> no fields (`answer` defaults to `done`), optional `note`; `info` -> `answer`* | `{action_item, task}`; 400 invalid/empty/unknown option, 409 already answered/dropped |
 | POST | `/api/action-items/:id/defer` | `until`* (ISO time) | `{action_item}`; 409 already answered/dropped |

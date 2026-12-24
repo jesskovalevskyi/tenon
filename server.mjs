@@ -209,6 +209,7 @@ const store = STORE_KIND === 'firestore'
   : createSqliteStore({ dbPath: DB_PATH, staleAfterMinutes: STALE_AFTER_MINUTES });
 
 await store.init();
+await store.ensureMiscGoals();
 const db = store.kind === 'sqlite' ? store.db : null;
 const runMigrations = store.kind === 'sqlite' ? store.runMigrations : () => {};
 
@@ -463,6 +464,8 @@ const PAGE_CSS = `
   .goal-card { position: relative; cursor: pointer; }
   .goal-card:hover, .goal-card:focus-within { border-color: #93c5fd; box-shadow: 0 2px 8px rgba(37,99,235,.12); background: #f8fafc; }
   .goal-title { font-weight: 700; font-size: 1.05rem; color: inherit; text-decoration: none; }
+  .goal-note { font-size: .75rem; color: #6b7280; border: 1px solid #d1d5db; border-radius: 999px; padding: 1px 8px; margin-left: 6px; }
+  .misc-note { font-size: .85rem; color: #6b7280; margin: 4px 0 12px; }
   .goal-card .goal-title::after { content: ""; position: absolute; inset: 0; border-radius: 12px; }
   .goal-card .goal-title:focus-visible::after { outline: 2px solid #1d4ed8; outline-offset: 2px; }
   .chooser-list { list-style: none; padding: 0; margin: 0; }
@@ -1204,15 +1207,19 @@ const TENON_UI_JS = `(function () {
 })();
 `;
 
-function queueItemHtml(item, returnPath, ctx = {}) {
+function queueItemHtml(item, returnPath, ctx = {}, goal = null) {
+  const base = ctx.base || '';
   const rec = item.recommendation ? `<div class="rec">Recommendation: ${esc(item.recommendation)}</div>` : '';
   const overdueBadge = item.overdue ? '<span class="badge overdue-badge">Overdue</span> ' : '';
   const deadline = item.needs_by
     ? `<div class="deadline ${item.overdue ? 'overdue' : ''}">${overdueBadge}Due ${esc(fmtTime(item.needs_by))} · ${esc(fmtDuration(item.time_left_seconds))}</div>`
     : `<div class="deadline">${overdueBadge}No deadline</div>`;
+  const goalHtml = goal
+    ? `<a href="${base}/goals/${encodeURIComponent(goal.id)}">${esc(goal.title)}</a>`
+    : 'no goal';
   return `<div class="card queue-item ${item.overdue ? 'is-overdue' : ''}" id="item-${esc(item.id)}">
     <div class="headline">${esc(item.headline)}</div>
-    <div class="meta">${esc(item.project || 'no project')} · task: ${esc(item.task_title || item.task_id)}</div>
+    <div class="meta">${esc(item.project || 'no project')} · goal: ${goalHtml} · task: ${esc(item.task_title || item.task_id)}</div>
     <div class="question">${esc(item.question)}</div>
     ${item.context ? `<div class="context">${esc(item.context)}</div>` : ''}
     ${rec}
@@ -1240,8 +1247,9 @@ async function renderPage(ws, url, ctx = {}) {
   for (const row of goalRows) goals.push(await goalWithRollup(ws, row));
   const tasks = await ws.listAllTasksOrdered();
   const keys = ctx.workspace ? await store.listApiKeys(ctx.workspace.id) : [];
-  // Any goal (including paused/done) means the workspace is past first run.
-  const isFirstRun = allGoalRows.length === 0 && tasks.length === 0 && !hb.last_heartbeat;
+  // Any real goal (including paused/done) means the workspace is past first run.
+  // The pre-created Misc goal does not count as the agent having started work.
+  const isFirstRun = allGoalRows.every((row) => row.is_misc) && tasks.length === 0 && !hb.last_heartbeat;
   const docOrigin = ctx.hosted ? SITE_URL : (ctx.origin || '');
   const agentsDocUrl = `${docOrigin}/agents.md`;
 
@@ -1264,6 +1272,7 @@ async function renderPage(ws, url, ctx = {}) {
         return `<div class="card goal-card" id="goal-${esc(g.id)}">
           <div class="row">
             <a class="goal-title" href="${base}/goals/${encodeURIComponent(g.id)}">${esc(g.title)}</a>
+            ${g.is_misc ? '<span class="goal-note">One-off</span>' : ''}
             <span class="badge state-${esc(g.state)}">${esc(g.state)}</span>
           </div>
           <div class="meta">${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}</div>
@@ -1598,10 +1607,19 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
   const hb = await ws.heartbeatStatus();
   const queue = await ws.queueRows({ filter: 'all' });
+  const goals = await ws.listGoals();
+  const goalById = new Map(goals.map((g) => [g.id, g]));
+  const tasks = await ws.listTasks({});
+  const goalIdByTask = new Map(tasks.map((t) => [t.id, t.goal_id]));
   const flash = await flashHtml(ws, url);
   const banner = heartbeatBanner(hb);
   const itemsHtml = queue.length
-    ? queue.map((item) => queueItemHtml(item, `${base}/decisions`, ctx)).join('')
+    ? queue.map((item) => queueItemHtml(
+        item,
+        `${base}/decisions`,
+        ctx,
+        goalById.get(goalIdByTask.get(item.task_id)) || null
+      )).join('')
     : '<div class="empty">Nothing is waiting on you.</div>';
   return renderWorkspaceListPage({
     title: 'Decisions',
@@ -1995,6 +2013,7 @@ ${ANALYTICS_BODY_HTML}
   <a class="back" href="${base}/">← All goals</a>
   <h1>${esc(goal.title)}</h1>
   <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span></div>
+  ${goal.is_misc ? '<div class="misc-note">One-off asks not tied to a goal.</div>' : ''}
   ${flash}
   ${errorBanner}
 
@@ -2302,14 +2321,18 @@ function handleHealth(ws) {
   })();
 }
 
-async function handleListGoals(ws) {
+async function handleListGoals(ws, url = null) {
+  const system = url ? url.searchParams.get('system') : null;
+  const filterMisc = system === 'misc';
   if (typeof ws.listGoalsSummary === 'function') {
-    const goals = await ws.listGoalsSummary();
+    let goals = await ws.listGoalsSummary();
+    if (filterMisc) goals = goals.filter((g) => g.is_misc);
     return { goals, count: goals.length };
   }
   const rows = await ws.listGoals();
+  const filtered = filterMisc ? rows.filter((row) => row.is_misc) : rows;
   const goals = [];
-  for (const row of rows) goals.push(await goalWithRollup(ws, row));
+  for (const row of filtered) goals.push(await goalWithRollup(ws, row));
   return { goals, count: goals.length };
 }
 
@@ -2662,6 +2685,101 @@ async function handleCreateActionItem(ws, taskId, body) {
     payload: {
       action_item: actionItemOut(result.action_item),
       task: await taskOutWithSubtasks(ws, result.task),
+    },
+  };
+}
+
+// One-call Misc ask: creates a task in the workspace Misc goal plus its open action
+// item in a single transaction. goal_id is required and must be the Misc goal.
+async function handleCreateMiscActionItem(ws, body) {
+  const goalId = body.goal_id;
+  if (goalId === undefined || goalId === null || goalId === '') {
+    throw new HttpError(
+      400,
+      'goal_id is required; use the workspace Misc goal id',
+      undefined,
+      'goal_id_required'
+    );
+  }
+  if (typeof goalId !== 'string') throw new HttpError(400, 'goal_id must be a string');
+  const goal = await ws.getGoalRow(goalId);
+  if (!goal) throw new HttpError(400, `Unknown goal_id: ${goalId}`);
+  if (!goal.is_misc) {
+    throw new HttpError(
+      400,
+      'POST /api/action-items is only for the Misc goal; use POST /api/tasks/:id/action-items for a real goal',
+      { goal_id: goalId },
+      'use_task_action_items'
+    );
+  }
+  const fields = validateActionItemFields(body);
+  const taskTitleRaw = optionalString(body, 'task_title', 200);
+  const taskTitle = taskTitleRaw && taskTitleRaw.trim() ? taskTitleRaw.trim() : fields.headline;
+  const acceptance = optionalString(body, 'acceptance', 4000)
+    || 'Human answered and the agent applied the answer';
+  const ownerAgent = optionalString(body, 'owner_agent', 300) || fields.source;
+  const project = optionalString(body, 'project');
+  let dedupeKey = null;
+  if (body.dedupe_key !== undefined && body.dedupe_key !== null && String(body.dedupe_key).trim()) {
+    dedupeKey = String(body.dedupe_key).trim();
+  }
+  const now = nowIso();
+  const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
+  const result = await ws.createTaskWithActionItem({
+    taskId: newId('tsk'),
+    itemId: newId('act'),
+    taskFields: {
+      title: taskTitle,
+      outcome: null,
+      acceptance,
+      state: 'blocked_on_owner',
+      project,
+      goal_id: goal.id,
+      owner_agent: ownerAgent,
+      next_check_at: null,
+      condition: null,
+      timeout_at: null,
+      needs_by: null,
+      links: '[]',
+      last_checked_at: null,
+      created_by: actor,
+    },
+    itemFields: {
+      headline: fields.headline,
+      question: fields.question,
+      context: fields.context,
+      options: JSON.stringify(fields.options),
+      kind: fields.kind,
+      recommendation: fields.recommendation,
+      needs_by: fields.needs_by,
+      if_missed: fields.if_missed,
+      amount: fields.amount,
+      links: JSON.stringify(fields.links),
+      dedupeKey,
+      queue_task_id: fields.queue_task_id,
+      source: fields.source,
+    },
+    actor,
+    now,
+  });
+  const goalSummary = { id: goal.id, title: goal.title, is_misc: true };
+  if (result.deduped) {
+    return {
+      status: 200,
+      payload: {
+        action_item: actionItemOut(result.action_item),
+        task: await taskOutWithSubtasks(ws, result.task),
+        goal: goalSummary,
+        deduped: true,
+      },
+    };
+  }
+  return {
+    status: 201,
+    payload: {
+      action_item: actionItemOut(result.action_item),
+      task: await taskOutWithSubtasks(ws, result.task),
+      goal: goalSummary,
     },
   };
 }
@@ -4824,7 +4942,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
   if (seg[1] === 'goals') {
     if (seg.length === 2) {
       if (method === 'GET') {
-        sendJson(res, 200, await handleListGoals(ws));
+        sendJson(res, 200, await handleListGoals(ws, url));
         return;
       }
       if (method === 'POST') {
@@ -4899,6 +5017,14 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
   if (seg.length === 2 && seg[1] === 'queue') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
     sendJson(res, 200, await handleQueue(ws, url));
+    return;
+  }
+
+  if (seg[1] === 'action-items' && seg.length === 2) {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const body = await readApiBody(req, actorOverride);
+    const result = await handleCreateMiscActionItem(ws, body);
+    sendJson(res, result.status, result.payload);
     return;
   }
 

@@ -50,6 +50,19 @@ export function validateExport(data) {
   for (const g of data.goals) dup('goal', goalIds, g.id);
   for (const t of data.tasks) dup('task', taskIds, t.id);
   for (const i of data.action_items) dup('action_item', itemIds, i.id);
+  const miscByWorkspace = new Map();
+  for (const g of data.goals) {
+    if (g && g.is_misc === true) {
+      const key = g.workspace_id || '';
+      if (!miscByWorkspace.has(key)) miscByWorkspace.set(key, []);
+      miscByWorkspace.get(key).push(g.id);
+    }
+  }
+  for (const ids of miscByWorkspace.values()) {
+    if (ids.length > 1) {
+      errors.push(`workspace has more than one is_misc goal: ${ids.join(', ')}`);
+    }
+  }
 
   const taskById = new Map(data.tasks.map((t) => [t.id, t]));
   const childCounts = new Map();

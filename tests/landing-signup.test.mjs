@@ -233,7 +233,8 @@ test('first run: API keys prefill, step 1 checks after a key, checklist disappea
   assert.equal(withHeartbeat.status, 200, withHeartbeat.text);
   assert.doesNotMatch(withHeartbeat.text, /Connect your first agent/);
   assert.match(withHeartbeat.text, /<h2>Active goals/);
-  assert.match(withHeartbeat.text, /No goals yet\. Your agent creates them\./);
+  assert.match(withHeartbeat.text, /goal_misc_/);
+  assert.match(withHeartbeat.text, /One-off/);
   assert.match(withHeartbeat.text, /class="banner ok"/);
 
   db.prepare('UPDATE heartbeats SET ran_at = ? WHERE id = ?').run('2020-01-01T00:00:00.000Z', hbInfo.lastInsertRowid);

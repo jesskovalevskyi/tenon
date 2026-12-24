@@ -255,3 +255,65 @@ test('PATCH and transition responses include subtasks rollup for parent tasks', 
   assert.equal(trans.status, 200, trans.text);
   assert.deepEqual(trans.json.task.subtasks, expected);
 });
+
+test('Firestore server: Misc goal and one-call POST /api/action-items', async () => {
+  const goals = await api('GET', '/api/goals');
+  assert.equal(goals.status, 200, goals.text);
+  const miscGoals = goals.json.goals.filter((g) => g.is_misc);
+  assert.equal(miscGoals.length, 1);
+  const misc = miscGoals[0];
+  assert.equal(misc.id, 'goal_misc_ws_default');
+  assert.equal(misc.title, 'Misc');
+
+  const real = await api('POST', '/api/goals', { title: uniq('MiscFsReal'), outcome: 'O' });
+  assert.equal(real.status, 201, real.text);
+
+  const missing = await api('POST', '/api/action-items', { headline: 'H', question: 'Q?' });
+  assert.equal(missing.status, 400, missing.text);
+  assert.equal(missing.json.code, 'goal_id_required');
+  const wrong = await api('POST', '/api/action-items', {
+    goal_id: real.json.goal.id, headline: 'H', question: 'Q?',
+  });
+  assert.equal(wrong.status, 400, wrong.text);
+  assert.equal(wrong.json.code, 'use_task_action_items');
+
+  const dk = uniq('fs-misc-dk');
+  const created = await api('POST', '/api/action-items', {
+    goal_id: misc.id,
+    kind: 'decision',
+    headline: 'Approve the launch tweet',
+    question: 'Post this?',
+    options: ['Post it', 'Revise'],
+    recommendation: 'Post it',
+    needs_by: new Date(Date.now() + 3600_000).toISOString(),
+    if_missed: 'Hold',
+    dedupe_key: dk,
+    source: 'my-agent',
+    task_title: 'Post the launch tweet',
+    acceptance: 'Tweet posted or revision applied',
+    project: 'launch',
+  });
+  assert.equal(created.status, 201, created.text);
+  assert.deepEqual(created.json.goal, { id: misc.id, title: 'Misc', is_misc: true });
+  assert.equal(created.json.task.state, 'blocked_on_owner');
+  assert.equal(created.json.task.goal_id, misc.id);
+  assert.equal(created.json.task.owner_agent, 'my-agent');
+  assert.equal(created.json.task.project, 'launch');
+  assert.equal(created.json.action_item.status, 'open');
+  assert.equal(created.json.action_item.task_id, created.json.task.id);
+
+  const repeat = await api('POST', '/api/action-items', {
+    goal_id: misc.id, headline: 'Duplicate', question: 'Again?', dedupe_key: dk,
+  });
+  assert.equal(repeat.status, 200, repeat.text);
+  assert.equal(repeat.json.deduped, true);
+  assert.equal(repeat.json.action_item.id, created.json.action_item.id);
+  assert.equal(repeat.json.task.id, created.json.task.id);
+
+  const queue = await api('GET', '/api/queue');
+  assert.ok(queue.json.items.some((i) => i.id === created.json.action_item.id));
+  const detail = await api('GET', `/api/goals/${misc.id}`);
+  assert.equal(detail.status, 200, detail.text);
+  assert.equal(detail.json.goal.is_misc, true);
+  assert.ok(detail.json.tasks.some((t) => t.id === created.json.task.id));
+});

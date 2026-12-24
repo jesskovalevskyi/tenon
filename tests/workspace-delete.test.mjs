@@ -102,7 +102,7 @@ async function assertDeleteContract(store, label, { verifyGone, verifyOtherIntac
   assert.equal(dry.dry_run, true, `${label}: dry run flag`);
   assert.equal(dry.workspace.id, 'ws_del');
   assert.equal(dry.deleted.tasks, 1, `${label}: dry run counts tasks`);
-  assert.equal(dry.deleted.goals, 1, `${label}: dry run counts goals`);
+  assert.equal(dry.deleted.goals, 2, `${label}: dry run counts goals`);
   assert.equal(dry.deleted.action_items, 1, `${label}: dry run counts action items`);
   assert.equal(dry.deleted.task_events >= 1, true, `${label}: dry run counts task events`);
   assert.equal(dry.deleted.goal_events >= 1, true, `${label}: dry run counts goal events`);
@@ -128,7 +128,7 @@ async function assertDeleteContract(store, label, { verifyGone, verifyOtherIntac
   assert.equal(result.dry_run, false, `${label}: real delete`);
   assert.equal(result.workspace.id, 'ws_del');
   assert.equal(result.deleted.tasks, 1);
-  assert.equal(result.deleted.goals, 1);
+  assert.equal(result.deleted.goals, 2);
   assert.equal(result.deleted.action_items, 1);
   assert.equal(result.deleted.members, 1);
   assert.equal(result.deleted.invites, 1);
@@ -196,7 +196,7 @@ test('SQLite store: workspace delete contract', async () => {
       },
       verifyOtherIntact: async (s, wid) => {
         const ws = s.forWorkspace(wid);
-        assert.equal((await ws.listGoals()).length, 1);
+        assert.equal((await ws.listGoals()).length, 2);
         assert.equal((await ws.listTasks({})).length, 1);
         assert.equal((await s.listMembers(wid)).length, 1);
         assert.equal((await s.listApiKeys(wid)).length, 1);

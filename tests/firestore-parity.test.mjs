@@ -87,12 +87,14 @@ test('SQLite and Firestore produce identical API payloads for the same fixture',
   try {
     const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
     await sqlite.init();
-    const sqliteWs = sqlite.forWorkspace();
+    const t0 = '2026-12-21T09:00:00.000Z';
+    await sqlite.createWorkspace({ id: 'ws_parity', name: 'Parity', slug: 'parity', now: t0 });
+    const sqliteWs = sqlite.forWorkspace('ws_parity');
 
     const fake = new FakeFirestore();
     const firestore = await createFirestoreStore({ client: fake });
     await firestore.init();
-    await firestore.createWorkspace({ id: 'ws_parity', name: 'Parity', slug: 'parity' });
+    await firestore.createWorkspace({ id: 'ws_parity', name: 'Parity', slug: 'parity', now: t0 });
     const fsWs = firestore.forWorkspace('ws_parity');
 
     await buildFixture(sqliteWs);
