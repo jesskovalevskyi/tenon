@@ -4,6 +4,8 @@
 //   node scripts/admin.mjs create-workspace --name "Acme" --slug acme --owner-email owner@example.com
 //   node scripts/admin.mjs ensure-workspace [--id ws_default] [--name Default] [--slug default]
 //   node scripts/admin.mjs reconcile --workspace ws_default
+//   node scripts/admin.mjs delete-workspace --workspace acme --confirm acme --actor ops@example.com
+//   node scripts/admin.mjs delete-workspace --workspace acme --dry-run
 //
 // Store is selected by TENON_STORE (sqlite default, or firestore with TENON_FIRESTORE_PROJECT).
 // Arguments are validated before opening the store.
@@ -126,6 +128,45 @@ export async function runReconcile(store, opts = {}) {
   throw new Error('reconcile requires TENON_STORE=firestore');
 }
 
+export function validateDeleteWorkspaceArgs(opts = {}) {
+  const workspace = String(opts.workspace || '').trim();
+  if (!workspace) throw new Error('--workspace is required (slug or id)');
+  const dryRun = Boolean(opts.dryRun);
+  const confirm = opts.confirm === undefined || opts.confirm === null ? '' : String(opts.confirm).trim();
+  if (!dryRun && !confirm) {
+    throw new Error('--confirm <slug-or-id> is required (or pass --dry-run)');
+  }
+  if (opts.actor !== undefined && !String(opts.actor).trim()) {
+    throw new Error('--actor must be non-empty');
+  }
+  return { workspace, dryRun, confirm };
+}
+
+// Hard-delete a workspace and its tenant data. Requires either --dry-run or a typed
+// --confirm matching the resolved workspace id or slug. The default workspace is
+// protected unless --allow-default is passed.
+export async function runDeleteWorkspace(store, opts = {}) {
+  const { workspace: workspaceRef, dryRun, confirm } = validateDeleteWorkspaceArgs(opts);
+  const workspace = await store.resolveWorkspace(workspaceRef);
+  if (!workspace) throw new Error(`Workspace not found: ${workspaceRef}`);
+  if (!dryRun) {
+    const matches = confirm === workspace.id
+      || confirm.toLowerCase() === String(workspace.slug || '').toLowerCase();
+    if (!matches) {
+      throw new Error(`--confirm must match the workspace id or slug (${workspace.id} / ${workspace.slug})`);
+    }
+  }
+  if (workspace.id === DEFAULT_WORKSPACE_ID && !opts.allowDefault) {
+    throw new Error('Refusing to delete the default workspace without --allow-default');
+  }
+  return store.deleteWorkspace(workspace.id, {
+    actor: opts.actor ? String(opts.actor).trim() : 'admin-cli',
+    requestId: opts.requestId ? String(opts.requestId).trim() : null,
+    dryRun,
+    now: nowIso(),
+  });
+}
+
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   const args = { command };
@@ -141,6 +182,11 @@ function parseArgs(argv) {
     else if (a === '--email') args.email = rest[++i];
     else if (a === '--role') args.role = rest[++i];
     else if (a === '--invited-by') args.invitedBy = rest[++i];
+    else if (a === '--confirm') args.confirm = rest[++i];
+    else if (a === '--dry-run') args.dryRun = true;
+    else if (a === '--allow-default') args.allowDefault = true;
+    else if (a === '--actor') args.actor = rest[++i];
+    else if (a === '--request-id') args.requestId = rest[++i];
     else if (a === '--help' || a === '-h') args.help = true;
     else throw new Error(`Unknown argument: ${a}`);
   }
@@ -151,7 +197,9 @@ const USAGE = `Usage:
   admin.mjs create-workspace --name NAME --slug SLUG --owner-email EMAIL [--id ws_...]
   admin.mjs create-invite --workspace SLUG_OR_ID --email EMAIL [--role owner|member]
   admin.mjs ensure-workspace [--id ws_default] [--name Default] [--slug default]
-  admin.mjs reconcile --workspace ws_default`;
+  admin.mjs reconcile --workspace ws_default
+  admin.mjs delete-workspace --workspace SLUG_OR_ID --confirm SLUG_OR_ID --actor ACTOR [--request-id ID]
+  admin.mjs delete-workspace --workspace SLUG_OR_ID --dry-run`;
 
 async function createStore() {
   const kind = String(process.env.TENON_STORE || 'sqlite').toLowerCase();
@@ -169,7 +217,7 @@ async function createStore() {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (args.help || !['create-workspace', 'create-invite', 'ensure-workspace', 'reconcile'].includes(args.command)) {
+  if (args.help || !['create-workspace', 'create-invite', 'ensure-workspace', 'reconcile', 'delete-workspace'].includes(args.command)) {
     console.log(USAGE);
     process.exit(args.help ? 0 : 1);
   }
@@ -178,6 +226,7 @@ async function main() {
   else if (args.command === 'create-invite') validateCreateInviteArgs(args);
   else if (args.command === 'ensure-workspace') validateEnsureWorkspaceArgs(args);
   else if (args.command === 'reconcile') validateReconcileArgs(args);
+  else if (args.command === 'delete-workspace') validateDeleteWorkspaceArgs(args);
 
   const store = await createStore();
   try {
@@ -185,7 +234,8 @@ async function main() {
     if (args.command === 'create-workspace') result = await runCreateWorkspace(store, args);
     else if (args.command === 'create-invite') result = await runCreateInvite(store, args);
     else if (args.command === 'ensure-workspace') result = await runEnsureWorkspace(store, args);
-    else result = await runReconcile(store, args);
+    else if (args.command === 'reconcile') result = await runReconcile(store, args);
+    else result = await runDeleteWorkspace(store, args);
     console.log(JSON.stringify(result, null, 2));
   } finally {
     await store.close();

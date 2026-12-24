@@ -19,9 +19,13 @@ Date: 2026-12-22. Source review: `security/reviews/tenon-hosted-pentest-2026-12-
 - **Audit trail (T7):** append-only `audit_events` (SQLite table / Firestore collection)
   records `auth.login`, `auth.login_denied`, `session.revoke`, `invite.create`,
   `invite.claim`, `invite.revoke`, `key.create`, `key.revoke`, `member.role`,
-  `member.remove`, and `workspace.rename` with actor, workspace, target, IP, request id,
+  `member.remove`, `workspace.rename`, and `workspace.delete` with actor, workspace, target, IP, request id,
   and timestamp. Events never contain key material, hashes, session ids, or CSRF tokens.
   Login denials record only an HMAC email fingerprint, never the address.
+- **Workspace deletion:** `scripts/admin.mjs delete-workspace` hard-deletes a workspace's
+  tenant data (goals, tasks, action items, events, heartbeats, memberships, invites, keys,
+  slug lock) and appends a `workspace.delete` audit event. Operator-run from a checkout;
+  procedure, retained-data notes and verification are in `docs/workspace-delete-runbook.md`.
 - **Audit retention (12 months):** `pruneAuditEvents` runs in the 10-minute maintenance
   job in both deployments and deletes `audit_events` whose `created_at` is older than 12
   months (calendar months, batched at 500 rows per batch, up to 20 batches per run). The

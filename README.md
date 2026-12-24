@@ -312,6 +312,19 @@ node scripts/admin.mjs create-workspace --name "Acme" --slug acme --owner-email 
 
 Creates the workspace, slug lock, and pending owner invite in one transaction.
 
+### Workspace deletion CLI
+
+Hard-deletes a workspace and its tenant data and writes a `workspace.delete` audit event.
+Dry run first; `--confirm` must repeat the workspace slug or id:
+
+```bash
+node scripts/admin.mjs delete-workspace --workspace acme --dry-run
+node scripts/admin.mjs delete-workspace --workspace acme --confirm acme --actor ops@example.com
+```
+
+See [docs/workspace-delete-runbook.md](./docs/workspace-delete-runbook.md) for the full hosted
+procedure, what is retained, verification and failure handling.
+
 ### Firestore tests
 
 The main Firestore suite uses an injectable client and an in-memory fake (`tests/helpers/fake-firestore.mjs`) because the Firestore emulator needs Java, which is not available in this environment. `tests/firestore-emulator.test.mjs` is skipped unless `FIRESTORE_EMULATOR_HOST` is set; with the emulator and `npm install` available in CI it exercises the same adapter through the real Admin SDK.
