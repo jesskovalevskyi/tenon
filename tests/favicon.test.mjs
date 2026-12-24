@@ -159,6 +159,7 @@ test('logo.svg carries the mark and the Tenon wordmark', async () => {
 
 const PAGES = [
   { path: '/', label: 'landing' },
+  { path: '/signup', label: '/signup' },
   { path: '/login', label: '/login' },
   { path: '/privacy', label: '/privacy' },
   { path: '/terms', label: '/terms' },
@@ -203,9 +204,9 @@ test('docs markdown is unchanged and does not get HTML asset markup', async () =
 
 test('public header marks the current tab and keeps secondary links in the footer', async () => {
   const landing = await req('GET', '/');
-  assert.match(landing.text, /<a href="\/" aria-current="page">Home<\/a>/);
   assert.match(landing.text, /<a href="\/agents\.md">Agent docs<\/a>/);
-  assert.match(landing.text, /<a href="\/skill\.md">Skill<\/a>/);
+  assert.match(landing.text, /<a href="\/skill\.md">Agent skill<\/a>/);
+  assert.match(landing.text, /<a class="signin" href="\/login">Sign in<\/a>/);
   assert.doesNotMatch(landing.text, /class="overflow-menu"/);
   assert.match(landing.text, /<footer>[\s\S]*<a href="\/privacy">Privacy<\/a>/);
 
@@ -220,6 +221,7 @@ test('every HTML route links the favicon and apple-touch-icon', async () => {
   const routes = [
     // public pages
     { path: '/', label: 'landing' },
+    { path: '/signup', label: '/signup' },
     { path: '/login', label: '/login' },
     { path: '/privacy', label: '/privacy' },
     { path: '/terms', label: '/terms' },

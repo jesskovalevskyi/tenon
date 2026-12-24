@@ -186,7 +186,7 @@ test('anonymous requests: hosted health, login page, redirects, API 401', async 
   const root = await req('GET', '/');
   assert.equal(root.status, 200);
   assert.match(root.headers.get('content-type'), /text\/html/);
-  assert.match(root.text, /<h1[^>]*>Tenon<\/h1>/);
+  assert.match(root.text, /<h1>One queue for everything blocked on you\.<\/h1>/);
   assert.match(root.text, /Sign in with Google/);
   assertSecurityHeaders(root, 'landing /');
 
@@ -207,7 +207,8 @@ test('anonymous requests: hosted health, login page, redirects, API 401', async 
   const loginPage = await req('GET', '/login');
   assert.equal(loginPage.status, 200);
   assert.match(loginPage.text, /\/auth\/google\/start/);
-  assert.match(loginPage.text, /personal workspace/i);
+  assert.match(loginPage.text, /Open your workspace and your queue\./);
+  assert.match(loginPage.text, /New to Tenon\? <a href="\/signup">Create a workspace<\/a>/);
   assert.match(loginPage.text, /Sign in with Google/);
   assert.doesNotMatch(loginPage.text, /invite-only/i);
   assertSecurityHeaders(loginPage, '/login');
@@ -399,7 +400,7 @@ test('public skill doc is unauthenticated and linked from landing and agents doc
 
   const landing = await req('GET', '/');
   assert.equal(landing.status, 200);
-  assert.match(landing.text, /<a href="\/agents\.md">Agent docs<\/a>\s*<a href="\/skill\.md">Skill<\/a>/);
+  assert.match(landing.text, /<a href="\/agents\.md">Agent docs<\/a>\s*<a href="\/skill\.md">Agent skill<\/a>/);
 
   const agents = await req('GET', '/agents.md');
   assert.equal(agents.status, 200);
@@ -499,7 +500,7 @@ test('login shows sign-in acceptance line linking Terms and Privacy', async () =
   assert.match(loginPage.text, /<a href="\/terms">Terms<\/a>/);
   assert.match(
     loginPage.text,
-    /<p>By signing in, you agree to the <a href="\/terms">Terms of Service<\/a> and <a href="\/privacy">Privacy Policy<\/a>\.<\/p>/,
+    /<p class="fine">By signing in, you agree to the <a href="\/terms">Terms of Service<\/a> and <a href="\/privacy">Privacy Policy<\/a>\.<\/p>/,
   );
   const buttonAt = loginPage.text.indexOf('Sign in with Google');
   const acceptanceAt = loginPage.text.indexOf('By signing in, you agree to the');

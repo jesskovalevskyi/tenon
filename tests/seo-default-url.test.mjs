@@ -50,6 +50,7 @@ test('canonical, robots, and sitemap default to https://tenon.page', async () =>
   const locs = [...sitemap.text.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
   assert.deepEqual(locs, [
     'https://tenon.page/',
+    'https://tenon.page/signup',
     'https://tenon.page/login',
     'https://tenon.page/agents.md',
     'https://tenon.page/privacy',

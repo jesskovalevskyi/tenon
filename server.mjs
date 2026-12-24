@@ -153,6 +153,7 @@ const ASSET_FAVICON_SVG = fs.readFileSync(new URL('./assets/favicon.svg', import
 const ASSET_FAVICON_ICO = fs.readFileSync(new URL('./assets/favicon.ico', import.meta.url));
 const ASSET_APPLE_TOUCH_ICON = fs.readFileSync(new URL('./assets/apple-touch-icon.png', import.meta.url));
 const ASSET_LOGO_SVG = fs.readFileSync(new URL('./assets/logo.svg', import.meta.url));
+const ASSET_TENON_LOOP = fs.readFileSync(new URL('./assets/tenon-loop.svg', import.meta.url));
 const FAVICON_LINKS = `<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
@@ -162,6 +163,7 @@ const PUBLIC_ASSETS = Object.assign(Object.create(null), {
   'favicon.ico': { body: ASSET_FAVICON_ICO, type: 'image/x-icon' },
   'apple-touch-icon.png': { body: ASSET_APPLE_TOUCH_ICON, type: 'image/png' },
   'logo.svg': { body: ASSET_LOGO_SVG, type: 'image/svg+xml; charset=utf-8' },
+  'tenon-loop.svg': { body: ASSET_TENON_LOOP, type: 'image/svg+xml; charset=utf-8' },
 });
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
 const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
@@ -170,7 +172,8 @@ const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
 const SITE_URL = PUBLIC_URL || 'https://tenon.page';
 const SITEMAP_LASTMOD = '2026-12-22';
 const SEO_DESCRIPTIONS = {
-  landing: 'Tenon is a task service for people working with AI agents: goals, tasks, sub-tasks, action items blocked on a person, and heartbeats agents call.',
+  landing: 'Your AI agents keep their work in Tenon. When one needs a decision, it files one action item with the question, options and deadline — you answer from one queue.',
+  signup: 'Sign in with Google to create a free Tenon workspace for you and your agents.',
   login: 'Sign in to Tenon with Google to open your workspace and see everything blocked on you.',
   privacy: 'How Tenon collects, uses, and protects your data: account details, workspace content, cookies, and your privacy choices.',
   terms: 'The terms governing use of Tenon at tenon.page and the Tenon API, including accounts, acceptable use, and liability.',
@@ -587,6 +590,131 @@ const PAGE_CSS = `
     .overflow-menu { margin-left: auto; }
     .overflow-panel { left: auto; right: 0; }
   }
+  .consent-banner .btn { background: #fff; border: 1px solid #D1D5DB; color: #0F172A; font-weight: 600; min-height: 44px; }
+  .consent-banner .btn:hover { background: #F9FAFB; }
+  .consent-banner a { display: inline-flex; align-items: center; min-height: 44px; }
+  body:has(.consent-banner:not([hidden])) { padding-bottom: 120px; }
+  .setup { background: #fff; border: 1px solid #E5E7EB; border-left: 4px solid #F5A524; border-radius: 12px; padding: 18px 20px 14px; margin: 16px 0; box-shadow: 0 1px 2px rgba(0,0,0,.05); }
+  .setup h2 { margin: 0 0 4px; font-size: 1.05rem; display: block; }
+  .setup-sub { margin: 0 0 14px; color: #4B5563; font-size: .9rem; }
+  .setup-steps { list-style: none; margin: 0; padding: 0; }
+  .setup-steps li { display: flex; gap: 12px; align-items: flex-start; padding: 12px 0; border-top: 1px solid #F1F5F9; }
+  .step-n { flex: 0 0 24px; width: 24px; height: 24px; border-radius: 999px; background: #0F172A; color: #fff; font-size: .78rem; font-weight: 700; display: flex; align-items: center; justify-content: center; margin-top: 1px; }
+  .step-n.step-done { background: #DCFCE7; color: #166534; }
+  .step-body { flex: 1; min-width: 0; }
+  .step-body strong { display: block; font-size: .95rem; }
+  .step-body p { margin: 2px 0 0; color: #4B5563; font-size: .86rem; line-height: 1.45; }
+  .step-body .url { display: inline-block; margin-top: 6px; background: #F1F5F9; border: 1px solid #E5E7EB; border-radius: 6px; padding: 3px 7px; font-size: .82rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .step-body .url .url-path { display: inline-block; }
+  .setup-steps .btn { flex: 0 0 auto; margin-top: 2px; min-height: 44px; padding: 10px 14px; }
+  .setup-steps .btn.primary { background: #F5A524; color: #0F172A; border-color: #F5A524; }
+  .setup-steps .btn.primary:hover { background: #E0961A; }
+  .setup-steps .btn:focus-visible, .setup-foot a:focus-visible { outline: 2px solid #0F172A; outline-offset: 2px; }
+  .step-pending .step-n { background: #E5E7EB; color: #4B5563; }
+  .step-pending strong { color: #4B5563; }
+  .setup-foot { margin: 6px 0 0; font-size: .85rem; }
+  .setup-foot a { color: #0F172A; font-weight: 600; }
+  @media (max-width: 520px) {
+    .setup-steps li { flex-wrap: wrap; }
+    .setup-steps .btn { margin-left: 36px; }
+    .step-body { flex: 1 1 60%; }
+  }
+  .landing-page, .signup-page {
+    --ink: #0F172A; --amber: #F5A524; --amber-hover: #E0961A; --amber-active: #C98512;
+    --muted: #4B5563; --border: #E5E7EB; --bg: #F4F5F7; --surface: #FFFFFF;
+    padding: 0; background: var(--bg); color: var(--ink);
+  }
+  .landing-main { max-width: 1040px; margin: 0 auto; padding: 0 20px; }
+  .landing-page a { color: inherit; }
+  .landing-page a:focus-visible, .landing-page button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .landing-page .site-header { border-bottom: 0; margin: 0; padding: 22px 0; display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
+  .landing-page .site-brand img { width: 160px; height: auto; }
+  .landing-page .site-tabs { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .landing-page .site-tabs a { display: inline-flex; align-items: center; min-height: 44px; padding: 10px 12px; border-radius: 8px; border-bottom: 0; text-decoration: none; font-weight: 600; font-size: .95rem; color: var(--muted); }
+  .landing-page .site-tabs a:hover { color: var(--ink); background: #E9EBEF; }
+  .landing-page .site-tabs a.signin { color: var(--ink); border: 1px solid #D1D5DB; background: #fff; padding: 10px 16px; }
+  .landing-page .hero { display: grid; grid-template-columns: 1.05fr .95fr; gap: 48px; align-items: center; padding: 36px 0 28px; }
+  .landing-page h1 { font-size: 2.2rem; line-height: 1.14; letter-spacing: -.02em; margin: 0 0 16px; }
+  .landing-page .lead { font-size: 1.08rem; line-height: 1.55; color: #374151; margin: 0 0 26px; max-width: 34em; }
+  .landing-page .cta { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+  .landing-page .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 12px 22px; border-radius: 10px; background: var(--amber); color: var(--ink); font-weight: 700; font-size: 1.05rem; text-decoration: none; border: 0; cursor: pointer; }
+  .landing-page .btn:hover { background: var(--amber-hover); }
+  .landing-page .btn:active { background: var(--amber-active); }
+  .landing-page .quiet { display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; font-size: .95rem; color: var(--muted); text-decoration: none; border-bottom: 1px solid #CBD5E1; padding-bottom: 2px; }
+  .landing-page .micro { margin: 14px 0 0; font-size: .88rem; color: var(--muted); }
+  .landing-page .graphic img { display: block; width: 100%; max-width: 480px; height: auto; }
+  .landing-page .landing-section { padding: 34px 0; }
+  .landing-page h2 { font-size: 1.5rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -.01em; display: block; }
+  .landing-page .sub { color: var(--muted); margin: 0 0 22px; max-width: 46em; font-size: 1rem; }
+  .landing-page .three, .landing-page .kinds { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+  .landing-page .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px; margin: 0; box-shadow: none; }
+  .landing-page .card h3 { font-size: 1rem; margin: 0 0 6px; }
+  .landing-page .card p { margin: 0; font-size: .92rem; color: #374151; line-height: 1.5; }
+  .landing-page .kind { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
+  .landing-page .kind .tag { display: inline-block; font-size: .72rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; padding: 4px 9px; border-radius: 999px; background: #F1F5F9; margin-bottom: 10px; }
+  .landing-page .kind.decision .tag { background: #FEF3C7; }
+  .landing-page .kind p { margin: 0; font-size: .92rem; color: #374151; }
+  .landing-page .agent { background: var(--ink); color: #fff; border-radius: 16px; padding: 30px 32px; display: grid; grid-template-columns: 1.1fr .9fr; gap: 28px; align-items: center; }
+  .landing-page .agent h2 { color: #fff; margin: 0 0 10px; }
+  .landing-page .agent p { color: #CBD5E1; margin: 0; font-size: .95rem; line-height: 1.55; }
+  .landing-page .agent a:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
+  .landing-page .cmd { display: block; background: #1E293B; border: 1px solid #334155; border-radius: 10px; padding: 14px 16px; font: 600 .95rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: #E2E8F0; overflow-wrap: anywhere; text-decoration: none; min-height: 44px; }
+  .landing-page .cmd span { color: #94A3B8; }
+  .landing-page .final { text-align: center; padding: 44px 0 12px; }
+  .landing-page .final h2 { font-size: 1.7rem; margin-bottom: 10px; }
+  .landing-page .final p { color: var(--muted); margin: 0 0 22px; }
+  .landing-page footer { margin: 28px 0 0; padding: 0 0 40px; color: var(--muted); font-size: .85rem; }
+  .landing-page footer a { display: inline-flex; align-items: center; min-height: 44px; color: var(--muted); text-decoration: none; margin-right: 18px; }
+  .landing-page footer a:hover { color: var(--ink); text-decoration: underline; }
+  .landing-page .mobile-nav-link { display: none; }
+  @media (max-width: 760px) {
+    .landing-page .hero { grid-template-columns: 1fr; gap: 28px; padding-top: 18px; }
+    .landing-page h1 { font-size: 1.85rem; }
+    .landing-page .three, .landing-page .kinds { grid-template-columns: 1fr; }
+    .landing-page .agent { grid-template-columns: 1fr; padding: 24px 20px; }
+    .landing-page .cta { flex-direction: column; align-items: stretch; gap: 12px; }
+    .landing-page .cta .btn { width: 100%; }
+    .landing-page .quiet { align-self: flex-start; }
+  }
+  @media (max-width: 599px) {
+    .landing-page .site-tabs a:not(.signin) { display: none; }
+    .landing-page .mobile-nav-link { display: inline-flex; }
+    .landing-page .site-brand img { width: 140px; }
+  }
+  .signup-main { max-width: 880px; margin: 0 auto; padding: 0 20px; }
+  .signup-page a { color: inherit; }
+  .signup-page a:focus-visible, .signup-page button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .signup-page .site-header { border-bottom: 0; margin: 0; padding: 22px 0; display: flex; align-items: center; gap: 20px; }
+  .signup-page .site-brand img { width: 160px; height: auto; }
+  .signup-page .site-tabs { margin-left: auto; }
+  .signup-page .site-tabs a { display: inline-flex; align-items: center; min-height: 44px; padding: 10px 14px; border-radius: 8px; border: 1px solid #D1D5DB; background: #fff; color: var(--ink); font-weight: 600; font-size: .95rem; text-decoration: none; }
+  .signup-page .site-tabs a:hover { background: #F1F5F9; }
+  .signup-page .signup-card { max-width: 460px; margin: 26px auto 48px; background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 30px 30px 26px; box-shadow: 0 1px 2px rgba(15,23,42,.05); }
+  .signup-page h1 { font-size: 1.7rem; line-height: 1.15; letter-spacing: -.01em; margin: 0 0 8px; }
+  .signup-page .sub { color: #374151; margin: 0 0 20px; font-size: .98rem; }
+  .signup-page .promises { list-style: none; margin: 0 0 22px; padding: 0; }
+  .signup-page .promises li { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; font-size: .95rem; }
+  .signup-page .tick { flex: 0 0 18px; width: 18px; height: 18px; border-radius: 999px; background: #FEF3C7; display: flex; align-items: center; justify-content: center; margin-top: 3px; }
+  .signup-page .tick svg { width: 10px; height: 10px; }
+  .signup-page .btn { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; min-height: 50px; border-radius: 10px; background: var(--amber); color: var(--ink); font-weight: 700; font-size: 1.02rem; text-decoration: none; border: 0; cursor: pointer; }
+  .signup-page .btn:hover { background: var(--amber-hover); }
+  .signup-page .btn:active { background: var(--amber-active); }
+  .signup-page .btn[aria-disabled="true"] { opacity: .75; pointer-events: none; }
+  .signup-page .fine { margin: 12px 0 0; font-size: .84rem; color: var(--muted); line-height: 1.45; }
+  .signup-page .fine a { color: var(--ink); }
+  .signup-page hr { border: 0; border-top: 1px solid var(--border); margin: 22px 0 16px; }
+  .signup-page .alt { text-align: center; font-size: .92rem; color: var(--muted); margin: 0; }
+  .signup-page .alt a { color: var(--ink); font-weight: 600; }
+  .signup-page .invite { margin: 14px 0 0; text-align: center; font-size: .84rem; color: var(--muted); }
+  .signup-page .signin-error { margin: 0 0 12px; padding: 10px 12px; border-radius: 8px; background: #fee2e2; border: 1px solid #fecaca; color: #991b1b; font-size: .9rem; font-weight: 600; }
+  .signup-page footer { max-width: 460px; margin: 0 auto 40px; color: var(--muted); font-size: .85rem; }
+  .signup-page footer a { display: inline-flex; align-items: center; min-height: 44px; color: var(--muted); margin-right: 18px; text-decoration: none; }
+  .signup-page footer a:hover { color: var(--ink); text-decoration: underline; }
+  @media (max-width: 520px) {
+    .signup-page .signup-card { padding: 24px 20px 22px; border-radius: 12px; }
+    .signup-page h1 { font-size: 1.5rem; }
+    .signup-page .site-brand img { width: 140px; }
+  }
 `;
 
 const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped']);
@@ -891,8 +1019,8 @@ const CONSENT_BANNER_HTML = (GTM_ID || GA_ID)
   ? `<section class="consent-banner" id="tenon-consent-banner" role="region" aria-label="Cookie consent">
   <p>We use Google Analytics to understand how this site is used. You can accept or keep only the cookies needed to sign in.</p>
   <div class="consent-actions">
-    <button type="button" class="btn primary" data-consent="granted">Accept analytics</button>
-    <button type="button" class="btn" data-consent="denied">Necessary only</button>
+    <button type="button" class="btn consent-btn" data-consent="granted">Accept analytics</button>
+    <button type="button" class="btn consent-btn" data-consent="denied">Necessary only</button>
     <a href="/privacy">Privacy</a>
   </div>
 </section>`
@@ -938,20 +1066,28 @@ const CONSENT_JS = `(function () {
   if (choice === 'denied') clearAnalyticsCookies();
   function init() {
     var banner = document.getElementById('tenon-consent-banner');
+    function syncSpace() {
+      if (!banner || !document.body) return;
+      document.body.style.paddingBottom = banner.hidden ? '' : (banner.offsetHeight + 12) + 'px';
+    }
     if (banner) {
       if (choice === 'granted' || choice === 'denied') banner.hidden = true;
+      syncSpace();
+      if (typeof window.addEventListener === 'function') window.addEventListener('resize', syncSpace);
       var accept = banner.querySelector('[data-consent="granted"]');
       var necessary = banner.querySelector('[data-consent="denied"]');
       if (accept) accept.addEventListener('click', function () {
         save('granted');
         updateConsent('granted');
         banner.hidden = true;
+        syncSpace();
       });
       if (necessary) necessary.addEventListener('click', function () {
         save('denied');
         updateConsent('denied');
         clearAnalyticsCookies();
         banner.hidden = true;
+        syncSpace();
       });
     }
     var links = document.querySelectorAll('[data-cookie-settings]');
@@ -962,6 +1098,7 @@ const CONSENT_JS = `(function () {
         clear();
         choice = null;
         banner.hidden = false;
+        syncSpace();
       });
     }
   }
@@ -969,6 +1106,67 @@ const CONSENT_JS = `(function () {
     document.addEventListener('DOMContentLoaded', init);
   } else {
     init();
+  }
+})();
+`;
+
+const TENON_UI_JS = `(function () {
+  'use strict';
+  var googleButtons = document.querySelectorAll('[data-google-start]');
+  for (var i = 0; i < googleButtons.length; i++) {
+    (function (btn) {
+      btn.addEventListener('click', function (event) {
+        if (btn.getAttribute('data-busy') === '1') {
+          event.preventDefault();
+          return;
+        }
+        btn.setAttribute('data-busy', '1');
+        btn.setAttribute('aria-busy', 'true');
+        btn.setAttribute('aria-disabled', 'true');
+        btn.textContent = 'Opening Google…';
+      });
+    })(googleButtons[i]);
+  }
+  var copyButtons = document.querySelectorAll('[data-copy-link]');
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'absolute';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        ok ? resolve() : reject(new Error('copy failed'));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+  for (var j = 0; j < copyButtons.length; j++) {
+    (function (btn) {
+      btn.addEventListener('click', function () {
+        var url = btn.getAttribute('data-copy-link');
+        var status = document.querySelector('[data-copy-status]');
+        var original = btn.textContent;
+        copyText(url).then(function () {
+          if (status) status.textContent = 'Copied';
+          btn.textContent = 'Copied';
+          setTimeout(function () {
+            if (status) status.textContent = '';
+            btn.textContent = original;
+          }, 2000);
+        }).catch(function () {
+          if (status) status.textContent = 'Could not copy';
+        });
+      });
+    })(copyButtons[j]);
   }
 })();
 `;
@@ -992,12 +1190,9 @@ function queueItemHtml(item, returnPath, ctx = {}) {
 }
 
 function heartbeatBanner(hb) {
+  if (!hb.last_heartbeat) return '';
   return hb.stale
-    ? `<div class="banner stale">${
-        hb.last_heartbeat
-          ? `Chief of Staff has not checked since ${esc(fmtTime(hb.last_heartbeat.ran_at))} (${esc(fmtAge(hb.age_seconds))}).`
-          : 'Chief of Staff has not checked yet — no heartbeat recorded.'
-      }</div>`
+    ? `<div class="banner stale">Chief of Staff has not checked since ${esc(fmtTime(hb.last_heartbeat.ran_at))} (${esc(fmtAge(hb.age_seconds))}).</div>`
     : `<div class="banner ok">Chief of Staff checked ${esc(fmtAge(hb.age_seconds))} (${esc(fmtTime(hb.last_heartbeat.ran_at))}).</div>`;
 }
 
@@ -1010,6 +1205,8 @@ async function renderPage(ws, url, ctx = {}) {
   const goals = [];
   for (const row of goalRows) goals.push(await goalWithRollup(ws, row));
   const tasks = await ws.listAllTasksOrdered();
+  const keys = ctx.workspace ? await store.listApiKeys(ctx.workspace.id) : [];
+  const isFirstRun = goals.length === 0 && tasks.length === 0 && !hb.last_heartbeat;
 
   const banner = heartbeatBanner(hb);
 
@@ -1039,7 +1236,13 @@ async function renderPage(ws, url, ctx = {}) {
           ${blockedItems}
         </div>`;
       }).join('')
-    : '<div class="empty">No active goals yet.</div>';
+    : '<div class="empty">No goals yet. Your agent creates them.</div>';
+
+  const setupHtml = isFirstRun ? firstRunSetupHtml(base, keys.length > 0) : '';
+  const goalsBlockHtml = isFirstRun
+    ? setupHtml
+    : `<h2>Active goals <span class="count">${goals.length}</span></h2>
+  ${goalsHtml}`;
 
   const tasksHtml = tasks.length
     ? tasks.map((t) => {
@@ -1073,16 +1276,17 @@ ${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx, 'goals')}
   <h1>Goals</h1>
-  <div class="sub">Answer, defer, or drop items · refreshed every 60s · other edits stay in chat</div>
+  <div class="sub">What your agents are working on. They create the goals; you answer the queue.</div>
   ${banner}
   ${flash}
 
-  <h2>Active goals <span class="count">${goals.length}</span></h2>
-  ${goalsHtml}
+  ${goalsBlockHtml}
 
   <div class="card decisions-cta">
     <a class="goal-title" href="${base}/decisions">Decisions <span class="count">${queue.length}</span></a>
-    <div class="meta">${queue.length ? `${queue.length} open ${queue.length === 1 ? 'item' : 'items'} waiting on you` : 'Nothing is waiting on you'} · answer, defer, or drop items on the Decisions tab</div>
+    <div class="meta">${queue.length
+      ? `${queue.length} open ${queue.length === 1 ? 'item' : 'items'} waiting on you · answer, defer, or drop items on the Decisions tab`
+      : 'Nothing is waiting on you yet. When an agent needs a decision, an action, or an answer, it appears here.'}</div>
   </div>
 
   <details>
@@ -1104,8 +1308,50 @@ ${ANALYTICS_BODY_HTML}
 </main>
 ${CONSENT_BANNER_HTML}
 ${REFRESH_SCRIPT}
+<script src="/assets/tenon-ui.js" defer></script>
 </body>
 </html>`;
+}
+
+function firstRunSetupHtml(base, hasKey) {
+  const step1Number = hasKey
+    ? '<span class="step-n step-done" aria-hidden="true">✓</span>'
+    : '<span class="step-n" aria-hidden="true">1</span>';
+  const step1Action = hasKey
+    ? ''
+    : `<a class="btn primary" href="${esc(base)}/settings/keys?label=my-agent">Create key</a>`;
+  return `<section class="setup" aria-labelledby="setup-h">
+    <h2 id="setup-h">Connect your first agent</h2>
+    <p class="setup-sub">Tenon is empty until an agent starts working in it. Two steps, about a minute.</p>
+    <ol class="setup-steps">
+      <li${hasKey ? ' class="step-done"' : ''}>
+        ${step1Number}
+        <div class="step-body">
+          <strong>Create an API key</strong>
+          <p>Your agent sends it on every call. You can revoke it later.</p>
+        </div>
+        ${step1Action}
+      </li>
+      <li>
+        <span class="step-n" aria-hidden="true">2</span>
+        <div class="step-body">
+          <strong>Give your agent the onboarding doc</strong>
+          <p>It is written for the agent: create goals, claim tasks, file one action item when it needs you.</p>
+          <code class="url"><span class="url-origin">https://tenon.page</span><span class="url-path">/agents.md</span></code>
+        </div>
+        <button class="btn" type="button" data-copy-link="https://tenon.page/agents.md">Copy link</button>
+        <span class="sr-only" aria-live="polite" data-copy-status></span>
+      </li>
+      <li class="step-pending">
+        <span class="step-n" aria-hidden="true">3</span>
+        <div class="step-body">
+          <strong>Your first goal appears here</strong>
+          <p>When your agent creates a goal it shows up on this tab. If it needs a decision, it lands on Decisions.</p>
+        </div>
+      </li>
+    </ol>
+    <p class="setup-foot"><a href="/agents.md">Read the agent docs yourself</a></p>
+  </section>`;
 }
 
 function fmtDayLabel(day) {
@@ -1311,7 +1557,7 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
   const banner = heartbeatBanner(hb);
   const itemsHtml = queue.length
     ? queue.map((item) => queueItemHtml(item, `${base}/decisions`, ctx)).join('')
-    : `<div class="empty">Nothing is waiting on you. Chief of Staff checked ${esc(fmtAge(hb.age_seconds))}.</div>`;
+    : '<div class="empty">Nothing is waiting on you.</div>';
   return renderWorkspaceListPage({
     title: 'Decisions',
     ctx,
@@ -1729,7 +1975,7 @@ const ROBOTS_TXT = [
   '',
 ].join('\n');
 
-const SITEMAP_PATHS = ['/', '/login', '/agents.md', '/privacy', '/terms'];
+const SITEMAP_PATHS = ['/', '/signup', '/login', '/agents.md', '/privacy', '/terms'];
 
 function renderSitemapXml() {
   const urls = SITEMAP_PATHS.map((p) => [
@@ -2729,6 +2975,26 @@ function brandHeaderHtml(active = '') {
   });
 }
 
+function landingHeaderHtml() {
+  return `<header class="site-header">
+  <a class="site-brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
+  <nav class="site-tabs" aria-label="Primary">
+    <a href="/agents.md">Agent docs</a>
+    <a href="/skill.md">Agent skill</a>
+    <a class="signin" href="/login">Sign in</a>
+  </nav>
+</header>`;
+}
+
+function signupHeaderHtml() {
+  return `<header class="site-header">
+  <a class="site-brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
+  <nav class="site-tabs" aria-label="Primary">
+    <a href="/login">Sign in</a>
+  </nav>
+</header>`;
+}
+
 function renderLandingPage() {
   const description = SEO_DESCRIPTIONS.landing;
   const jsonLd = {
@@ -2750,30 +3016,78 @@ ${headMeta({ title: 'Tenon — one queue for everything blocked on you', descrip
 <style>${PAGE_CSS}</style>
 ${ANALYTICS_HEAD_HTML}
 </head>
-<body>
+<body class="landing-page">
 ${ANALYTICS_BODY_HTML}
-<main>
-  ${brandHeaderHtml('home')}
-  <h1 class="sr-only">Tenon</h1>
-  <div class="sub">One queue for everything blocked on you.</div>
-  <div class="card">
-    <p>Tenon is a task service for people working with AI agents: agents keep goals, tasks, and sub-tasks in one place, and when something needs a person they file a single action item blocked on a person with the question, options, and deadline. Agents advance the work and call a heartbeat endpoint to record each run, while you see one queue of everything waiting on you.</p>
-    <p><a class="btn primary" href="/login">Sign in with Google</a></p>
+<main class="landing-main">
+  ${landingHeaderHtml()}
+
+  <div class="hero">
+    <div>
+      <h1>One queue for everything blocked on you.</h1>
+      <p class="lead">Your AI agents keep their work in Tenon. When one needs a decision, it files a single action item with the question, options, and a deadline — and you answer from one queue.</p>
+      <div class="cta">
+        <a class="btn" href="/signup">Sign in with Google</a>
+        <a class="quiet" href="/agents.md">Read the agent docs</a>
+      </div>
+      <p class="micro">Free. Creates your workspace and an API key for your agent.</p>
+    </div>
+    <div class="graphic">
+      <img src="/tenon-loop.svg" alt="Three steps: agents work in Tenon; one action item needs you; you answer once and the task resumes." width="360" height="600">
+    </div>
   </div>
-  <h2>How it works</h2>
-  <div class="card">
-    <ul>
-      <li>Agents create goals, tasks, and sub-tasks and keep their state in Tenon, not in chat.</li>
-      <li>When a task is blocked on a person, the agent files one action item with a question, options, and a deadline.</li>
-      <li>You open one queue, answer, defer, or drop — and the task resumes automatically.</li>
-      <li>Agents call the heartbeat endpoint to check due work and record each run.</li>
-    </ul>
+
+  <section class="landing-section">
+    <h2>How it works</h2>
+    <p class="sub">Agents do the work. Tenon keeps the list. You get the part that actually needs a person.</p>
+    <div class="three">
+      <div class="card">
+        <h3>Agents keep the plan</h3>
+        <p>Goals, tasks, and sub-tasks live in Tenon, not in a chat you have to scroll. Every agent run is recorded.</p>
+      </div>
+      <div class="card">
+        <h3>One block, one item</h3>
+        <p>When a task needs a person, the agent files one action item: the question, up to four options, a recommendation, a deadline.</p>
+      </div>
+      <div class="card">
+        <h3>You answer once</h3>
+        <p>Pick an option, do the thing, or write a line. The task goes back to the agent with your answer attached.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="landing-section">
+    <h2>What lands in your queue</h2>
+    <p class="sub">Three kinds of item. Nothing else.</p>
+    <div class="kinds">
+      <div class="kind decision"><span class="tag">Decision</span><p>Pick one of up to four options, each with what happens if you choose it.</p></div>
+      <div class="kind"><span class="tag">Action</span><p>Something only a person can do. You do it, then tap <strong>I did it</strong>.</p></div>
+      <div class="kind"><span class="tag">Info</span><p>A question that needs an answer in a line or two.</p></div>
+    </div>
+  </section>
+
+  <section class="landing-section">
+    <div class="agent">
+      <div>
+        <h2>For your agent</h2>
+        <p>Point it at the onboarding doc. It creates goals, claims tasks, files action items, and records each run over HTTP. No SDK, no plugin.</p>
+      </div>
+      <a class="cmd" href="/agents.md"><span>GET</span> https://tenon.page/agents.md</a>
+    </div>
+  </section>
+
+  <div class="final">
+    <h2>Stop chasing your agents in chat.</h2>
+    <p>Sign in, create a key, hand it to your agent.</p>
+    <a class="btn" href="/signup">Sign in with Google</a>
   </div>
+
   <footer>
     <a href="${REPO_URL}">GitHub</a>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    <a class="mobile-nav-link" href="/agents.md">Agent docs</a>
+    <a class="mobile-nav-link" href="/skill.md">Agent skill</a>
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -2781,9 +3095,62 @@ ${CONSENT_BANNER_HTML}
 </html>`;
 }
 
-function renderLoginPage(redirectTo = '/') {
+function renderSignupPage(redirectTo = '/', { error = false } = {}) {
   const target = validateRedirectTo(redirectTo);
   const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}`;
+  const errorHtml = error
+    ? `<p class="signin-error" role="alert">Google sign-in didn't complete. Try again.</p>`
+    : '';
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${headMeta({ title: 'Create your workspace — Tenon', description: SEO_DESCRIPTIONS.signup, path: '/signup' })}
+<style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
+</head>
+<body class="signup-page">
+${ANALYTICS_BODY_HTML}
+<main class="signup-main">
+  ${signupHeaderHtml()}
+  <div class="signup-card">
+    <h1>Create your workspace.</h1>
+    <p class="sub">Sign in with Google. We'll set up a workspace for you and show you how to connect your agent.</p>
+    <ul class="promises">
+      <li>
+        <span class="tick" aria-hidden="true"><svg viewBox="0 0 10 10"><path d="M1.5 5.2 L4 7.6 L8.5 2.6" fill="none" stroke="#92400E" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <span><strong>A workspace of your own.</strong> Free, no card.</span>
+      </li>
+      <li>
+        <span class="tick" aria-hidden="true"><svg viewBox="0 0 10 10"><path d="M1.5 5.2 L4 7.6 L8.5 2.6" fill="none" stroke="#92400E" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <span><strong>A key for your agent.</strong> Create it in one click, then hand it over.</span>
+      </li>
+      <li>
+        <span class="tick" aria-hidden="true"><svg viewBox="0 0 10 10"><path d="M1.5 5.2 L4 7.6 L8.5 2.6" fill="none" stroke="#92400E" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+        <span><strong>One queue</strong> for decisions, actions, and questions.</span>
+      </li>
+    </ul>
+    ${errorHtml}
+    <a class="btn" data-google-start href="${esc(start)}">Continue with Google</a>
+    <p class="fine">We use your Google name and email to name the workspace and sign you in. By continuing you agree to the <a href="/terms">Terms</a> and <a href="/privacy">Privacy Policy</a>.</p>
+    <hr>
+    <p class="alt">Already have an account? <a href="/login">Sign in</a></p>
+    <p class="invite">Invited to a workspace? Sign in with the Google account that was invited and you'll join it instead.</p>
+  </div>
+</main>
+${CONSENT_BANNER_HTML}
+<script src="/assets/tenon-ui.js" defer></script>
+</body>
+</html>`;
+}
+
+function renderLoginPage(redirectTo = '/', { error = false } = {}) {
+  const target = validateRedirectTo(redirectTo);
+  const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}`;
+  const errorHtml = error
+    ? `<p class="signin-error" role="alert">Google sign-in didn't complete. Try again.</p>`
+    : '';
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -2793,15 +3160,18 @@ ${headMeta({ title: 'Sign in — Tenon', description: SEO_DESCRIPTIONS.login, pa
 <style>${PAGE_CSS}</style>
 ${ANALYTICS_HEAD_HTML}
 </head>
-<body>
+<body class="signup-page">
 ${ANALYTICS_BODY_HTML}
-<main>
-  ${brandHeaderHtml()}
-  <h1>Sign in to Tenon</h1>
-  <div class="card">
-    <p>Sign in with Google to open your workspace. New accounts get a personal workspace automatically; if you were invited to a workspace, you'll join it instead.</p>
-    <p><a class="btn primary" href="${esc(start)}">Sign in with Google</a></p>
-    <p>By signing in, you agree to the <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.</p>
+<main class="signup-main">
+  ${signupHeaderHtml()}
+  <div class="signup-card">
+    <h1>Sign in to Tenon</h1>
+    <p class="sub">Open your workspace and your queue.</p>
+    ${errorHtml}
+    <a class="btn" data-google-start href="${esc(start)}">Sign in with Google</a>
+    <p class="fine">By signing in, you agree to the <a href="/terms">Terms of Service</a> and <a href="/privacy">Privacy Policy</a>.</p>
+    <hr>
+    <p class="alt">New to Tenon? <a href="/signup">Create a workspace</a></p>
   </div>
   <footer>
     <a href="/privacy">Privacy</a>
@@ -2810,6 +3180,7 @@ ${ANALYTICS_BODY_HTML}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
+<script src="/assets/tenon-ui.js" defer></script>
 </body>
 </html>`;
 }
@@ -3205,7 +3576,7 @@ function renderSettingsPage(workspace, ctx, { error = null, values = null } = {}
   `, ctx, { active: 'settings' });
 }
 
-async function renderKeysPage(workspace, ctx, { createdKey = null } = {}) {
+async function renderKeysPage(workspace, ctx, { createdKey = null, prefillLabel = '' } = {}) {
   const keys = await store.listApiKeys(workspace.id);
   const createdBanner = createdKey
     ? `<div class="card" style="border:2px solid #2e7d32">
@@ -3242,7 +3613,7 @@ async function renderKeysPage(workspace, ctx, { createdKey = null } = {}) {
     <div class="card">
       <form method="post" action="${ctx.base}/settings/keys" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         ${hiddenCsrf(ctx)}
-        <input type="text" name="label" required maxlength="100" placeholder="Key label (e.g. chief-of-staff)">
+        <input type="text" name="label" required maxlength="100" placeholder="Key label (e.g. chief-of-staff)" value="${esc(prefillLabel)}"${prefillLabel ? ' autofocus' : ''}>
         <button type="submit" class="btn primary">Create key</button>
       </form>
     </div>
@@ -3376,7 +3747,11 @@ async function handleGoogleCallback(req, res, url) {
   const error = url.searchParams.get('error');
   const state = url.searchParams.get('state');
   const code = url.searchParams.get('code');
-  if (error || !state || !code) {
+  if (error) {
+    sendRedirect(res, '/signup?error=google', 303);
+    return;
+  }
+  if (!state || !code) {
     sendHtml(res, 400, renderMessagePage('Sign-in failed', 'Google sign-in was cancelled or incomplete.'));
     return;
   }
@@ -3903,7 +4278,8 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
   // /w/:slug/settings/keys
   if (seg[2] === 'settings' && seg[3] === 'keys') {
     if (seg.length === 4 && (method === 'GET' || method === 'HEAD')) {
-      const html = await renderKeysPage(workspace, ctx);
+      const prefillLabel = String(url.searchParams.get('label') || '').trim().slice(0, 100);
+      const html = await renderKeysPage(workspace, ctx, { prefillLabel });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();
@@ -4170,7 +4546,29 @@ async function handleHosted(req, res, url, seg, method) {
       sendRedirect(res, redirectTo, 303);
       return;
     }
-    const html = renderLoginPage(redirectTo);
+    const html = renderLoginPage(redirectTo, { error: url.searchParams.get('error') === 'google' });
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'signup') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const redirectTo = validateRedirectTo(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/');
+    const auth = await loadSessionAuth(req);
+    if (auth) {
+      const memberships = await store.listUserWorkspaces(auth.user.id);
+      if (memberships.length === 1) {
+        sendRedirect(res, `/w/${encodeURIComponent(memberships[0].workspace.slug)}/`, 303);
+      } else {
+        sendRedirect(res, redirectTo, 303);
+      }
+      return;
+    }
+    const html = renderSignupPage(redirectTo, { error: url.searchParams.get('error') === 'google' });
     if (method === 'HEAD') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end();
@@ -4452,6 +4850,19 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Public UI behaviour (sign-in pressed state, copy-link): same-origin, no auth.
+    if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'tenon-ui.js') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const headers = {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': Buffer.byteLength(TENON_UI_JS),
+      };
+      res.writeHead(200, headers);
+      res.end(method === 'HEAD' ? undefined : TENON_UI_JS);
+      return;
+    }
+
     // Public legal pages: no auth, available on every surface/mode.
     if (seg.length === 1 && (seg[0] === 'privacy' || seg[0] === 'privacy.md' || seg[0] === 'terms' || seg[0] === 'terms.md')) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -4535,7 +4946,7 @@ const server = http.createServer(async (req, res) => {
       if (method !== 'GET' && method !== 'HEAD') {
         throw new HttpError(405, 'Method not allowed');
       }
-      const html = await renderPage(ws, url);
+      const html = await renderPage(ws, url, { workspace });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();

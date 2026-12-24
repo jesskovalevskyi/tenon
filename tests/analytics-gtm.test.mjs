@@ -53,7 +53,7 @@ function assertGtmPage(res, label) {
 
   assert.match(
     html,
-    new RegExp(`<body>\\s*<noscript><iframe src="https://www\\.googletagmanager\\.com/ns\\.html\\?id=${GTM_ID}" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>`),
+    new RegExp(`<body[^>]*>\\s*<noscript><iframe src="https://www\\.googletagmanager\\.com/ns\\.html\\?id=${GTM_ID}" height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>`),
     `${label}: noscript iframe right after body`,
   );
   assert.doesNotMatch(html, /gtag\/js/, `${label}: GTM branch does not also render gtag.js`);

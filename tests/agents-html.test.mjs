@@ -110,6 +110,7 @@ test('canonical, og:url, robots, and sitemap follow TENON_PUBLIC_URL', async () 
   const locs = [...sitemap.text.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
   assert.deepEqual(locs, [
     'http://tenon.test/',
+    'http://tenon.test/signup',
     'http://tenon.test/login',
     'http://tenon.test/agents.md',
     'http://tenon.test/privacy',

@@ -187,7 +187,7 @@ test('Firestore auth: allowlist gate, invite claim, chooser, CSRF, keys, isolati
   assertSecurityHeaders(anonApi, '/api/queue 401');
   const loginPage = await req('GET', '/login');
   assert.equal(loginPage.status, 200);
-  assert.match(loginPage.text, /personal workspace/i);
+  assert.match(loginPage.text, /Open your workspace and your queue\./);
   assert.doesNotMatch(loginPage.text, /invite-only/i);
   assertSecurityHeaders(loginPage, '/login');
 

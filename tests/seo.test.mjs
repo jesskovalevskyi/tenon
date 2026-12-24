@@ -95,14 +95,19 @@ test('anonymous GET / serves a public landing page with CTA, links, and JSON-LD'
   assertSecurityHeaders(res, 'landing /');
 
   const html = res.text;
-  assert.match(html, /<h1[^>]*>Tenon<\/h1>/);
-  assert.match(html, /task service for people working with AI agents/i);
-  assert.match(html, /goals, tasks, and sub-tasks/i);
-  assert.match(html, /action item blocked on a person/i);
-  assert.match(html, /heartbeat endpoint/i);
-  assert.match(html, /<a class="btn primary" href="\/login">Sign in with Google<\/a>/);
-  assert.match(html, /href="\/agents\.md"/);
-  assert.match(html, /href="\/skill\.md"/);
+  assert.match(html, /<h1>One queue for everything blocked on you\.<\/h1>/);
+  assert.match(html, /Your AI agents keep their work in Tenon\. When one needs a decision, it files a single action item with the question, options, and a deadline — and you answer from one queue\./);
+  assert.match(html, /<a class="btn" href="\/signup">Sign in with Google<\/a>/);
+  assert.match(html, /<a class="quiet" href="\/agents\.md">Read the agent docs<\/a>/);
+  assert.match(html, /Free\. Creates your workspace and an API key for your agent\./);
+  assert.match(html, /<img src="\/tenon-loop\.svg" alt="Three steps: agents work in Tenon; one action item needs you; you answer once and the task resumes\."/);
+  assert.match(html, /<h2>How it works<\/h2>/);
+  assert.match(html, /<h2>What lands in your queue<\/h2>/);
+  assert.match(html, /<h2>For your agent<\/h2>/);
+  assert.match(html, /<h2>Stop chasing your agents in chat\.<\/h2>/);
+  assert.match(html, /<a href="\/agents\.md">Agent docs<\/a>/);
+  assert.match(html, /<a href="\/skill\.md">Agent skill<\/a>/);
+  assert.match(html, /<a class="signin" href="\/login">Sign in<\/a>/);
   assert.match(html, /href="https:\/\/github\.com\/jesskovalevskyi\/tenon"/);
   assert.match(html, /href="\/privacy"/);
   assert.match(html, /href="\/terms"/);
@@ -132,6 +137,7 @@ test('anonymous GET / serves a public landing page with CTA, links, and JSON-LD'
 test('head metadata is present and unique across /, /login, /privacy, /terms, /agents.md', async () => {
   const pages = [
     { path: '/', title: null },
+    { path: '/signup', title: 'Create your workspace — Tenon' },
     { path: '/login', title: 'Sign in — Tenon' },
     { path: '/privacy', title: 'Privacy Policy — Tenon' },
     { path: '/terms', title: 'Terms of Service — Tenon' },
@@ -167,8 +173,8 @@ test('head metadata is present and unique across /, /login, /privacy, /terms, /a
     assert.equal(metaContent(html, 'name', 'twitter:card'), 'summary', `${page.path}: twitter:card`);
     assert.equal(metaContent(html, 'name', 'robots'), 'index,follow', `${page.path}: robots`);
   }
-  assert.equal(titles.size, 5);
-  assert.equal(descriptions.size, 5);
+  assert.equal(titles.size, 6);
+  assert.equal(descriptions.size, 6);
 
   // /agents.md keeps serving markdown to agents that do not ask for HTML.
   const md = await req('GET', '/agents.md');
@@ -202,13 +208,14 @@ test('robots.txt and sitemap.xml are public with the expected content', async ()
   const locs = [...sitemap.text.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => m[1]);
   assert.deepEqual(locs, [
     'http://tenon.test/',
+    'http://tenon.test/signup',
     'http://tenon.test/login',
     'http://tenon.test/agents.md',
     'http://tenon.test/privacy',
     'http://tenon.test/terms',
   ]);
   const lastmods = [...sitemap.text.matchAll(/<lastmod>([^<]+)<\/lastmod>/g)].map((m) => m[1]);
-  assert.equal(lastmods.length, 5);
+  assert.equal(lastmods.length, 6);
   assert.ok(lastmods.every((d) => d === '2026-12-22'));
   assert.equal((await req('HEAD', '/sitemap.xml')).status, 200);
   assert.equal((await req('POST', '/sitemap.xml')).status, 405);
@@ -227,5 +234,5 @@ test('signed-in GET / still redirects to the user workspace; landing stays publi
 
   const anon = await req('GET', '/');
   assert.equal(anon.status, 200);
-  assert.match(anon.text, /<h1[^>]*>Tenon<\/h1>/);
+  assert.match(anon.text, /<h1>One queue for everything blocked on you\.<\/h1>/);
 });
