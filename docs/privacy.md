@@ -76,7 +76,7 @@ deletion request within 30 days, apart from records we must keep for security or
 
 Sign-in sessions expire after 7 days and pending sign-in states after 10 minutes.
 
-Security audit records are kept only as long as needed to keep the service secure.
+Security audit records are kept for up to 12 months.
 
 Google Cloud request logs are kept in Cloud Logging for up to 30 days.
 

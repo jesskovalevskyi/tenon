@@ -33,10 +33,8 @@ Date: 2026-12-22. Source review: `security/reviews/tenon-hosted-pentest-2026-12-
   TTL policy can act as defense in depth; rows written before `expires_at` existed are
   still covered by the app prune. The maintenance timer runs for both SQLite and Firestore,
   with or without Google auth enabled.
-  **Release note:** after this change is deployed and verified, restore the privacy policy
-  sentence in `docs/privacy.md` under "How long we keep it" to: "Security audit records
-  are kept for up to 12 months." (currently "kept only as long as needed to keep the
-  service secure"). That wording change is deliberately left to the deploy commit.
+  The privacy policy sentence in `docs/privacy.md` under "How long we keep it" states:
+  "Security audit records are kept for up to 12 months."
 - **Key identity (T8):** API-key writes are attributed to `key:<prefix>`. The
   member-chosen label is display metadata and never overrides the actor.
 - **Invite expiry (T9):** invites expire after 14 days (`expires_at`). Expired invites are
