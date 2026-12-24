@@ -100,10 +100,14 @@ test('anonymous GET / serves a public landing page with CTA, links, and JSON-LD'
   assert.match(html, /<a class="btn" href="\/signup">Sign in with Google<\/a>/);
   assert.match(html, /<a class="quiet" href="\/agents\.md">Read the agent docs<\/a>/);
   assert.match(html, /Free\. Creates your workspace and an API key for your agent\./);
+  assert.match(html, /Works with any agent, including Muse, OpenClaw, OpenHands, Antigravity, and Claude Code\. Give your agent the skill\./);
   assert.match(html, /<img src="\/tenon-loop\.svg" alt="Three steps: agents work in Tenon; one action item needs you; you answer once and the task resumes\."/);
   assert.match(html, /<h2>How it works<\/h2>/);
   assert.match(html, /<h2>What lands in your queue<\/h2>/);
   assert.match(html, /<h2>For your agent<\/h2>/);
+  assert.match(html, /Any agent works, including Muse, OpenClaw, OpenHands, Antigravity, Claude Code, Codex, and Cursor\. No SDK, no plugin\./);
+  assert.match(html, /<a class="cmd" href="\/skill\.md"><span>GET<\/span> http:\/\/tenon\.test\/skill\.md<\/a>/);
+  assert.match(html, /<a href="\/agents\.md">Full field reference<\/a>/);
   assert.match(html, /<h2>Stop chasing your agents in chat\.<\/h2>/);
   assert.match(html, /<a href="\/agents\.md">Agent docs<\/a>/);
   assert.match(html, /<a href="\/skill\.md">Agent skill<\/a>/);

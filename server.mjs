@@ -671,6 +671,7 @@ const PAGE_CSS = `
   .landing-page .btn:active { background: var(--amber-active); }
   .landing-page .quiet { display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; font-size: .95rem; color: var(--muted); text-decoration: none; border-bottom: 1px solid #CBD5E1; padding-bottom: 2px; }
   .landing-page .micro { margin: 14px 0 0; font-size: .88rem; color: var(--muted); }
+  .landing-page .micro.claim { color: var(--ink); }
   .landing-page .graphic img { display: block; width: 100%; max-width: 480px; height: auto; }
   .landing-page .landing-section { padding: 34px 0; }
   .landing-page h2 { font-size: 1.5rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -.01em; display: block; }
@@ -689,6 +690,8 @@ const PAGE_CSS = `
   .landing-page .agent a:focus-visible { outline: 2px solid var(--amber); outline-offset: 2px; }
   .landing-page .cmd { display: block; background: #1E293B; border: 1px solid #334155; border-radius: 10px; padding: 14px 16px; font: 600 .95rem/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; color: #E2E8F0; overflow-wrap: anywhere; text-decoration: none; min-height: 44px; }
   .landing-page .cmd span { color: #94A3B8; }
+  .landing-page .agent-ref { margin: 10px 0 0; font-size: .85rem; }
+  .landing-page .agent-ref a { color: #CBD5E1; }
   .landing-page .final { text-align: center; padding: 44px 0 12px; }
   .landing-page .final h2 { font-size: 1.7rem; margin-bottom: 10px; }
   .landing-page .final p { color: var(--muted); margin: 0 0 22px; }
@@ -3142,6 +3145,7 @@ ${ANALYTICS_BODY_HTML}
         <a class="quiet" href="/agents.md">Read the agent docs</a>
       </div>
       <p class="micro">Free. Creates your workspace and an API key for your agent.</p>
+      <p class="micro claim">Works with any agent, including Muse, OpenClaw, OpenHands, Antigravity, and Claude Code. Give your agent the skill.</p>
     </div>
     <div class="graphic">
       <img src="/tenon-loop.svg" alt="Three steps: agents work in Tenon; one action item needs you; you answer once and the task resumes." width="360" height="600">
@@ -3181,9 +3185,12 @@ ${ANALYTICS_BODY_HTML}
     <div class="agent">
       <div>
         <h2>For your agent</h2>
-        <p>Point it at the onboarding doc. It creates goals, claims tasks, files action items, and records each run over HTTP. No SDK, no plugin.</p>
+        <p>The skill walks you through sign-in, a key, and the first run. Any agent works, including Muse, OpenClaw, OpenHands, Antigravity, Claude Code, Codex, and Cursor. No SDK, no plugin.</p>
       </div>
-      <a class="cmd" href="/agents.md"><span>GET</span> ${esc(SITE_URL)}/agents.md</a>
+      <div>
+        <a class="cmd" href="/skill.md"><span>GET</span> ${esc(SITE_URL)}/skill.md</a>
+        <p class="agent-ref"><a href="/agents.md">Full field reference</a></p>
+      </div>
     </div>
   </section>
 
