@@ -108,8 +108,10 @@ test('landing page: visible h1, hero CTA, loop graphic, sections, dark band, foo
   assert.match(html, /Action/);
   assert.match(html, /Info/);
   assert.match(html, /<h2>For your agent<\/h2>/);
-  assert.match(html, /Point it at the onboarding doc\. It creates goals, claims tasks, files action items, and records each run over HTTP\. No SDK, no plugin\./);
-  assert.match(html, /<a class="cmd" href="\/agents\.md"><span>GET<\/span> http:\/\/tenon\.test\/agents\.md<\/a>/);
+  assert.match(html, /<p class="micro claim">Works with any agent, including Muse, OpenClaw, OpenHands, Antigravity, and Claude Code\. Give your agent the skill\.<\/p>/);
+  assert.match(html, /The skill walks you through sign-in, a key, and the first run\. Any agent works, including Muse, OpenClaw, OpenHands, Antigravity, Claude Code, Codex, and Cursor\. No SDK, no plugin\./);
+  assert.match(html, /<a class="cmd" href="\/skill\.md"><span>GET<\/span> http:\/\/tenon\.test\/skill\.md<\/a>/);
+  assert.match(html, /<p class="agent-ref"><a href="\/agents\.md">Full field reference<\/a><\/p>/);
   assert.match(html, /<h2>Stop chasing your agents in chat\.<\/h2>/);
   assert.match(html, /Sign in, create a key, hand it to your agent\./);
   assert.match(html, /<footer>[\s\S]*GitHub[\s\S]*Privacy[\s\S]*Terms[\s\S]*<\/footer>/);
