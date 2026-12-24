@@ -2885,18 +2885,25 @@ async function runMaintenance() {
   try {
     const oidc = await store.pruneOidcStates({ now: nowIso() });
     const invites = await store.pruneExpiredInvites({ now: nowIso() });
-    if (oidc.removed || invites.expired) {
-      console.log(`[maintenance] pruned oidc_states=${oidc.removed} expired_invites=${invites.expired}`);
+    let auditRemoved = 0;
+    for (let i = 0; i < 20; i++) {
+      const audit = await store.pruneAuditEvents({ now: nowIso(), limit: 500 });
+      auditRemoved += audit.removed;
+      if (audit.removed < 500) break;
+    }
+    if (oidc.removed || invites.expired || auditRemoved) {
+      console.log(
+        `[maintenance] pruned oidc_states=${oidc.removed} expired_invites=${invites.expired} audit_events=${auditRemoved}`
+      );
     }
   } catch (err) {
     console.error('[maintenance] prune failed:', err && err.message ? err.message : String(err));
   }
 }
 
-if (AUTH_ON) {
-  const timer = setInterval(() => { void runMaintenance(); }, 10 * 60 * 1000);
-  if (typeof timer.unref === 'function') timer.unref();
-}
+// Retention and expiry pruning run in both deployments (SQLite on the NAS, Firestore hosted).
+const maintenanceTimer = setInterval(() => { void runMaintenance(); }, 10 * 60 * 1000);
+if (typeof maintenanceTimer.unref === 'function') maintenanceTimer.unref();
 
 let oidcProviderPromise = null;
 async function getOidcProvider() {

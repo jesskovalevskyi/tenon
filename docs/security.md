@@ -22,6 +22,17 @@ Date: 2026-12-22. Source review: `security/reviews/tenon-hosted-pentest-2026-12-
   `member.remove`, and `workspace.rename` with actor, workspace, target, IP, request id,
   and timestamp. Events never contain key material, hashes, session ids, or CSRF tokens.
   Login denials record only an HMAC email fingerprint, never the address.
+- **Audit retention (12 months):** `pruneAuditEvents` runs in the 10-minute maintenance
+  job in both deployments and deletes `audit_events` whose `created_at` is older than 12
+  months (calendar months, batched at 500 rows per batch, up to 20 batches per run). The
+  Firestore adapter also writes an `expires_at` Timestamp on new audit events so a native
+  TTL policy can act as defense in depth; rows written before `expires_at` existed are
+  still covered by the app prune. The maintenance timer runs for both SQLite and Firestore,
+  with or without Google auth enabled.
+  **Release note:** after this change is deployed and verified, restore the privacy policy
+  sentence in `docs/privacy.md` under "How long we keep it" to: "Security audit records
+  are kept for up to 12 months." (currently "kept only as long as needed to keep the
+  service secure"). That wording change is deliberately left to the deploy commit.
 - **Key identity (T8):** API-key writes are attributed to `key:<prefix>`. The
   member-chosen label is display metadata and never overrides the actor.
 - **Invite expiry (T9):** invites expire after 14 days (`expires_at`). Expired invites are
@@ -79,3 +90,16 @@ Firestore TTL policies as defense in depth:
 
 - `oidc_states`: field `expires_at`
 - `sessions`: field `expires_at`
+- `audit_events`: field `expires_at` (enable after the retention deploy; see command below)
+
+Enable the `audit_events` TTL policy:
+```bash
+gcloud firestore fields ttls update expires_at \
+  --collection-group=audit_events --enable-ttl \
+  --project gen-lang-client-0666974601 --database='(default)'
+```
+
+Verify with:
+```bash
+gcloud firestore fields ttls list --project gen-lang-client-0666974601 --database='(default)'
+```
