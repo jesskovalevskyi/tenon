@@ -12,7 +12,9 @@
 // verdict (plain SHIP or APPROVE-wrapped forms like "APPROVE / SHIP",
 // "APPROVE (SHIP)", "APPROVE - SHIP"; NO SHIP / FIX FIRST are rejected), and the
 // report must cover the release commit (the exact sha, or
-// one of its direct parents when the release commit is a merge). Staging
+// one of its direct parents when the release commit is a merge; a retest
+// report names the tested sha on a "Retest:" line and in a "Retest at"
+// heading). Staging
 // skips both gates so the script itself can be exercised without a QA report.
 //
 // Steps: pre-flight (clean worktree at the sha, rollback image exists) ->
@@ -189,12 +191,24 @@ function git(args, cwd) {
 // with a merge commit, so accept either the release sha itself or, when the
 // release commit is a merge (2+ parents), one of its direct parents. A
 // single-parent commit only covers itself.
+//
+// A report names the tested commit in one of two shapes:
+//   Commit: `abc1234`
+//   Date: ... · Initial QA: `d5a264c` · Retest: `42f0b2e` (branch ...)
+//   ## Retest at `42f0b2e` (2026-12-24)
+// Only the sha the report was retested at counts; "Initial QA" does not.
 export function qaReportCoversCommit(reportText, fullSha, cwd) {
   const tokens = new Set();
   for (const line of reportText.split(/\r?\n/)) {
-    const m = line.match(/\bCommits?\s*:\s*(.*)$/i);
-    if (!m) continue;
-    for (const tok of m[1].matchAll(/\b[0-9a-f]{7,40}\b/gi)) tokens.add(tok[0].toLowerCase());
+    const commit = line.match(/\bCommits?\s*:\s*(.*)$/i);
+    if (commit) {
+      for (const tok of commit[1].matchAll(/\b[0-9a-f]{7,40}\b/gi)) tokens.add(tok[0].toLowerCase());
+    }
+    // Take only the first sha after the marker; later tokens on the same line
+    // (base, branch) are context, not the retested commit.
+    const retest = line.match(/\bRetest\s*:\s*`?([0-9a-f]{7,40})\b/i)
+      || line.match(/\bRetest\s+at\s+`?([0-9a-f]{7,40})\b/i);
+    if (retest) tokens.add(retest[1].toLowerCase());
   }
   if (tokens.size === 0) return false;
   const parents = git(['rev-list', '--parents', '-n', '1', fullSha], cwd).split(/\s+/).slice(1);
@@ -394,7 +408,7 @@ async function main() {
     const reportText = readFileSync(reportPath, 'utf8');
     checkQaVerdict(reportText, args.qaVerdict);
     if (!qaReportCoversCommit(reportText, fullSha, repoRoot)) {
-      throw new Error(`gate: QA report does not cover ${shortSha} (no Commit line matching the release or a commit it merged)`);
+      throw new Error(`gate: QA report does not cover ${shortSha} (no Commit or Retest line matching the release or a commit it merged)`);
     }
   }
   const routes = validateRoutes(args.routes);

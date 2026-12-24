@@ -121,6 +121,36 @@ test('real QA reports (favicon, decisions): APPROVE / SHIP passes and Commit cov
   }
 });
 
+test('real retest QA reports (landing, signup): Retest line and heading cover the retested commit', () => {
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const repoRoot = path.resolve(testDir, '..');
+  const fixtures = path.join(testDir, 'fixtures', 'qa');
+  const retestSha = '42f0b2efcac56ad6995632c18a7a5a4e5a058c7b';
+  const initialSha = 'd5a264c14c0378ffe73a64393b188c8b27b7b955';
+  const expected = {
+    'tsk_96ca7b1a7b86.md': 'SHIP',
+    'tsk_39185fe3e96d.md': 'SHIP WITH KNOWN ISSUES',
+  };
+  for (const [name, verdict] of Object.entries(expected)) {
+    const reportText = readFileSync(path.join(fixtures, name), 'utf8');
+    assert.doesNotMatch(reportText, /^Commit:/m);
+    assert.match(reportText, /Retest: `42f0b2e`/);
+    assert.match(reportText, /^## Retest at `42f0b2e`/m);
+    assert.equal(extractQaVerdict(reportText), verdict);
+    assert.doesNotThrow(() => checkQaVerdict(reportText, verdict));
+    assert.equal(
+      qaReportCoversCommit(reportText, retestSha, repoRoot),
+      true,
+      `${name}: Retest must cover 42f0b2e`,
+    );
+    assert.equal(
+      qaReportCoversCommit(reportText, initialSha, repoRoot),
+      false,
+      `${name}: Initial QA sha must not count as coverage`,
+    );
+  }
+});
+
 test('qaReportCoversCommit: accepts the tested branch tip merged by a merge commit, rejects an unrelated commit', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'tenon-qa-commit-'));
   const env = {
@@ -170,6 +200,17 @@ test('qaReportCoversCommit: accepts the tested branch tip merged by a merge comm
     const nextSha = g('rev-parse', 'HEAD');
     assert.equal(qaReportCoversCommit(`Commit: ${featureSha.slice(0, 7)}`, nextSha, dir), false);
     assert.equal(qaReportCoversCommit('no commit line', nextSha, dir), false);
+
+    // Retest format: "Retest: `sha`" on the Date line and the "## Retest at `sha`" heading.
+    const retestLine = `Date: 2026-12-24 · Initial QA: \`${baseSha.slice(0, 7)}\` · Retest: \`${featureSha.slice(0, 7)}\` (branch feature, base \`${baseSha.slice(0, 7)}\`)`;
+    assert.equal(qaReportCoversCommit(retestLine, featureSha, dir), true);
+    assert.equal(qaReportCoversCommit(retestLine, mergeSha, dir), true);
+    assert.equal(qaReportCoversCommit(retestLine, baseSha, dir), false);
+    assert.equal(qaReportCoversCommit(`## Retest at \`${featureSha.slice(0, 7)}\` (2026-12-24)`, featureSha, dir), true);
+    assert.equal(qaReportCoversCommit(`## Retest at \`${featureSha.slice(0, 7)}\``, mergeSha, dir), true);
+    assert.equal(qaReportCoversCommit(`## Retest at \`${baseSha.slice(0, 7)}\``, mergeSha, dir), false);
+    assert.equal(qaReportCoversCommit(`Initial QA: \`${featureSha.slice(0, 7)}\``, featureSha, dir), false);
+    assert.equal(qaReportCoversCommit(`Retest: \`${featureSha.slice(0, 7)}\``, nextSha, dir), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
