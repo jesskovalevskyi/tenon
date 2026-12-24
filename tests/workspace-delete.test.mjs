@@ -116,7 +116,7 @@ async function assertDeleteContract(store, label, { verifyGone, verifyOtherIntac
 
   // A wrong confirmation is refused and leaves the workspace in place.
   await assert.rejects(
-    () => runDeleteWorkspace(store, { workspace: 'del', confirm: 'keep' }),
+    () => runDeleteWorkspace(store, { workspace: 'del', confirm: 'keep', actor: 'ops@example.com' }),
     /confirm must match/,
     `${label}: wrong confirmation rejected`,
   );
@@ -173,7 +173,7 @@ async function assertDeleteContract(store, label, { verifyGone, verifyOtherIntac
     `${label}: missing workspace`,
   );
   await assert.rejects(
-    () => runDeleteWorkspace(store, { workspace: 'ws_default', confirm: 'ws_default' }),
+    () => runDeleteWorkspace(store, { workspace: 'ws_default', confirm: 'ws_default', actor: 'ops@example.com' }),
     /default workspace/,
     `${label}: default workspace protected`,
   );
@@ -255,6 +255,12 @@ test('workspace delete validation and CLI', () => {
   assert.throws(() => validateDeleteWorkspaceArgs({}), /--workspace/);
   assert.throws(() => validateDeleteWorkspaceArgs({ workspace: 'acme' }), /--confirm/);
   assert.throws(() => validateDeleteWorkspaceArgs({ workspace: 'acme', dryRun: true, actor: '  ' }), /--actor/);
+  assert.throws(() => validateDeleteWorkspaceArgs({ workspace: 'acme', confirm: 'acme' }), /--actor is required/);
+  assert.throws(
+    () => validateDeleteWorkspaceArgs({ workspace: 'acme', confirm: 'acme', actor: 'ops', requestId: '  ' }),
+    /--request-id/,
+  );
+  assert.doesNotThrow(() => validateDeleteWorkspaceArgs({ workspace: 'acme', dryRun: true }));
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-delete-cli-'));
   const dbPath = path.join(tmp, 'tasks.sqlite');
@@ -282,8 +288,16 @@ test('workspace delete validation and CLI', () => {
     assert.equal(dryOut.dry_run, true);
     assert.equal(dryOut.workspace.slug, 'acme');
 
+    const noActor = spawnSync(process.execPath, [
+      CLI, 'delete-workspace', '--workspace', 'acme', '--confirm', 'acme',
+    ], { encoding: 'utf8', env: { ...env, TASKS_DB: path.join(tmp, 'never.sqlite') } });
+    assert.notEqual(noActor.status, 0);
+    assert.match(noActor.stderr, /--actor is required/);
+    assert.equal(fs.existsSync(path.join(tmp, 'never.sqlite')), false);
+
     const wrong = spawnSync(process.execPath, [
       CLI, 'delete-workspace', '--workspace', 'acme', '--confirm', 'other',
+      '--actor', 'ops@acme.test',
     ], { encoding: 'utf8', env });
     assert.notEqual(wrong.status, 0);
     assert.match(wrong.stderr, /confirm must match/);
@@ -300,6 +314,7 @@ test('workspace delete validation and CLI', () => {
 
     const again = spawnSync(process.execPath, [
       CLI, 'delete-workspace', '--workspace', 'acme', '--confirm', 'acme',
+      '--actor', 'ops@acme.test',
     ], { encoding: 'utf8', env });
     assert.notEqual(again.status, 0);
     assert.match(again.stderr, /not found/i);

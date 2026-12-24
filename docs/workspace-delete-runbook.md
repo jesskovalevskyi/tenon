@@ -37,7 +37,8 @@ Kept:
 ## Preconditions
 
 1. The request is verified (the requester is authorised for the workspace; record the ticket or
-   email in the request id). Do not delete on an unverified chat message alone.
+   email in the request id). Do not delete on an unverified chat message alone. A real delete
+   requires `--actor` (who ran it); `--request-id` is recommended and recorded in the audit event.
 2. Identify the exact workspace slug or id. Prefer the id (`ws_…`) if the slug is ambiguous.
 3. Authenticate Application Default Credentials for the target project and confirm the target
    database. For hosted production the project is `gen-lang-client-0666974601` and the database is
@@ -72,10 +73,34 @@ Check the JSON:
   workspace.
 - `dry_run: true`, `audit_event_id: null`. Nothing was changed.
 
-### 2. Execute
+### 2. Quiesce writes (required)
 
-`--confirm` must repeat the workspace slug or id. The default workspace (`ws_default`) is refused
-unless `--allow-default` is passed; do not pass it without a separate decision.
+The Firestore delete is **not transactional across collections**: it enumerates the workspace's
+subcollections, deletes those documents in batches, and deletes the root `workspaces/{id}` document
+last. A request that already resolved the workspace can write a task, action item or heartbeat
+while the delete is running; that write lands under `workspaces/{id}/...` after the subcollection
+was enumerated, and Firestore allows subcollections under a deleted parent, so it survives as an
+orphan tenant document.
+
+Before deleting, stop writes for the workspace for the duration of the run:
+
+- Preferred: stop the Cloud Run service (or scale it to zero / remove its ingress) so no request
+  can reach the store.
+- If the service must stay up, block write traffic at the edge (maintenance page / deny API
+  writes). Revoking API keys alone is not enough: already-authenticated sessions can still write.
+
+Wait until in-flight requests have finished (Cloud Run request metrics/logs quiet for a minute or
+two), then run the delete. Restore traffic after step 4 confirms the workspace is gone. If you
+cannot quiesce traffic, after the delete check the Firestore console for any documents left under
+`workspaces/{id}/...` and remove them; the root document is gone, so the CLI will not find the
+workspace for a second run.
+
+### 3. Execute
+
+`--confirm` must repeat the workspace slug or id. `--actor` is required for a real delete;
+`--request-id` is recommended and should carry the ticket or email reference. The default
+workspace (`ws_default`) is refused unless `--allow-default` is passed; do not pass it without a
+separate decision.
 
 ```bash
 node scripts/admin.mjs delete-workspace \
@@ -101,7 +126,7 @@ Record `workspace.id`, `deleted`, `audit_event_id` and `deleted_at` in the ticke
 not reversible; if the requester may need their data, complete an export first
 (`/w/:slug/export` or `/api/export`).
 
-### 3. Verify
+### 4. Verify
 
 The workspace must no longer resolve and the audit record must exist. This read-only check does
 not call `init()`:
@@ -137,19 +162,50 @@ node scripts/admin.mjs delete-workspace \
   --actor ops@example.com --request-id <ticket-or-email-ref>
 ```
 
-The same dry-run/confirm/audit behaviour applies. SQLite `audit_events` are kept under the same
-12-month retention.
+The same dry-run/confirm/audit behaviour applies. `--actor` is required for a real delete;
+`--request-id` is recommended and should carry the ticket or email reference. SQLite
+`audit_events` are kept under the same 12-month retention.
+
+### Verify
+
+The workspace must no longer resolve and the `workspace.delete` audit record must exist:
+
+```bash
+TASKS_DB=/data/tasks.sqlite node --input-type=module -e '
+import { createSqliteStore } from "./lib/store-sqlite.mjs";
+const store = createSqliteStore({ dbPath: process.env.TASKS_DB });
+const ws = store.resolveWorkspace("<slug-or-id>");
+const audit = store.listAuditEvents("<ws_id>", { limit: 100 })
+  .filter((e) => e.action === "workspace.delete");
+console.log(JSON.stringify({ workspace: ws, audit }, null, 2));
+await store.close();
+'
+```
+
+Expected: `workspace: null`, and one `workspace.delete` event with the operator (`actor`),
+`request_id` and `metadata.counts`. The slug can be reused by a new workspace (the old id must not
+be reused).
 
 ## Failure and retry
 
-- Deletion deletes tenant documents first and the root workspace document last. If a run fails
-  partway, the workspace still resolves; re-run the dry run and the delete. Firestore batches are
-  chunked at 500 writes.
-- If the delete succeeds but the audit append fails, the CLI exits non-zero after the data is
-  gone. Re-run is a 404 because the workspace is gone; append the audit event manually only after
-  confirming the workspace is absent, and record the failure in the ticket.
-- There is no rollback. The only recovery is restoring from a backup, if one exists; do not
-  promise recovery in the request response.
+The behaviour on failure differs by store.
+
+**SQLite.** The delete and the `workspace.delete` audit insert run in one transaction
+(`BEGIN IMMEDIATE` … `COMMIT`). If any statement fails, including the audit insert, the
+transaction rolls back: the workspace and all tenant rows are still present, the CLI exits
+non-zero, and nothing is half-deleted. Fix the cause and re-run the same command (dry run first
+if you want); do **not** append an audit event manually. A successful re-run deletes normally.
+
+**Firestore.** Deletion is not transactional. Tenant documents are deleted in batches (chunked at
+500 writes) and the root workspace document is deleted last, so if a run fails partway the
+workspace still resolves and some tenant data may already be gone; re-run the dry run and the
+delete. If the delete succeeds but the audit append fails, the CLI exits non-zero after the data
+is gone: re-running returns "Workspace not found" (404). Confirm the workspace is absent, append
+the `workspace.delete` audit event manually (actor, workspace id, request id, counts from the
+JSON output), and record the failure in the ticket. Quiesce writes before retrying as in step 2.
+
+**Both stores.** There is no rollback. The only recovery is restoring from a backup, if one
+exists; do not promise recovery in the request response.
 
 ## Release / deploy notes (Otto)
 

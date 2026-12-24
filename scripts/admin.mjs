@@ -136,8 +136,15 @@ export function validateDeleteWorkspaceArgs(opts = {}) {
   if (!dryRun && !confirm) {
     throw new Error('--confirm <slug-or-id> is required (or pass --dry-run)');
   }
-  if (opts.actor !== undefined && !String(opts.actor).trim()) {
+  const actor = opts.actor === undefined || opts.actor === null ? '' : String(opts.actor).trim();
+  if (opts.actor !== undefined && !actor) {
     throw new Error('--actor must be non-empty');
+  }
+  if (!dryRun && !actor) {
+    throw new Error('--actor is required for a real delete (or pass --dry-run)');
+  }
+  if (opts.requestId !== undefined && opts.requestId !== null && !String(opts.requestId).trim()) {
+    throw new Error('--request-id must be non-empty when supplied');
   }
   return { workspace, dryRun, confirm };
 }
