@@ -99,6 +99,29 @@ test('context_ref accepts the /context/ form and pasted Context4 URLs', async ()
   assert.equal(urlContext.context_ref, 'slava/tenon-onboarding');
 });
 
+test('context_ref accepts the Context4 viewer URL and normalizes to <login>/<id>', async () => {
+  const viewer = await makeGoal({
+    context_ref: 'https://context4.ai/view-context?id=tenon-onboarding&owner=slava',
+  });
+  assert.equal(viewer.context_ref, 'slava/tenon-onboarding');
+
+  const reversed = await makeGoal({
+    context_ref: 'https://context4.ai/view-context?owner=slava&id=tenon-onboarding',
+  });
+  assert.equal(reversed.context_ref, 'slava/tenon-onboarding');
+
+  const extra = await makeGoal({
+    context_ref:
+      'https://www.context4.ai/view-context/?tab=text&owner=slava&foo=bar&id=tenon-onboarding#top',
+  });
+  assert.equal(extra.context_ref, 'slava/tenon-onboarding');
+
+  const bare = await makeGoal({
+    context_ref: 'context4.ai/view-context?id=tenon-onboarding&owner=slava',
+  });
+  assert.equal(bare.context_ref, 'slava/tenon-onboarding');
+});
+
 test('context_ref shape validation rejects malformed values without writing', async () => {
   const beforeCount = (await api('GET', '/api/goals')).json.count;
   const badValues = [
@@ -110,6 +133,11 @@ test('context_ref shape validation rejects malformed values without writing', as
     'slava/ten on',
     'https://example.com/p/slava/tenon-onboarding',
     'https://context4.ai/not-a-pack/slava/tenon-onboarding',
+    'https://context4.ai/view-context?id=tenon-onboarding',
+    'https://context4.ai/view-context?owner=slava',
+    'https://context4.ai/view-context?owner=slava&id=',
+    'https://context4.ai/view-context?owner=slava&id=tenon%20onboarding',
+    'https://context4.ai/view-context/extra?owner=slava&id=tenon-onboarding',
     'x'.repeat(201),
     'slava/' + 'x'.repeat(195),
   ];
