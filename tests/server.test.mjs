@@ -222,6 +222,27 @@ test('decision Other free text, action I did it, info text answer', async () => 
   assert.equal(aAns.json.action_item.answered_by, 'owner');
   assert.equal(aAns.json.task.state, 'scheduled');
 
+  // An action answer with text stores that text as the answer.
+  const t2b = await makeTask();
+  const a2 = await makeItem(t2b.id, { kind: 'action' });
+  const a2Ans = await api('POST', `/api/action-items/${a2.json.action_item.id}/answer`, {
+    answer: '  Bought example.org instead  ',
+  });
+  assert.equal(a2Ans.status, 200, a2Ans.text);
+  assert.equal(a2Ans.json.action_item.answer, 'Bought example.org instead');
+  assert.equal(a2Ans.json.action_item.answer_option, null);
+  const a2Detail = await api('GET', `/api/tasks/${t2b.id}`);
+  assert.equal(a2Detail.json.action_items[0].answer, 'Bought example.org instead');
+
+  // Whitespace-only action answers keep the default done behaviour.
+  const t2c = await makeTask();
+  const a3 = await makeItem(t2c.id, { kind: 'action' });
+  const a3Ans = await api('POST', `/api/action-items/${a3.json.action_item.id}/answer`, {
+    answer: '   ',
+  });
+  assert.equal(a3Ans.status, 200, a3Ans.text);
+  assert.equal(a3Ans.json.action_item.answer, 'done');
+
   const t3 = await makeTask();
   const i = await makeItem(t3.id, { kind: 'info' });
   const iAns = await api('POST', `/api/action-items/${i.json.action_item.id}/answer`, {
@@ -276,6 +297,10 @@ test('answer validation: empty, unknown option, info option, too long, double an
   const action = (await makeItem(actionTask.id, { kind: 'action' })).json.action_item;
   assert.equal(
     (await api('POST', `/api/action-items/${action.id}/answer`, { option: 'A' })).status,
+    400
+  );
+  assert.equal(
+    (await api('POST', `/api/action-items/${action.id}/answer`, { answer: 'x'.repeat(4001) })).status,
     400
   );
 
@@ -500,7 +525,7 @@ test('UI HTML forms: controls render, 303 + flash, return allowlist, same-origin
   assert.match(unknown.headers.get('location'), /flash=unknown_option/);
   assert.equal((await api('GET', `/api/tasks/${t4.id}`)).json.action_items[0].status, 'open');
 
-  // Form actor is ignored on info/action too; action has no fields and records done.
+  // Form actor is ignored on info/action too; action without text records done.
   const t5 = await makeTask();
   const action = (await makeItem(t5.id, { kind: 'action' })).json.action_item;
   const actionForm = await formPost(`/ui/action-items/${action.id}/answer`, {
@@ -512,6 +537,63 @@ test('UI HTML forms: controls render, 303 + flash, return allowlist, same-origin
   const actionAfter = await api('GET', `/api/tasks/${t5.id}`);
   assert.equal(actionAfter.json.action_items[0].answer, 'done');
   assert.equal(actionAfter.json.action_items[0].answered_by, 'owner');
+});
+
+test('UI action form: optional comment stored, shown in closed list, API, and flash', async () => {
+  const goal = (await api('POST', '/api/goals', {
+    title: uniq('Action comment goal'),
+    outcome: 'Track optional action comments',
+  })).json.goal;
+  const task = await makeTask({ goal_id: goal.id, title: uniq('Action comment task') });
+  const action = (await makeItem(task.id, {
+    kind: 'action',
+    headline: uniq('Buy a domain'),
+    question: 'Buy the domain',
+  })).json.action_item;
+
+  // The queue form shows an optional comment field above the I did it button.
+  const decisionsHtml = await (await fetch(`${base}/decisions`)).text();
+  assert.match(
+    decisionsHtml,
+    /<textarea name="answer" maxlength="4000" rows="2" placeholder="Add a note \(optional\)"><\/textarea>\s*<button type="submit" class="btn primary">I did it<\/button>/
+  );
+
+  // Submitting with a comment stores it as the answer text and shows it.
+  const withText = await formPost(`/ui/action-items/${action.id}/answer`, {
+    answer: '  Bought example.org instead  ',
+    return: `/goals/${goal.id}`,
+  });
+  assert.equal(withText.status, 303);
+  assert.equal(withText.headers.get('location'), `/goals/${goal.id}?flash=done&item=${action.id}`);
+
+  const detail = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(detail.json.action_items[0].status, 'answered');
+  assert.equal(detail.json.action_items[0].answer, 'Bought example.org instead');
+  assert.equal(detail.json.action_items[0].answer_option, null);
+
+  const flashPage = await (await fetch(base + withText.headers.get('location'))).text();
+  assert.match(flashPage, /Marked done: Bought example\.org instead/);
+  const goalHtml = await (await fetch(`${base}/goals/${goal.id}`)).text();
+  assert.match(goalHtml, /Answered: Bought example\.org instead/);
+
+  // Blank/whitespace keeps today's behaviour: no comment, answer defaults to done.
+  const task2 = await makeTask({ goal_id: goal.id, title: uniq('Blank action task') });
+  const action2 = (await makeItem(task2.id, {
+    kind: 'action',
+    headline: uniq('Do the thing'),
+    question: 'Do it',
+  })).json.action_item;
+  const blank = await formPost(`/ui/action-items/${action2.id}/answer`, {
+    answer: '   ',
+    return: `/goals/${goal.id}`,
+  });
+  assert.equal(blank.status, 303);
+  assert.equal(blank.headers.get('location'), `/goals/${goal.id}?flash=done&item=${action2.id}`);
+  const detail2 = await api('GET', `/api/tasks/${task2.id}`);
+  assert.equal(detail2.json.action_items[0].answer, 'done');
+  const blankFlash = await (await fetch(base + blank.headers.get('location'))).text();
+  assert.match(blankFlash, /Marked done/);
+  assert.doesNotMatch(blankFlash, /Marked done:/);
 });
 
 test('Origin: null is accepted for same-origin form POSTs, but only with Sec-Fetch-Site: same-origin', async () => {

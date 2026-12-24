@@ -792,7 +792,9 @@ async function flashHtml(ws, url) {
   } else if (code === 'answered_text') {
     message = 'Answer sent';
   } else if (code === 'done') {
-    message = 'Marked done';
+    message = item && item.answer && item.answer !== 'done'
+      ? `Marked done: ${item.answer}`
+      : 'Marked done';
   } else if (code === 'deferred') {
     message = item
       ? `Deferred: ${item.headline} until ${fmtTime(item.deferred_until)}`
@@ -938,6 +940,7 @@ function actionControls(item, returnPath, ctx = {}) {
   } else if (kind === 'action') {
     main = `<form method="post" action="${base}/ui/action-items/${id}/answer" class="action-form">
       ${hidden}
+      <textarea name="answer" maxlength="4000" rows="2" placeholder="Add a note (optional)"></textarea>
       <button type="submit" class="btn primary">I did it</button>
     </form>`;
   } else {

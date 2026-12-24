@@ -172,7 +172,7 @@ With `TENON_AUTH=off` there is no auth: bind to the secure local VPC; no public 
 | GET | `/api/tasks/:id/action-items` | List action items for a task |
 | POST | `/api/tasks/:id/action-items` | Create the one open action item for a blocked task (`kind` optional; derives from options) |
 | GET | `/api/queue?project=&filter=all\|today\|overdue` | Open action items sorted overdue, then `needs_by` |
-| POST | `/api/action-items/:id/answer` | Answer by kind (decision: option or free text; action: defaults to `done`; info: text), close item, move task to `scheduled` |
+| POST | `/api/action-items/:id/answer` | Answer by kind (decision: option or free text; action: optional comment or defaults to `done`; info: text), close item, move task to `scheduled` |
 | POST | `/api/action-items/:id/defer` | Hide until a time |
 | POST | `/api/action-items/:id/drop` | Drop with a reason |
 | POST | `/ui/action-items/:id/answer` | HTML form wrapper over the answer core (303 redirect + flash) |
