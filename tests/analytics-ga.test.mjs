@@ -59,7 +59,7 @@ function assertGaPage(res, label) {
 }
 
 test('GA4 gtag snippet and CSP are present on /, /login, /privacy, /terms', async () => {
-  for (const [path, label] of [['/', 'landing'], ['/login', 'login'], ['/privacy', 'privacy'], ['/terms', 'terms']]) {
+  for (const [path, label] of [['/', 'landing'], ['/signup', 'signup'], ['/login', 'login'], ['/privacy', 'privacy'], ['/terms', 'terms']]) {
     assertGaPage(await req('GET', path), label);
   }
 });

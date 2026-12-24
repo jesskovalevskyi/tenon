@@ -170,7 +170,7 @@ const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
 // Canonical/OG/sitemap/robots URLs follow TENON_PUBLIC_URL so staging does not
 // advertise the production origin. Default remains the public production site.
 const SITE_URL = PUBLIC_URL || 'https://tenon.page';
-const SITEMAP_LASTMOD = '2026-12-22';
+const SITEMAP_LASTMOD = '2026-12-24';
 const SEO_DESCRIPTIONS = {
   landing: 'Your AI agents keep their work in Tenon. When one needs a decision, it files one action item with the question, options and deadline — you answer from one queue.',
   signup: 'Sign in with Google to create a free Tenon workspace for you and your agents.',
@@ -210,6 +210,12 @@ const store = STORE_KIND === 'firestore'
 await store.init();
 const db = store.kind === 'sqlite' ? store.db : null;
 const runMigrations = store.kind === 'sqlite' ? store.runMigrations : () => {};
+
+function requestOrigin(req) {
+  const host = req.headers.host || 'localhost';
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() || 'http';
+  return `${proto}://${host}`;
+}
 
 async function resolveRequestWorkspace(req) {
   const rawHeader = req.headers['x-tenon-workspace'];
@@ -628,6 +634,7 @@ const PAGE_CSS = `
   .landing-page a { color: inherit; }
   .landing-page a:focus-visible, .landing-page button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
   .landing-page .site-header { border-bottom: 0; margin: 0; padding: 22px 0; display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
+  .landing-page .site-brand, .signup-page .site-brand { display: inline-flex; align-items: center; min-height: 44px; }
   .landing-page .site-brand img { width: 160px; height: auto; }
   .landing-page .site-tabs { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .landing-page .site-tabs a { display: inline-flex; align-items: center; min-height: 44px; padding: 10px 12px; border-radius: 8px; border-bottom: 0; text-decoration: none; font-weight: 600; font-size: .95rem; color: var(--muted); }
@@ -1201,12 +1208,16 @@ async function renderPage(ws, url, ctx = {}) {
   const hb = await ws.heartbeatStatus();
   const queue = await ws.queueRows({ filter: 'all' });
   const flash = await flashHtml(ws, url);
-  const goalRows = await ws.listGoals({ activeOnly: true });
+  const allGoalRows = await ws.listGoals();
+  const goalRows = allGoalRows.filter((row) => row.state === 'active');
   const goals = [];
   for (const row of goalRows) goals.push(await goalWithRollup(ws, row));
   const tasks = await ws.listAllTasksOrdered();
   const keys = ctx.workspace ? await store.listApiKeys(ctx.workspace.id) : [];
-  const isFirstRun = goals.length === 0 && tasks.length === 0 && !hb.last_heartbeat;
+  // Any goal (including paused/done) means the workspace is past first run.
+  const isFirstRun = allGoalRows.length === 0 && tasks.length === 0 && !hb.last_heartbeat;
+  const docOrigin = ctx.hosted ? SITE_URL : (ctx.origin || '');
+  const agentsDocUrl = `${docOrigin}/agents.md`;
 
   const banner = heartbeatBanner(hb);
 
@@ -1238,7 +1249,9 @@ async function renderPage(ws, url, ctx = {}) {
       }).join('')
     : '<div class="empty">No goals yet. Your agent creates them.</div>';
 
-  const setupHtml = isFirstRun ? firstRunSetupHtml(base, keys.length > 0) : '';
+  const setupHtml = isFirstRun
+    ? firstRunSetupHtml(base, { hosted: Boolean(ctx.hosted), hasKey: keys.length > 0, agentsDocUrl, docOrigin })
+    : '';
   const goalsBlockHtml = isFirstRun
     ? setupHtml
     : `<h2>Active goals <span class="count">${goals.length}</span></h2>
@@ -1313,22 +1326,27 @@ ${REFRESH_SCRIPT}
 </html>`;
 }
 
-function firstRunSetupHtml(base, hasKey) {
-  const step1Number = hasKey
+function firstRunSetupHtml(base, { hosted = false, hasKey = false, agentsDocUrl = '', docOrigin = '' } = {}) {
+  const step1Done = hosted && hasKey;
+  const step1Number = step1Done
     ? '<span class="step-n step-done" aria-hidden="true">✓</span>'
     : '<span class="step-n" aria-hidden="true">1</span>';
-  const step1Action = hasKey
+  const step1Action = !hosted || hasKey
     ? ''
     : `<a class="btn primary" href="${esc(base)}/settings/keys?label=my-agent">Create key</a>`;
+  const step1Title = hosted ? 'Create an API key' : 'No API key needed';
+  const step1Body = hosted
+    ? 'Your agent sends it on every call. You can revoke it later.'
+    : 'This instance runs with authentication off, so your agent calls it directly.';
   return `<section class="setup" aria-labelledby="setup-h">
     <h2 id="setup-h">Connect your first agent</h2>
     <p class="setup-sub">Tenon is empty until an agent starts working in it. Two steps, about a minute.</p>
     <ol class="setup-steps">
-      <li${hasKey ? ' class="step-done"' : ''}>
+      <li${step1Done ? ' class="step-done"' : ''}>
         ${step1Number}
         <div class="step-body">
-          <strong>Create an API key</strong>
-          <p>Your agent sends it on every call. You can revoke it later.</p>
+          <strong>${step1Title}</strong>
+          <p>${step1Body}</p>
         </div>
         ${step1Action}
       </li>
@@ -1337,9 +1355,9 @@ function firstRunSetupHtml(base, hasKey) {
         <div class="step-body">
           <strong>Give your agent the onboarding doc</strong>
           <p>It is written for the agent: create goals, claim tasks, file one action item when it needs you.</p>
-          <code class="url"><span class="url-origin">https://tenon.page</span><span class="url-path">/agents.md</span></code>
+          <code class="url"><span class="url-origin">${esc(docOrigin)}</span><span class="url-path">/agents.md</span></code>
         </div>
-        <button class="btn" type="button" data-copy-link="https://tenon.page/agents.md">Copy link</button>
+        <button class="btn" type="button" data-copy-link="${esc(agentsDocUrl)}">Copy link</button>
         <span class="sr-only" aria-live="polite" data-copy-status></span>
       </li>
       <li class="step-pending">
@@ -3071,7 +3089,7 @@ ${ANALYTICS_BODY_HTML}
         <h2>For your agent</h2>
         <p>Point it at the onboarding doc. It creates goals, claims tasks, files action items, and records each run over HTTP. No SDK, no plugin.</p>
       </div>
-      <a class="cmd" href="/agents.md"><span>GET</span> https://tenon.page/agents.md</a>
+      <a class="cmd" href="/agents.md"><span>GET</span> ${esc(SITE_URL)}/agents.md</a>
     </div>
   </section>
 
@@ -3097,7 +3115,7 @@ ${CONSENT_BANNER_HTML}
 
 function renderSignupPage(redirectTo = '/', { error = false } = {}) {
   const target = validateRedirectTo(redirectTo);
-  const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}`;
+  const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}&entry=signup`;
   const errorHtml = error
     ? `<p class="signin-error" role="alert">Google sign-in didn't complete. Try again.</p>`
     : '';
@@ -3138,6 +3156,11 @@ ${ANALYTICS_BODY_HTML}
     <p class="alt">Already have an account? <a href="/login">Sign in</a></p>
     <p class="invite">Invited to a workspace? Sign in with the Google account that was invited and you'll join it instead.</p>
   </div>
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    ${COOKIE_SETTINGS_LINK}
+  </footer>
 </main>
 ${CONSENT_BANNER_HTML}
 <script src="/assets/tenon-ui.js" defer></script>
@@ -3147,7 +3170,7 @@ ${CONSENT_BANNER_HTML}
 
 function renderLoginPage(redirectTo = '/', { error = false } = {}) {
   const target = validateRedirectTo(redirectTo);
-  const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}`;
+  const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}&entry=login`;
   const errorHtml = error
     ? `<p class="signin-error" role="alert">Google sign-in didn't complete. Try again.</p>`
     : '';
@@ -3711,7 +3734,10 @@ async function handleGoogleStart(req, res, url) {
     try { await store.pruneOidcStates({ now: nowIso() }); } catch { /* best effort */ }
   }
   const provider = await getOidcProvider();
-  const state = await newOidcState();
+  const entry = url.searchParams.get('entry') === 'signup' ? 'signup' : 'login';
+  // The entry page rides on the opaque state string so the error callback can
+  // send the user back where they started without a schema change.
+  const state = `${await newOidcState()}.${entry}`;
   const nonce = await newOidcNonce();
   const { codeVerifier, codeChallenge } = await newPkce();
   const redirectTo = validateRedirectTo(
@@ -3748,7 +3774,17 @@ async function handleGoogleCallback(req, res, url) {
   const state = url.searchParams.get('state');
   const code = url.searchParams.get('code');
   if (error) {
-    sendRedirect(res, '/signup?error=google', 303);
+    let entry = 'login';
+    let redirectTo = '/';
+    if (state) {
+      const entryMatch = /\.(login|signup)$/.exec(state);
+      if (entryMatch) entry = entryMatch[1];
+      const stateRow = await store.consumeOidcState(sha256Hex(state), { now: nowIso() });
+      if (stateRow) redirectTo = validateRedirectTo(stateRow.redirect_to || stateRow.redirectTo || '/');
+    }
+    const params = new URLSearchParams({ error: 'google' });
+    if (redirectTo !== '/') params.set('redirect_to', redirectTo);
+    sendRedirect(res, `/${entry}?${params}`, 303);
     return;
   }
   if (!state || !code) {
@@ -4557,6 +4593,7 @@ async function handleHosted(req, res, url, seg, method) {
   }
   if (seg.length === 1 && seg[0] === 'signup') {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    rateLimitLogin(req);
     const redirectTo = validateRedirectTo(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/');
     const auth = await loadSessionAuth(req);
     if (auth) {
@@ -4946,7 +4983,7 @@ const server = http.createServer(async (req, res) => {
       if (method !== 'GET' && method !== 'HEAD') {
         throw new HttpError(405, 'Method not allowed');
       }
-      const html = await renderPage(ws, url, { workspace });
+      const html = await renderPage(ws, url, { workspace, origin: requestOrigin(req) });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();

@@ -109,7 +109,7 @@ test('landing page: visible h1, hero CTA, loop graphic, sections, dark band, foo
   assert.match(html, /Info/);
   assert.match(html, /<h2>For your agent<\/h2>/);
   assert.match(html, /Point it at the onboarding doc\. It creates goals, claims tasks, files action items, and records each run over HTTP\. No SDK, no plugin\./);
-  assert.match(html, /<a class="cmd" href="\/agents\.md"><span>GET<\/span> https:\/\/tenon\.page\/agents\.md<\/a>/);
+  assert.match(html, /<a class="cmd" href="\/agents\.md"><span>GET<\/span> http:\/\/tenon\.test\/agents\.md<\/a>/);
   assert.match(html, /<h2>Stop chasing your agents in chat\.<\/h2>/);
   assert.match(html, /Sign in, create a key, hand it to your agent\./);
   assert.match(html, /<footer>[\s\S]*GitHub[\s\S]*Privacy[\s\S]*Terms[\s\S]*<\/footer>/);
@@ -134,9 +134,10 @@ test('/signup renders the card with exact copy and Google start link', async () 
   assert.match(html, /<strong>A workspace of your own\.<\/strong> Free, no card\./);
   assert.match(html, /<strong>A key for your agent\.<\/strong> Create it in one click, then hand it over\./);
   assert.match(html, /<strong>One queue<\/strong> for decisions, actions, and questions\./);
-  assert.match(html, /<a class="btn" data-google-start href="\/auth\/google\/start\?redirect_to=%2F">Continue with Google<\/a>/);
+  assert.match(html, /<a class="btn" data-google-start href="\/auth\/google\/start\?redirect_to=%2F&amp;entry=signup">Continue with Google<\/a>/);
   assert.match(html, /We use your Google name and email to name the workspace and sign you in\. By continuing you agree to the <a href="\/terms">Terms<\/a> and <a href="\/privacy">Privacy Policy<\/a>\./);
   assert.match(html, /<p class="alt">Already have an account\? <a href="\/login">Sign in<\/a><\/p>/);
+  assert.match(html, /<footer>[\s\S]*<a href="\/privacy">Privacy<\/a>[\s\S]*<a href="\/terms">Terms<\/a>[\s\S]*<\/footer>/);
   assert.match(html, /Invited to a workspace\? Sign in with the Google account that was invited and you'll join it instead\./);
   assert.match(html, /<header class="site-header">[\s\S]*<a href="\/login">Sign in<\/a>/);
 
@@ -181,8 +182,8 @@ test('first run: empty Goals tab shows the two-step setup card, not the heartbea
   assert.match(html, /Your agent sends it on every call\. You can revoke it later\./);
   assert.match(html, /<a class="btn primary" href="\/w\/first-run\/settings\/keys\?label=my-agent">Create key<\/a>/);
   assert.match(html, /<strong>Give your agent the onboarding doc<\/strong>/);
-  assert.match(html, /<code class="url"><span class="url-origin">https:\/\/tenon\.page<\/span><span class="url-path">\/agents\.md<\/span><\/code>/);
-  assert.match(html, /<button class="btn" type="button" data-copy-link="https:\/\/tenon\.page\/agents\.md">Copy link<\/button>/);
+  assert.match(html, /<code class="url"><span class="url-origin">http:\/\/tenon\.test<\/span><span class="url-path">\/agents\.md<\/span><\/code>/);
+  assert.match(html, /<button class="btn" type="button" data-copy-link="http:\/\/tenon\.test\/agents\.md">Copy link<\/button>/);
   assert.match(html, /aria-live="polite" data-copy-status/);
   assert.match(html, /<strong>Your first goal appears here<\/strong>/);
   assert.match(html, /<a href="\/agents\.md">Read the agent docs yourself<\/a>/);
@@ -248,4 +249,61 @@ test('empty Decisions tab has the plain empty message', async () => {
   assert.equal(page.status, 200, page.text);
   assert.match(page.text, /<div class="empty">Nothing is waiting on you\.<\/div>/);
   assert.doesNotMatch(page.text, /no heartbeat recorded/i);
+});
+
+
+test('first run: a paused or done goal counts as a goal and hides the setup card', async () => {
+  const { res } = await login('paused.goal@example.com', { sub: 'sub_paused', name: 'Paused Goal' });
+  assert.equal(res.status, 303, res.text);
+  const cookie = cookiePairFrom(res);
+  const user = await store.getUserByEmail('paused.goal@example.com');
+  const memberships = await store.listUserWorkspaces(user.id);
+  const ws = store.forWorkspace(memberships[0].workspace.id);
+  await ws.createGoal({
+    id: 'goal_paused_test',
+    title: 'A paused goal',
+    outcome: 'Something',
+    status_note: null,
+    next_steps: null,
+    state: 'paused',
+    owner_agent: 'agent',
+    target_date: null,
+    actor: 'seed',
+    now: new Date().toISOString(),
+  });
+
+  const page = await req('GET', '/w/paused-goal/', { cookie });
+  assert.equal(page.status, 200, page.text);
+  assert.doesNotMatch(page.text, /Connect your first agent/);
+  assert.match(page.text, /<h2>Active goals/);
+});
+
+test('Google callback error returns to the entry page and keeps redirect_to', async () => {
+  const loginStart = await req('GET', '/auth/google/start?redirect_to=%2Fw%2Ffoo%2F&entry=login');
+  assert.equal(loginStart.status, 302, loginStart.text);
+  const loginState = stateFromAuthUrl(loginStart.location);
+  const loginErr = await req('GET', `/auth/google/callback?error=access_denied&state=${encodeURIComponent(loginState)}`);
+  assert.equal(loginErr.status, 303);
+  assert.equal(loginErr.location, '/login?error=google&redirect_to=%2Fw%2Ffoo%2F');
+
+  const signupStart = await req('GET', '/auth/google/start?redirect_to=%2F&entry=signup');
+  assert.equal(signupStart.status, 302, signupStart.text);
+  const signupState = stateFromAuthUrl(signupStart.location);
+  const signupErr = await req('GET', `/auth/google/callback?error=access_denied&state=${encodeURIComponent(signupState)}`);
+  assert.equal(signupErr.status, 303);
+  assert.equal(signupErr.location, '/signup?error=google');
+});
+
+test('/signup is rate-limited like /login', async () => {
+  let limited = null;
+  for (let i = 0; i < 40; i += 1) {
+    const res = await req('GET', '/signup');
+    if (res.status === 429) {
+      limited = res;
+      break;
+    }
+  }
+  assert.ok(limited, 'expected a 429 after repeated signup page hits');
+  assert.ok(Number(limited.headers.get('retry-after')) >= 1);
+  assert.match(limited.text, /Too many login attempts/);
 });

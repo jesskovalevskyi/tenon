@@ -57,3 +57,13 @@ test('canonical, robots, and sitemap default to https://tenon.page', async () =>
     'https://tenon.page/terms',
   ]);
 });
+
+
+test('local mode first-run card does not link to the hosted-only keys page', async () => {
+  const res = await get('/');
+  assert.equal(res.status, 200);
+  assert.match(res.text, /<section class="setup"/);
+  assert.doesNotMatch(res.text, /\/settings\/keys/);
+  assert.match(res.text, /No API key needed/);
+  assert.match(res.text, new RegExp(`${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/agents\\.md`));
+});

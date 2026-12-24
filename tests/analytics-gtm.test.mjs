@@ -72,7 +72,7 @@ function assertGtmPage(res, label) {
 }
 
 test('GTM snippet, noscript, and CSP are present on /, /login, /privacy, /terms', async () => {
-  for (const [path, label] of [['/', 'landing'], ['/login', 'login'], ['/privacy', 'privacy'], ['/terms', 'terms']]) {
+  for (const [path, label] of [['/', 'landing'], ['/signup', 'signup'], ['/login', 'login'], ['/privacy', 'privacy'], ['/terms', 'terms']]) {
     assertGtmPage(await req('GET', path), label);
   }
 });
