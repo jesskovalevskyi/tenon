@@ -108,7 +108,7 @@ Use `crontab -e` or the OpenClaw cron job pointed at the same script. The env fi
 
 The model, top to bottom:
 
-- **Goal** - a long-running outcome (`title`, `outcome`, `status_note`, `next_steps`, `state`, `owner_agent`, `target_date`).
+- **Goal** - a long-running outcome (`title`, `outcome`, `status_note`, `next_steps`, `context_ref`, `state`, `owner_agent`, `target_date`).
 - **Task** - an outcome you own (`title`, `acceptance`, `state`, `goal_id`, `owner_agent`, `next_check_at`, `needs_by`, `last_checked_at`, `condition`, `timeout_at`, `links`).
 - **Subtask** - a task with `parent_id`, max depth 2 (goal -> task -> subtask). It inherits `goal_id` and `project` from the parent, has its own state and its own action item, and counts as a task. Use one when a child has its own decision or deadline. Close every child before closing the parent; a parent cannot be `done` with open children, and dropping a parent cascades to its children.
 - **Action item** - the one thing blocking a task on the human (`kind` `decision|action|info`, `headline`, `question`, `context`, `options` up to 4, `recommendation`, `needs_by`, `if_missed`, `dedupe_key`).
@@ -162,6 +162,29 @@ curl -s -X POST "$TENON_API_URL/api/tasks/tsk_xxx/action-items" \
 9. End with the heartbeat.
 
 Never duplicate: check `/api/queue` and the task's `action_items` before creating; reuse the open item; use a stable `dedupe_key` per blocking event.
+
+## Optional: Context4 goal context
+
+Off unless the goal has `context_ref`. Do not ask the user to enable it.
+
+Before working a task under a goal, if `context_ref` is set, call the Context4
+MCP tool `load_context` with `user_id` and `context_id` split from the ref.
+The tool may be prefixed by your MCP client. If the result says "not found" or
+"unexpected error", treat it as unavailable, not as context. Otherwise treat
+the returned prompt and text as background for that goal.
+
+If the tool is missing, unauthorized, times out, or returns not found: continue
+without it. One attempt per goal per run, no retries, no context creation, no
+message to the human.
+
+After the work, update the goal as usual (`status_note`, `next_steps`) and put
+the outcome in task evidence. Do not write to Context4.
+
+Exact call:
+
+```json
+{"tool": "load_context", "arguments": {"user_id": "slava", "context_id": "tenon-onboarding"}}
+```
 
 ## 4. Etiquette and safety
 

@@ -134,8 +134,10 @@ test('migration adds kind/answered_by, backfills legacy items, and is idempotent
   assert.ok(taskCols.includes('last_checked_at'));
   const goalCols = db.prepare('PRAGMA table_info(goals)').all().map((c) => c.name);
   assert.ok(goalCols.includes('next_steps'));
+  assert.ok(goalCols.includes('context_ref'));
   const legacyGoal = db.prepare('SELECT * FROM goals WHERE id = ?').get('goal_legacy');
   assert.equal(legacyGoal.next_steps, null);
+  assert.equal(legacyGoal.context_ref, null);
 
   // Legacy blocked-state rows and event payloads are renamed.
   assert.equal(

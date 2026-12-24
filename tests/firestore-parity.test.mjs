@@ -34,7 +34,7 @@ async function buildFixture(ws) {
   const t1 = '2026-12-21T10:05:00.000Z';
   const t2 = '2026-12-21T10:10:00.000Z';
   await ws.createGoal({ id: 'g1', title: 'Goal 1', outcome: 'Outcome 1', status_note: 'note', next_steps: null, state: 'active', owner_agent: 'agent-a', target_date: '2026-12-31', actor: 'api', now: t0 });
-  await ws.createGoal({ id: 'g2', title: 'Goal 2', outcome: 'Outcome 2', status_note: null, next_steps: 'explicit next', state: 'paused', owner_agent: null, target_date: null, actor: 'api', now: t0 });
+  await ws.createGoal({ id: 'g2', title: 'Goal 2', outcome: 'Outcome 2', status_note: null, next_steps: 'explicit next', context_ref: 'slava/tenon-onboarding', state: 'paused', owner_agent: null, target_date: null, actor: 'api', now: t0 });
   await ws.createTask({ id: 't1', fields: taskFields({ title: 'Task 1', goal_id: 'g1', next_check_at: t0 }), actor: 'api', now: t0 });
   await ws.createTask({ id: 't2', fields: taskFields({ title: 'Task 2', goal_id: 'g1', next_check_at: t0 }), actor: 'api', now: t0 });
   await ws.createTask({ id: 't3', fields: taskFields({ title: 'Task 3', goal_id: 'g2', next_check_at: t0 }), actor: 'api', now: t0 });

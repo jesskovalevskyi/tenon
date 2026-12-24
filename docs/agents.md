@@ -39,7 +39,7 @@ curl -s "$TENON_API_URL/api/queue" \
 
 ## 2. The model
 
-- **Goal** — a long-running outcome (`title`, `outcome`, `status_note`, `next_steps` (optional, max 240 chars), `state` `active|paused|done|dropped`, `owner_agent`, `target_date`).
+- **Goal** — a long-running outcome (`title`, `outcome`, `status_note`, `next_steps` (optional, max 240 chars), `context_ref` (optional Context4 pointer `<login>/<context_id>`, max 200 chars), `state` `active|paused|done|dropped`, `owner_agent`, `target_date`).
 - **Task** — an outcome you own (`title`, `outcome`, `acceptance`, `state`, `project`, `goal_id`, `owner_agent`, `next_check_at`, `needs_by`, `last_checked_at`, `condition`, `timeout_at`, `links`, `action_item_id`).
 - **Action item** — the one thing blocking a task on the human (`headline`, `question`, `context`, `kind` `decision|action|info`, `options` up to 4, `recommendation`, `needs_by`, `if_missed`, `links`, `status` `open|deferred|answered|dropped`, `answer`, `answer_option`, `answer_note`, `answered_at`, `answered_by`, `deferred_until`, `drop_reason`).
 
@@ -235,9 +235,9 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 | --- | --- | --- | --- |
 | GET | `/health` | — | `{"ok":true}` (public) |
 | GET | `/api/goals` | — | `{goals, count}`; each goal has `counts` and open `blocked` items |
-| POST | `/api/goals` | `title`*, `outcome`*, `status_note`, `next_steps`, `state`, `owner_agent`, `target_date` | 201 `{goal}` |
+| POST | `/api/goals` | `title`*, `outcome`*, `status_note`, `next_steps`, `context_ref`, `state`, `owner_agent`, `target_date` | 201 `{goal}` |
 | GET | `/api/goals/:id` | — | `{goal, counts, blocked, tasks, action_items, history}` |
-| PATCH | `/api/goals/:id` | Any of `title`, `outcome`, `status_note`, `next_steps`, `owner_agent`, `target_date`, `state` | `{goal}` |
+| PATCH | `/api/goals/:id` | Any of `title`, `outcome`, `status_note`, `next_steps`, `context_ref`, `owner_agent`, `target_date`, `state` | `{goal}` |
 | GET | `/api/tasks` | `?state=&project=&goal_id=&q=` | `{tasks, count}` |
 | POST | `/api/tasks` | `title`*, `outcome`, `acceptance`, `state` (default `scheduled`), `project`, `goal_id`, `owner_agent`, `next_check_at` (defaults to now when `scheduled`), `condition`, `timeout_at`, `needs_by`, `links`, `created_by` | 201 `{task}` |
 | GET | `/api/tasks/:id` | — | `{task, action_items, history}` |

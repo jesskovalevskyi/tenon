@@ -74,6 +74,7 @@ import {
   requiredString,
   optionalString,
   optionalNextSteps,
+  optionalContextRef,
   optionalArray,
   optionalNumber,
   optionalDate,
@@ -2233,6 +2234,7 @@ async function handleCreateGoal(ws, body) {
   const outcome = requiredString(body, 'outcome', 4000);
   const statusNote = optionalString(body, 'status_note', 4000);
   const nextSteps = optionalNextSteps(body, 'next_steps', 240);
+  const contextRef = optionalContextRef(body, 'context_ref');
   const state = body.state === undefined || body.state === null ? 'active' : body.state;
   if (!GOAL_STATES.includes(state)) {
     throw new HttpError(400, `state must be one of: ${GOAL_STATES.join(', ')}`);
@@ -2243,7 +2245,7 @@ async function handleCreateGoal(ws, body) {
   const now = nowIso();
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
   const row = await ws.createGoal({
-    id, title, outcome, status_note: statusNote, next_steps: nextSteps, state,
+    id, title, outcome, status_note: statusNote, next_steps: nextSteps, context_ref: contextRef, state,
     owner_agent: ownerAgent, target_date: targetDate, actor, now,
   });
   return { goal: await goalWithRollup(ws, row) };
@@ -2277,6 +2279,7 @@ async function handlePatchGoal(ws, id, body) {
   if (body.outcome !== undefined) set.outcome = requiredString(body, 'outcome', 4000);
   if (body.status_note !== undefined) set.status_note = optionalString(body, 'status_note', 4000);
   if (body.next_steps !== undefined) set.next_steps = optionalNextSteps(body, 'next_steps', 240);
+  if (body.context_ref !== undefined) set.context_ref = optionalContextRef(body, 'context_ref');
   if (body.owner_agent !== undefined) set.owner_agent = optionalString(body, 'owner_agent', 300);
   if (body.target_date !== undefined) set.target_date = optionalDate(body, 'target_date');
   if (body.state !== undefined) {
