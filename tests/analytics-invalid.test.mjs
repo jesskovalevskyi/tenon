@@ -21,7 +21,7 @@ test('invalid ids are ignored: no snippet and CSP unchanged', async () => {
     .map((m) => m[1])
     .find((body) => body.includes('setInterval'));
   const hash = crypto.createHash('sha256').update(refresh, 'utf8').digest('base64');
-  const expectedCsp = `default-src 'self'; script-src 'self' 'sha256-${hash}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
+  const expectedCsp = `default-src 'self'; script-src 'self' 'sha256-${hash}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
 
   for (const [path, label] of [['/', 'landing'], ['/login', 'login'], ['/privacy', 'privacy']]) {
     const page = await req('GET', path);

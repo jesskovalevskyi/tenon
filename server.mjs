@@ -1448,9 +1448,9 @@ const TENON_UI_JS = `(function () {
             '<div class="att-preview-main">' +
               '<div class="att-preview-name">' + escHtml(it.file.name) + '</div>' +
               '<label class="att-alt-label">Alt text' +
-                '<input type="text" name="attachment_alt" maxlength="200" value="' + escHtml(it.alt) + '" placeholder="Describe the image for someone who can\'t see it" data-att-alt>' +
+                '<input type="text" name="attachment_alt" maxlength="200" value="' + escHtml(it.alt) + '" placeholder="Describe the image for someone who can&#39;t see it" data-att-alt>' +
               '</label>' +
-              '<p class="att-alt-help">Optional. If blank, we\'ll use \'Image ' + (i + 1) + ' of ' + n + ' for &lt;headline&gt;\'.</p>' +
+              '<p class="att-alt-help">Optional. If blank, we&#39;ll use &#39;Image ' + (i + 1) + ' of ' + n + ' for &lt;headline&gt;&#39;.</p>' +
             '</div>' +
             '<button type="button" class="att-remove" aria-label="Remove ' + escHtml(it.file.name) + '" data-att-remove>×</button>' +
           '</div>';
@@ -2582,7 +2582,7 @@ const CONTENT_SECURITY_POLICY = (() => {
     "default-src 'self'",
     `script-src 'self' 'sha256-${REFRESH_SCRIPT_SHA256}'`,
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
+    "img-src 'self' data: blob:",
   ];
   if (GTM_ID) {
     directives[1] += ` 'sha256-${GTM_SCRIPT_SHA256}' https://www.googletagmanager.com`;
@@ -3150,9 +3150,11 @@ async function handleUploadAttachments({ ws, itemId, files, altTexts, actor }) {
   if (!item) throw new HttpError(404, 'Action item not found');
   if (!files.length) throw new HttpError(400, 'No image file was provided');
   const existing = actionItemOut(item).attachments;
+  const existingBytes = existing.reduce((sum, att) => sum + (Number(att.size) || 0), 0);
   const validated = validateAttachmentFiles(files, {
     altTexts: altTexts || [],
     existingCount: existing.length,
+    existingBytes,
   });
   const result = await persistAttachments({ ws, itemId, validated });
   return { ...result, action_item: actionItemOut(result.action_item) };

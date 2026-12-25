@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
 import { SESSION_COOKIE, OIDC_COOKIE, generateApiKey } from '../lib/auth.mjs';
 import { makePng, makeJpeg, makeWebp, makeSvg, makeGif } from './helpers/attachment-fixtures.mjs';
@@ -184,6 +185,10 @@ test('Add task form: multipart upload UI, lightbox, refresh guards and client sc
 
   const js = await req('GET', '/assets/tenon-ui.js');
   assert.equal(js.status, 200);
+  // The served client script must parse; a template-literal escaping bug here
+  // would kill the upload widget, lightbox and pre-existing handlers.
+  assert.doesNotThrow(() => new vm.Script(js.text), 'served tenon-ui.js must parse');
+  assert.match(page.headers.get('content-security-policy') || '', /img-src 'self' data: blob:/);
   assert.match(js.text, /data-att-upload/);
   assert.match(js.text, /attachment-lightbox/);
   assert.match(js.text, /ArrowLeft/);
@@ -438,6 +443,33 @@ test('API upload, limits, count tile, alt and remove removes the object', async 
   assert.equal(fs.existsSync(filePath), false);
   const missing = await api('DELETE', `/api/action-items/${item.id}/attachments/${ids[0]}`);
   assert.equal(missing.status, 404);
+});
+
+test('20 MB per-item total is enforced across separate API uploads', async () => {
+  const taskRes = await api('POST', '/api/tasks', {
+    title: 'Total cap task', goal_id: 'goal_ui', next_check_at: new Date().toISOString(),
+  });
+  assert.equal(taskRes.status, 201, taskRes.text);
+  const itemRes = await api('POST', `/api/tasks/${taskRes.json.task.id}/action-items`, {
+    headline: 'Total cap', question: 'Q?', kind: 'info',
+  });
+  assert.equal(itemRes.status, 201, itemRes.text);
+  const item = itemRes.json.action_item;
+
+  const exact5mb = Buffer.concat([makePng(), Buffer.alloc(5 * 1024 * 1024 - makePng().length)]);
+  assert.equal(exact5mb.length, 5 * 1024 * 1024);
+  for (let i = 0; i < 4; i += 1) {
+    const fd = new FormData();
+    fd.append('file', new File([exact5mb], `full${i}.png`, { type: 'image/png' }));
+    const res = await api('POST', `/api/action-items/${item.id}/attachments`, { multipart: fd });
+    assert.equal(res.status, 201, res.text);
+  }
+  const fifthFd = new FormData();
+  fifthFd.append('file', new File([exact5mb], 'full4.png', { type: 'image/png' }));
+  const fifth = await api('POST', `/api/action-items/${item.id}/attachments`, { multipart: fifthFd });
+  assert.equal(fifth.status, 413, fifth.text);
+  assert.equal(fifth.json.code, 'attachments_total_too_large');
+  assert.match(fifth.json.error, /total 20 MB or less/);
 });
 
 test('workspace delete removes attachment objects and lookup records', async () => {

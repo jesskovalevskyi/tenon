@@ -14,7 +14,7 @@ function expectedCspFromWorkspace(html) {
     .find((body) => body.includes('setInterval'));
   assert.ok(refresh, 'refresh script present on workspace page');
   const hash = crypto.createHash('sha256').update(refresh, 'utf8').digest('base64');
-  return `default-src 'self'; script-src 'self' 'sha256-${hash}'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
+  return `default-src 'self'; script-src 'self' 'sha256-${hash}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
 }
 
 test('unset: no analytics snippet, no noscript, CSP exactly unchanged', async () => {

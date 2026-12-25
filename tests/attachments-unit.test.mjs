@@ -72,6 +72,20 @@ test('limits: max 6 images, 5 MB each, 20 MB total, alt max 200', () => {
   assert.ok(MAX_ATTACHMENT_TOTAL_BYTES === 20 * 1024 * 1024);
   assert.ok(MAX_ATTACHMENTS === 6);
 
+  // The total is per item, including bytes already attached by earlier uploads.
+  assert.throws(
+    () => validateAttachmentFiles([one], {
+      existingCount: 4,
+      existingBytes: MAX_ATTACHMENT_TOTAL_BYTES,
+    }),
+    (err) => err.status === 413 && /total 20 MB or less/.test(err.message)
+  );
+  const remainingOk = validateAttachmentFiles([one], {
+    existingCount: 4,
+    existingBytes: MAX_ATTACHMENT_TOTAL_BYTES - one.buffer.length,
+  });
+  assert.equal(remainingOk.length, 1);
+
   assert.throws(
     () => validateAttachmentFiles([one], { altTexts: ['x'.repeat(201)] }),
     (err) => err.status === 400 && /Alt text must be 200/.test(err.message)
