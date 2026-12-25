@@ -89,6 +89,7 @@ import {
   eventOut,
   heartbeatOut,
   esc,
+  linkify,
   fmtTime,
   conditionText,
   normalizeWorkspaceRename,
@@ -424,14 +425,16 @@ function nextStepsHtml(goal) {
       suffix = ` <span class="meta"> · set ${days}d ago</span>`;
     }
   }
-  return `<p class="next-steps"><strong>Next:</strong> ${esc(goal.next_steps_effective)}${suffix}</p>`;
+  return `<p class="next-steps"><strong>Next:</strong> ${linkify(goal.next_steps_effective)}${suffix}</p>`;
 }
 
 const PAGE_CSS = `
   :root { color-scheme: light; }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 16px; font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f5f7; color: #1f2937; }
-  main { max-width: 860px; margin: 0 auto; }
+  html, body { max-width: 100%; overflow-x: hidden; }
+  body { margin: 0; padding: 16px; font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f5f7; color: #1f2937; overflow-wrap: anywhere; }
+  main { max-width: 860px; width: 100%; min-width: 0; margin: 0 auto; }
+  img, svg, video, canvas { max-width: 100%; height: auto; }
   h1 { font-size: 1.35rem; margin: 0 0 4px; }
   h2 { font-size: 1.05rem; margin: 22px 0 8px; display: flex; align-items: center; gap: 8px; }
   .sub { color: #6b7280; font-size: .85rem; margin-bottom: 12px; }
@@ -462,7 +465,7 @@ const PAGE_CSS = `
   .banner.err { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; font-weight: 600; }
   .banner.ok { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
   .banner.flash { font-weight: 600; }
-  .card { background: #fff; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 1px 2px rgba(0,0,0,.06); border: 1px solid #e5e7eb; }
+  .card { background: #fff; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 1px 2px rgba(0,0,0,.06); border: 1px solid #e5e7eb; min-width: 0; overflow-wrap: anywhere; }
   .queue-item { border-left: 4px solid #d97706; }
   .goal-card { border-left: 4px solid #2563eb; }
   .goal-card { position: relative; cursor: pointer; }
@@ -479,8 +482,8 @@ const PAGE_CSS = `
   .chooser-name { display: block; font-weight: 700; font-size: 1.05rem; }
   .goal-card a:not(.goal-title) { position: relative; z-index: 1; }
   a.goal-title:hover { text-decoration: underline; color: #1d4ed8; }
-  .status-note { margin: 8px 0 6px; white-space: pre-line; }
-  .next-steps { margin: 6px 0 4px; white-space: pre-line; color: #374151; }
+  .status-note { margin: 8px 0 6px; white-space: pre-line; word-break: break-word; overflow-wrap: anywhere; }
+  .next-steps { margin: 6px 0 4px; white-space: pre-line; color: #374151; word-break: break-word; overflow-wrap: anywhere; }
   .progress { font-size: .85rem; color: #374151; margin-top: 4px; }
   .goal-blocked { margin: 8px 0 0; padding-left: 18px; font-size: .88rem; }
   .goal-blocked li { margin-top: 3px; }
@@ -515,17 +518,19 @@ const PAGE_CSS = `
   .state-done { background: #dcfce7; color: #166534; }
   .state-dropped { background: #f3f4f6; color: #6b7280; }
   .queue-item.is-overdue { border-left-color: #dc2626; }
-  .headline { font-weight: 700; }
+  .headline { font-weight: 700; word-break: break-word; overflow-wrap: anywhere; }
   .row { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
-  .title { font-weight: 600; }
-  .meta { color: #6b7280; font-size: .82rem; margin-top: 2px; }
-  .question { margin-top: 4px; }
-  .context { color: #374151; font-size: .9rem; white-space: pre-line; margin-top: 4px; }
-  .rec { margin-top: 6px; font-size: .9rem; color: #065f46; }
-  .deadline { margin-top: 6px; font-size: .85rem; color: #374151; }
+  .row > * { min-width: 0; }
+  .title { font-weight: 600; word-break: break-word; overflow-wrap: anywhere; }
+  .meta { color: #6b7280; font-size: .82rem; margin-top: 2px; word-break: break-word; overflow-wrap: anywhere; }
+  .question { margin-top: 4px; word-break: break-word; overflow-wrap: anywhere; }
+  .context { color: #374151; font-size: .9rem; white-space: pre-line; margin-top: 4px; word-break: break-word; overflow-wrap: anywhere; }
+  .rec { margin-top: 6px; font-size: .9rem; color: #065f46; word-break: break-word; overflow-wrap: anywhere; }
+  .deadline { margin-top: 6px; font-size: .85rem; color: #374151; word-break: break-word; overflow-wrap: anywhere; }
   .deadline.overdue { color: #b91c1c; font-weight: 700; }
-  .acceptance { margin-top: 4px; font-size: .88rem; color: #374151; }
-  .links { margin-top: 6px; font-size: .82rem; word-break: break-word; }
+  .acceptance { margin-top: 4px; font-size: .88rem; color: #374151; word-break: break-word; overflow-wrap: anywhere; }
+  .outcome { word-break: break-word; overflow-wrap: anywhere; }
+  .links { margin-top: 6px; font-size: .82rem; word-break: break-word; overflow-wrap: anywhere; }
   .links a { color: #1d4ed8; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: .72rem; font-weight: 600; white-space: nowrap; background: #e5e7eb; color: #374151; }
   .state-blocked_on_owner { background: #fef3c7; color: #92400e; }
@@ -1236,8 +1241,8 @@ function queueItemHtml(item, returnPath, ctx = {}, goal = null) {
   return `<div class="card queue-item ${item.overdue ? 'is-overdue' : ''}" id="item-${esc(item.id)}">
     <div class="headline">${esc(item.headline)}</div>
     <div class="meta">${esc(item.project || 'no project')} · goal: ${goalHtml} · task: ${esc(item.task_title || item.task_id)}</div>
-    <div class="question">${esc(item.question)}</div>
-    ${item.context ? `<div class="context">${esc(item.context)}</div>` : ''}
+    <div class="question">${linkify(item.question)}</div>
+    ${item.context ? `<div class="context">${linkify(item.context)}</div>` : ''}
     ${rec}
     ${deadline}
     ${linkListHtml(item.links)}
@@ -1293,7 +1298,7 @@ async function renderPage(ws, url, ctx = {}) {
           </div>
           <div class="meta">${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}</div>
           ${g.context_ref ? `<div class="ctx-line ctx-card-line"><span class="ctx-label">Context4</span><code class="ctx-ref">${esc(g.context_ref)}</code><span class="badge ctx-badge">Not verified</span></div>` : ''}
-          ${g.status_note ? `<p class="status-note">${esc(g.status_note)}</p>` : ''}
+          ${g.status_note ? `<p class="status-note">${linkify(g.status_note)}</p>` : ''}
           ${nextStepsHtml(g)}
           <div class="progress">${progressLine(g.counts)}</div>
           ${blockedItems}
@@ -1318,7 +1323,7 @@ async function renderPage(ws, url, ctx = {}) {
           <div class="row"><span class="title">${esc(task.title)}</span>${stateBadge(task.state)}</div>
           <div class="meta">${esc(task.project || 'no project')} · owner: ${esc(task.owner_agent || 'unassigned')} · ${esc(task.id)}</div>
           <div class="meta">${nextCheck}${deadline}</div>
-          ${task.acceptance ? `<div class="acceptance">Done means: ${esc(task.acceptance)}</div>` : ''}
+          ${task.acceptance ? `<div class="acceptance">Done means: ${linkify(task.acceptance)}</div>` : ''}
           ${linkListHtml(task.links)}
         </div>`;
       }).join('')
@@ -1848,7 +1853,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       return `<div class="inline-item" id="item-${esc(item.id)}">
           <div class="headline">${esc(item.headline)}</div>
           <div class="meta">Deferred until ${esc(fmtTime(item.deferred_until))}</div>
-          <div class="question">${esc(item.question)}</div>
+          <div class="question">${linkify(item.question)}</div>
           ${actionControls(item, returnPath, ctx)}
         </div>`;
     }
@@ -1857,7 +1862,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       return `<div class="inline-item" id="item-${esc(item.id)}">
           <div class="headline">${esc(item.headline)}</div>
           <div class="meta">needs by <span class="goal-due ${itemOverdue ? 'overdue' : ''}">${esc(fmtTime(item.needs_by))}</span></div>
-          <div class="question">${esc(item.question)}</div>
+          <div class="question">${linkify(item.question)}</div>
           ${actionControls(item, returnPath, ctx)}
         </div>`;
     }
@@ -1894,7 +1899,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       <div class="row"><span class="title">${esc(t.title)}</span>${stateBadge(t.state)}</div>
       ${breadcrumb}
       ${taskMetaLineHtml(t, inlineItem, hb)}
-      ${t.acceptance ? `<div class="acceptance">Done means: ${esc(t.acceptance)}</div>` : ''}
+      ${t.acceptance ? `<div class="acceptance">Done means: ${linkify(t.acceptance)}</div>` : ''}
       ${renderInlineItem(t, inlineItem)}
       ${hints.join('')}
       ${detailsHtml}
@@ -2037,8 +2042,8 @@ ${ANALYTICS_BODY_HTML}
 
   <div class="card goal-detail">
     <div class="meta">Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}</div>
-    ${goal.outcome ? `<p class="outcome">${esc(goal.outcome)}</p>` : ''}
-    ${goal.status_note ? `<p class="status-note">${esc(goal.status_note)}</p>` : '<p class="meta">No status note yet.</p>'}
+    ${goal.outcome ? `<p class="outcome">${linkify(goal.outcome)}</p>` : ''}
+    ${goal.status_note ? `<p class="status-note">${linkify(goal.status_note)}</p>` : '<p class="meta">No status note yet.</p>'}
     ${nextStepsHtml(goal)}
     <div class="progress">${progressLine(counts)}</div>
     ${contextBlockHtml(goal, ctx, opts)}
