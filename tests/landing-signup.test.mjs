@@ -166,6 +166,60 @@ test('/signup shows the inline Google error and redirects signed-in visitors', a
   assert.equal(again.location, '/w/signup-user/');
 });
 
+test('every page footer links Tenon Crew and the enterprise contact', async () => {
+  const crew = /<a href="https:\/\/tenoncrew\.com">Built by Tenon Crew<\/a>/;
+  const enterprise = /<a href="mailto:viacheslav@kovalevskyi\.com">Enterprise: viacheslav@kovalevskyi\.com<\/a>/;
+
+  for (const pathname of ['/', '/signup', '/login', '/privacy', '/terms', '/agents.md']) {
+    const page = await req('GET', pathname, {
+      headers: pathname === '/agents.md' ? { accept: 'text/html' } : {},
+    });
+    assert.equal(page.status, 200, `${pathname}: status`);
+    assert.match(page.text, crew, `${pathname}: Tenon Crew link`);
+    assert.match(page.text, enterprise, `${pathname}: enterprise contact`);
+  }
+
+  const { res } = await login('footer.links@example.com', { sub: 'sub_footer', name: 'Footer Links' });
+  assert.equal(res.status, 303, res.text);
+  const cookie = cookiePairFrom(res);
+  assert.ok(cookie);
+  const user = await store.getUserByEmail('footer.links@example.com');
+  const memberships = await store.listUserWorkspaces(user.id);
+  const ws = store.forWorkspace(memberships[0].workspace.id);
+  await ws.createGoal({
+    id: 'goal_footer_test',
+    title: 'Footer goal',
+    outcome: 'A goal page with the shared footer',
+    status_note: null,
+    next_steps: null,
+    state: 'scheduled',
+    owner_agent: 'agent',
+    target_date: null,
+    actor: 'seed',
+    now: new Date().toISOString(),
+  });
+
+  const hostedPaths = [
+    ['/w/footer-links/', 200],
+    ['/w/footer-links/decisions', 200],
+    ['/w/footer-links/work-log', 200],
+    ['/w/footer-links/next-work', 200],
+    ['/w/footer-links/goals/goal_footer_test', 200],
+    ['/w/footer-links/settings', 200],
+    ['/w/footer-links/settings/keys', 200],
+    ['/w/footer-links/settings/members', 200],
+    ['/w/footer-links/invites', 200],
+    ['/w/footer-links/goals/nope', 404],
+    ['/w/no-such-workspace/', 404],
+  ];
+  for (const [pathname, status] of hostedPaths) {
+    const page = await req('GET', pathname, { cookie });
+    assert.equal(page.status, status, `${pathname}: status`);
+    assert.match(page.text, crew, `${pathname}: Tenon Crew link`);
+    assert.match(page.text, enterprise, `${pathname}: enterprise contact`);
+  }
+});
+
 test('first run: empty Goals tab shows the two-step setup card, not the heartbeat error', async () => {
   const { res } = await login('first.run@example.com', { sub: 'sub_first', name: 'First Run' });
   assert.equal(res.status, 303, res.text);

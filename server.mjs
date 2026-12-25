@@ -168,6 +168,10 @@ const PUBLIC_ASSETS = Object.assign(Object.create(null), {
 });
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
 const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
+const TENON_CREW_URL = 'https://tenoncrew.com';
+const ENTERPRISE_EMAIL = 'viacheslav@kovalevskyi.com';
+const SERVICE_FOOTER_LINKS = `<a href="${TENON_CREW_URL}">Built by Tenon Crew</a>
+    <a href="mailto:${ENTERPRISE_EMAIL}">Enterprise: ${ENTERPRISE_EMAIL}</a>`;
 // Canonical/OG/sitemap/robots URLs follow TENON_PUBLIC_URL so staging does not
 // advertise the production origin. Default remains the public production site.
 const SITE_URL = PUBLIC_URL || 'https://tenon.page';
@@ -1353,6 +1357,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
     <a href="/health">health</a>
     ${ctx.hosted ? '' : `<a href="/api/goals">goals JSON</a>
     <a href="/api/tasks">tasks JSON</a>
@@ -1514,6 +1519,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
     <a href="/health">health</a>
   </footer>
 </main>
@@ -2040,6 +2046,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="${base}/">goals</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
     ${ctx.hosted ? '' : `<a href="/api/goals/${encodeURIComponent(goal.id)}">goal JSON</a>`}
     <a href="/health">health</a>
   </footer>
@@ -2072,6 +2079,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -3326,6 +3334,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
     <a class="mobile-nav-link" href="/agents.md">Agent docs</a>
     <a class="mobile-nav-link" href="/skill.md">Agent skill</a>
   </footer>
@@ -3382,6 +3391,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -3422,6 +3432,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -3570,6 +3581,7 @@ ${renderMarkdown(PRIVACY_MD)}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -3596,6 +3608,7 @@ ${renderMarkdown(TERMS_MD)}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -3622,6 +3635,7 @@ ${renderMarkdown(AGENT_DOC_MD)}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -3650,6 +3664,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -3685,6 +3700,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -3750,6 +3766,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
@@ -3791,6 +3808,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
     ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}

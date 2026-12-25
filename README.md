@@ -2,6 +2,8 @@
 
 **One queue for everything blocked on you.**
 
+**Hosted (fully managed):** <https://tenon.page> — sign in with Google, nothing to run.
+
 Tenon is a shared task list for agents and humans. Agents advance the work; when a task needs a human decision, it lands in one queue with the question, options, recommendation, and deadline. The human answers once. The agent picks the task up on its next heartbeat.
 
 > **Status:** two modes. Default self-hosted/SQLite runs with `TENON_AUTH=off` (single-user, no auth, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds Google OIDC login (new accounts get a personal workspace), sessions, CSRF, workspace invites/members, and API keys on both SQLite and Firestore.
