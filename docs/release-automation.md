@@ -29,7 +29,7 @@ What it does:
 
 1. Pre-flight: resolves the commit, verifies the gates, reads the current revisions/images of
    `tenon-ui` and `tenon-api`, and confirms the rollback image still exists in Artifact Registry.
-2. Builds `us-west1-docker.pkg.dev/gen-lang-client-0666974601/tenon/tenon:<short-sha>` from a
+2. Builds `us-west1-docker.pkg.dev/your-gcp-project-id/tenon/tenon:<short-sha>` from a
    clean detached worktree at the merged sha (never `latest`).
 3. Updates `tenon-ui` and `tenon-api` in place (env, secrets, service account and scaling are
    preserved) and waits for both new revisions to be Ready.
@@ -52,6 +52,9 @@ opt out and leave the failed revision in place (the record and error output then
 rollback command instead). A failed image build still writes a `FAILED (build)` record and
 exits 2, with no service updated. The script never pushes, merges, or changes
 IAM/billing/DNS/env.
+
+Set the target project with `--project <id>` or `TENON_GCP_PROJECT` (required; no project id is
+hardcoded in the script).
 
 ## Dry run
 
@@ -82,9 +85,9 @@ use the rollback target from the release record:
 
 ```sh
 gcloud run services update tenon-ui --image <previous-image> \
-  --project gen-lang-client-0666974601 --region us-west1
+  --project your-gcp-project-id --region us-west1
 gcloud run services update tenon-api --image <previous-image> \
-  --project gen-lang-client-0666974601 --region us-west1
+  --project your-gcp-project-id --region us-west1
 ```
 
 Then wait for both revisions to be Ready, re-run the smoke checks, and write an incident note.

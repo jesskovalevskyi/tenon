@@ -662,8 +662,8 @@ test('TENON_FIRESTORE_DATABASE selects a named database and defaults to (default
   assert.equal(resolveFirestoreDatabaseId({}), '(default)');
 
   assert.deepEqual(
-    buildFirestoreClientOptions({ projectId: 'gen-lang-client-0666974601', databaseId: 'tenon-dev' }),
-    { projectId: 'gen-lang-client-0666974601', databaseId: 'tenon-dev' }
+    buildFirestoreClientOptions({ projectId: 'example-project', databaseId: 'tenon-dev' }),
+    { projectId: 'example-project', databaseId: 'tenon-dev' }
   );
   assert.deepEqual(
     buildFirestoreClientOptions({ projectId: 'p', databaseId: '(default)' }),

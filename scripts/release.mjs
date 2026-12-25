@@ -7,6 +7,9 @@
 //   node scripts/release.mjs --env staging --sha <sha>   # test the pipeline
 //   node scripts/release.mjs --sha <sha> --qa-report ... --dry-run
 //
+// The GCP project id is not hardcoded: pass --project <id> or set
+// TENON_GCP_PROJECT in the environment.
+//
 // Gates (prod): the commit must equal origin/main (Jess merged it), the QA
 // report's Verdict line must resolve to the given SHIP / SHIP WITH KNOWN ISSUES
 // verdict (plain SHIP or APPROVE-wrapped forms like "APPROVE / SHIP",
@@ -39,7 +42,7 @@ import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const PROJECT = 'gen-lang-client-0666974601';
+let PROJECT = '';
 const REGION = 'us-west1';
 const REPO = 'tenon';
 const IMAGE_NAME = 'tenon';
@@ -70,7 +73,7 @@ const QA_VERDICTS = ['SHIP', 'SHIP WITH KNOWN ISSUES'];
 const BOOLEAN_FLAGS = new Set([
   'dryRun', 'rollbackOnFail', 'noRollbackOnFail', 'forceRecord', 'help',
 ]);
-const VALUE_FLAGS = new Set(['env', 'sha', 'qaReport', 'qaVerdict', 'recordDir', 'smokeRoute']);
+const VALUE_FLAGS = new Set(['env', 'sha', 'qaReport', 'qaVerdict', 'recordDir', 'smokeRoute', 'project']);
 
 export function parseArgs(argv) {
   const out = { routes: [] };
@@ -369,6 +372,10 @@ function writeRecord({ recordDir, recordDate, envName, env, args, fullSha, short
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  PROJECT = args.project || process.env.TENON_GCP_PROJECT || '';
+  if (!PROJECT && !args.help) {
+    throw new Error('gate: set --project or TENON_GCP_PROJECT to the target GCP project id');
+  }
   if (args.help) {
     console.log(readFileSync(new URL(import.meta.url), 'utf8').split('\n').slice(1, 30).join('\n'));
     return 0;

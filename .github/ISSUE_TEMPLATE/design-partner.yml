@@ -6,11 +6,13 @@ body:
   - type: markdown
     attributes:
       value: |
+        We use what you post here only to assess design-partner fit and contact you. This issue is public, so please share nothing personal beyond your handle and timezone. We delete on request.
+  - type: markdown
+    attributes:
+      value: |
         Thanks for your interest in Tenon. Tenon is a joint agent/human task list: agents advance tasks, and anything that needs a human lands in one queue with the question, options, a recommendation and a deadline.
 
-        The first cohort is invite-only and limited to 3 to 5 design partners. This issue is public. Please do not include private information such as email addresses, credentials or customer names.
-
-        Fill in the four questions below. We review new issues within 48 hours and reply here.
+        The first cohort is invite-only and limited to 3 to 5 design partners. Fill in the questions below. We review new issues within 48 hours and reply here.
   - type: input
     id: stack
     attributes:
@@ -39,6 +41,21 @@ body:
       placeholder: "e.g. Europe/Berlin; yes, 30 minutes a week"
     validations:
       required: true
+  - type: input
+    id: heard
+    attributes:
+      label: "How did you hear about Tenon? (optional)"
+      placeholder: "e.g. Reddit, a friend, GitHub"
+    validations:
+      required: false
+  - type: input
+    id: contact
+    attributes:
+      label: "How should we reach you to book a 15-minute call? Email or DM handle; optional"
+      placeholder: "e.g. DM handle or email address"
+      description: "This issue is public; a DM handle is preferred."
+    validations:
+      required: false
   - type: checkboxes
     id: fit
     attributes:
@@ -48,11 +65,11 @@ body:
           required: true
         - label: "I have a recurring human-decision blocker each week."
           required: true
-        - label: "I am willing to self-host now or wait for a hosted invite."
+        - label: "Willing to self-host now, or use the free hosted version, or wait for an invite"
           required: true
         - label: "I understand this issue is public and I have not included private information."
           required: true
   - type: markdown
     attributes:
       value: |
-        We will reply here within 48 hours. If we invite you to a 15-minute call, we will ask for an email by DM, not in this public issue.
+        We will reply here within 48 hours. To book the 15-minute call we will use the contact method you shared above, or DM you here.

@@ -71,7 +71,7 @@ Every action item has an explicit `kind`:
 
 | `kind` | Meaning | UI control |
 | --- | --- | --- |
-| `decision` | Pick from 1–4 fixed options | Option buttons + "Other…" free text |
+| `decision` | Pick from 2 to 4 fixed options | Option buttons + "Other…" free text |
 | `action` | The owner must do a thing | One "I did it" button |
 | `info` | The owner must supply information | Text area + "Send answer" |
 

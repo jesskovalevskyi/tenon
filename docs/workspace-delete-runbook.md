@@ -41,7 +41,7 @@ Kept:
    requires `--actor` (who ran it); `--request-id` is recommended and recorded in the audit event.
 2. Identify the exact workspace slug or id. Prefer the id (`ws_…`) if the slug is ambiguous.
 3. Authenticate Application Default Credentials for the target project and confirm the target
-   database. For hosted production the project is `gen-lang-client-0666974601` and the database is
+   database. For hosted production the project is `your-gcp-project-id` and the database is
    `(default)` unless the Cloud Run service sets `TENON_FIRESTORE_DATABASE` differently; staging
    uses `tenon-dev`. **Check the Cloud Run env before running against a named database.**
 4. The operator needs Firestore read/write permission on that database (for example
@@ -54,7 +54,7 @@ From the repo checkout at the commit that contains this runbook:
 
 ```bash
 export TENON_STORE=firestore
-export TENON_FIRESTORE_PROJECT=gen-lang-client-0666974601
+export TENON_FIRESTORE_PROJECT=your-gcp-project-id
 export TENON_FIRESTORE_DATABASE='(default)'   # staging: tenon-dev
 gcloud auth application-default login
 ```

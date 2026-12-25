@@ -98,10 +98,10 @@ Enable the `audit_events` TTL policy:
 ```bash
 gcloud firestore fields ttls update expires_at \
   --collection-group=audit_events --enable-ttl \
-  --project gen-lang-client-0666974601 --database='(default)'
+  --project your-gcp-project-id --database='(default)'
 ```
 
 Verify with:
 ```bash
-gcloud firestore fields ttls list --project gen-lang-client-0666974601 --database='(default)'
+gcloud firestore fields ttls list --project your-gcp-project-id --database='(default)'
 ```
