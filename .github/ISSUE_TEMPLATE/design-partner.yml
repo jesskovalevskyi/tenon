@@ -65,7 +65,7 @@ body:
           required: true
         - label: "I have a recurring human-decision blocker each week."
           required: true
-        - label: "Willing to self-host now, or use the free hosted version, or wait for an invite"
+        - label: "Willing to self-host now, or use the hosted beta (invited Google accounts for now), or wait for an invite"
           required: true
         - label: "I understand this issue is public and I have not included private information."
           required: true
