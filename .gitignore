@@ -1,7 +1,7 @@
 *.sqlite
 *.sqlite-*
 data/
-node_modules/
+node_modules
 tenon-export.json
 backups/
 *.log
