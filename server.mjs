@@ -543,6 +543,12 @@ const PAGE_CSS = `
   .task-table td { padding: 8px 10px; border-bottom: 1px solid #f1f2f4; vertical-align: top; }
   .task-table tr:last-child td { border-bottom: none; }
   .task-table .task-title { font-weight: 600; }
+  .invite-share { font-size: .82rem; color: #4b5563; }
+  .invite-share p { margin: 3px 0; }
+  .invite-share .invite-link { word-break: break-all; }
+  .invite-share .btn { margin: 3px 6px 0 0; }
+  .invite-share a:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
+  .invite-created { border-left: 4px solid #F5A524; }
   .task-row.muted { opacity: .55; }
   .task-row.muted .task-title { font-weight: 500; text-decoration: line-through; }
   .privacy pre { background: #0f172a; color: #e5e7eb; padding: 10px 12px; border-radius: 8px; overflow-x: auto; font-size: .82rem; line-height: 1.4; }
@@ -3922,6 +3928,19 @@ async function renderMembersPage(workspace, ctx) {
 async function renderInvitesPage(workspace, ctx) {
   const invites = await store.listInvites(workspace.id);
   const now = nowIso();
+  const isPending = (inv) => !inv.accepted_at && !inv.revoked_at && !inviteIsExpired(inv, now);
+  const inviteLink = `${SITE_URL}/`;
+  const mailtoEncode = (value) => encodeURIComponent(value).replaceAll("'", '%27');
+  const inviteShareHtml = (inv) => {
+    const email = String(inv.email || '').trim();
+    const subject = "You're invited to Tenon";
+    const body = `You're invited to Tenon. Open ${inviteLink} and sign in with this Google account.`;
+    const mailto = `mailto:${email}?subject=${mailtoEncode(subject)}&body=${mailtoEncode(body)}`;
+    return `<div class="invite-share">
+      <p><strong>No email is sent automatically.</strong> Share this link with ${esc(email)}: <a class="invite-link" href="${esc(inviteLink)}">${esc(inviteLink)}</a></p>
+      <p><a class="btn small" href="${esc(mailto)}" aria-label="Open an email draft to ${esc(email)}">Email invite</a> Ask them to sign in with this Google account.</p>
+    </div>`;
+  };
   const rows = invites.map((inv) => {
     const accepted = Boolean(inv.accepted_at);
     const revoked = Boolean(inv.revoked_at);
@@ -3939,8 +3958,16 @@ async function renderInvitesPage(workspace, ctx) {
         ${hiddenCsrf(ctx)}
         <button type="submit" class="btn small danger">Revoke</button>
       </form>` : ''}</td>
-    </tr>`;
+    </tr>${pending ? `<tr class="invite-share-row"><td colspan="7">${inviteShareHtml(inv)}</td></tr>` : ''}`;
   }).join('');
+  const createdId = ctx.createdInviteId || null;
+  const createdInvite = createdId ? invites.find((inv) => inv.id === createdId) : null;
+  const createdBanner = createdInvite && isPending(createdInvite)
+    ? `<div class="card invite-created" role="status">
+        <strong>Invite created for ${esc(createdInvite.email || '')}.</strong>
+        ${inviteShareHtml(createdInvite)}
+      </div>`
+    : '';
   const table = invites.length
     ? `<div class="table-wrap"><table class="task-table">
         <thead><tr><th>Email</th><th>Role</th><th>Status</th><th>Invited by</th><th>Created</th><th>Expires</th><th></th></tr></thead>
@@ -3961,6 +3988,7 @@ async function renderInvitesPage(workspace, ctx) {
         <button type="submit" class="btn primary">Invite</button>
       </form>
     </div>
+    ${createdBanner}
     ${table}
   `, ctx, { active: 'settings' });
 }
@@ -4003,6 +4031,28 @@ async function handleGoogleStart(req, res, url) {
     redirectUri, state, nonce, codeChallenge,
   });
   sendRedirect(res, authUrl, 302);
+}
+
+// Claim every pending invite for an email. Used by the OIDC callback and by the
+// hosted root/chooser page so an already-signed-in invitee joins without re-login.
+async function claimPendingInvitesForEmail(req, { userId, email, now = nowIso() }) {
+  const normalized = String(email || '').trim().toLowerCase();
+  if (!normalized) return;
+  const pending = await store.listPendingInvitesByEmail(normalized, { now });
+  for (const inv of pending) {
+    try {
+      await store.claimInvite(inv.workspace_id, inv.id, { userId, email: normalized, now });
+      await auditEvent(req, {
+        workspaceId: inv.workspace_id,
+        actor: normalized,
+        action: 'invite.claim',
+        target: inv.id,
+        metadata: { role: inv.role || 'member' },
+      });
+    } catch (err) {
+      if (!(err instanceof HttpError && err.status === 409)) throw err;
+    }
+  }
 }
 
 async function handleGoogleCallback(req, res, url) {
@@ -4085,21 +4135,7 @@ async function handleGoogleCallback(req, res, url) {
     name: claims.name ?? null,
     now,
   });
-  const pending = await store.listPendingInvitesByEmail(email, { now });
-  for (const inv of pending) {
-    try {
-      await store.claimInvite(inv.workspace_id, inv.id, { userId: user.id, email, now });
-      await auditEvent(req, {
-        workspaceId: inv.workspace_id,
-        actor: email,
-        action: 'invite.claim',
-        target: inv.id,
-        metadata: { role: inv.role || 'member' },
-      });
-    } catch (err) {
-      if (!(err instanceof HttpError && err.status === 409)) throw err;
-    }
-  }
+  await claimPendingInvitesForEmail(req, { userId: user.id, email, now });
   const memberships = await store.listUserWorkspaces(user.id);
   let redirectTo = validateRedirectTo(stateRow.redirect_to || '/');
   if (memberships.length === 0) {
@@ -4715,7 +4751,10 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       return;
     }
     if (seg.length === 3 && (method === 'GET' || method === 'HEAD')) {
-      const html = await renderInvitesPage(workspace, ctx);
+      const html = await renderInvitesPage(workspace, {
+        ...ctx,
+        createdInviteId: url.searchParams.get('created'),
+      });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();
@@ -4749,7 +4788,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         target: invite?.id ?? null,
         metadata: { email, role, expires_at: invite?.expires_at ?? null },
       });
-      sendRedirect(res, `${base}/invites`, 303);
+      sendRedirect(res, `${base}/invites?created=${encodeURIComponent(invite.id)}`, 303);
       return;
     }
     if (seg.length === 5 && seg[4] === 'revoke' && method === 'POST') {
@@ -4919,6 +4958,11 @@ async function handleHosted(req, res, url, seg, method) {
         sendHtml(res, 200, html);
       }
       return;
+    }
+    // Only the root/chooser page checks for new invites: the Firestore lookup is a
+    // collection-group query, too costly for every workspace request.
+    if (method === 'GET') {
+      await claimPendingInvitesForEmail(req, { userId: auth.user.id, email: auth.user.email, now: nowIso() });
     }
     const memberships = await store.listUserWorkspaces(auth.user.id);
     if (memberships.length === 0) {

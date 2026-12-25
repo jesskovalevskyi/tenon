@@ -1020,6 +1020,111 @@ test('SQLite auth: expired invites are not pending, not auto-claimed, and can be
   assert.match(invitesPage.text, /expired/);
 });
 
+test('SQLite auth: invites page shows no-email note, share link and mailto for pending invites', async () => {
+  const invitesPage = await req('GET', '/w/acme/invites', { cookie: aliceCookie });
+  assert.equal(invitesPage.status, 200, invitesPage.text);
+  const csrf = csrfFrom(invitesPage.text);
+
+  const created = await req('POST', '/w/acme/invites', {
+    cookie: aliceCookie,
+    form: { email: 'share-target@example.com', role: 'member', _csrf: csrf },
+  });
+  assert.equal(created.status, 303, created.text);
+  assert.match(created.location, /^\/w\/acme\/invites\?created=/);
+
+  const host = process.env.TENON_PUBLIC_URL.replace(/\/+$/, '');
+  const shareUrl = `${host}/`;
+  const afterCreate = await req('GET', created.location, { cookie: aliceCookie });
+  assert.equal(afterCreate.status, 200, afterCreate.text);
+  assert.match(afterCreate.text, /Invite created for share-target@example\.com/);
+  assert.match(afterCreate.text, /No email is sent automatically\./);
+  assert.ok(afterCreate.text.includes(`href="${shareUrl}"`), 'share link is rendered');
+  assert.ok(afterCreate.text.includes(`>${shareUrl}<`), 'share link text is visible');
+  assert.ok(afterCreate.text.includes('mailto:share-target@example.com?subject='), 'mailto link targets the invitee');
+  assert.match(afterCreate.text, /subject=You%27re%20invited%20to%20Tenon/);
+  assert.match(afterCreate.text, /body=You%27re%20invited%20to%20Tenon\.%20Open%20/);
+  assert.match(afterCreate.text, /sign%20in%20with%20this%20Google%20account/);
+
+  // The same note/link/mailto also appears next to each pending invite on the list.
+  const listed = await req('GET', '/w/acme/invites', { cookie: aliceCookie });
+  assert.equal(listed.status, 200, listed.text);
+  assert.match(listed.text, /invite-share-row/);
+  assert.ok(listed.text.includes('mailto:share-target@example.com?subject='));
+
+  // Clean up so the pending invite does not leak into later assertions.
+  const invite = (await store.listInvites('ws_acme')).find((i) => i.email === 'share-target@example.com');
+  assert.ok(invite);
+  const revoked = await req('POST', `/w/acme/invites/${invite.id}/revoke`, {
+    cookie: aliceCookie,
+    form: { _csrf: csrf },
+  });
+  assert.equal(revoked.status, 303, revoked.text);
+});
+
+test('SQLite auth: signed-in user claims a new pending invite on GET / without re-login', async () => {
+  const now = new Date().toISOString();
+  const user = await store.upsertUser({
+    googleSub: 'sub_already_signed_in',
+    email: 'already-signed-in@example.com',
+    name: 'Already Signed In',
+    now,
+  });
+  assert.ok(user);
+  await store.createWorkspace({
+    id: 'ws_already_signed_in',
+    name: 'Already Signed In',
+    slug: 'already-signed-in',
+    ownerUserId: user.id,
+    createdBy: 'cli',
+    now,
+  });
+  const sessionId = 'already-signed-in-session';
+  await store.createSession({
+    idHash: hashSessionId(sessionId),
+    userId: user.id,
+    csrfToken: 'already-signed-in-csrf',
+    createdAt: now,
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  });
+  const cookie = `${SESSION_COOKIE}=${buildSessionCookieValue(sessionId, process.env.TENON_SESSION_SECRET)}`;
+  assert.equal((await store.listUserWorkspaces(user.id)).length, 1);
+  assert.equal(await store.getMembership('ws_beta', user.id), null);
+
+  const invite = await store.createInvite('ws_beta', {
+    id: 'inv_already_signed_in_beta',
+    email: 'already-signed-in@example.com',
+    role: 'member',
+    invitedBy: 'alice@example.com',
+    now: new Date().toISOString(),
+  });
+  assert.ok(invite);
+
+  // No re-login: landing on the root page claims the pending invite and shows the chooser.
+  const root = await req('GET', '/', { cookie });
+  assert.equal(root.status, 200, root.text);
+  assert.match(root.text, /Your workspaces/);
+  assert.match(root.text, /href="\/w\/already-signed-in\/"/);
+  assert.match(root.text, /href="\/w\/beta\/"/);
+  assert.match(root.text, /already-signed-in@example\.com/);
+
+  const membership = await store.getMembership('ws_beta', user.id);
+  assert.ok(membership);
+  assert.equal(membership.role, 'member');
+  const claimed = (await store.listInvites('ws_beta')).find((i) => i.id === 'inv_already_signed_in_beta');
+  assert.ok(claimed?.accepted_at, 'pending invite is accepted');
+
+  // The new workspace is immediately usable with the same session.
+  const betaPage = await req('GET', '/w/beta/', { cookie });
+  assert.equal(betaPage.status, 200, betaPage.text);
+  assert.match(betaPage.text, /Beta/);
+
+  // Idempotent: a second visit does not fail or duplicate the membership.
+  const again = await req('GET', '/', { cookie });
+  assert.equal(again.status, 200, again.text);
+  assert.equal((await store.listMembers('ws_beta')).filter((m) => m.user_id === user.id).length, 1);
+  assert.equal((await store.listInvites('ws_beta')).find((i) => i.id === 'inv_already_signed_in_beta').accepted_at, claimed.accepted_at);
+});
+
 test('login endpoints rate limit per IP with 429 and Retry-After', async () => {
   let limited = null;
   for (let i = 0; i < 40; i += 1) {
