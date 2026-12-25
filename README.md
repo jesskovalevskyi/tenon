@@ -74,12 +74,12 @@ Every action item has an explicit `kind`:
 | `kind` | Meaning | UI control |
 | --- | --- | --- |
 | `decision` | Pick from 2 to 4 fixed options | Option buttons + "Other…" free text |
-| `action` | The owner must do a thing | One "I did it" button |
+| `action` | The owner must do a thing | "I did it" + optional note; or "Can't do this? Send it back" with reply text |
 | `info` | The owner must supply information | Text area + "Send answer" |
 
 `POST /api/tasks/:id/action-items` accepts `kind`; when omitted it derives `options.length > 0 ? 'decision' : 'info'` (backward compatible). Invalid kinds and kind/payload mismatches are `400`. Options may be strings or `{key, label, consequence, recommended}`; the service normalizes `key = key ?? label`, `label = label ?? key` and stores normalized objects.
 
-The UI renders the same controls in the home-page **Blocked on owner** queue and on the goal detail page. Each item has a quiet `<details>More</details>` with Defer (`+4h`, `+1 day`, `+3 days`) and Drop (required reason). Forms are plain HTML POSTs to `/ui/action-items/:id/{answer,defer,drop}`; they call the same core functions as the JSON API and 303-redirect back to `/` or `/goals/<id>` (allowlisted) with a server-built flash message.
+The UI renders the same controls in the home-page **Blocked on owner** queue and on the goal detail page. Each item has a quiet `<details>More</details>` with Defer (`+4h`, `+1 day`, `+3 days`) and Drop (required reason). Forms are plain HTML POSTs to `/ui/action-items/:id/{answer,defer,drop}`; they call the same core functions as the JSON API and 303-redirect back to `/` or `/goals/<id>` (allowlisted) with a server-built flash message. For `action` items, `I did it` records `done` (the optional note goes to `answer_note`); a non-empty `answer` other than `done` is a reply asking the agent to do something first, stored as the item's answer with the flash `Sent back to agent: <text>`.
 
 Answering an item runs in one SQLite transaction: the item becomes `answered` with `answer`, `answer_option`, `answer_note`, `answered_at`, `answered_by`, and if the task was `blocked_on_owner` with that item as `action_item_id`, the task becomes `scheduled` with `action_item_id = NULL` and `next_check_at = now`. Both `action_item_answered` and `task_transitioned` events are logged. The task does not jump to `done`; the answer is evidence for the next heartbeat. A concurrent or stale second answer gets `409`. Deferred items stay hidden from the queue until `deferred_until` and remain inline on their blocked task row on the goal page (not under Closed); dropped items keep their reason.
 
@@ -174,7 +174,7 @@ With `TENON_AUTH=off` there is no auth: bind to the secure local VPC; no public 
 | GET | `/api/tasks/:id/action-items` | List action items for a task |
 | POST | `/api/tasks/:id/action-items` | Create the one open action item for a blocked task (`kind` optional; derives from options) |
 | GET | `/api/queue?project=&filter=all\|today\|overdue` | Open action items sorted overdue, then `needs_by` |
-| POST | `/api/action-items/:id/answer` | Answer by kind (decision: option or free text; action: optional comment or defaults to `done`; info: text), close item, move task to `scheduled` |
+| POST | `/api/action-items/:id/answer` | Answer by kind (decision: option or free text; action: `done` or a reply text, optional `note`; info: text), close item, move task to `scheduled` |
 | POST | `/api/action-items/:id/defer` | Hide until a time |
 | POST | `/api/action-items/:id/drop` | Drop with a reason |
 | POST | `/ui/action-items/:id/answer` | HTML form wrapper over the answer core (303 redirect + flash) |

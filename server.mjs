@@ -807,9 +807,13 @@ async function flashHtml(ws, url) {
   } else if (code === 'answered_text') {
     message = 'Answer sent';
   } else if (code === 'done') {
-    message = item && item.answer && item.answer !== 'done'
-      ? `Marked done: ${item.answer}`
-      : 'Marked done';
+    if (item && item.answer && item.answer !== 'done') {
+      message = `Sent back to agent: ${item.answer}`;
+    } else if (item && item.answer_note) {
+      message = `Marked done: ${item.answer_note}`;
+    } else {
+      message = 'Marked done';
+    }
   } else if (code === 'deferred') {
     message = item
       ? `Deferred: ${item.headline} until ${fmtTime(item.deferred_until)}`
@@ -955,9 +959,17 @@ function actionControls(item, returnPath, ctx = {}) {
   } else if (kind === 'action') {
     main = `<form method="post" action="${base}/ui/action-items/${id}/answer" class="action-form">
       ${hidden}
-      <textarea name="answer" maxlength="4000" rows="2" placeholder="Add a note (optional)"></textarea>
+      <textarea name="note" maxlength="4000" rows="2" placeholder="Add a note (optional)"></textarea>
       <button type="submit" class="btn primary">I did it</button>
-    </form>`;
+    </form>
+    <details class="other">
+      <summary>Can't do this? Send it back</summary>
+      <form method="post" action="${base}/ui/action-items/${id}/answer" class="action-form">
+        ${hidden}
+        <textarea name="answer" required maxlength="4000" rows="3" placeholder="Tell the agent what you need first"></textarea>
+        <button type="submit" class="btn">Send back to agent</button>
+      </form>
+    </details>`;
   } else {
     main = `<form method="post" action="${base}/ui/action-items/${id}/answer" class="action-form">
       ${hidden}
@@ -1925,6 +1937,8 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       const opt = findOption(opts, item.answer_option);
       const optLabel = item.answer_option ? (opt ? opt.label : item.answer_option) : null;
       body = `<div class="closed-meta">Answered: ${esc(item.answer || '')}${
+        item.answer_note ? ` · note: ${esc(item.answer_note)}` : ''
+      }${
         optLabel ? ` · option: ${esc(optLabel)}` : ''
       } · ${esc(fmtTime(item.answered_at))}${
         item.answered_by ? ` · by ${esc(item.answered_by)}` : ''
