@@ -252,6 +252,9 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 | POST | `/api/action-items/:id/answer` | By kind: `decision` -> `option` (key) or free-text `answer`; `action` -> `answer` is `done` (default when omitted/blank) or a reply text (<= 4000 chars) asking the agent to do something first, optional `note`; `info` -> `answer`* | `{action_item, task}`; 400 invalid/empty/unknown option, 409 already answered/dropped |
 | POST | `/api/action-items/:id/defer` | `until`* (ISO time) | `{action_item}`; 409 already answered/dropped |
 | POST | `/api/action-items/:id/drop` | `reason`* | `{action_item, task}`; 409 already answered/dropped |
+| POST | `/api/action-items/:id/attachments` | multipart: `file` (JPEG/PNG/WebP, <= 5 MB), optional `alt` (<= 200 chars) | 201 `{attachment, attachments, action_item}`; 400/413/415/409 on limits or type |
+| DELETE | `/api/action-items/:id/attachments/:attId` | — | 200 `{removed:true, action_item}`; 404 if not found |
+| GET | `/api/attachments/:id` | — | Image bytes (private, same workspace key); 401 without key, 404 cross-workspace |
 | GET | `/api/heartbeat` | — | `{now, last_heartbeat, stale, stale_after_minutes, age_seconds}` |
 | POST | `/api/heartbeat` | `tasks_checked`, `transitions`, `items_created`, `errors`, `ran_at`, `note`, `source` | 201 `{heartbeat, stale, age_seconds}` |
 | GET | `/api/events` | `?task_id=&type=&limit=` | `{events, count}` audit log |

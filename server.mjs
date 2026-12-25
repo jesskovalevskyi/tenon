@@ -19,6 +19,18 @@ import crypto from 'node:crypto';
 import { createSqliteStore } from './lib/store-sqlite.mjs';
 import { createFirestoreStore } from './lib/store-firestore.mjs';
 import {
+  MAX_ATTACHMENTS,
+  MAX_ATTACHMENT_BYTES,
+  MAX_ATTACHMENT_TOTAL_BYTES,
+  ATTACHMENT_BODY_LIMIT,
+  ATTACHMENT_ALT_MAX,
+  attachmentAlt,
+  attachmentObjectPath,
+  newAttachmentId,
+  validateAttachmentFiles,
+  resolveAttachmentStorage,
+} from './lib/attachments.mjs';
+import {
   SESSION_COOKIE,
   SESSION_TTL_MS,
   SESSION_TOUCH_MS,
@@ -205,13 +217,19 @@ if (AUTH_ON && SURFACE !== 'api') {
   }
 }
 
+const ATTACHMENT_STORAGE = resolveAttachmentStorage({ storeKind: STORE_KIND, dbPath: DB_PATH });
 const store = STORE_KIND === 'firestore'
   ? await createFirestoreStore({
       projectId: process.env.TENON_FIRESTORE_PROJECT || null,
       workspaceId: DEFAULT_WORKSPACE,
       staleAfterMinutes: STALE_AFTER_MINUTES,
+      attachmentStorage: ATTACHMENT_STORAGE,
     })
-  : createSqliteStore({ dbPath: DB_PATH, staleAfterMinutes: STALE_AFTER_MINUTES });
+  : createSqliteStore({
+      dbPath: DB_PATH,
+      staleAfterMinutes: STALE_AFTER_MINUTES,
+      attachmentStorage: ATTACHMENT_STORAGE,
+    });
 
 await store.init();
 await store.ensureMiscGoals();
@@ -413,6 +431,79 @@ function linkListHtml(links) {
 
 function stateBadge(state) {
   return `<span class="badge state-${esc(state)}">${esc(state)}</span>`;
+}
+
+function attachmentUrl(id) {
+  return `/attachments/${encodeURIComponent(id)}`;
+}
+
+// Square thumbnail strip shown on queue cards and goal-page inline items.
+// Up to 4 tiles; when there are more, 3 tiles + a count tile opening at image 4.
+function attachmentStripHtml(item) {
+  const atts = Array.isArray(item?.attachments) ? item.attachments.filter((a) => a && a.id) : [];
+  const n = atts.length;
+  if (!n) return '';
+  const group = `att-${item.id}`;
+  const data = atts.map((att, i) => ({
+    id: att.id,
+    src: attachmentUrl(att.id),
+    alt: attachmentAlt(att, i, n, item.headline),
+    width: att.width ?? null,
+    height: att.height ?? null,
+  }));
+  const visible = n <= 4 ? atts.map((att, i) => ({ att, i })) : atts.slice(0, 3).map((att, i) => ({ att, i }));
+  const tiles = visible.map(({ att, i }) => {
+    const alt = data[i].alt;
+    return `<button type="button" class="att-tile" data-attachment-open data-group="${esc(group)}" data-index="${i}" aria-label="Open image ${i + 1} of ${n}: ${esc(alt)}">
+      <img src="${esc(data[i].src)}" alt="" width="${esc(att.width ?? 72)}" height="${esc(att.height ?? 72)}" loading="lazy">
+      <span class="att-fallback" hidden>Image unavailable</span>
+    </button>`;
+  }).join('');
+  const countTile = n > 4
+    ? `<button type="button" class="att-tile att-count-tile" data-attachment-open data-group="${esc(group)}" data-index="3" aria-label="Open all ${n} images, starting at image 4">
+        <span aria-hidden="true">+${n - 3}</span><span class="sr-only">${n - 3} more images</span>
+      </button>`
+    : '';
+  return `<div class="att-strip" data-attachment-strip data-attachments="${esc(JSON.stringify(data))}">${tiles}${countTile}</div>`;
+}
+
+function attachmentLightboxHtml() {
+  return `<dialog id="attachment-lightbox" class="att-lightbox" aria-label="Image viewer" aria-describedby="att-lightbox-caption">
+  <div class="att-lightbox-inner">
+    <div class="att-lightbox-bar">
+      <span class="att-lightbox-counter" data-att-counter aria-live="polite">1 of 1</span>
+      <button type="button" class="att-lightbox-btn" data-att-close aria-label="Close">×</button>
+    </div>
+    <div class="att-lightbox-stage">
+      <div class="att-lightbox-loading" data-att-loading>Loading image…</div>
+      <img data-att-image alt="" hidden>
+      <div class="att-lightbox-error" data-att-error hidden>Couldn't load this image. <button type="button" class="att-lightbox-btn" data-att-retry>Retry</button></div>
+    </div>
+    <button type="button" class="att-lightbox-btn att-lightbox-prev" data-att-prev aria-label="Previous image">‹</button>
+    <button type="button" class="att-lightbox-btn att-lightbox-next" data-att-next aria-label="Next image">›</button>
+    <p class="att-lightbox-caption" data-att-caption id="att-lightbox-caption"></p>
+  </div>
+</dialog>`;
+}
+
+function renderAttachmentUpload() {
+  return `<div class="att-upload" data-att-upload data-max="${MAX_ATTACHMENTS}" data-max-bytes="${MAX_ATTACHMENT_BYTES}" data-max-total-bytes="${MAX_ATTACHMENT_TOTAL_BYTES}">
+    <div class="att-upload-head">
+      <span class="att-upload-label">Images (optional)</span>
+      <span class="att-count" data-att-count aria-live="polite">0 of ${MAX_ATTACHMENTS}</span>
+    </div>
+    <div class="att-dropzone" data-att-dropzone>
+      <span>Drag images here, or</span>
+      <button type="button" class="btn" data-att-choose>Choose images</button>
+      <input type="file" name="attachments" id="attachments-input" accept="image/jpeg,image/png,image/webp" multiple class="sr-only" data-att-input aria-describedby="att-help att-errors">
+    </div>
+    <p class="att-limit-msg" data-att-limit hidden>${MAX_ATTACHMENTS} of ${MAX_ATTACHMENTS} images. Remove one to add another.</p>
+    <p class="att-help" id="att-help">Up to ${MAX_ATTACHMENTS} images · JPEG, PNG or WebP · 5 MB each</p>
+    <div class="att-errors" id="att-errors" data-att-errors aria-live="assertive"></div>
+    <p class="att-order-note" data-att-order hidden>Images appear in this order. The first 4 show on the queue card.</p>
+    <div class="att-preview-list" data-att-list></div>
+    <div class="sr-only" data-att-live aria-live="polite"></div>
+  </div>`;
 }
 
 function nextStepsHtml(goal) {
@@ -765,6 +856,68 @@ const PAGE_CSS = `
     .signup-page h1 { font-size: 1.5rem; }
     .signup-page .site-brand img { width: 140px; }
   }
+  /* Action-item image attachments */
+  .att-strip { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .att-tile { position: relative; width: 72px; height: 72px; padding: 0; border: 1px solid #E5E7EB; border-radius: 8px; background: #F4F5F7; overflow: hidden; cursor: pointer; display: block; flex: 0 0 auto; }
+  .att-tile img { width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; }
+  .att-tile .att-fallback { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 4px; font-size: .68rem; line-height: 1.15; color: #6B7280; text-align: center; background: #F4F5F7; }
+  .att-tile .att-fallback[hidden] { display: none; }
+  .att-tile.att-tile-error { cursor: default; }
+  .att-count-tile { display: flex; align-items: center; justify-content: center; background: #F4F5F7; color: #0F172A; font-weight: 700; font-size: .95rem; }
+  .att-tile:focus-visible, .att-lightbox button:focus-visible, .att-upload button:focus-visible, .att-upload input:focus-visible, .att-remove:focus-visible {
+    outline: 2px solid #0F172A; outline-offset: 2px; box-shadow: 0 0 0 2px #F5A524;
+  }
+  .att-lightbox { padding: 0; border: 0; background: transparent; max-width: 100vw; max-height: 100dvh; width: 100vw; height: 100dvh; margin: 0; color: #fff; }
+  .att-lightbox::backdrop { background: rgba(15,23,42,.88); }
+  .att-lightbox-inner { position: relative; width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 12px; box-sizing: border-box; }
+  .att-lightbox-bar { position: absolute; top: 0; left: 0; right: 0; display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; z-index: 2; }
+  .att-lightbox-counter { font-size: .9rem; font-weight: 600; }
+  .att-lightbox-btn { min-width: 44px; min-height: 44px; padding: 0; border: 1px solid rgba(255,255,255,.35); border-radius: 8px; background: rgba(15,23,42,.55); color: #fff; font: inherit; font-size: 1.25rem; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .att-lightbox-stage { position: relative; display: flex; align-items: center; justify-content: center; width: 92vw; max-height: 82vh; min-height: 120px; }
+  .att-lightbox-stage img { display: block; max-width: 92vw; max-height: 82vh; width: auto; height: auto; object-fit: contain; }
+  .att-lightbox-stage img[hidden], .att-lightbox-loading[hidden], .att-lightbox-error[hidden] { display: none; }
+  .att-lightbox-loading, .att-lightbox-error { color: #CBD5E1; font-size: .9rem; padding: 24px; text-align: center; }
+  .att-lightbox-error .att-lightbox-btn { margin-left: 6px; min-height: 44px; font-size: .9rem; padding: 0 12px; }
+  .att-lightbox-prev, .att-lightbox-next { position: absolute; top: 50%; transform: translateY(-50%); z-index: 2; }
+  .att-lightbox-prev { left: 10px; }
+  .att-lightbox-next { right: 10px; }
+  .att-lightbox-prev[hidden], .att-lightbox-next[hidden] { display: none; }
+  .att-lightbox-caption { position: absolute; bottom: 12px; left: 12px; right: 12px; margin: 0; color: #fff; font-size: .88rem; line-height: 1.3; text-align: center; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .att-upload { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 6px; }
+  .att-upload-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .att-upload-label { font-size: .85rem; font-weight: 600; color: #374151; }
+  .att-count { font-size: .78rem; color: #6B7280; font-weight: 600; }
+  .att-dropzone { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; min-height: 96px; padding: 12px; border: 1px dashed #CBD5E1; border-radius: 10px; background: #F9FAFB; color: #4B5563; font-size: .85rem; text-align: center; }
+  .att-dropzone.is-drag { border-color: #0F172A; background: #F1F5F9; }
+  .att-dropzone[hidden] { display: none; }
+  .att-limit-msg { margin: 0; padding: 12px; border: 1px dashed #CBD5E1; border-radius: 10px; background: #F9FAFB; color: #4B5563; font-size: .85rem; }
+  .att-help { margin: 0; color: #6B7280; font-size: .78rem; }
+  .att-errors { color: #991B1B; background: #FEE2E2; border: 1px solid #FECACA; border-radius: 8px; padding: 8px 10px; font-size: .82rem; font-weight: 600; }
+  .att-errors:empty { display: none; }
+  .att-errors p { margin: 2px 0; }
+  .att-order-note { margin: 0; color: #6B7280; font-size: .78rem; }
+  .att-preview-list { display: flex; flex-direction: column; gap: 8px; }
+  .att-preview-row { display: flex; align-items: flex-start; gap: 10px; padding: 8px; border: 1px solid #E5E7EB; border-radius: 8px; background: #fff; }
+  .att-preview-thumb { width: 64px; height: 64px; object-fit: cover; object-position: top; border-radius: 6px; border: 1px solid #E5E7EB; flex: 0 0 auto; }
+  .att-preview-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+  .att-preview-name { font-size: .82rem; font-weight: 600; color: #1F2937; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .att-alt-label { display: flex; flex-direction: column; gap: 3px; font-size: .78rem; font-weight: 600; color: #374151; }
+  .att-alt-label input { font-weight: 400; }
+  .att-alt-help { margin: 0; color: #6B7280; font-size: .72rem; }
+  .att-remove { flex: 0 0 auto; width: 44px; height: 44px; padding: 0; border: 1px solid #FECACA; border-radius: 8px; background: #fff; color: #991B1B; font: inherit; font-size: 1.2rem; cursor: pointer; }
+  @media (max-width: 520px) {
+    .att-strip { gap: 6px; }
+    .att-tile { width: 56px; height: 56px; }
+    .att-dropzone { min-height: 88px; }
+    .att-dropzone .btn { width: 100%; justify-content: center; min-height: 44px; }
+    .att-preview-row { flex-wrap: wrap; }
+    .att-preview-main { flex: 1 1 calc(100% - 64px - 44px - 20px); }
+    .att-alt-label { flex: 1 1 100%; }
+    .att-lightbox-btn { min-width: 48px; min-height: 48px; }
+    .att-lightbox-stage { width: 100%; max-height: calc(100dvh - 150px); }
+    .att-lightbox-stage img { max-height: calc(100dvh - 150px); max-width: 96vw; }
+    .att-lightbox-caption { bottom: 8px; left: 8px; right: 8px; }
+  }
 `;
 
 const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed']);
@@ -1002,11 +1155,16 @@ function actionControls(item, returnPath, ctx = {}) {
 const REFRESH_SCRIPT_BODY = `
 (function () {
   function busy() {
+    if (document.querySelector('#attachment-lightbox[open]')) return true;
     var el = document.activeElement;
     if (el && /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return true;
     var fields = document.querySelectorAll('textarea, input[type="text"], input[type="search"]');
     for (var i = 0; i < fields.length; i++) {
       if (fields[i].value && fields[i].value.trim() !== '') return true;
+    }
+    var fileInputs = document.querySelectorAll('input[type="file"]');
+    for (var j = 0; j < fileInputs.length; j++) {
+      if (fileInputs[j].files && fileInputs[j].files.length) return true;
     }
     return false;
   }
@@ -1237,6 +1395,250 @@ const TENON_UI_JS = `(function () {
       });
     })(copyButtons[j]);
   }
+
+  // Attachment upload: client-side checks, previews, alt text, remove.
+  var uploads = document.querySelectorAll('[data-att-upload]');
+  for (var u = 0; u < uploads.length; u++) {
+    (function (root) {
+      var form = root.closest('form');
+      var input = root.querySelector('[data-att-input]');
+      var dropzone = root.querySelector('[data-att-dropzone]');
+      var chooseBtn = root.querySelector('[data-att-choose]');
+      var listEl = root.querySelector('[data-att-list]');
+      var countEl = root.querySelector('[data-att-count]');
+      var limitEl = root.querySelector('[data-att-limit]');
+      var errorsEl = root.querySelector('[data-att-errors]');
+      var orderEl = root.querySelector('[data-att-order]');
+      var liveEl = root.querySelector('[data-att-live]');
+      var max = Number(root.getAttribute('data-max') || 6);
+      var maxBytes = Number(root.getAttribute('data-max-bytes') || 5242880);
+      var maxTotal = Number(root.getAttribute('data-max-total-bytes') || 20971520);
+      var items = [];
+      var seq = 0;
+      var allowed = { 'image/jpeg': true, 'image/png': true, 'image/webp': true };
+      function escHtml(v) {
+        return String(v == null ? '' : v)
+          .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+      }
+      function mb(n) { return (n / 1048576).toFixed(1); }
+      function setErrors(list) {
+        errorsEl.innerHTML = list.map(function (e) {
+          return '<p role="alert">' + escHtml(e) + '</p>';
+        }).join('');
+      }
+      function announce(text) { if (liveEl) liveEl.textContent = text; }
+      function syncInput() {
+        if (!input || typeof DataTransfer === 'undefined') return;
+        try {
+          var dt = new DataTransfer();
+          for (var i = 0; i < items.length; i++) dt.items.add(items[i].file);
+          input.files = dt.files;
+        } catch (err) { /* keep the original selection */ }
+      }
+      function render() {
+        var n = items.length;
+        countEl.textContent = n + ' of ' + max;
+        if (n >= max) { dropzone.hidden = true; limitEl.hidden = false; }
+        else { dropzone.hidden = false; limitEl.hidden = true; }
+        orderEl.hidden = n === 0;
+        listEl.innerHTML = items.map(function (it, i) {
+          return '<div class="att-preview-row" data-att-row data-id="' + escHtml(it.id) + '">' +
+            '<img class="att-preview-thumb" src="' + escHtml(it.url) + '" alt="">' +
+            '<div class="att-preview-main">' +
+              '<div class="att-preview-name">' + escHtml(it.file.name) + '</div>' +
+              '<label class="att-alt-label">Alt text' +
+                '<input type="text" name="attachment_alt" maxlength="200" value="' + escHtml(it.alt) + '" placeholder="Describe the image for someone who can\'t see it" data-att-alt>' +
+              '</label>' +
+              '<p class="att-alt-help">Optional. If blank, we\'ll use \'Image ' + (i + 1) + ' of ' + n + ' for &lt;headline&gt;\'.</p>' +
+            '</div>' +
+            '<button type="button" class="att-remove" aria-label="Remove ' + escHtml(it.file.name) + '" data-att-remove>×</button>' +
+          '</div>';
+        }).join('');
+        syncInput();
+      }
+      function readable(file) {
+        return new Promise(function (resolve) {
+          var url = URL.createObjectURL(file);
+          var img = new Image();
+          img.onload = function () { URL.revokeObjectURL(url); resolve(true); };
+          img.onerror = function () { URL.revokeObjectURL(url); resolve(false); };
+          img.src = url;
+        });
+      }
+      async function addFiles(fileList) {
+        var incoming = Array.prototype.slice.call(fileList || []);
+        if (!incoming.length) return;
+        var errors = [];
+        var added = 0;
+        var remaining = max - items.length;
+        for (var i = 0; i < incoming.length; i++) {
+          var file = incoming[i];
+          var name = file.name || ('image ' + (i + 1));
+          if (!allowed[file.type]) { errors.push("That file isn't a supported image. Use JPEG, PNG or WebP."); continue; }
+          if (file.size > maxBytes) { errors.push(name + ' is ' + mb(file.size) + ' MB. Images must be 5 MB or smaller.'); continue; }
+          var total = items.reduce(function (s, it) { return s + it.file.size; }, 0) + file.size;
+          if (total > maxTotal) { errors.push('Images must total 20 MB or less.'); continue; }
+          if (remaining <= 0) {
+            errors.push('You can attach up to ' + max + ' images. ' + (incoming.length - i) + " weren't added.");
+            break;
+          }
+          var ok = await readable(file);
+          if (!ok) { errors.push("Couldn't read " + name + '. Try exporting it again.'); continue; }
+          items.push({ id: 'f' + (++seq), file: file, alt: '', url: URL.createObjectURL(file) });
+          remaining -= 1;
+          added += 1;
+        }
+        setErrors(errors);
+        render();
+        if (added > 0) announce(added + (added === 1 ? ' image added' : ' images added'));
+      }
+      if (chooseBtn && input) {
+        chooseBtn.addEventListener('click', function () { input.click(); });
+        input.addEventListener('change', function () {
+          var picked = input.files;
+          addFiles(picked).then(function () {
+            try { input.value = ''; } catch (err) { /* ignore */ }
+            syncInput();
+          });
+        });
+      }
+      if (dropzone) {
+        dropzone.addEventListener('dragover', function (e) { e.preventDefault(); dropzone.classList.add('is-drag'); });
+        dropzone.addEventListener('dragleave', function () { dropzone.classList.remove('is-drag'); });
+        dropzone.addEventListener('drop', function (e) {
+          e.preventDefault();
+          dropzone.classList.remove('is-drag');
+          if (e.dataTransfer && e.dataTransfer.files) addFiles(e.dataTransfer.files);
+        });
+      }
+      listEl.addEventListener('input', function (e) {
+        var inputEl = e.target.closest('[data-att-alt]');
+        if (!inputEl) return;
+        var row = inputEl.closest('[data-att-row]');
+        if (!row) return;
+        var id = row.getAttribute('data-id');
+        for (var i = 0; i < items.length; i++) if (items[i].id === id) items[i].alt = inputEl.value;
+      });
+      listEl.addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-att-remove]');
+        if (!btn) return;
+        var row = btn.closest('[data-att-row]');
+        var id = row && row.getAttribute('data-id');
+        items = items.filter(function (it) {
+          if (it.id === id) { URL.revokeObjectURL(it.url); return false; }
+          return true;
+        });
+        setErrors([]);
+        render();
+        announce('Image removed');
+      });
+      if (form) {
+        form.addEventListener('submit', function () {
+          var btn = form.querySelector('button[type="submit"]');
+          if (btn) { btn.disabled = true; btn.textContent = 'Adding task…'; }
+          var controls = root.querySelectorAll('button');
+          for (var i = 0; i < controls.length; i++) controls[i].disabled = true;
+        });
+      }
+      render();
+    })(uploads[u]);
+  }
+
+  // Attachment lightbox: one native <dialog> per page.
+  var dialog = document.getElementById('attachment-lightbox');
+  if (dialog && typeof dialog.showModal === 'function') {
+    var lbImage = dialog.querySelector('[data-att-image]');
+    var lbLoading = dialog.querySelector('[data-att-loading]');
+    var lbError = dialog.querySelector('[data-att-error]');
+    var lbRetry = dialog.querySelector('[data-att-retry]');
+    var lbCaption = dialog.querySelector('[data-att-caption]');
+    var lbCounter = dialog.querySelector('[data-att-counter]');
+    var lbClose = dialog.querySelector('[data-att-close]');
+    var lbPrev = dialog.querySelector('[data-att-prev]');
+    var lbNext = dialog.querySelector('[data-att-next]');
+    var lbItems = [];
+    var lbIndex = 0;
+    var lbOpener = null;
+    function lbLoad() {
+      var it = lbItems[lbIndex];
+      if (!it) return;
+      lbImage.hidden = true;
+      lbError.hidden = true;
+      lbLoading.hidden = false;
+      lbImage.onload = function () { lbLoading.hidden = true; lbImage.hidden = false; lbError.hidden = true; };
+      lbImage.onerror = function () { lbLoading.hidden = true; lbImage.hidden = true; lbError.hidden = false; };
+      lbImage.src = it.src;
+      lbImage.alt = it.alt;
+    }
+    function lbSet(index) {
+      var n = lbItems.length;
+      if (!n) return;
+      lbIndex = ((index % n) + n) % n;
+      var it = lbItems[lbIndex];
+      lbCounter.textContent = (lbIndex + 1) + ' of ' + n;
+      dialog.setAttribute('aria-label', 'Image ' + (lbIndex + 1) + ' of ' + n);
+      lbCaption.textContent = it.alt || '';
+      lbPrev.hidden = n <= 1;
+      lbNext.hidden = n <= 1;
+      lbLoad();
+    }
+    function lbCloseDialog() {
+      if (dialog.open) dialog.close();
+      document.documentElement.style.overflow = '';
+      if (lbOpener && typeof lbOpener.focus === 'function') lbOpener.focus();
+    }
+    document.addEventListener('click', function (e) {
+      var tile = e.target.closest ? e.target.closest('[data-attachment-open]') : null;
+      if (!tile) return;
+      e.preventDefault();
+      var strip = tile.closest('[data-attachment-strip]');
+      if (!strip) return;
+      var parsed = [];
+      try { parsed = JSON.parse(strip.getAttribute('data-attachments') || '[]'); } catch (err) { parsed = []; }
+      if (!parsed.length) return;
+      lbItems = parsed;
+      lbOpener = document.activeElement;
+      var index = Number(tile.getAttribute('data-index') || 0);
+      if (!dialog.open) dialog.showModal();
+      document.documentElement.style.overflow = 'hidden';
+      lbSet(index);
+      if (lbClose) lbClose.focus();
+    });
+    if (lbClose) lbClose.addEventListener('click', lbCloseDialog);
+    if (lbPrev) lbPrev.addEventListener('click', function () { lbSet(lbIndex - 1); });
+    if (lbNext) lbNext.addEventListener('click', function () { lbSet(lbIndex + 1); });
+    if (lbRetry) lbRetry.addEventListener('click', lbLoad);
+    dialog.addEventListener('click', function (e) { if (e.target === dialog) lbCloseDialog(); });
+    dialog.addEventListener('cancel', function (e) { e.preventDefault(); lbCloseDialog(); });
+    dialog.addEventListener('keydown', function (e) {
+      if (e.key === 'ArrowLeft') { e.preventDefault(); lbSet(lbIndex - 1); return; }
+      if (e.key === 'ArrowRight') { e.preventDefault(); lbSet(lbIndex + 1); return; }
+      if (e.key === 'Tab') {
+        var focusables = [];
+        var nodes = dialog.querySelectorAll('button, [href], input, select, textarea');
+        for (var i = 0; i < nodes.length; i++) {
+          if (!nodes[i].hidden && !nodes[i].disabled && nodes[i].offsetParent !== null) focusables.push(nodes[i]);
+        }
+        if (!focusables.length) return;
+        var first = focusables[0];
+        var last = focusables[focusables.length - 1];
+        if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+        else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      }
+    });
+  }
+  document.addEventListener('error', function (e) {
+    var img = e.target;
+    if (!img || img.tagName !== 'IMG') return;
+    var tile = img.closest ? img.closest('.att-tile') : null;
+    if (!tile) return;
+    tile.classList.add('att-tile-error');
+    tile.disabled = true;
+    img.hidden = true;
+    var fb = tile.querySelector('.att-fallback');
+    if (fb) fb.hidden = false;
+  }, true);
 })();
 `;
 
@@ -1254,6 +1656,7 @@ function queueItemHtml(item, returnPath, ctx = {}, goal = null) {
     <div class="headline">${esc(item.headline)}</div>
     <div class="meta">${esc(item.project || 'no project')} · goal: ${goalHtml} · task: ${esc(item.task_title || item.task_id)}</div>
     <div class="question">${linkify(item.question)}</div>
+    ${attachmentStripHtml(item)}
     ${item.context ? `<div class="context">${linkify(item.context)}</div>` : ''}
     ${rec}
     ${deadline}
@@ -1390,6 +1793,7 @@ ${ANALYTICS_BODY_HTML}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
+${attachmentLightboxHtml()}
 ${REFRESH_SCRIPT}
 <script src="/assets/tenon-ui.js" defer></script>
 </body>
@@ -1547,7 +1951,9 @@ ${ANALYTICS_BODY_HTML}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
+${attachmentLightboxHtml()}
 ${REFRESH_SCRIPT}
+<script src="/assets/tenon-ui.js" defer></script>
 </body>
 </html>`;
 }
@@ -1693,7 +2099,7 @@ function renderGoalTaskForm(goal, tasks, ctx, values = {}) {
   )).join('');
   return `<h2>Add task</h2>
   <div class="card add-task-card">
-    <form method="post" action="${base}/goals/${encodeURIComponent(goal.id)}/tasks" class="add-task-form">
+    <form method="post" action="${base}/goals/${encodeURIComponent(goal.id)}/tasks" class="add-task-form" enctype="multipart/form-data">
       ${hiddenCsrf(ctx)}
       <div class="form-grid">
         <label class="field field-wide">Title
@@ -1737,6 +2143,7 @@ function renderGoalTaskForm(goal, tasks, ctx, values = {}) {
           <label class="field field-wide">Options (one per line, up to 4, decision only)
             <textarea name="options" rows="3" maxlength="4000">${esc(optionsValue)}</textarea>
           </label>
+          ${renderAttachmentUpload()}
           <label class="field">Needs by
             <input type="text" name="blocked_needs_by" placeholder="2026-12-23T17:00:00Z" value="${fieldValue('blocked_needs_by')}">
           </label>
@@ -1866,6 +2273,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
           <div class="headline">${esc(item.headline)}</div>
           <div class="meta">Deferred until ${esc(fmtTime(item.deferred_until))}</div>
           <div class="question">${linkify(item.question)}</div>
+          ${attachmentStripHtml(item)}
           ${actionControls(item, returnPath, ctx)}
         </div>`;
     }
@@ -1875,6 +2283,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
           <div class="headline">${esc(item.headline)}</div>
           <div class="meta">needs by <span class="goal-due ${itemOverdue ? 'overdue' : ''}">${esc(fmtTime(item.needs_by))}</span></div>
           <div class="question">${linkify(item.question)}</div>
+          ${attachmentStripHtml(item)}
           ${actionControls(item, returnPath, ctx)}
         </div>`;
     }
@@ -2077,7 +2486,9 @@ ${ANALYTICS_BODY_HTML}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
+${attachmentLightboxHtml()}
 ${REFRESH_SCRIPT}
+<script src="/assets/tenon-ui.js" defer></script>
 </body>
 </html>`;
 }
@@ -2276,6 +2687,79 @@ function readFormBody(req) {
       resolve(out);
     });
     req.on('error', reject);
+  });
+}
+
+// Bounded multipart reader for attachment uploads. Uses the built-in Request.formData()
+// parser on a capped buffer; the cap is enforced before parsing so a large body cannot
+// exhaust memory. Returns form fields, uploaded files (from `attachments`/`file` parts)
+// and repeated `attachment_alt` values in DOM order.
+function readMultipartForm(req, { maxBytes = ATTACHMENT_BODY_LIMIT } = {}) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    let tooLarge = false;
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    };
+    req.on('data', (chunk) => {
+      if (done) return;
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', async () => {
+      if (done) return;
+      done = true;
+      if (tooLarge) {
+        reject(new HttpError(413, 'Request body too large', undefined, 'attachment_too_large'));
+        return;
+      }
+      try {
+        const contentType = String(req.headers['content-type'] || '');
+        if (!/^multipart\/form-data/i.test(contentType)) {
+          throw new HttpError(400, 'Expected multipart/form-data');
+        }
+        const request = new Request('http://localhost/', {
+          method: 'POST',
+          headers: { 'content-type': contentType },
+          body: Buffer.concat(chunks),
+        });
+        const fd = await request.formData();
+        const fields = {};
+        const altTexts = [];
+        const fileEntries = [];
+        for (const [key, value] of fd.entries()) {
+          if (typeof value === 'string') {
+            if (key === 'attachment_alt') { altTexts.push(value); continue; }
+            if (!Object.prototype.hasOwnProperty.call(fields, key)) fields[key] = value;
+          } else if (key === 'attachments' || key === 'file') {
+            fileEntries.push(value);
+          }
+        }
+        const files = [];
+        for (const f of fileEntries) {
+          files.push({
+            name: f.name || 'image',
+            type: f.type || '',
+            buffer: Buffer.from(await f.arrayBuffer()),
+          });
+        }
+        resolve({ fields, files, altTexts });
+      } catch (err) {
+        if (err instanceof HttpError) reject(err);
+        else reject(new HttpError(400, 'Invalid multipart body'));
+      }
+    });
+    req.on('error', (err) => fail(err));
   });
 }
 
@@ -2625,6 +3109,114 @@ async function handleTransition(ws, id, body) {
   return { task: await taskOutWithSubtasks(ws, updated) };
 }
 
+// Upload validated files to the attachment store and attach their metadata to the item.
+// Objects are written first; if metadata persistence fails, the just-written objects are
+// deleted best-effort so no orphan object is left behind.
+async function persistAttachments({ ws, itemId, validated }) {
+  const workspaceId = ws.workspaceId;
+  const uploaded = [];
+  try {
+    for (const file of validated) {
+      const id = newAttachmentId();
+      const object = attachmentObjectPath({
+        workspaceId,
+        itemId,
+        attachmentId: id,
+        ext: file.ext,
+      });
+      await ATTACHMENT_STORAGE.put(object, file.buffer, file.content_type);
+      uploaded.push({
+        id,
+        alt: file.alt || '',
+        width: file.width,
+        height: file.height,
+        content_type: file.content_type,
+        size: file.size,
+        object,
+      });
+    }
+    const result = await ws.addAttachments(itemId, uploaded);
+    return result;
+  } catch (err) {
+    for (const att of uploaded) {
+      try { await ATTACHMENT_STORAGE.delete(att.object); } catch { /* best effort */ }
+    }
+    throw err;
+  }
+}
+
+async function handleUploadAttachments({ ws, itemId, files, altTexts, actor }) {
+  const item = await ws.getActionItemRow(itemId);
+  if (!item) throw new HttpError(404, 'Action item not found');
+  if (!files.length) throw new HttpError(400, 'No image file was provided');
+  const existing = actionItemOut(item).attachments;
+  const validated = validateAttachmentFiles(files, {
+    altTexts: altTexts || [],
+    existingCount: existing.length,
+  });
+  const result = await persistAttachments({ ws, itemId, validated });
+  return { ...result, action_item: actionItemOut(result.action_item) };
+}
+
+// Streams an attachment object with private cache headers and safe inline headers.
+// Never public; auth has already been checked by the caller.
+async function serveAttachment(req, res, record, { method = 'GET' } = {}) {
+  const etag = `"${record.id}"`;
+  if (req.headers['if-none-match'] === etag) {
+    res.writeHead(304, {
+      etag,
+      'cache-control': 'private, max-age=300',
+    });
+    res.end();
+    return;
+  }
+  let stream;
+  try {
+    stream = await ATTACHMENT_STORAGE.getStream(record.object);
+  } catch {
+    throw new HttpError(502, 'Attachment storage unavailable');
+  }
+  if (!stream) throw new HttpError(404, 'Attachment not found');
+  const headers = {
+    'content-type': record.content_type,
+    'content-length': String(record.size),
+    'cache-control': 'private, max-age=300',
+    etag,
+    'content-disposition': 'inline',
+    'x-content-type-options': 'nosniff',
+    'content-security-policy': "default-src 'none'; sandbox",
+    'cross-origin-resource-policy': 'same-origin',
+    'referrer-policy': 'no-referrer',
+  };
+  res.writeHead(200, headers);
+  if (method === 'HEAD') {
+    if (typeof stream.destroy === 'function') stream.destroy();
+    res.end();
+    return;
+  }
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      resolve();
+    };
+    const onError = () => {
+      if (settled) return;
+      settled = true;
+      try { res.destroy(); } catch { /* ignore */ }
+      resolve();
+    };
+    res.on('close', () => {
+      if (!res.writableEnded && typeof stream.destroy === 'function') stream.destroy();
+    });
+    stream.on('error', onError);
+    res.on('error', onError);
+    res.on('finish', finish);
+    stream.pipe(res);
+  });
+}
+
 async function handleListTaskActionItems(ws, id) {
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
@@ -2677,7 +3269,7 @@ function validateActionItemFields(body) {
   };
 }
 
-async function handleCreateActionItem(ws, taskId, body) {
+async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null } = {}) {
   const task = await ws.getTaskRow(taskId);
   if (!task) throw new HttpError(404, 'Task not found');
   if (TERMINAL_STATES.has(task.state)) {
@@ -2696,7 +3288,7 @@ async function handleCreateActionItem(ws, taskId, body) {
     dedupeKey = `${taskId}:${String(body.blocking_event_id).trim()}`;
   }
   const now = nowIso();
-  const id = newId('act');
+  const id = forcedId || newId('act');
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
   const result = await ws.createActionItem(taskId, {
     id,
@@ -4257,6 +4849,10 @@ function parseBlockedSection(form) {
 }
 
 async function createTaskFromGoalForm(ws, goalRow, form, auth) {
+  return createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files: [], altTexts: [] });
+}
+
+async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files = [], altTexts = [] } = {}) {
   const actor = auth.user.email || auth.user.id;
   const title = requiredString(form, 'title', 300);
   const outcome = formOptionalTrimmed(form, 'outcome', 4000);
@@ -4275,35 +4871,85 @@ async function createTaskFromGoalForm(ws, goalRow, form, auth) {
   const now = nowIso();
   const nextCheckAt = toIso(form.next_check_at, 'next_check_at') || now;
   const blocked = parseBlockedSection(form);
-  const id = newId('tsk');
-  const row = await ws.createTask({
-    id,
-    fields: {
-      title,
-      outcome,
-      acceptance,
-      state: 'scheduled',
-      project: null,
-      goal_id: goalRow.id,
-      parent_id: parentId,
-      goal_id_provided: true,
-      project_provided: false,
-      owner_agent: ownerAgent,
-      next_check_at: nextCheckAt,
-      condition: null,
-      timeout_at: null,
-      needs_by: needsBy,
-      links: JSON.stringify([]),
-      last_checked_at: null,
-      created_by: actor,
-    },
-    actor,
-    now,
-  });
-  if (blocked) {
-    await handleCreateActionItem(ws, id, { ...blocked, source: 'ui', actor });
+  if (files.length && !blocked) {
+    throw new HttpError(
+      400,
+      'Add a headline and question under Blocked on Slava to attach images.',
+      undefined,
+      'attachments_need_action_item'
+    );
   }
-  return row;
+  const validated = files.length ? validateAttachmentFiles(files, { altTexts }) : [];
+  const itemId = blocked ? newId('act') : null;
+  let pending = [];
+  if (validated.length) {
+    const workspaceId = ws.workspaceId;
+    try {
+      for (const file of validated) {
+        const attId = newAttachmentId();
+        const object = attachmentObjectPath({
+          workspaceId,
+          itemId,
+          attachmentId: attId,
+          ext: file.ext,
+        });
+        await ATTACHMENT_STORAGE.put(object, file.buffer, file.content_type);
+        pending.push({
+          id: attId,
+          alt: file.alt || '',
+          width: file.width,
+          height: file.height,
+          content_type: file.content_type,
+          size: file.size,
+          object,
+        });
+      }
+    } catch (err) {
+      for (const att of pending) {
+        try { await ATTACHMENT_STORAGE.delete(att.object); } catch { /* best effort */ }
+      }
+      throw new HttpError(503, 'Could not store the images. Try again.', undefined, 'attachment_store_failed');
+    }
+  }
+  const id = newId('tsk');
+  try {
+    const row = await ws.createTask({
+      id,
+      fields: {
+        title,
+        outcome,
+        acceptance,
+        state: 'scheduled',
+        project: null,
+        goal_id: goalRow.id,
+        parent_id: parentId,
+        goal_id_provided: true,
+        project_provided: false,
+        owner_agent: ownerAgent,
+        next_check_at: nextCheckAt,
+        condition: null,
+        timeout_at: null,
+        needs_by: needsBy,
+        links: JSON.stringify([]),
+        last_checked_at: null,
+        created_by: actor,
+      },
+      actor,
+      now,
+    });
+    if (blocked) {
+      await handleCreateActionItem(ws, id, { ...blocked, source: 'ui', actor }, { id: itemId });
+      if (pending.length) {
+        await ws.addAttachments(itemId, pending);
+      }
+    }
+    return row;
+  } catch (err) {
+    for (const att of pending) {
+      try { await ATTACHMENT_STORAGE.delete(att.object); } catch { /* best effort */ }
+    }
+    throw err;
+  }
 }
 
 async function handleBumpForm(res, form, taskId, ws, { base = '', actor = 'owner' } = {}) {
@@ -4506,7 +5152,31 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
   if (goalTaskGoalId) {
     if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
     checkSameOrigin(req);
-    const form = await readFormBody(req);
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    let form;
+    let files = [];
+    let altTexts = [];
+    try {
+      if (contentType.startsWith('multipart/form-data')) {
+        const parsed = await readMultipartForm(req);
+        form = parsed.fields;
+        files = parsed.files;
+        altTexts = parsed.altTexts;
+      } else {
+        form = await readFormBody(req);
+      }
+    } catch (err) {
+      if (err instanceof HttpError && [400, 413, 415].includes(err.status)) {
+        const row = await ws.getGoalRow(goalTaskGoalId);
+        if (row) {
+          const message = `${err.message} Re-select the images and try again.`;
+          const html = await renderGoalPage(ws, row, url, ctx, { error: message, values: {} });
+          sendHtml(res, 400, html);
+          return;
+        }
+      }
+      throw err;
+    }
     if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
       throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
     }
@@ -4516,11 +5186,16 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       return;
     }
     try {
-      const task = await createTaskFromGoalForm(ws, row, form, auth);
+      const task = await createTaskFromGoalFormWithFiles(ws, row, form, auth, { files, altTexts });
       uiRedirect(res, `${base}/goals/${encodeURIComponent(row.id)}`, 'task_created', null, task.id);
     } catch (err) {
-      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
-        const html = await renderGoalPage(ws, row, url, ctx, { error: err.message, values: form });
+      if (err instanceof HttpError && [400, 409, 413, 415, 503].includes(err.status)) {
+        const message = err.status === 503
+          ? err.message
+          : files.length
+            ? `${err.message} Your text is kept. Re-select the images and try again.`
+            : err.message;
+        const html = await renderGoalPage(ws, row, url, ctx, { error: message, values: form });
         sendHtml(res, 400, html);
         return;
       }
@@ -4966,6 +5641,21 @@ async function handleHosted(req, res, url, seg, method) {
 
   const auth = await loadSessionAuth(req);
 
+  // Private attachment reads for the UI: session + workspace membership.
+  if (seg[0] === 'attachments' && seg.length === 2) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    if (!auth) {
+      sendJson(res, 401, { error: 'Unauthorized' });
+      return;
+    }
+    const record = await store.getAttachmentRecord(seg[1]);
+    if (!record) throw new HttpError(404, 'Not found');
+    const member = await store.getMembership(record.workspace_id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found');
+    await serveAttachment(req, res, record, { method });
+    return;
+  }
+
   if (seg.length === 0) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
     if (!auth) {
@@ -5026,9 +5716,13 @@ async function readApiBody(req, actorOverride) {
 }
 
 async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null }) {
+  const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
+    && seg[3] === 'attachments' && method === 'POST')
+    || (seg[1] === 'action-items' && seg.length === 5
+      && seg[3] === 'attachments' && method === 'DELETE');
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     checkSameOrigin(req);
-    requireJsonContentType(req);
+    if (!isAttachmentUpload) requireJsonContentType(req);
   }
   if (seg[1] === 'goals') {
     if (seg.length === 2) {
@@ -5120,6 +5814,26 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
   }
 
   if (seg[1] === 'action-items' && seg.length === 4) {
+    if (seg[3] === 'attachments') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const parsed = await readMultipartForm(req);
+      const altTexts = parsed.fields.alt !== undefined
+        ? parsed.files.map(() => parsed.fields.alt)
+        : parsed.altTexts;
+      const result = await handleUploadAttachments({
+        ws,
+        itemId: seg[2],
+        files: parsed.files,
+        altTexts,
+        actor: actorOverride || parsed.fields.actor || 'api',
+      });
+      sendJson(res, 201, {
+        attachment: result.attachments[0] || null,
+        attachments: result.attachments,
+        action_item: result.action_item,
+      });
+      return;
+    }
     if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
     const id = seg[2];
     const action = seg[3];
@@ -5137,6 +5851,26 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       return;
     }
     throw new HttpError(404, 'Unknown action item action');
+  }
+
+  if (seg[1] === 'action-items' && seg.length === 5 && seg[3] === 'attachments') {
+    if (method !== 'DELETE') throw new HttpError(405, 'Method not allowed');
+    const result = await ws.removeAttachment(seg[2], seg[4]);
+    sendJson(res, 200, {
+      removed: true,
+      action_item: actionItemOut(result.action_item),
+    });
+    return;
+  }
+
+  if (seg[1] === 'attachments' && seg.length === 3) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const record = await store.getAttachmentRecord(seg[2]);
+    if (!record || record.workspace_id !== workspace.id) {
+      throw new HttpError(404, 'Attachment not found');
+    }
+    await serveAttachment(req, res, record, { method });
+    return;
   }
 
   if (seg.length === 2 && seg[1] === 'heartbeat') {
@@ -5322,6 +6056,16 @@ const server = http.createServer(async (req, res) => {
     }
 
     const { ws, workspace } = await resolveRequestWorkspace(req);
+
+    if (seg[0] === 'attachments' && seg.length === 2) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const record = await store.getAttachmentRecord(seg[1]);
+      if (!record || record.workspace_id !== workspace.id) {
+        throw new HttpError(404, 'Attachment not found');
+      }
+      await serveAttachment(req, res, record, { method });
+      return;
+    }
 
     if (seg.length === 0) {
       if (method !== 'GET' && method !== 'HEAD') {

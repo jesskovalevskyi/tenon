@@ -18,6 +18,10 @@ Deleted:
 - Invites and invite locks.
 - API keys for the workspace.
 - Goals, tasks, action items (including the open queue), task events, goal events, heartbeats.
+- Action-item image attachment metadata (`attachments` lookup documents/rows) and the stored
+  image objects under `workspaces/{id}/action-items/...` in the attachments bucket (or the local
+  attachments directory). Objects are deleted before the Firestore/SQLite metadata, so a failed
+  run can be retried.
 - The denormalized summary and per-workspace dedupe/open locks (Firestore).
 - The deleted workspace id is removed from each member's `users/{uid}.workspace_ids` index
   (Firestore). The user account itself is not deleted; account deletion is a separate request.
@@ -69,7 +73,7 @@ Check the JSON:
 
 - `workspace.id` / `workspace.slug` are the intended workspace.
 - `deleted` counts match what you expect (tasks, goals, action_items, task_events, goal_events,
-  heartbeats, members, invites, api_keys, locks, summary). A zero count is fine for an empty
+  heartbeats, members, invites, api_keys, attachments, locks, summary). A zero count is fine for an empty
   workspace.
 - `dry_run: true`, `audit_event_id: null`. Nothing was changed.
 

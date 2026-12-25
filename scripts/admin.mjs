@@ -210,14 +210,20 @@ const USAGE = `Usage:
 
 async function createStore() {
   const kind = String(process.env.TENON_STORE || 'sqlite').toLowerCase();
+  const { resolveAttachmentStorage } = await import('../lib/attachments.mjs');
+  const dbPath = process.env.TASKS_DB || '/data/tasks.sqlite';
+  const attachmentStorage = resolveAttachmentStorage({ storeKind: kind, dbPath });
   if (kind === 'firestore') {
     const { createFirestoreStore } = await import('../lib/store-firestore.mjs');
-    const store = await createFirestoreStore({ projectId: process.env.TENON_FIRESTORE_PROJECT || null });
+    const store = await createFirestoreStore({
+      projectId: process.env.TENON_FIRESTORE_PROJECT || null,
+      attachmentStorage,
+    });
     await store.init();
     return store;
   }
   const { createSqliteStore } = await import('../lib/store-sqlite.mjs');
-  const store = createSqliteStore({ dbPath: process.env.TASKS_DB || '/data/tasks.sqlite' });
+  const store = createSqliteStore({ dbPath, attachmentStorage });
   await store.init();
   return store;
 }

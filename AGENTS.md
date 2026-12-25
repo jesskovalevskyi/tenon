@@ -135,6 +135,9 @@ curl -s -X POST $TENON/api/heartbeat -H 'content-type: application/json' -d '{
 | POST | `/api/action-items/:id/answer` | By kind: `decision` -> `option` (key or legacy label) or free-text `answer`; `action` -> `answer` is `done` (default when omitted/blank) or a reply text (<= 4000 chars) asking the agent to do something first, optional `note`; `info` -> `answer`* (non-empty, <= 4000 chars). Optional `actor`/`answered_by` | `{action_item, task}`; 400 invalid/empty/unknown option, 409 already answered/dropped |
 | POST | `/api/action-items/:id/defer` | `until`* (ISO time) | `{action_item}`; 409 already answered/dropped |
 | POST | `/api/action-items/:id/drop` | `reason`* | `{action_item, task}`; 409 already answered/dropped |
+| POST | `/api/action-items/:id/attachments` | multipart: `file` (JPEG/PNG/WebP, <= 5 MB), optional `alt` (<= 200 chars) | 201 `{attachment, attachments, action_item}`; 400/413/415/409 on limits or type |
+| DELETE | `/api/action-items/:id/attachments/:attId` | — | 200 `{removed:true, action_item}`; 404 if not found |
+| GET | `/api/attachments/:id` | — | Image bytes (private, same workspace key); 401 without key, 404 cross-workspace |
 | POST | `/ui/action-items/:id/answer` | Form-encoded: `option` or `answer`, plus `return` | 303 redirect to `/` or `/goals/<id>` with a flash; same core as the JSON API |
 | POST | `/ui/action-items/:id/defer` | Form-encoded: `defer_hours` (1–720), `return` | 303 redirect with flash |
 | POST | `/ui/action-items/:id/drop` | Form-encoded: `reason`, `return` | 303 redirect with flash |
