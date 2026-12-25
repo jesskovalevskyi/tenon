@@ -10,9 +10,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for your interest in Tenon. Tenon is a joint agent/human task list: agents advance tasks, and anything that needs a human lands in one queue with the question, options, a recommendation and a deadline.
+        Thanks for your interest in Tenon. Tenon is a shared task list for agents and humans: agents advance tasks, and anything that needs a human lands in one queue with the question, options, a recommendation and a deadline.
 
-        The first cohort is invite-only and limited to 3 to 5 design partners. Fill in the questions below. We review new issues within 48 hours and reply here.
+        The first cohort is small: 3 to 5 design partners. Fill in the questions below. We review new issues weekly and reply here. Opening an issue does not guarantee a seat.
   - type: input
     id: stack
     attributes:
@@ -37,7 +37,7 @@ body:
   - type: input
     id: timezone
     attributes:
-      label: "4. What timezone are you in, and can you give 30 minutes a week for four weeks?"
+      label: "4. What timezone are you in, and can you give about 30 minutes a week for four weeks?"
       placeholder: "e.g. Europe/Berlin; yes, 30 minutes a week"
     validations:
       required: true
@@ -72,4 +72,4 @@ body:
   - type: markdown
     attributes:
       value: |
-        We will reply here within 48 hours. To book the 15-minute call we will use the contact method you shared above, or DM you here.
+        We review new issues weekly and reply here. To book the 15-minute call we will use the contact method you shared above, or DM you here.
