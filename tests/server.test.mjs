@@ -247,14 +247,18 @@ test('decision Other free text, action I did it, info text answer', async () => 
   assert.ok(a2Transition);
   assert.equal(a2Transition.data.to, 'scheduled');
 
-  // Whitespace-only action answers keep the default done behaviour.
+  // A present but blank action answer is rejected, not defaulted to done.
   const t2c = await makeTask();
   const a3 = await makeItem(t2c.id, { kind: 'action' });
   const a3Ans = await api('POST', `/api/action-items/${a3.json.action_item.id}/answer`, {
     answer: '   ',
   });
-  assert.equal(a3Ans.status, 200, a3Ans.text);
-  assert.equal(a3Ans.json.action_item.answer, 'done');
+  assert.equal(a3Ans.status, 400, a3Ans.text);
+  assert.equal(a3Ans.json.code, 'empty_answer');
+  const a3Detail = await api('GET', `/api/tasks/${t2c.id}`);
+  assert.equal(a3Detail.json.action_items[0].status, 'open');
+  assert.equal(a3Detail.json.action_items[0].answer, null);
+  assert.equal(a3Detail.json.task.state, 'blocked_on_owner');
 
   // An explicit done answer keeps the same behavior.
   const t2d = await makeTask();
@@ -668,6 +672,81 @@ test('UI action reply: Send back to agent stores reply text, moves task to sched
   assert.doesNotMatch(flashPage, /Marked done/);
   const goalHtml = await (await fetch(`${base}/goals/${goal.id}`)).text();
   assert.match(goalHtml, /Answered: I need the API key first/);
+});
+
+test('action answer: blank/whitespace rejected, absent answer still means done', async () => {
+  const goal = (await api('POST', '/api/goals', {
+    title: uniq('Action blank answer goal'),
+    outcome: 'Reject blank send-back replies but keep the omitted-answer contract',
+  })).json.goal;
+
+  // API: a present answer that is blank after trim is 400 and leaves the item open.
+  for (const blank of ['', '   ', '\t\n  ']) {
+    const task = await makeTask({ goal_id: goal.id, title: uniq('Blank action API task') });
+    const action = (await makeItem(task.id, {
+      kind: 'action',
+      headline: uniq('Blank API action'),
+      question: 'Do the thing',
+    })).json.action_item;
+    const rejected = await api('POST', `/api/action-items/${action.id}/answer`, { answer: blank });
+    assert.equal(rejected.status, 400, `${JSON.stringify(blank)}: ${rejected.text}`);
+    assert.equal(rejected.json.code, 'empty_answer');
+    assert.match(rejected.json.error, /non-empty/);
+    const detail = await api('GET', `/api/tasks/${task.id}`);
+    assert.equal(detail.json.action_items[0].status, 'open');
+    assert.equal(detail.json.action_items[0].answer, null);
+    assert.equal(detail.json.task.state, 'blocked_on_owner');
+  }
+
+  // API: omitting answer still records done.
+  const doneTask = await makeTask({ goal_id: goal.id, title: uniq('Omitted answer task') });
+  const doneAction = (await makeItem(doneTask.id, {
+    kind: 'action',
+    headline: uniq('Omitted answer action'),
+    question: 'Do the thing',
+  })).json.action_item;
+  const done = await api('POST', `/api/action-items/${doneAction.id}/answer`, {});
+  assert.equal(done.status, 200, done.text);
+  assert.equal(done.json.action_item.answer, 'done');
+  assert.equal(done.json.task.state, 'scheduled');
+
+  // UI: whitespace-only send-back redirects with empty_answer and leaves the item in the queue.
+  const uiTask = await makeTask({ goal_id: goal.id, title: uniq('UI blank send-back task') });
+  const uiAction = (await makeItem(uiTask.id, {
+    kind: 'action',
+    headline: uniq('UI blank send-back action'),
+    question: 'Do the thing',
+  })).json.action_item;
+  const blankUi = await formPost(`/ui/action-items/${uiAction.id}/answer`, {
+    answer: '   ',
+    return: `/goals/${goal.id}`,
+  });
+  assert.equal(blankUi.status, 303);
+  assert.equal(blankUi.headers.get('location'), `/goals/${goal.id}?flash=empty_answer&item=${uiAction.id}`);
+  const flashHtml = await (await fetch(base + blankUi.headers.get('location'))).text();
+  assert.match(flashHtml, /Answer cannot be empty/);
+  const uiDetail = await api('GET', `/api/tasks/${uiTask.id}`);
+  assert.equal(uiDetail.json.action_items[0].status, 'open');
+  assert.equal(uiDetail.json.action_items[0].answer, null);
+  assert.equal(uiDetail.json.task.state, 'blocked_on_owner');
+  const decisionsHtml = await (await fetch(`${base}/decisions`)).text();
+  assert.match(decisionsHtml, new RegExp(`id="item-${uiAction.id}"`));
+
+  // UI: I did it (no answer field) still records done.
+  const uiDoneTask = await makeTask({ goal_id: goal.id, title: uniq('UI omitted answer task') });
+  const uiDoneAction = (await makeItem(uiDoneTask.id, {
+    kind: 'action',
+    headline: uniq('UI omitted answer action'),
+    question: 'Do the thing',
+  })).json.action_item;
+  const doneUi = await formPost(`/ui/action-items/${uiDoneAction.id}/answer`, {
+    return: `/goals/${goal.id}`,
+  });
+  assert.equal(doneUi.status, 303);
+  assert.equal(doneUi.headers.get('location'), `/goals/${goal.id}?flash=done&item=${uiDoneAction.id}`);
+  const uiDoneDetail = await api('GET', `/api/tasks/${uiDoneTask.id}`);
+  assert.equal(uiDoneDetail.json.action_items[0].answer, 'done');
+  assert.equal(uiDoneDetail.json.task.state, 'scheduled');
 });
 
 test('Origin: null is accepted for same-origin form POSTs, but only with Sec-Fetch-Site: same-origin', async () => {

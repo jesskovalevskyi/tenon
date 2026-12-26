@@ -3513,6 +3513,9 @@ async function handleAnswerActionItem(ws, id, body) {
       throw new HttpError(400, 'action items do not accept an option', undefined, 'bad_answer');
     }
     const text = rawAnswer === null ? '' : rawAnswer.trim();
+    if (rawAnswer !== null && !text) {
+      throw new HttpError(400, 'answer is required and must be non-empty', undefined, 'empty_answer');
+    }
     if (text.length > 4000) {
       throw new HttpError(400, 'answer is too long (max 4000 chars)', undefined, 'bad_answer');
     }
