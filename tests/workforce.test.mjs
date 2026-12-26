@@ -1,0 +1,358 @@
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workforce-m0-'));
+process.env.WORKFORCE_DB = path.join(tmpDir, 'workforce.sqlite');
+process.env.PORT = '0';
+process.env.HOST = '127.0.0.1';
+process.env.WORKFORCE_AUTH = 'off';
+process.env.WORKFORCE_DEV_INSECURE = '1';
+process.env.WORKFORCE_STORE = 'sqlite';
+delete process.env.NODE_ENV;
+delete process.env.K_SERVICE;
+delete process.env.WORKFORCE_SURFACE;
+
+const { server, store } = await import('../workforce/server.mjs');
+if (!server.listening) await once(server, 'listening');
+const base = `http://127.0.0.1:${server.address().port}`;
+
+after(async () => {
+  server.closeAllConnections?.();
+  await new Promise((resolve) => server.close(resolve));
+  try { await store.close(); } catch { /* ignore */ }
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+async function api(method, pathname, body, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  let payload;
+  if (body !== undefined) {
+    headers['content-type'] = headers['content-type'] ?? 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const res = await fetch(base + pathname, { method, headers, body: payload, redirect: 'manual' });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not json */ }
+  return { status: res.status, headers: res.headers, json, text, location: res.headers.get('location') };
+}
+
+async function formPost(pathname, fields, opts = {}) {
+  const res = await fetch(base + pathname, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', ...(opts.headers || {}) },
+    body: new URLSearchParams(fields).toString(),
+    redirect: 'manual',
+  });
+  return { status: res.status, headers: res.headers, text: await res.text(), location: res.headers.get('location') };
+}
+
+async function getPage(pathname, opts = {}) {
+  const res = await fetch(base + pathname, { headers: opts.headers || {}, redirect: 'manual' });
+  return { status: res.status, text: await res.text(), location: res.headers.get('location') };
+}
+
+const wf = store.forWorkspace('wf_default');
+await wf.seedDefaultOrg({ reset: true });
+
+test('seeded 6-agent org renders from the API', async () => {
+  const health = await api('GET', '/health');
+  assert.equal(health.status, 200, health.text);
+  assert.equal(health.json.ok, true);
+  assert.equal(health.json.service, 'tenon-workforce');
+  assert.equal(health.json.store, 'sqlite');
+  assert.equal(health.json.counts.teams, 3);
+  assert.equal(health.json.counts.employees, 6);
+
+  const chart = await api('GET', '/api/org/chart');
+  assert.equal(chart.status, 200, chart.text);
+  assert.deepEqual(chart.json.counts, { teams: 3, positions: 6, employees: 6, reporting_edges: 2 });
+  assert.equal(chart.json.org.name, 'Tenon Crew');
+  assert.deepEqual(chart.json.teams.map((t) => t.name).sort(), ['Delivery', 'Leadership', 'Research']);
+  assert.equal(chart.json.teams.find((t) => t.id === 'team_research').positions.length, 2);
+  assert.equal(chart.json.teams.find((t) => t.id === 'team_delivery').employees.length, 3);
+  assert.equal(chart.json.reporting_edges.length, 2);
+  assert.deepEqual(
+    chart.json.reporting_edges.map((e) => `${e.employee_id}->${e.manager_employee_id}`).sort(),
+    ['emp_grace->emp_ada', 'emp_linus->emp_grace']
+  );
+  // Seat hierarchy resolves the rest of the reporting tree for the chart.
+  assert.equal(chart.json.reporting_tree.length, 1);
+  assert.equal(chart.json.reporting_tree[0].display_name, 'Ada');
+  const roots = chart.json.reporting_tree[0].direct_reports.map((n) => n.display_name).sort();
+  assert.deepEqual(roots, ['Grace', 'Mira']);
+  const grace = chart.json.reporting_tree[0].direct_reports.find((n) => n.display_name === 'Grace');
+  assert.deepEqual(grace.direct_reports.map((n) => n.display_name), ['Linus']);
+
+  const org = await api('GET', '/api/org');
+  assert.equal(org.json.org.name, 'Tenon Crew');
+  assert.equal(org.json.org.currency, 'USD');
+
+  const list = await api('GET', '/api/employees?state=active');
+  assert.equal(list.status, 200, list.text);
+  assert.equal(list.json.count, 6);
+
+  const detail = await api('GET', '/api/employees/emp_ada');
+  assert.equal(detail.status, 200, detail.text);
+  assert.equal(detail.json.display_name, 'Ada');
+  assert.equal(detail.json.team.id, 'team_leadership');
+  assert.equal(detail.json.position.title, 'Chief of Staff');
+  assert.equal(detail.json.direct_reports.length, 1);
+  assert.equal(detail.json.direct_reports[0].display_name, 'Grace');
+  assert.ok(detail.json.events.length >= 1);
+  assert.equal(detail.json.reporting_edges.length, 0);
+
+  const summary = await api('GET', '/api/summary');
+  assert.equal(summary.status, 200, summary.text);
+  assert.equal(summary.json.counts.teams, 3);
+  assert.equal(summary.json.counts.positions_filled, 6);
+  assert.equal(summary.json.counts.active_employees, 6);
+  assert.equal(summary.json.roster.length, 6);
+  assert.equal(summary.json.pending_changes, 0);
+});
+
+test('seeded org renders in the UI (chart, team roster, employee page, forms)', async () => {
+  const org = await getPage('/');
+  assert.equal(org.status, 200);
+  for (const needle of ['Tenon Crew', 'Leadership', 'Research', 'Delivery', 'Grace', 'Linus', 'Reporting lines', 'Ada', 'Mira']) {
+    assert.ok(org.text.includes(needle), `org page should include ${needle}`);
+  }
+  assert.ok(org.text.includes('Work data unavailable'));
+
+  const team = await getPage('/teams/team_research');
+  assert.equal(team.status, 200);
+  assert.ok(team.text.includes('Research'));
+  assert.ok(team.text.includes('Grace'));
+  assert.ok(team.text.includes('Linus'));
+  assert.ok(team.text.includes('Research Lead'));
+
+  const employee = await getPage('/employees/emp_grace');
+  assert.equal(employee.status, 200);
+  assert.ok(employee.text.includes('Grace'));
+  assert.ok(employee.text.includes('Research Lead'));
+  assert.ok(employee.text.includes('Ada'));
+  assert.ok(employee.text.includes('Direct reports'));
+  assert.ok(employee.text.includes('Linus'));
+
+  const newAgent = await getPage('/employees/new');
+  assert.equal(newAgent.status, 200);
+  assert.ok(newAgent.text.includes('New agent'));
+  assert.ok(newAgent.text.includes('Create draft agent'));
+
+  const newPosition = await getPage('/positions/new');
+  assert.equal(newPosition.status, 200);
+  assert.ok(newPosition.text.includes('New position'));
+  assert.ok(newPosition.text.includes('Create position'));
+
+  const missing = await getPage('/employees/emp_missing');
+  assert.equal(missing.status, 404);
+});
+
+test('create position and draft agent through the API, validation, and team lifecycle', async () => {
+  const pos = await api('POST', '/api/positions', {
+    team_id: 'team_delivery',
+    title: 'Docs Writer',
+    role_key: 'writer',
+    reports_to_position_id: 'pos_delivery_lead',
+    default_spec: { program: 'openclaw', model: 'default', tools: ['web_search'], budget_monthly_usd: 75 },
+  });
+  assert.equal(pos.status, 201, pos.text);
+  assert.equal(pos.json.position.status, 'open');
+  assert.equal(pos.json.position.team_id, 'team_delivery');
+
+  const emp = await api('POST', '/api/employees', {
+    display_name: 'Nova',
+    title: 'Docs Writer',
+    team_id: 'team_delivery',
+    position_id: pos.json.position.id,
+    reports_to_employee_id: 'emp_mira',
+    agent_handle: 'nova',
+  });
+  assert.equal(emp.status, 201, emp.text);
+  assert.equal(emp.json.employee.state, 'draft');
+  assert.equal(emp.json.employee.desired_state, 'draft');
+  assert.equal(emp.json.employee.tools[0], 'web_search');
+  assert.equal(emp.json.employee.budget_monthly_usd, 75);
+
+  const positionAfter = await api('GET', `/api/positions/${pos.json.position.id}`);
+  assert.equal(positionAfter.json.position.status, 'filled');
+
+  const patch = await api('PATCH', `/api/employees/${emp.json.employee.id}`, { display_name: 'Nova Q', model: 'fast' });
+  assert.equal(patch.status, 200, patch.text);
+  assert.equal(patch.json.employee.display_name, 'Nova Q');
+  assert.equal(patch.json.employee.model, 'fast');
+  assert.equal(patch.json.employee.state, 'draft');
+
+  const badState = await api('PATCH', `/api/employees/${emp.json.employee.id}`, { state: 'active' });
+  assert.equal(badState.status, 400, badState.text);
+  assert.match(badState.json.error, /state cannot be edited/);
+
+  const badKind = await api('POST', '/api/employees', { display_name: 'Human', kind: 'human', team_id: 'team_delivery' });
+  assert.equal(badKind.status, 400, badKind.text);
+  assert.match(badKind.json.error, /agents only/);
+
+  const badSecret = await api('POST', '/api/employees', { display_name: 'Keyed', team_id: 'team_delivery', api_key: 'secret' });
+  assert.equal(badSecret.status, 400, badSecret.text);
+  assert.match(badSecret.json.error, /metadata only/);
+
+  const badManager = await api('POST', '/api/employees', {
+    display_name: 'Loop', team_id: 'team_delivery',
+  });
+  assert.equal(badManager.status, 201, badManager.text);
+  // Set Nova to report to Loop, then try to make Loop report to Nova (cycle).
+  const okManager = await api('PATCH', `/api/employees/${emp.json.employee.id}`, {
+    reports_to_employee_id: badManager.json.employee.id,
+  });
+  assert.equal(okManager.status, 200, okManager.text);
+  const cycle = await api('PATCH', `/api/employees/${badManager.json.employee.id}`, {
+    reports_to_employee_id: emp.json.employee.id,
+  });
+  assert.equal(cycle.status, 400, cycle.text);
+  assert.match(cycle.json.error, /cycle/);
+
+  const teamDelete = await api('DELETE', '/api/teams/team_delivery');
+  assert.equal(teamDelete.status, 409, teamDelete.text);
+
+  const newTeam = await api('POST', '/api/teams', { name: 'Ops', charter: 'Keeps the lights on.' });
+  assert.equal(newTeam.status, 201, newTeam.text);
+  assert.equal(newTeam.json.team.slug, 'ops');
+  const emptyDelete = await api('DELETE', `/api/teams/${newTeam.json.team.id}`);
+  assert.equal(emptyDelete.status, 200, emptyDelete.text);
+  assert.equal(emptyDelete.json.deleted, true);
+
+  const badOrg = await api('PATCH', '/api/org', { timezone: 'Mars/Olympus' });
+  assert.equal(badOrg.status, 400, badOrg.text);
+  const orgPatch = await api('PATCH', '/api/org', { name: 'Tenon Crew', timezone: 'America/Los_Angeles' });
+  assert.equal(orgPatch.status, 200, orgPatch.text);
+  assert.equal(orgPatch.json.org.timezone, 'America/Los_Angeles');
+});
+
+test('create position and agent through the HTML forms', async () => {
+  const pos = await formPost('/positions', {
+    team_id: 'team_leadership',
+    title: 'Ops Lead',
+    role_key: 'operator',
+    default_program: 'openclaw',
+    default_tools: 'tasks, web_search',
+    default_budget_monthly_usd: '90',
+  });
+  assert.equal(pos.status, 303, pos.text);
+  assert.match(pos.location, /^\/\?flash=position_created/);
+
+  const positions = await api('GET', '/api/positions');
+  const created = positions.json.positions.find((p) => p.title === 'Ops Lead');
+  assert.ok(created);
+  assert.deepEqual(created.default_spec.tools, ['tasks', 'web_search']);
+  assert.equal(created.default_spec.budget_monthly_usd, 90);
+
+  const emp = await formPost('/employees', {
+    display_name: 'Form Agent',
+    title: 'Ops Lead',
+    team_id: 'team_leadership',
+    position_id: created.id,
+    program: 'openclaw',
+    tools: 'tasks\ntelegram',
+    budget_monthly_usd: '40',
+  });
+  assert.equal(emp.status, 303, emp.text);
+  assert.match(emp.location, /^\/employees\/emp_/);
+
+  const employeeId = emp.location.split('/')[2].split('?')[0];
+  const page = await getPage(`/employees/${employeeId}`);
+  assert.equal(page.status, 200);
+  assert.ok(page.text.includes('Form Agent'));
+  assert.ok(page.text.includes('Ops Lead'));
+  assert.ok(page.text.includes('draft'));
+
+  const invalid = await formPost('/employees', { display_name: '', team_id: 'team_leadership' });
+  assert.equal(invalid.status, 400);
+  assert.ok(invalid.text.includes('display_name is required'));
+});
+
+test('export/import round-trips and workspace isolation', async () => {
+  await store.createWorkspace({
+    id: 'ws_export', name: 'Export', slug: 'export', createdBy: 'test', now: new Date().toISOString(),
+  });
+  await store.forWorkspace('ws_export').seedDefaultOrg({ reset: true });
+  const exported = await api('GET', '/api/export', undefined, { headers: { 'x-workforce-workspace': 'ws_export' } });
+  assert.equal(exported.status, 200, exported.text);
+  assert.equal(exported.json.format, 'tenon-workforce-export');
+  assert.equal(exported.json.teams.length, 3);
+  assert.equal(exported.json.positions.length, 6);
+  assert.equal(exported.json.employees.length, 6);
+  assert.equal(exported.json.reporting_edges.length, 2);
+  assert.ok(exported.json.employee_events.length >= 6);
+  assert.ok(exported.json.sync_changes.length >= 1);
+
+  // Second workspace gets the export through the header; its own data starts empty.
+  const second = await store.createWorkspace({
+    id: 'ws_second', name: 'Second', slug: 'second', createdBy: 'test', now: new Date().toISOString(),
+  });
+  assert.ok(second.workspace);
+  const before = await api('GET', '/api/org/chart', undefined, { headers: { 'x-workforce-workspace': 'second' } });
+  assert.equal(before.status, 200, before.text);
+  assert.equal(before.json.counts.employees, 0);
+
+  const imported = await api('POST', '/api/import', exported.json, {
+    headers: { 'x-workforce-workspace': 'ws_second' },
+  });
+  assert.equal(imported.status, 200, imported.text);
+  assert.equal(imported.json.imported.teams, 3);
+  assert.equal(imported.json.imported.employees, 6);
+
+  const secondChart = await api('GET', '/api/org/chart', undefined, { headers: { 'x-workforce-workspace': 'ws_second' } });
+  assert.equal(secondChart.status, 200, secondChart.text);
+  assert.deepEqual(secondChart.json.counts, { teams: 3, positions: 6, employees: 6, reporting_edges: 2 });
+  assert.equal(secondChart.json.org.name, 'Tenon Crew');
+
+  const secondExport = await api('GET', '/api/export', undefined, { headers: { 'x-workforce-workspace': 'ws_second' } });
+  assert.equal(secondExport.status, 200, secondExport.text);
+  assert.deepEqual(secondExport.json.teams, exported.json.teams);
+  assert.deepEqual(secondExport.json.positions, exported.json.positions);
+  assert.deepEqual(secondExport.json.employees, exported.json.employees);
+  assert.deepEqual(secondExport.json.reporting_edges, exported.json.reporting_edges);
+  assert.deepEqual(secondExport.json.employee_events, exported.json.employee_events);
+  assert.deepEqual(secondExport.json.sync_changes, exported.json.sync_changes);
+
+  // Default workspace is untouched; second workspace does not leak into it.
+  const exportChart = await api('GET', '/api/org/chart', undefined, { headers: { 'x-workforce-workspace': 'ws_export' } });
+  assert.equal(exportChart.json.counts.employees, 6);
+  const secondEmployee = await api('GET', '/api/employees/emp_ada', undefined, { headers: { 'x-workforce-workspace': 'second' } });
+  assert.equal(secondEmployee.status, 200);
+  const defaultOnly = await api('POST', '/api/employees', {
+    display_name: 'Default Only', team_id: 'team_leadership',
+  });
+  assert.equal(defaultOnly.status, 201, defaultOnly.text);
+  const secondCheck = await api('GET', '/api/employees?q=Default%20Only', undefined, { headers: { 'x-workforce-workspace': 'second' } });
+  assert.equal(secondCheck.json.count, 0);
+
+  const unknown = await api('GET', '/api/org', undefined, { headers: { 'x-workforce-workspace': 'nope' } });
+  assert.equal(unknown.status, 404);
+
+  const badImport = await api('POST', '/api/import', { format: 'wrong' });
+  assert.equal(badImport.status, 400);
+});
+
+test('sync_change and employee_event storage update on writes', async () => {
+  const before = await api('GET', '/api/sync/changes');
+  assert.equal(before.status, 200, before.text);
+  const beforeCount = before.json.count;
+
+  const team = await api('POST', '/api/teams', { name: 'Sync Team' });
+  assert.equal(team.status, 201, team.text);
+  const after = await api('GET', '/api/sync/changes');
+  assert.equal(after.json.count, beforeCount + 1);
+  const last = after.json.changes[after.json.changes.length - 1];
+  assert.equal(last.entity, 'team');
+  assert.equal(last.op, 'create');
+  assert.equal(last.entity_id, team.json.team.id);
+
+  const emp = await api('POST', '/api/employees', { display_name: 'Event Agent', team_id: team.json.team.id });
+  assert.equal(emp.status, 201, emp.text);
+  const detail = await api('GET', `/api/employees/${emp.json.employee.id}`);
+  assert.ok(detail.json.events.some((e) => e.type === 'employee.created'));
+});

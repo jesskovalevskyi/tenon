@@ -1,0 +1,1780 @@
+#!/usr/bin/env node
+// Tenon Workforce M0 — org chart and manual agent records.
+// Separate sub-service for crew.tenon.page. Metadata only: no agent keys, no runtime.
+//
+// Env: PORT (default 18800), WORKFORCE_DB (default /data/workforce.sqlite),
+//      WORKFORCE_STORE=sqlite|firestore (default sqlite),
+//      WORKFORCE_FIRESTORE_PROJECT, WORKFORCE_FIRESTORE_DATABASE (default (default)),
+//      WORKFORCE_DEFAULT_WORKSPACE (default wf_default),
+//      WORKFORCE_AUTH=off|google (default off; off requires WORKFORCE_DEV_INSECURE=1),
+//      WORKFORCE_GOOGLE_CLIENT_ID, WORKFORCE_GOOGLE_CLIENT_SECRET,
+//      WORKFORCE_SESSION_SECRET, WORKFORCE_PUBLIC_URL, WORKFORCE_ALLOWED_EMAILS,
+//      WORKFORCE_OIDC_ISSUER (default https://accounts.google.com),
+//      WORKFORCE_SERVICE_TOKEN_KEY (SSO token from tenon.page),
+//      WORKFORCE_SURFACE=all|api|ui (default all).
+
+import http from 'node:http';
+import fs from 'node:fs';
+import crypto from 'node:crypto';
+import {
+  randomToken,
+  hashSessionId,
+  buildSessionCookieValue,
+  verifySessionCookieValue,
+  parseCookieHeader,
+  generateCsrfToken,
+  csrfMatches,
+  safeEqual,
+  clientIp,
+  TokenBucketLimiter,
+  emailFingerprint,
+} from '../lib/auth.mjs';
+import { createOidcProvider, newPkce, newOidcState, newOidcNonce } from '../lib/oidc.mjs';
+import { HttpError, nowIso, newId, esc, fmtTime } from '../lib/core.mjs';
+import {
+  WORKFORCE_VERSION,
+  WORKFORCE_SERVICE,
+  DEFAULT_WORKFORCE_WORKSPACE_ID,
+  WORKSPACE_SLUG_RE,
+  workspaceSlugFromEmail,
+  validateMemberRole,
+  orgOut,
+} from '../lib/workforce-core.mjs';
+import { verifyWorkforceServiceToken } from '../lib/workforce-sso.mjs';
+import { createSqliteWorkforceStore } from '../lib/workforce-store-sqlite.mjs';
+import { createFirestoreWorkforceStore } from '../lib/workforce-store-firestore.mjs';
+
+const PORT = Number(process.env.PORT || 18800);
+const DB_PATH = process.env.WORKFORCE_DB || '/data/workforce.sqlite';
+const STORE_KIND = String(process.env.WORKFORCE_STORE || 'sqlite').toLowerCase();
+if (!['sqlite', 'firestore'].includes(STORE_KIND)) {
+  throw new Error(`WORKFORCE_STORE must be sqlite or firestore (got ${STORE_KIND})`);
+}
+const AUTH_MODE = String(process.env.WORKFORCE_AUTH || 'off').toLowerCase();
+if (!['off', 'google'].includes(AUTH_MODE)) {
+  throw new Error(`WORKFORCE_AUTH must be off or google (got ${AUTH_MODE})`);
+}
+const AUTH_ON = AUTH_MODE === 'google';
+const SURFACE = String(process.env.WORKFORCE_SURFACE || 'all').toLowerCase();
+if (!['all', 'api', 'ui'].includes(SURFACE)) {
+  throw new Error(`WORKFORCE_SURFACE must be all, api, or ui (got ${SURFACE})`);
+}
+
+const HOSTED_INDICATORS = [];
+if (process.env.K_SERVICE !== undefined) HOSTED_INDICATORS.push('K_SERVICE');
+if (process.env.WORKFORCE_SURFACE !== undefined) HOSTED_INDICATORS.push('WORKFORCE_SURFACE');
+if (String(process.env.NODE_ENV || '').toLowerCase() === 'production') HOSTED_INDICATORS.push('NODE_ENV=production');
+const DEV_INSECURE = process.env.WORKFORCE_DEV_INSECURE === '1';
+function isLoopbackHost(host) {
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+}
+if (!AUTH_ON) {
+  if (HOSTED_INDICATORS.length) {
+    throw new Error(
+      `WORKFORCE_AUTH=${AUTH_MODE} is refused when hosted indicators are present (${HOSTED_INDICATORS.join(', ')}); set WORKFORCE_AUTH=google`
+    );
+  }
+  if (!DEV_INSECURE) {
+    throw new Error('WORKFORCE_AUTH=off requires WORKFORCE_DEV_INSECURE=1 (local development only)');
+  }
+}
+const HOST = process.env.HOST || (AUTH_ON ? '0.0.0.0' : '127.0.0.1');
+if (!AUTH_ON && STORE_KIND === 'firestore' && !isLoopbackHost(HOST)) {
+  throw new Error(
+    `WORKFORCE_STORE=firestore with WORKFORCE_AUTH=${AUTH_MODE} requires a loopback HOST; got ${HOST}`
+  );
+}
+
+const PUBLIC_URL = process.env.WORKFORCE_PUBLIC_URL ? String(process.env.WORKFORCE_PUBLIC_URL).replace(/\/+$/, '') : null;
+const GOOGLE_CLIENT_ID = process.env.WORKFORCE_GOOGLE_CLIENT_ID || null;
+const GOOGLE_CLIENT_SECRET = process.env.WORKFORCE_GOOGLE_CLIENT_SECRET || null;
+const SESSION_SECRET = process.env.WORKFORCE_SESSION_SECRET || null;
+const OIDC_ISSUER = process.env.WORKFORCE_OIDC_ISSUER || 'https://accounts.google.com';
+const SERVICE_TOKEN_KEY = process.env.WORKFORCE_SERVICE_TOKEN_KEY || null;
+const ALLOWED_EMAILS = process.env.WORKFORCE_ALLOWED_EMAILS
+  ? new Set(String(process.env.WORKFORCE_ALLOWED_EMAILS).split(',').map((e) => e.trim().toLowerCase()).filter(Boolean))
+  : null;
+const DEFAULT_WORKSPACE = process.env.WORKFORCE_DEFAULT_WORKSPACE || DEFAULT_WORKFORCE_WORKSPACE_ID;
+const TRUST_PROXY = STORE_KIND === 'firestore';
+const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_TOUCH_MS = 60 * 60 * 1000;
+
+if (AUTH_ON && SURFACE !== 'api') {
+  const missing = [];
+  if (!GOOGLE_CLIENT_ID) missing.push('WORKFORCE_GOOGLE_CLIENT_ID');
+  if (!GOOGLE_CLIENT_SECRET) missing.push('WORKFORCE_GOOGLE_CLIENT_SECRET');
+  if (!SESSION_SECRET) missing.push('WORKFORCE_SESSION_SECRET');
+  if (!PUBLIC_URL) missing.push('WORKFORCE_PUBLIC_URL');
+  if (missing.length) throw new Error(`WORKFORCE_AUTH=google requires ${missing.join(', ')}`);
+}
+
+const SESSION_COOKIE = '__Host-wf_session';
+const OIDC_COOKIE = '__Host-wf_oidc';
+
+const store = STORE_KIND === 'firestore'
+  ? createFirestoreWorkforceStore({
+      projectId: process.env.WORKFORCE_FIRESTORE_PROJECT || null,
+      databaseId: process.env.WORKFORCE_FIRESTORE_DATABASE || '(default)',
+    })
+  : createSqliteWorkforceStore({ dbPath: DB_PATH });
+await store.init();
+await store.ensureDefaultWorkspace();
+
+const loginLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
+const apiRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 600 });
+const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
+let lastOidcPruneMs = 0;
+
+// --- Small HTTP helpers -----------------------------------------------------
+
+const CONTENT_SECURITY_POLICY = [
+  "default-src 'none'",
+  "style-src 'unsafe-inline'",
+  "img-src 'self' data:",
+  "form-action 'self'",
+  "base-uri 'none'",
+  "frame-ancestors 'none'",
+].join('; ');
+
+function applySecurityHeaders(res) {
+  res.setHeader('strict-transport-security', 'max-age=31536000; includeSubDomains');
+  res.setHeader('content-security-policy', CONTENT_SECURITY_POLICY);
+  res.setHeader('x-frame-options', 'DENY');
+  res.setHeader('x-content-type-options', 'nosniff');
+  res.setHeader('referrer-policy', 'same-origin');
+}
+
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload, null, 2);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
+function sendHtml(res, status, html) {
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(html),
+  });
+  res.end(html);
+}
+
+function sendRedirect(res, location, status = 303) {
+  res.writeHead(status, { location, 'cache-control': 'no-store', 'content-length': 0 });
+  res.end();
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 2_000_000) {
+        reject(new HttpError(413, 'Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return resolve({});
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return reject(new HttpError(400, 'JSON body must be an object'));
+        }
+        resolve(parsed);
+      } catch {
+        reject(new HttpError(400, 'Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function readFormBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 2_000_000) {
+        reject(new HttpError(413, 'Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const params = new URLSearchParams(raw);
+      const out = {};
+      for (const [key, value] of params) {
+        if (!Object.prototype.hasOwnProperty.call(out, key)) out[key] = value;
+      }
+      resolve(out);
+    });
+    req.on('error', reject);
+  });
+}
+
+function checkSameOrigin(req) {
+  const origin = req.headers.origin;
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (fetchSite !== undefined && fetchSite !== '' && fetchSite !== 'same-origin') {
+    throw new HttpError(403, 'Cross-origin request rejected');
+  }
+  if (origin !== undefined && origin !== '') {
+    if (origin === 'null') {
+      if (fetchSite !== 'same-origin') throw new HttpError(403, 'Cross-origin request rejected');
+      return;
+    }
+    let originHost = null;
+    try { originHost = new URL(origin).host; } catch { originHost = null; }
+    const host = req.headers.host;
+    if (!originHost || !host || originHost !== host) throw new HttpError(403, 'Cross-origin request rejected');
+  }
+}
+
+function requireJsonContentType(req) {
+  const raw = req.headers['content-type'];
+  const type = typeof raw === 'string' ? raw.split(';')[0].trim().toLowerCase() : '';
+  if (type !== 'application/json') throw new HttpError(415, 'content-type must be application/json');
+}
+
+function safeLocalPath(value, fallback = '/') {
+  if (typeof value !== 'string') return fallback;
+  if (value === '/') return '/';
+  if (!/^\/w\/[a-z0-9-]+(?:\/[A-Za-z0-9_-]+)*\/?$/.test(value)) return fallback;
+  if (value.includes('\\') || value.includes('..')) return fallback;
+  return value;
+}
+
+function acceptsHtml(req) {
+  const accept = String(req.headers.accept || '');
+  return accept.includes('text/html');
+}
+
+// --- Cookies / sessions -----------------------------------------------------
+
+function sessionCookieHeader(id, secret, { secure = true } = {}) {
+  const parts = [
+    `${SESSION_COOKIE}=${buildSessionCookieValue(id, secret)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    `Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`,
+  ];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function clearSessionCookieHeader({ secure = true } = {}) {
+  const parts = [`${SESSION_COOKIE}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function oidcCookieHeader(binding, { secure = true } = {}) {
+  const parts = [
+    `${OIDC_COOKIE}=${binding}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=600',
+  ];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function clearOidcCookieHeader({ secure = true } = {}) {
+  const parts = [`${OIDC_COOKIE}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (secure) parts.push('Secure');
+  return parts.join('; ');
+}
+
+function appendSetCookie(res, value) {
+  const existing = res.getHeader('set-cookie');
+  if (!existing) res.setHeader('set-cookie', [value]);
+  else if (Array.isArray(existing)) res.setHeader('set-cookie', [...existing, value]);
+  else res.setHeader('set-cookie', [existing, value]);
+}
+
+async function loadSessionAuth(req) {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const raw = cookies[SESSION_COOKIE];
+  if (!raw) return null;
+  const sessionId = verifySessionCookieValue(raw, SESSION_SECRET);
+  if (!sessionId) return null;
+  const idHash = hashSessionId(sessionId);
+  const session = await store.getSession(idHash);
+  if (!session || session.revoked_at) return null;
+  const now = nowIso();
+  if (String(session.expires_at) <= now) return null;
+  const user = await store.getUser(session.user_id);
+  if (!user) return null;
+  const lastSeen = session.last_seen_at ? Date.parse(session.last_seen_at) : 0;
+  if (!lastSeen || Date.now() - lastSeen >= SESSION_TOUCH_MS) {
+    await store.touchSession(idHash, { now });
+  }
+  return { session, user, idHash };
+}
+
+async function createSessionForUser(userId) {
+  const sessionId = randomToken(32);
+  const now = nowIso();
+  const expiresAt = new Date(Date.now() + SESSION_TTL_MS).toISOString();
+  await store.createSession({
+    idHash: hashSessionId(sessionId),
+    userId,
+    csrfToken: generateCsrfToken(),
+    createdAt: now,
+    expiresAt,
+  });
+  return sessionId;
+}
+
+async function getOidcProvider() {
+  return createOidcProvider({
+    clientId: GOOGLE_CLIENT_ID,
+    clientSecret: GOOGLE_CLIENT_SECRET,
+    publicUrl: PUBLIC_URL,
+    issuer: OIDC_ISSUER,
+  });
+}
+
+function rateLimitLogin(req) {
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const r = loginLimiter.hit(ip);
+  if (!r.allowed) {
+    const err = new HttpError(429, 'Too many sign-in attempts', { retry_after: r.retryAfter }, 'rate_limited');
+    err.headers = { 'retry-after': String(r.retryAfter) };
+    throw err;
+  }
+}
+
+// --- HTML shell / UI --------------------------------------------------------
+
+const PAGE_CSS = `
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: 16px; font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f4f5f7; color: #1f2937; }
+main { max-width: 1040px; margin: 0 auto; }
+h1 { font-size: 1.4rem; margin: 0 0 4px; }
+h2 { font-size: 1.08rem; margin: 24px 0 8px; display: flex; align-items: center; gap: 8px; }
+h3 { font-size: 1rem; margin: 0; }
+a { color: #1d4ed8; }
+.sub { color: #6b7280; font-size: .86rem; margin-bottom: 12px; }
+.site-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin: 0 0 18px; padding: 0 0 10px; border-bottom: 1px solid #e5e7eb; }
+.site-brand { font-weight: 800; font-size: 1.05rem; color: #0F172A; text-decoration: none; letter-spacing: -.01em; }
+.site-brand span { color: #b45309; }
+.site-tabs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+.site-tabs a { display: inline-block; padding: 7px 10px; border-radius: 8px; border-bottom: 3px solid transparent; color: #475569; font-size: .9rem; font-weight: 600; text-decoration: none; }
+.site-tabs a:hover { color: #0F172A; background: #eef2f7; }
+.site-tabs a[aria-current="page"] { color: #0F172A; background: #fff; border-bottom-color: #F5A524; }
+.site-user { margin-left: auto; display: flex; align-items: center; gap: 8px; color: #6b7280; font-size: .8rem; }
+.site-user form { margin: 0; }
+.link-button { border: 0; background: none; color: #1d4ed8; font: inherit; cursor: pointer; padding: 0; text-decoration: underline; }
+.card { background: #fff; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 1px 2px rgba(0,0,0,.06); border: 1px solid #e5e7eb; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 8px; margin: 12px 0 18px; }
+.stat { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px; }
+.stat .n { font-size: 1.35rem; font-weight: 800; color: #0F172A; }
+.stat .l { color: #6b7280; font-size: .74rem; text-transform: uppercase; letter-spacing: .04em; }
+.team-band { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; border-left: 4px solid #2563eb; }
+.team-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 8px; }
+.team-head .charter { color: #6b7280; font-size: .84rem; }
+.positions-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px; }
+.position-card { border: 1px solid #e5e7eb; border-radius: 10px; padding: 9px 11px; background: #fafbfc; }
+.position-card .role { color: #6b7280; font-size: .76rem; }
+.row { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+.title { font-weight: 700; }
+.meta { color: #6b7280; font-size: .8rem; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: .7rem; font-weight: 700; white-space: nowrap; background: #e5e7eb; color: #374151; }
+.state-active, .status-filled, .sync-in_sync { background: #dcfce7; color: #166534; }
+.state-draft, .status-open { background: #dbeafe; color: #1e40af; }
+.state-onboarding, .sync-pending { background: #fef3c7; color: #92400e; }
+.state-paused { background: #fef3c7; color: #92400e; }
+.state-terminating, .sync-drift, .sync-error { background: #fee2e2; color: #991b1b; }
+.state-terminated, .state-archived, .status-closed { background: #f3f4f6; color: #6b7280; }
+.tree, .tree ul { list-style: none; margin: 0; padding-left: 18px; }
+.tree { padding-left: 0; }
+.tree li { margin: 5px 0; position: relative; }
+.tree ul li::before { content: "↳"; position: absolute; left: -16px; color: #9ca3af; }
+.tree .node-title { font-weight: 600; }
+.tree .node-meta { color: #6b7280; font-size: .78rem; margin-left: 6px; }
+.table-wrap { overflow-x: auto; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; }
+table { width: 100%; border-collapse: collapse; font-size: .86rem; }
+th { text-align: left; font-size: .72rem; text-transform: uppercase; letter-spacing: .03em; color: #6b7280; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; white-space: nowrap; }
+td { padding: 8px 10px; border-bottom: 1px solid #f1f2f4; vertical-align: top; }
+tr:last-child td { border-bottom: none; }
+dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; margin: 10px 0; font-size: .9rem; }
+dl.facts dt { color: #6b7280; }
+dl.facts dd { margin: 0; word-break: break-word; }
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip { background: #eef2ff; color: #3730a3; border-radius: 999px; padding: 1px 8px; font-size: .74rem; font-weight: 600; }
+pre.instructions { white-space: pre-wrap; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; padding: 10px 12px; font-size: .84rem; }
+.banner { padding: 9px 12px; border-radius: 10px; margin: 10px 0; font-size: .88rem; }
+.banner.err { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; font-weight: 600; }
+.banner.ok { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; font-weight: 600; }
+.banner.info { background: #e0f2fe; color: #075985; border: 1px solid #bae6fd; }
+.alert-list { list-style: none; padding: 0; margin: 8px 0; }
+.alert-list li { padding: 6px 10px; border-radius: 8px; background: #fff7ed; border: 1px solid #fed7aa; color: #9a3412; font-size: .84rem; margin-bottom: 4px; }
+form.form { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 14px; max-width: 760px; }
+.field { margin-bottom: 12px; }
+.field label { display: block; font-weight: 600; font-size: .84rem; margin-bottom: 4px; }
+.field .hint { color: #6b7280; font-size: .76rem; margin-top: 3px; }
+input[type=text], input[type=number], select, textarea { width: 100%; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; font: inherit; background: #fff; color: #1f2937; }
+textarea { min-height: 110px; resize: vertical; }
+.grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 0 12px; }
+button.primary, a.primary { display: inline-block; background: #0F172A; color: #fff; border: 0; border-radius: 8px; padding: 9px 14px; font: inherit; font-weight: 700; cursor: pointer; text-decoration: none; }
+button.primary:hover, a.primary:hover { background: #1e293b; }
+.back { display: inline-block; margin-bottom: 10px; font-size: .86rem; text-decoration: none; }
+.empty { background: #fff; border: 1px dashed #d1d5db; border-radius: 12px; padding: 14px; color: #6b7280; }
+footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #e5e7eb; color: #6b7280; font-size: .8rem; display: flex; flex-wrap: wrap; gap: 12px; }
+.auth-page { max-width: 460px; margin: 40px auto; }
+.auth-page .card { padding: 20px; }
+.auth-page .primary { width: 100%; text-align: center; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+@media (max-width: 640px) { body { padding: 10px; } .site-user { margin-left: 0; width: 100%; } }
+`;
+
+const FLASH_MESSAGES = {
+  position_created: 'Position created.',
+  employee_created: 'Draft agent created.',
+  org_updated: 'Org updated.',
+  imported: 'Import complete.',
+  signed_out: 'Signed out.',
+};
+
+function flashHtml(url) {
+  const code = url.searchParams.get('flash');
+  if (!code || !FLASH_MESSAGES[code]) return '';
+  return `<div class="banner ok" role="status">${esc(FLASH_MESSAGES[code])}</div>`;
+}
+
+function brandHtml(base) {
+  return `<a class="site-brand" href="${esc(base || '/')}">Tenon <span>Workforce</span></a>`;
+}
+
+function navHtml({ base = '', active = '', ctx = {} }) {
+  const link = (href, label, id) => `<a href="${esc(href)}"${active === id ? ' aria-current="page"' : ''}>${esc(label)}</a>`;
+  const user = ctx.hosted && ctx.user
+    ? `<div class="site-user"><span>${esc(ctx.workspace ? ctx.workspace.name : '')} · ${esc(ctx.user.email || ctx.user.id)}</span>
+       <form method="post" action="/logout"><input type="hidden" name="_csrf" value="${esc(ctx.csrf || '')}"><button class="link-button" type="submit">Sign out</button></form></div>`
+    : '';
+  return `<header class="site-header">
+    ${brandHtml(base)}
+    <nav class="site-tabs" aria-label="Primary">
+      ${link(`${base}/`, 'Org chart', 'org')}
+      ${link(`${base}/employees/new`, 'New agent', 'employee-new')}
+      ${link(`${base}/positions/new`, 'New position', 'position-new')}
+    </nav>
+    ${user}
+  </header>`;
+}
+
+function renderShell({ title, ctx = {}, active = '', body, url = null, flash = '' }) {
+  const base = ctx.base || '';
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} — Tenon Workforce</title>
+<style>${PAGE_CSS}</style>
+${ctx.csrf ? `<meta name="csrf-token" content="${esc(ctx.csrf)}">` : ''}
+</head>
+<body>
+<main>
+${navHtml({ base, active, ctx })}
+${flash || (url ? flashHtml(url) : '')}
+${body}
+<footer>
+  <a href="/api/org/chart">org chart JSON</a>
+  <a href="/api/summary">summary JSON</a>
+  <a href="/api/export">export JSON</a>
+  <a href="/health">health</a>
+</footer>
+</main>
+</body>
+</html>`;
+}
+
+function stateBadge(state) {
+  return `<span class="badge state-${esc(state)}">${esc(state)}</span>`;
+}
+
+function syncBadge(sync) {
+  return `<span class="badge sync-${esc(sync)}">${esc(sync)}</span>`;
+}
+
+function positionStatusBadge(status) {
+  return `<span class="badge status-${esc(status)}">${esc(status)}</span>`;
+}
+
+function renderTree(nodes, base, teamNameById) {
+  if (!nodes || nodes.length === 0) return '<div class="meta">No reporting lines yet.</div>';
+  const renderNode = (n) => {
+    const team = n.team_id && teamNameById.get(n.team_id) ? ` · ${teamNameById.get(n.team_id)}` : '';
+    const kids = Array.isArray(n.direct_reports) && n.direct_reports.length
+      ? `<ul>${n.direct_reports.map(renderNode).join('')}</ul>`
+      : '';
+    return `<li><a class="node-title" href="${esc(base)}/employees/${encodeURIComponent(n.id)}">${esc(n.display_name)}</a><span class="node-meta">${esc(n.title || '')}${esc(team)} · ${esc(n.state)}</span>${kids}</li>`;
+  };
+  return `<ul class="tree">${nodes.map(renderNode).join('')}</ul>`;
+}
+
+async function renderOrgPage(wf, workspace, ctx, url) {
+  const [chart, summary] = await Promise.all([wf.getChart(), wf.getSummary()]);
+  const teamNameById = new Map(chart.teams.map((t) => [t.id, t.name]));
+  const employeeNameById = new Map();
+  for (const team of chart.teams) for (const e of team.employees) employeeNameById.set(e.id, e.display_name);
+  for (const e of chart.unassigned_employees) employeeNameById.set(e.id, e.display_name);
+  const edgeDescriptions = chart.reporting_edges.map((edge) => {
+    const employee = employeeNameById.get(edge.employee_id) || edge.employee_id;
+    const manager = employeeNameById.get(edge.manager_employee_id) || edge.manager_employee_id;
+    return `${employee} → ${manager}`;
+  });
+  const alerts = summary.alerts && summary.alerts.length
+    ? `<ul class="alert-list">${summary.alerts.map((a) => `<li>${esc(a.message)}</li>`).join('')}</ul>`
+    : '';
+  const stats = `<div class="stats">
+    <div class="stat"><div class="n">${summary.counts.teams}</div><div class="l">Teams</div></div>
+    <div class="stat"><div class="n">${summary.counts.positions}</div><div class="l">Positions</div></div>
+    <div class="stat"><div class="n">${summary.counts.employees}</div><div class="l">Agents</div></div>
+    <div class="stat"><div class="n">${summary.counts.active_employees}</div><div class="l">Active</div></div>
+    <div class="stat"><div class="n">${summary.pending_changes}</div><div class="l">Pending sync</div></div>
+  </div>`;
+
+  const teamBands = chart.teams.length
+    ? chart.teams.map((team) => {
+        const positions = team.positions.length
+          ? team.positions.map((p) => {
+              const occupant = p.employee
+                ? `<a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(p.employee.id)}">${esc(p.employee.display_name)}</a> <span class="meta">${esc(p.employee.state)}</span>`
+                : '<span class="meta">Open</span>';
+              return `<div class="position-card">
+                <div class="row"><span class="title">${esc(p.title)}</span>${positionStatusBadge(p.status)}</div>
+                <div class="role">${esc(p.role_key || 'no role key')}</div>
+                <div class="meta">${occupant}</div>
+              </div>`;
+            }).join('')
+          : '<div class="empty">No positions in this team yet.</div>';
+        const employees = team.employees.length
+          ? team.employees.map((e) => `<a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(e.id)}">${esc(e.display_name)}</a> <span class="meta">${esc(e.title || '')} · ${esc(e.state)}</span>`).join(' · ')
+          : '<span class="meta">No agents yet.</span>';
+        return `<section class="team-band" id="team-${esc(team.id)}">
+          <div class="team-head">
+            <h3><a href="${esc(ctx.base || '')}/teams/${encodeURIComponent(team.id)}">${esc(team.name)}</a></h3>
+            ${team.charter ? `<span class="charter">${esc(team.charter)}</span>` : ''}
+          </div>
+          <div class="positions-grid">${positions}</div>
+          <div class="meta" style="margin-top:8px">Roster: ${employees}</div>
+        </section>`;
+      }).join('')
+    : '<div class="empty">No teams yet. Create a team with the API or seed the fixture.</div>';
+
+  const unassigned = chart.unassigned_employees.length
+    ? `<h2>Unassigned</h2><ul>${chart.unassigned_employees.map((e) => `<li><a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(e.id)}">${esc(e.display_name)}</a> <span class="meta">${esc(e.title || '')}</span></li>`).join('')}</ul>`
+    : '';
+
+  const body = `
+  <h1>${esc(chart.org ? chart.org.name : workspace.name)}</h1>
+  <div class="sub">Org chart and agent registry. Metadata only: Workforce does not run agents or hold keys.</div>
+  ${alerts}
+  ${stats}
+  <h2>Org chart</h2>
+  ${teamBands}
+  <h2>Reporting lines</h2>
+  <div class="card">
+    ${renderTree(chart.reporting_tree, ctx.base || '', teamNameById)}
+    <div class="meta" style="margin-top:8px">${chart.counts.reporting_edges} reporting edge${chart.counts.reporting_edges === 1 ? '' : 's'} stored${edgeDescriptions.length ? ` (${esc(edgeDescriptions.join(', '))})` : ''}. Seat hierarchy fills in the rest.</div>
+  </div>
+  <div class="meta" style="margin-top:12px">Work data unavailable: the task service is not connected in M0.</div>
+  ${unassigned}`;
+  return renderShell({ title: 'Org chart', ctx, active: 'org', body, url });
+}
+
+async function renderTeamPage(wf, workspace, teamId, ctx, url) {
+  const chart = await wf.getChart();
+  const team = chart.teams.find((t) => t.id === teamId);
+  if (!team) return null;
+  const employeeNameById = new Map();
+  for (const t of chart.teams) for (const e of t.employees) employeeNameById.set(e.id, e.display_name);
+  for (const e of chart.unassigned_employees) employeeNameById.set(e.id, e.display_name);
+  const employees = team.employees.length
+    ? team.employees.map((e) => `<tr>
+        <td><a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(e.id)}">${esc(e.display_name)}</a></td>
+        <td>${esc(e.title || '')}</td>
+        <td>${stateBadge(e.state)}</td>
+        <td>${syncBadge(e.sync_state)}</td>
+        <td>${e.manager_employee_id ? `<a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(e.manager_employee_id)}">${esc(employeeNameById.get(e.manager_employee_id) || e.manager_employee_id)}</a>` : '<span class="meta">—</span>'}</td>
+        <td>${esc(e.agent_handle || '—')}</td>
+        <td>${e.budget_monthly_usd === null ? '—' : `$${esc(e.budget_monthly_usd)}`}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="7" class="meta">No agents in this team yet.</td></tr>';
+  const positions = team.positions.length
+    ? team.positions.map((p) => `<tr>
+        <td>${esc(p.title)}</td>
+        <td>${esc(p.role_key || '—')}</td>
+        <td>${positionStatusBadge(p.status)}</td>
+        <td>${p.employee ? `<a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(p.employee.id)}">${esc(p.employee.display_name)}</a>` : '<span class="meta">Open</span>'}</td>
+      </tr>`).join('')
+    : '<tr><td colspan="4" class="meta">No positions in this team yet.</td></tr>';
+  const body = `
+  <a class="back" href="${esc(ctx.base || '')}/">← Org chart</a>
+  <h1>${esc(team.name)}</h1>
+  <div class="sub">${esc(team.charter || 'Team roster')}</div>
+  <h2>Positions</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Title</th><th>Role key</th><th>Status</th><th>Agent</th></tr></thead>
+    <tbody>${positions}</tbody>
+  </table></div>
+  <h2>Roster</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Agent</th><th>Title</th><th>State</th><th>Sync</th><th>Manager</th><th>Handle</th><th>Budget/mo</th></tr></thead>
+    <tbody>${employees}</tbody>
+  </table></div>
+  <p><a class="primary" href="${esc(ctx.base || '')}/employees/new?team=${encodeURIComponent(team.id)}">New agent in ${esc(team.name)}</a></p>`;
+  return renderShell({ title: team.name, ctx, active: 'org', body, url });
+}
+
+async function renderEmployeePage(wf, workspace, employeeId, ctx, url) {
+  const detail = await wf.getEmployeeDetail(employeeId);
+  if (!detail) return null;
+  const tools = detail.tools.length
+    ? `<div class="chips">${detail.tools.map((t) => `<span class="chip">${esc(t)}</span>`).join('')}</div>`
+    : '<span class="meta">none</span>';
+  const reports = detail.direct_reports.length
+    ? detail.direct_reports.map((r) => `<a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(r.id)}">${esc(r.display_name)}</a>`).join(', ')
+    : '<span class="meta">none</span>';
+  const edges = detail.reporting_edges.length
+    ? `<div class="table-wrap"><table><thead><tr><th>Manager</th><th>Kind</th><th>From</th><th>To</th><th>Reason</th></tr></thead><tbody>${detail.reporting_edges.map((e) => `<tr><td>${esc(e.manager_employee_id)}</td><td>${esc(e.kind)}</td><td>${esc(e.effective_from || '')}</td><td>${esc(e.effective_to || '')}</td><td>${esc(e.reason || '')}</td></tr>`).join('')}</tbody></table></div>`
+    : '<div class="meta">No reporting edges.</div>';
+  const events = detail.events.length
+    ? `<ul>${detail.events.map((e) => `<li><strong>${esc(e.type)}</strong> <span class="meta">${esc(fmtTime(e.created_at))} · ${esc(e.actor || 'system')}</span></li>`).join('')}</ul>`
+    : '<div class="meta">No events yet.</div>';
+  const contracts = detail.contracts.length
+    ? `<ul>${detail.contracts.map((c) => `<li>${esc(c.type)} · ${esc(c.terms_ref || 'no terms ref')} · ${esc(c.status)}</li>`).join('')}</ul>`
+    : '<div class="meta">No contracts.</div>';
+  const body = `
+  <a class="back" href="${esc(ctx.base || '')}/">← Org chart</a>
+  <div class="row">
+    <div>
+      <h1>${esc(detail.display_name)}</h1>
+      <div class="sub">${esc(detail.title || 'Agent')}${detail.role_key ? ` · ${esc(detail.role_key)}` : ''}</div>
+    </div>
+    <div>${stateBadge(detail.state)} ${syncBadge(detail.sync_state)}</div>
+  </div>
+  <div class="card">
+    <dl class="facts">
+      <dt>Team</dt><dd>${detail.team ? `<a href="${esc(ctx.base || '')}/teams/${encodeURIComponent(detail.team.id)}">${esc(detail.team.name)}</a>` : '—'}</dd>
+      <dt>Position</dt><dd>${detail.position ? `${esc(detail.position.title)} ${positionStatusBadge(detail.position.status)}` : '—'}</dd>
+      <dt>Manager</dt><dd>${detail.manager ? `<a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(detail.manager.id)}">${esc(detail.manager.display_name)}</a>` : '—'}</dd>
+      <dt>Agent handle</dt><dd>${esc(detail.agent_handle || '—')}</dd>
+      <dt>Program</dt><dd>${esc(detail.program || '—')}</dd>
+      <dt>Model</dt><dd>${esc(detail.model || '—')}</dd>
+      <dt>Tools</dt><dd>${tools}</dd>
+      <dt>Budget</dt><dd>${detail.budget_monthly_usd === null ? '—' : `$${esc(detail.budget_monthly_usd)} / month`} · used $${esc(detail.budget_used_usd)}</dd>
+      <dt>Context ref</dt><dd>${esc(detail.context_ref || '—')}</dd>
+      <dt>Desired / reported</dt><dd>${esc(detail.desired_state)} / ${esc(detail.reported_state || '—')}</dd>
+      <dt>Last synced</dt><dd>${esc(detail.last_synced_at || 'never')}</dd>
+      <dt>Source</dt><dd>${esc(detail.source || 'manual')}</dd>
+      <dt>Created</dt><dd>${esc(detail.created_at || '—')}</dd>
+    </dl>
+  </div>
+  <h2>Instructions</h2>
+  ${detail.instructions ? `<pre class="instructions">${esc(detail.instructions)}</pre>` : '<div class="meta">No instructions yet.</div>'}
+  <h2>Direct reports</h2>
+  <div class="card">${reports}</div>
+  <h2>Reporting edges</h2>
+  ${edges}
+  <h2>Events</h2>
+  <div class="card">${events}</div>
+  <h2>Contracts</h2>
+  <div class="card">${contracts}</div>
+  <p><a href="/api/employees/${encodeURIComponent(detail.id)}">employee JSON</a></p>`;
+  return renderShell({ title: detail.display_name, ctx, active: 'org', body, url });
+}
+
+function optionsHtml(items, selected, { empty = null } = {}) {
+  const out = [];
+  if (empty !== null) out.push(`<option value="">${esc(empty)}</option>`);
+  for (const item of items) {
+    out.push(`<option value="${esc(item.value)}"${String(item.value) === String(selected ?? '') ? ' selected' : ''}>${esc(item.label)}</option>`);
+  }
+  return out.join('');
+}
+
+async function renderPositionForm(wf, ctx, { values = {}, error = null } = {}) {
+  const [teams, positions] = await Promise.all([wf.listTeams(), wf.listPositions()]);
+  const teamOptions = optionsHtml(teams.map((t) => ({ value: t.id, label: t.name })), values.team_id, { empty: 'Select a team…' });
+  const reportOptions = optionsHtml(
+    positions.map((p) => ({ value: p.id, label: `${p.title} (${p.status})` })),
+    values.reports_to_position_id,
+    { empty: 'No manager position' }
+  );
+  const body = `
+  <a class="back" href="${esc(ctx.base || '')}/">← Org chart</a>
+  <h1>New position</h1>
+  <div class="sub">A seat for an agent. The default spec is inherited when a new agent fills it.</div>
+  ${error ? `<div class="banner err" role="alert">${esc(error)}</div>` : ''}
+  <form class="form" method="post" action="${esc(ctx.base || '')}/positions">
+    ${ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : ''}
+    <div class="grid-2">
+      <div class="field"><label for="title">Title</label><input id="title" name="title" type="text" required maxlength="160" value="${esc(values.title || '')}"></div>
+      <div class="field"><label for="role_key">Role key</label><input id="role_key" name="role_key" type="text" maxlength="80" placeholder="researcher" value="${esc(values.role_key || '')}"></div>
+    </div>
+    <div class="field"><label for="team_id">Team</label><select id="team_id" name="team_id" required>${teamOptions}</select></div>
+    <div class="field"><label for="reports_to_position_id">Reports to position</label><select id="reports_to_position_id" name="reports_to_position_id">${reportOptions}</select></div>
+    <div class="grid-2">
+      <div class="field"><label for="default_program">Default program</label><input id="default_program" name="default_program" type="text" maxlength="120" placeholder="openclaw" value="${esc(values.default_program || '')}"></div>
+      <div class="field"><label for="default_model">Default model</label><input id="default_model" name="default_model" type="text" maxlength="160" placeholder="default" value="${esc(values.default_model || '')}"></div>
+    </div>
+    <div class="grid-2">
+      <div class="field"><label for="default_tools">Default tools</label><input id="default_tools" name="default_tools" type="text" placeholder="tasks, web_search" value="${esc(values.default_tools || '')}"><div class="hint">Comma or newline separated.</div></div>
+      <div class="field"><label for="default_budget_monthly_usd">Default monthly budget (USD)</label><input id="default_budget_monthly_usd" name="default_budget_monthly_usd" type="number" min="0" step="0.01" value="${esc(values.default_budget_monthly_usd || '')}"></div>
+    </div>
+    <div class="field"><label for="default_context_ref">Default context ref</label><input id="default_context_ref" name="default_context_ref" type="text" maxlength="200" value="${esc(values.default_context_ref || '')}"></div>
+    <div class="field"><label for="default_instructions">Default instructions</label><textarea id="default_instructions" name="default_instructions" maxlength="8000">${esc(values.default_instructions || '')}</textarea></div>
+    <button class="primary" type="submit">Create position</button>
+  </form>`;
+  return renderShell({ title: 'New position', ctx, active: 'position-new', body });
+}
+
+async function renderEmployeeForm(wf, ctx, { values = {}, error = null } = {}) {
+  const [teams, positions, employees] = await Promise.all([wf.listTeams(), wf.listPositions(), wf.listEmployees()]);
+  const teamOptions = optionsHtml(teams.map((t) => ({ value: t.id, label: t.name })), values.team_id, { empty: 'Select a team…' });
+  const positionOptions = optionsHtml(
+    positions.filter((p) => p.status !== 'closed').map((p) => ({
+      value: p.id,
+      label: `${p.title} · ${teams.find((t) => t.id === p.team_id)?.name || p.team_id} (${p.status})`,
+    })),
+    values.position_id,
+    { empty: 'No position (optional)' }
+  );
+  const managerOptions = optionsHtml(
+    employees.map((e) => ({ value: e.id, label: `${e.display_name} · ${e.title || 'Agent'}` })),
+    values.reports_to_employee_id,
+    { empty: 'No manager (root)' }
+  );
+  const body = `
+  <a class="back" href="${esc(ctx.base || '')}/">← Org chart</a>
+  <h1>New agent</h1>
+  <div class="sub">Creates a <strong>draft</strong> employee record. Workforce stores metadata only: no keys, no runtime.</div>
+  ${error ? `<div class="banner err" role="alert">${esc(error)}</div>` : ''}
+  <form class="form" method="post" action="${esc(ctx.base || '')}/employees">
+    ${ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : ''}
+    <div class="grid-2">
+      <div class="field"><label for="display_name">Display name</label><input id="display_name" name="display_name" type="text" required maxlength="120" value="${esc(values.display_name || '')}"></div>
+      <div class="field"><label for="title">Title</label><input id="title" name="title" type="text" maxlength="160" placeholder="Research Analyst" value="${esc(values.title || '')}"></div>
+    </div>
+    <div class="grid-2">
+      <div class="field"><label for="role_key">Role key</label><input id="role_key" name="role_key" type="text" maxlength="80" placeholder="researcher" value="${esc(values.role_key || '')}"></div>
+      <div class="field"><label for="agent_handle">Agent handle</label><input id="agent_handle" name="agent_handle" type="text" maxlength="80" placeholder="researcher-1" value="${esc(values.agent_handle || '')}"><div class="hint">Join key the chief of staff uses; unique per workspace.</div></div>
+    </div>
+    <div class="grid-2">
+      <div class="field"><label for="team_id">Team</label><select id="team_id" name="team_id" required>${teamOptions}</select></div>
+      <div class="field"><label for="position_id">Position</label><select id="position_id" name="position_id">${positionOptions}</select></div>
+    </div>
+    <div class="field"><label for="reports_to_employee_id">Reports to</label><select id="reports_to_employee_id" name="reports_to_employee_id">${managerOptions}</select></div>
+    <div class="grid-2">
+      <div class="field"><label for="program">Program</label><input id="program" name="program" type="text" maxlength="120" placeholder="openclaw" value="${esc(values.program || '')}"></div>
+      <div class="field"><label for="model">Model</label><input id="model" name="model" type="text" maxlength="160" placeholder="default" value="${esc(values.model || '')}"></div>
+    </div>
+    <div class="grid-2">
+      <div class="field"><label for="tools">Tools</label><input id="tools" name="tools" type="text" placeholder="tasks, web_search" value="${esc(values.tools || '')}"><div class="hint">Comma or newline separated allowlist.</div></div>
+      <div class="field"><label for="budget_monthly_usd">Monthly budget (USD)</label><input id="budget_monthly_usd" name="budget_monthly_usd" type="number" min="0" step="0.01" value="${esc(values.budget_monthly_usd || '')}"></div>
+    </div>
+    <div class="field"><label for="context_ref">Context ref</label><input id="context_ref" name="context_ref" type="text" maxlength="200" value="${esc(values.context_ref || '')}"></div>
+    <div class="field"><label for="instructions">Instructions</label><textarea id="instructions" name="instructions" maxlength="8000">${esc(values.instructions || '')}</textarea></div>
+    <button class="primary" type="submit">Create draft agent</button>
+  </form>`;
+  return renderShell({ title: 'New agent', ctx, active: 'employee-new', body });
+}
+
+function renderAuthPage({ title, heading, sub, redirectTo = '/', entry = 'login', error = false }) {
+  const qs = new URLSearchParams();
+  if (redirectTo && redirectTo !== '/') qs.set('redirect_to', redirectTo);
+  if (entry === 'signup') qs.set('entry', 'signup');
+  const href = `/auth/google/start${qs.toString() ? `?${qs}` : ''}`;
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} — Tenon Workforce</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main class="auth-page">
+  <div class="card">
+    ${brandHtml('')}
+    <h1 style="margin-top:14px">${esc(heading)}</h1>
+    <div class="sub">${esc(sub)}</div>
+    ${error ? '<div class="banner err" role="alert">Google sign-in did not complete. Try again.</div>' : ''}
+    <a class="primary" href="${esc(href)}">Continue with Google</a>
+    <p class="meta" style="margin-top:14px">Open signup: a Google account with no workspace gets a new personal workspace.</p>
+  </div>
+</main>
+</body>
+</html>`;
+}
+
+function renderMessagePage(title, message, { link = '/', linkLabel = 'Back' } = {}) {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${esc(title)} — Tenon Workforce</title><style>${PAGE_CSS}</style></head>
+<body><main class="auth-page"><div class="card">
+${brandHtml('')}<h1 style="margin-top:14px">${esc(title)}</h1><div class="sub">${esc(message)}</div>
+<a class="primary" href="${esc(link)}">${esc(linkLabel)}</a>
+</div></main></body></html>`;
+}
+
+function renderChooserPage(auth, memberships) {
+  const rows = memberships.map((m) => `<li class="card"><a href="/w/${encodeURIComponent(m.workspace.slug)}/">${esc(m.workspace.name)}</a> <span class="meta">${esc(m.role)} · ${esc(m.workspace.slug)}</span></li>`).join('');
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Choose a workspace — Tenon Workforce</title><style>${PAGE_CSS}</style></head>
+<body><main class="auth-page"><div class="card">
+${brandHtml('')}<h1 style="margin-top:14px">Choose a workspace</h1>
+<div class="sub">Signed in as ${esc(auth.user.email || auth.user.id)}</div>
+<ul style="list-style:none;padding:0">${rows}</ul>
+<form method="post" action="/logout"><input type="hidden" name="_csrf" value="${esc(auth.session.csrf_token)}"><button class="link-button" type="submit">Sign out</button></form>
+</div></main></body></html>`;
+  return html;
+}
+
+// --- Form parsing -----------------------------------------------------------
+
+function parseListField(raw) {
+  if (typeof raw !== 'string') return [];
+  return [...new Set(raw.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean))];
+}
+
+function parseOptionalNumberField(raw, label) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return null;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) throw new HttpError(400, `${label} must be a non-negative number`);
+  return n;
+}
+
+function positionBodyFromForm(form) {
+  const defaultSpec = {};
+  if (form.default_program && form.default_program.trim()) defaultSpec.program = form.default_program.trim();
+  if (form.default_model && form.default_model.trim()) defaultSpec.model = form.default_model.trim();
+  const tools = parseListField(form.default_tools || '');
+  if (tools.length) defaultSpec.tools = tools;
+  const budget = parseOptionalNumberField(form.default_budget_monthly_usd, 'default_budget_monthly_usd');
+  if (budget !== null) defaultSpec.budget_monthly_usd = budget;
+  if (form.default_context_ref && form.default_context_ref.trim()) defaultSpec.context_ref = form.default_context_ref.trim();
+  if (form.default_instructions && form.default_instructions.trim()) defaultSpec.instructions = form.default_instructions.trim();
+  return {
+    team_id: form.team_id || null,
+    title: form.title || '',
+    role_key: form.role_key || null,
+    reports_to_position_id: form.reports_to_position_id || null,
+    default_spec: defaultSpec,
+  };
+}
+
+function employeeBodyFromForm(form) {
+  const body = {
+    display_name: form.display_name || '',
+    title: form.title || null,
+    role_key: form.role_key || null,
+    team_id: form.team_id || null,
+    position_id: form.position_id || null,
+    reports_to_employee_id: form.reports_to_employee_id || null,
+    agent_handle: form.agent_handle || null,
+    program: form.program || null,
+    model: form.model || null,
+    tools: parseListField(form.tools || ''),
+    budget_monthly_usd: parseOptionalNumberField(form.budget_monthly_usd, 'budget_monthly_usd'),
+    context_ref: form.context_ref || null,
+    instructions: form.instructions || null,
+  };
+  return body;
+}
+
+// --- API --------------------------------------------------------------------
+
+function handleHealth(wf, { hosted = false } = {}) {
+  if (hosted) return { ok: true, service: WORKFORCE_SERVICE, version: WORKFORCE_VERSION };
+  return (async () => {
+    const summary = await wf.getSummary();
+    return {
+      ok: true,
+      service: WORKFORCE_SERVICE,
+      version: WORKFORCE_VERSION,
+      store: store.kind,
+      counts: summary.counts,
+      now: nowIso(),
+    };
+  })();
+}
+
+async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = null, member = null, hosted = false }) {
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    checkSameOrigin(req);
+    if (method !== 'DELETE') requireJsonContentType(req);
+  }
+  const isRead = method === 'GET' || method === 'HEAD';
+
+  if (seg.length === 2 && seg[1] === 'session') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, {
+      auth: hosted ? 'session' : 'off',
+      workspace: { id: workspace.id, name: workspace.name, slug: workspace.slug },
+      role: member ? member.role : 'owner',
+      csrf_token: member?.csrf_token || null,
+    });
+    return;
+  }
+
+  if (seg.length === 2 && seg[1] === 'org') {
+    if (method === 'GET') {
+      sendJson(res, 200, { org: orgOut(await wf.getOrg()) });
+      return;
+    }
+    if (method === 'PATCH') {
+      const body = await readBody(req);
+      sendJson(res, 200, { org: await wf.updateOrg(body, { actor }) });
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+
+  if (seg.length === 3 && seg[1] === 'org' && seg[2] === 'chart') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await wf.getChart());
+    return;
+  }
+
+  if (seg[1] === 'teams') {
+    if (seg.length === 2) {
+      if (method === 'GET') {
+        const teams = await wf.listTeams();
+        sendJson(res, 200, { teams, count: teams.length });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readBody(req);
+        sendJson(res, 201, { team: await wf.createTeam(body, { actor }) });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 3) {
+      const id = seg[2];
+      if (method === 'GET') {
+        const team = await wf.getTeam(id);
+        if (!team) throw new HttpError(404, 'Team not found');
+        const positions = (await wf.listPositions()).filter((p) => p.team_id === id);
+        const employees = (await wf.listEmployees({ team: id }));
+        sendJson(res, 200, { team, positions, employees });
+        return;
+      }
+      if (method === 'PATCH') {
+        const body = await readBody(req);
+        sendJson(res, 200, { team: await wf.updateTeam(id, body, { actor }) });
+        return;
+      }
+      if (method === 'DELETE') {
+        sendJson(res, 200, await wf.deleteTeam(id, { actor }));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+  }
+
+  if (seg[1] === 'positions') {
+    if (seg.length === 2) {
+      if (method === 'GET') {
+        let positions = await wf.listPositions();
+        const status = url.searchParams.get('status');
+        const teamId = url.searchParams.get('team_id');
+        if (status) positions = positions.filter((p) => p.status === status);
+        if (teamId) positions = positions.filter((p) => p.team_id === teamId);
+        sendJson(res, 200, { positions, count: positions.length });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readBody(req);
+        sendJson(res, 201, { position: await wf.createPosition(body, { actor }) });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 3) {
+      const id = seg[2];
+      if (method === 'GET') {
+        const position = await wf.getPosition(id);
+        if (!position) throw new HttpError(404, 'Position not found');
+        const employees = (await wf.listEmployees()).filter((e) => e.position_id === id);
+        sendJson(res, 200, { position, employees });
+        return;
+      }
+      if (method === 'PATCH') {
+        const body = await readBody(req);
+        sendJson(res, 200, { position: await wf.updatePosition(id, body, { actor }) });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+  }
+
+  if (seg[1] === 'employees') {
+    if (seg.length === 2) {
+      if (method === 'GET') {
+        const employees = await wf.listEmployees({
+          state: url.searchParams.get('state'),
+          team: url.searchParams.get('team'),
+          sync: url.searchParams.get('sync'),
+          q: url.searchParams.get('q'),
+        });
+        sendJson(res, 200, { employees, count: employees.length });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readBody(req);
+        sendJson(res, 201, { employee: await wf.createEmployee(body, { actor }) });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 3) {
+      const id = seg[2];
+      if (method === 'GET') {
+        const detail = await wf.getEmployeeDetail(id);
+        if (!detail) throw new HttpError(404, 'Employee not found');
+        sendJson(res, 200, detail);
+        return;
+      }
+      if (method === 'PATCH') {
+        const body = await readBody(req);
+        sendJson(res, 200, { employee: await wf.updateEmployee(id, body, { actor }) });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+  }
+
+  if (seg.length === 2 && seg[1] === 'summary') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await wf.getSummary());
+    return;
+  }
+
+  if (seg.length === 2 && seg[1] === 'export') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    if (hosted && member && !['owner'].includes(member.role)) {
+      throw new HttpError(403, 'Only workspace owners can export');
+    }
+    sendJson(res, 200, await wf.exportData(workspace));
+    return;
+  }
+
+  if (seg.length === 2 && seg[1] === 'import') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    if (hosted && member && !['owner', 'admin'].includes(member.role)) {
+      throw new HttpError(403, 'Only workspace owners or admins can import');
+    }
+    const body = await readBody(req);
+    const payload = body && body.data && body.data.format ? body.data : body;
+    const mode = url.searchParams.get('mode') || (typeof body.mode === 'string' ? body.mode : 'replace');
+    if (!['replace', 'merge'].includes(mode)) {
+      throw new HttpError(400, 'mode must be replace or merge');
+    }
+    sendJson(res, 200, await wf.importData(payload, { mode, actor }));
+    return;
+  }
+
+  if (seg.length === 3 && seg[1] === 'sync' && seg[2] === 'changes') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    const changes = await wf.listSyncChanges();
+    sendJson(res, 200, { changes, count: changes.length });
+    return;
+  }
+
+  if (isRead) throw new HttpError(404, 'Not found');
+  throw new HttpError(404, 'Not found');
+}
+
+// --- Auth-off local server --------------------------------------------------
+
+async function resolveLocalWorkspace(req) {
+  const rawHeader = req.headers['x-workforce-workspace'];
+  const ref = typeof rawHeader === 'string' && rawHeader.trim() ? rawHeader.trim() : DEFAULT_WORKSPACE;
+  const workspace = await store.resolveWorkspace(ref);
+  if (!workspace) throw new HttpError(404, 'Workspace not found');
+  return workspace;
+}
+
+async function handleLocal(req, res, url, seg, method) {
+  const workspace = await resolveLocalWorkspace(req);
+  const wf = store.forWorkspace(workspace.id);
+  const ctx = { hosted: false, base: '', workspace, actor: 'local' };
+
+  if (seg.length === 0) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const html = await renderOrgPage(wf, workspace, ctx, url);
+    if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+    else sendHtml(res, 200, html);
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'health') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleHealth(wf, { hosted: false }));
+    return;
+  }
+  if (seg.length === 2 && seg[0] === 'teams' && method === 'GET') {
+    const html = await renderTeamPage(wf, workspace, seg[1], ctx, url);
+    if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That team does not exist.', { link: '/', linkLabel: 'Org chart' })); return; }
+    sendHtml(res, 200, html);
+    return;
+  }
+  if (seg.length === 2 && seg[0] === 'employees' && seg[1] === 'new' && method === 'GET') {
+    const values = { team_id: url.searchParams.get('team') || '' };
+    sendHtml(res, 200, await renderEmployeeForm(wf, ctx, { values }));
+    return;
+  }
+  if (seg.length === 2 && seg[0] === 'employees' && method === 'GET') {
+    const html = await renderEmployeePage(wf, workspace, seg[1], ctx, url);
+    if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That employee does not exist.', { link: '/', linkLabel: 'Org chart' })); return; }
+    sendHtml(res, 200, html);
+    return;
+  }
+  if (seg.length === 2 && seg[0] === 'positions' && seg[1] === 'new' && method === 'GET') {
+    const values = { team_id: url.searchParams.get('team') || '' };
+    sendHtml(res, 200, await renderPositionForm(wf, ctx, { values }));
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'positions' && method === 'POST') {
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    try {
+      const position = await wf.createPosition(positionBodyFromForm(form), { actor: 'local' });
+      sendRedirect(res, `/?flash=position_created#team-${encodeURIComponent(position.team_id)}`);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        sendHtml(res, 400, await renderPositionForm(wf, ctx, { values: form, error: err.message }));
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'employees' && method === 'POST') {
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    try {
+      const employee = await wf.createEmployee(employeeBodyFromForm(form), { actor: 'local' });
+      sendRedirect(res, `/employees/${encodeURIComponent(employee.id)}?flash=employee_created`);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        sendHtml(res, 400, await renderEmployeeForm(wf, ctx, { values: form, error: err.message }));
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+  if (seg[0] === 'api') {
+    await dispatchApi(req, res, url, seg, method, { wf, workspace, actor: 'local', hosted: false });
+    return;
+  }
+  throw new HttpError(404, 'Not found');
+}
+
+// --- Hosted server ----------------------------------------------------------
+
+async function resolveHostedApiContext(req, auth) {
+  const assertedRaw = req.headers['x-workforce-workspace'];
+  if (typeof assertedRaw === 'string' && assertedRaw.trim()) {
+    const workspace = await store.resolveWorkspace(assertedRaw.trim());
+    if (!workspace) throw new HttpError(404, 'Workspace not found');
+    const member = await store.getMembership(workspace.id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found');
+    return { workspace, member };
+  }
+  const memberships = await store.listUserWorkspaces(auth.user.id);
+  if (memberships.length === 0) throw new HttpError(403, 'No workspace for this account');
+  if (memberships.length > 1) {
+    throw new HttpError(400, 'Multiple workspaces: send X-Workforce-Workspace with a workspace id or slug');
+  }
+  return { workspace: memberships[0].workspace, member: await store.getMembership(memberships[0].workspace.id, auth.user.id) };
+}
+
+async function createPersonalWorkspace(user, email, claims) {
+  const base = workspaceSlugFromEmail(email, user.name || '');
+  let slug = base;
+  for (let i = 2; i < 100; i += 1) {
+    try {
+      const id = newId('ws');
+      const name = user.name ? `${user.name}'s workspace` : `${base}'s workspace`;
+      const res = await store.createWorkspace({
+        id,
+        name,
+        slug,
+        createdBy: email,
+        ownerUserId: user.id,
+        now: nowIso(),
+      });
+      const wf = store.forWorkspace(id);
+      await wf.getOrg();
+      await wf.updateOrg({ name }, { actor: 'system' });
+      return res.workspace;
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 409 && err.code === 'slug_taken') {
+        slug = `${base}-${i}`;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw new HttpError(500, 'Could not allocate a workspace slug');
+}
+
+async function handleGoogleStart(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  rateLimitLogin(req);
+  if (Date.now() - lastOidcPruneMs >= 60_000) {
+    lastOidcPruneMs = Date.now();
+    try { await store.pruneOidcStates({ now: nowIso() }); } catch { /* best effort */ }
+  }
+  const provider = await getOidcProvider();
+  const state = await newOidcState();
+  const nonce = await newOidcNonce();
+  const { codeVerifier, codeChallenge } = await newPkce();
+  const redirectTo = safeLocalPath(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/', '/');
+  const now = nowIso();
+  const expiresAt = new Date(Date.now() + OIDC_STATE_TTL_MS).toISOString();
+  const binding = randomToken(32);
+  await store.createOidcState({
+    stateHash: crypto.createHash('sha256').update(state).digest('hex'),
+    nonce,
+    codeVerifier,
+    redirectTo,
+    bindingHash: crypto.createHash('sha256').update(binding).digest('hex'),
+    createdAt: now,
+    expiresAt,
+  });
+  res.setHeader('Set-Cookie', oidcCookieHeader(binding));
+  const redirectUri = `${PUBLIC_URL}/auth/google/callback`;
+  const authUrl = await provider.buildAuthorizationUrl({ redirectUri, state, nonce, codeChallenge });
+  sendRedirect(res, authUrl, 302);
+}
+
+async function handleGoogleCallback(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  rateLimitLogin(req);
+  res.setHeader('Set-Cookie', clearOidcCookieHeader());
+  const error = url.searchParams.get('error');
+  const state = url.searchParams.get('state');
+  const code = url.searchParams.get('code');
+  if (error || !state || !code) {
+    sendRedirect(res, '/login?error=google', 303);
+    return;
+  }
+  const stateHash = crypto.createHash('sha256').update(state).digest('hex');
+  const stateRow = await store.consumeOidcState(stateHash, { now: nowIso() });
+  if (!stateRow) {
+    sendHtml(res, 400, renderMessagePage('Sign-in expired', 'That sign-in link expired or was already used. Start again.', { link: '/login', linkLabel: 'Sign in' }));
+    return;
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const binding = cookies[OIDC_COOKIE];
+  if (!binding || !stateRow.binding_hash || !safeEqual(crypto.createHash('sha256').update(binding).digest('hex'), String(stateRow.binding_hash))) {
+    sendHtml(res, 400, renderMessagePage('Sign-in failed', 'This sign-in link is not bound to this browser. Start again.', { link: '/login', linkLabel: 'Sign in' }));
+    return;
+  }
+  const provider = await getOidcProvider();
+  let claims;
+  try {
+    claims = await provider.exchangeCallback({
+      callbackUrl: `${PUBLIC_URL}${url.pathname}${url.search}`,
+      state,
+      nonce: stateRow.nonce,
+      codeVerifier: stateRow.code_verifier,
+      redirectUri: `${PUBLIC_URL}/auth/google/callback`,
+    });
+  } catch (err) {
+    console.error('[workforce auth] oidc callback failed:', err && err.message ? err.message : String(err));
+    sendHtml(res, 400, renderMessagePage('Sign-in failed', 'Could not verify the Google sign-in response. Try again.', { link: '/login', linkLabel: 'Sign in' }));
+    return;
+  }
+  const email = claims && claims.email ? String(claims.email).trim().toLowerCase() : '';
+  if (!claims || !claims.sub || !email || claims.email_verified !== true) {
+    sendHtml(res, 403, renderMessagePage('Sign-in failed', 'A verified Google email is required.', { link: '/login', linkLabel: 'Sign in' }));
+    return;
+  }
+  if (ALLOWED_EMAILS && !ALLOWED_EMAILS.has(email)) {
+    sendHtml(res, 403, renderMessagePage('Sign-in unavailable', 'This account is not allowed on this deployment.', { link: '/login', linkLabel: 'Sign in' }));
+    return;
+  }
+  const now = nowIso();
+  const user = await store.upsertUser({
+    googleSub: String(claims.sub),
+    email,
+    name: claims.name ?? null,
+    now,
+  });
+  const memberships = await store.listUserWorkspaces(user.id);
+  let redirectTo = '/';
+  if (memberships.length === 0) {
+    // Open signup: any Google account gets a personal workspace with an org record.
+    const workspace = await createPersonalWorkspace(user, email, claims);
+    redirectTo = `/w/${encodeURIComponent(workspace.slug)}/`;
+  } else if (memberships.length === 1) {
+    redirectTo = `/w/${encodeURIComponent(memberships[0].workspace.slug)}/`;
+  }
+  const sessionId = await createSessionForUser(user.id);
+  appendSetCookie(res, sessionCookieHeader(sessionId, SESSION_SECRET));
+  sendRedirect(res, redirectTo, 303);
+}
+
+async function handleSso(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  const token = url.searchParams.get('token') || '';
+  const verified = verifyWorkforceServiceToken(token, SERVICE_TOKEN_KEY);
+  if (!verified.ok) {
+    const status = verified.error === 'sso_not_configured' ? 503 : 401;
+    if (acceptsHtml(req)) {
+      sendHtml(res, status, renderMessagePage('SSO sign-in failed', `Could not accept the tenon.page token (${verified.error}).`, { link: '/login', linkLabel: 'Sign in with Google' }));
+    } else {
+      sendJson(res, status, { error: 'sso_failed', reason: verified.error });
+    }
+    return;
+  }
+  const claims = verified.claims;
+  const now = nowIso();
+  const user = await store.upsertUser({
+    googleSub: String(claims.sub),
+    email: String(claims.email).trim().toLowerCase(),
+    name: claims.name ?? null,
+    now,
+  });
+  let workspace = await store.resolveWorkspace(claims.workspace_id);
+  if (!workspace) {
+    const slug = String(claims.workspace_slug);
+    if (!WORKSPACE_SLUG_RE.test(slug)) {
+      sendHtml(res, 400, renderMessagePage('SSO sign-in failed', 'The workspace slug in the token is invalid.', { link: '/login', linkLabel: 'Sign in' }));
+      return;
+    }
+    try {
+      const created = await store.createWorkspace({
+        id: claims.workspace_id,
+        name: claims.workspace_name || claims.workspace_slug,
+        slug,
+        createdBy: 'tenon-sso',
+        now,
+      });
+      workspace = created.workspace;
+      const wf = store.forWorkspace(workspace.id);
+      await wf.getOrg();
+      await wf.updateOrg({ name: workspace.name }, { actor: 'system' });
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 409) {
+        sendHtml(res, 409, renderMessagePage('SSO sign-in failed', 'That workspace could not be created because its id or slug is taken.', { link: '/login', linkLabel: 'Sign in' }));
+        return;
+      }
+      throw err;
+    }
+  }
+  const role = validateMemberRole(claims.role);
+  await store.addMember(workspace.id, user.id, role, now);
+  const sessionId = await createSessionForUser(user.id);
+  appendSetCookie(res, sessionCookieHeader(sessionId, SESSION_SECRET));
+  const target = safeLocalPath(url.searchParams.get('redirect_to') || '', `/w/${encodeURIComponent(workspace.slug)}/`);
+  sendRedirect(res, target.startsWith('/w/') ? target : `/w/${encodeURIComponent(workspace.slug)}/`, 303);
+}
+
+async function handleLogout(req, res) {
+  if ((req.method || 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  checkSameOrigin(req);
+  const auth = await loadSessionAuth(req);
+  if (!auth) {
+    res.setHeader('Set-Cookie', clearSessionCookieHeader());
+    sendRedirect(res, '/login', 303);
+    return;
+  }
+  const form = await readFormBody(req);
+  if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  await store.revokeSession(auth.idHash, { now: nowIso() });
+  res.setHeader('Set-Cookie', clearSessionCookieHeader());
+  sendRedirect(res, '/login?flash=signed_out', 303);
+}
+
+async function handleHostedApi(req, res, url, seg, method) {
+  const auth = await loadSessionAuth(req);
+  if (!auth) {
+    res.setHeader('www-authenticate', 'Bearer');
+    throw new HttpError(401, 'Unauthorized');
+  }
+  const reqLimit = apiRequestLimiter.hit(`user:${auth.user.id}`);
+  if (!reqLimit.allowed) {
+    res.setHeader('retry-after', String(reqLimit.retryAfter));
+    throw new HttpError(429, 'Rate limit exceeded', { retry_after: reqLimit.retryAfter }, 'rate_limited');
+  }
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    const writeLimit = apiWriteLimiter.hit(`user:${auth.user.id}`);
+    if (!writeLimit.allowed) {
+      res.setHeader('retry-after', String(writeLimit.retryAfter));
+      throw new HttpError(429, 'Write rate limit exceeded', { retry_after: writeLimit.retryAfter }, 'rate_limited');
+    }
+    const supplied = req.headers['x-csrf-token'];
+    if (!csrfMatches(auth.session.csrf_token, supplied)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+  }
+  const { workspace, member } = await resolveHostedApiContext(req, auth);
+  const wf = store.forWorkspace(workspace.id);
+  const actor = auth.user.email || auth.user.id;
+  // GET /api/session is special: it returns the CSRF token the client just proved it has
+  // through the cookie. It is a read, so no token is required.
+  if (seg.length === 2 && seg[1] === 'session') {
+    sendJson(res, 200, {
+      auth: 'session',
+      user: { id: auth.user.id, email: auth.user.email, name: auth.user.name || null },
+      workspace: { id: workspace.id, name: workspace.name, slug: workspace.slug },
+      role: member ? member.role : null,
+      csrf_token: auth.session.csrf_token,
+    });
+    return;
+  }
+  await dispatchApi(req, res, url, seg, method, {
+    wf,
+    workspace,
+    actor,
+    member: member ? { ...member, csrf_token: auth.session.csrf_token } : null,
+    hosted: true,
+  });
+}
+
+async function handleHostedUi(req, res, url, seg, method, auth) {
+  if (!auth) {
+    if (method === 'POST') {
+      sendHtml(res, 401, renderMessagePage('Session expired', 'Sign in again to continue.', { link: '/login', linkLabel: 'Sign in' }));
+      return;
+    }
+    const next = safeLocalPath(url.pathname, '/');
+    sendRedirect(res, `/login?redirect_to=${encodeURIComponent(next)}`, 303);
+    return;
+  }
+  const slug = seg[1];
+  const workspace = await store.resolveWorkspace(slug);
+  if (!workspace) {
+    sendHtml(res, 404, renderMessagePage('Not found', 'That workspace does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
+    return;
+  }
+  const member = await store.getMembership(workspace.id, auth.user.id);
+  if (!member) {
+    sendHtml(res, 404, renderMessagePage('Not found', 'That page does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
+    return;
+  }
+  const base = `/w/${encodeURIComponent(workspace.slug)}`;
+  const ctx = {
+    hosted: true,
+    base,
+    csrf: auth.session.csrf_token,
+    user: auth.user,
+    workspace,
+    member,
+    actor: auth.user.email || auth.user.id,
+  };
+  const wf = store.forWorkspace(workspace.id);
+
+  if (seg.length === 2) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const html = await renderOrgPage(wf, workspace, ctx, url);
+    if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+    else sendHtml(res, 200, html);
+    return;
+  }
+
+  if (seg.length === 3 && seg[2] === 'export') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    if (member.role !== 'owner') {
+      sendHtml(res, 403, renderMessagePage('Forbidden', 'Only workspace owners can export.', { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    const payload = await wf.exportData(workspace);
+    const body = JSON.stringify(payload, null, 2);
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-disposition': `attachment; filename="tenon-workforce-${workspace.slug}.json"`,
+      'content-length': Buffer.byteLength(body),
+    });
+    res.end(method === 'HEAD' ? undefined : body);
+    return;
+  }
+
+  if (seg.length === 4 && seg[2] === 'teams' && method === 'GET') {
+    const html = await renderTeamPage(wf, workspace, seg[3], ctx, url);
+    if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That team does not exist.', { link: `${base}/`, linkLabel: 'Org chart' })); return; }
+    sendHtml(res, 200, html);
+    return;
+  }
+
+  if (seg.length === 4 && seg[2] === 'employees' && seg[3] === 'new' && method === 'GET') {
+    const values = { team_id: url.searchParams.get('team') || '' };
+    sendHtml(res, 200, await renderEmployeeForm(wf, ctx, { values }));
+    return;
+  }
+
+  if (seg.length === 4 && seg[2] === 'employees' && method === 'GET') {
+    const html = await renderEmployeePage(wf, workspace, seg[3], ctx, url);
+    if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That employee does not exist.', { link: `${base}/`, linkLabel: 'Org chart' })); return; }
+    sendHtml(res, 200, html);
+    return;
+  }
+
+  if (seg.length === 4 && seg[2] === 'positions' && seg[3] === 'new' && method === 'GET') {
+    const values = { team_id: url.searchParams.get('team') || '' };
+    sendHtml(res, 200, await renderPositionForm(wf, ctx, { values }));
+    return;
+  }
+
+  if (seg.length === 3 && seg[2] === 'positions' && method === 'POST') {
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    try {
+      const position = await wf.createPosition(positionBodyFromForm(form), { actor: ctx.actor });
+      sendRedirect(res, `${base}/?flash=position_created#team-${encodeURIComponent(position.team_id)}`);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        sendHtml(res, 400, await renderPositionForm(wf, ctx, { values: form, error: err.message }));
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+
+  if (seg.length === 3 && seg[2] === 'employees' && method === 'POST') {
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    try {
+      const employee = await wf.createEmployee(employeeBodyFromForm(form), { actor: ctx.actor });
+      sendRedirect(res, `${base}/employees/${encodeURIComponent(employee.id)}?flash=employee_created`);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        sendHtml(res, 400, await renderEmployeeForm(wf, ctx, { values: form, error: err.message }));
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+
+  throw new HttpError(404, 'Not found');
+}
+
+async function handleHosted(req, res, url, seg, method) {
+  if (seg.length === 1 && seg[0] === 'health') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, { ok: true, service: WORKFORCE_SERVICE, version: WORKFORCE_VERSION, store: store.kind });
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'login') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    rateLimitLogin(req);
+    const redirectTo = safeLocalPath(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/', '/');
+    const auth = await loadSessionAuth(req);
+    if (auth) { sendRedirect(res, redirectTo, 303); return; }
+    const html = renderAuthPage({
+      title: 'Sign in',
+      heading: 'Sign in to Tenon Workforce',
+      sub: 'Use your Google account. The session cookie is host-only to crew.tenon.page.',
+      redirectTo,
+      entry: 'login',
+      error: url.searchParams.get('error') === 'google',
+    });
+    if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+    else sendHtml(res, 200, html);
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'signup') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    rateLimitLogin(req);
+    const redirectTo = safeLocalPath(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/', '/');
+    const auth = await loadSessionAuth(req);
+    if (auth) {
+      const memberships = await store.listUserWorkspaces(auth.user.id);
+      if (memberships.length === 1) sendRedirect(res, `/w/${encodeURIComponent(memberships[0].workspace.slug)}/`, 303);
+      else sendRedirect(res, redirectTo, 303);
+      return;
+    }
+    const html = renderAuthPage({
+      title: 'Create a workspace',
+      heading: 'Create your Workforce workspace',
+      sub: 'Open signup: sign in with Google and your workspace is created with an org record.',
+      redirectTo,
+      entry: 'signup',
+      error: url.searchParams.get('error') === 'google',
+    });
+    if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+    else sendHtml(res, 200, html);
+    return;
+  }
+  if (seg.length === 3 && seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'start') {
+    await handleGoogleStart(req, res, url);
+    return;
+  }
+  if (seg.length === 3 && seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'callback') {
+    await handleGoogleCallback(req, res, url);
+    return;
+  }
+  if (seg.length === 2 && seg[0] === 'auth' && seg[1] === 'sso') {
+    await handleSso(req, res, url);
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'logout') {
+    await handleLogout(req, res);
+    return;
+  }
+  if (seg[0] === 'api') {
+    await handleHostedApi(req, res, url, seg, method);
+    return;
+  }
+
+  const auth = await loadSessionAuth(req);
+  if (seg.length === 0) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    if (!auth) {
+      const html = renderAuthPage({
+        title: 'Sign in',
+        heading: 'Tenon Workforce',
+        sub: 'The org layer for agent workers. Sign in with Google to open your workspace.',
+        entry: 'login',
+        error: url.searchParams.get('error') === 'google',
+      });
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    const memberships = await store.listUserWorkspaces(auth.user.id);
+    if (memberships.length === 0) {
+      // A user whose membership disappeared can sign up again through /signup.
+      sendRedirect(res, '/signup', 303);
+      return;
+    }
+    if (memberships.length === 1) {
+      sendRedirect(res, `/w/${encodeURIComponent(memberships[0].workspace.slug)}/`, 303);
+      return;
+    }
+    const html = renderChooserPage(auth, memberships);
+    if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+    else sendHtml(res, 200, html);
+    return;
+  }
+  if (seg[0] === 'w' && seg.length >= 2) {
+    await handleHostedUi(req, res, url, seg, method, auth);
+    return;
+  }
+  throw new HttpError(404, 'Not found');
+}
+
+// --- Public assets ----------------------------------------------------------
+
+function loadAsset(name) {
+  try {
+    return fs.readFileSync(new URL(`../assets/${name}`, import.meta.url));
+  } catch {
+    return null;
+  }
+}
+const FAVICON_SVG = loadAsset('favicon.svg');
+const FAVICON_ICO = loadAsset('favicon.ico');
+
+// --- Server loop ------------------------------------------------------------
+
+const server = http.createServer(async (req, res) => {
+  applySecurityHeaders(res);
+  const requestId = newId('req');
+  res.setHeader('x-request-id', requestId);
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    let seg;
+    try {
+      seg = url.pathname.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+    } catch {
+      throw new HttpError(400, 'Invalid URL encoding');
+    }
+    const method = req.method || 'GET';
+
+    if (seg.length === 1 && seg[0] === 'favicon.svg' && FAVICON_SVG) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      res.writeHead(200, { 'content-type': 'image/svg+xml; charset=utf-8', 'cache-control': 'public, max-age=86400', 'content-length': FAVICON_SVG.length });
+      res.end(method === 'HEAD' ? undefined : FAVICON_SVG);
+      return;
+    }
+    if (seg.length === 1 && seg[0] === 'favicon.ico' && FAVICON_ICO) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      res.writeHead(200, { 'content-type': 'image/x-icon', 'cache-control': 'public, max-age=86400', 'content-length': FAVICON_ICO.length });
+      res.end(method === 'HEAD' ? undefined : FAVICON_ICO);
+      return;
+    }
+
+    if (SURFACE === 'api' && !(seg[0] === 'api' || (seg.length === 1 && seg[0] === 'health'))) {
+      throw new HttpError(404, 'Not found');
+    }
+    if (SURFACE === 'ui' && seg[0] === 'api') {
+      throw new HttpError(404, 'Not found');
+    }
+
+    if (AUTH_ON) {
+      await handleHosted(req, res, url, seg, method);
+      return;
+    }
+    await handleLocal(req, res, url, seg, method);
+  } catch (err) {
+    if (err instanceof HttpError) {
+      if (err.headers && typeof err.headers === 'object') {
+        for (const [key, value] of Object.entries(err.headers)) res.setHeader(key, value);
+      }
+      const payload = { error: err.message };
+      if (err.details !== undefined) payload.details = err.details;
+      if (err.code !== undefined) payload.code = err.code;
+      if (acceptsHtml(req) && !String(req.url || '').startsWith('/api')) {
+        sendHtml(res, err.status, renderMessagePage('Error', err.message, { link: '/', linkLabel: 'Home' }));
+      } else {
+        sendJson(res, err.status, payload);
+      }
+    } else {
+      console.error('[workforce-service] unhandled error:', err);
+      sendJson(res, 500, { error: 'Internal server error' });
+    }
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  const addr = server.address();
+  const actualPort = addr && typeof addr === 'object' ? addr.port : PORT;
+  console.log(`[workforce-service] listening on http://${HOST}:${actualPort} (store: ${STORE_KIND}${store.kind === 'sqlite' ? `, db: ${DB_PATH}` : ''})`);
+});
+
+export { server, store };
+
+function shutdown(signal) {
+  console.log(`[workforce-service] ${signal} received, shutting down`);
+  server.close(async () => {
+    try { await store.close(); } catch { /* ignore */ }
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(1), 10_000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

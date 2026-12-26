@@ -1,0 +1,192 @@
+# Tenon Workforce — M0 (org chart and manual agent records)
+
+Tenon Workforce is the org layer for agent workers: teams, positions, agent employees,
+reporting lines and the metadata the chief of staff uses to provision and run them. It is
+the fourth sub-service of tenon.page and is intended for `crew.tenon.page`.
+
+**M0 is metadata only.** Workforce stores the org record. It does not run agents, mint or
+revoke keys, register heartbeats, grant tools or load context. Employees are agents only:
+there is no human employee record and no `kind` field. Open signup is enabled; the shared
+agent directory, lifecycle confirmation, sync client, reviews and sharing are not in M0.
+
+## What ships in M0
+
+- SQLite and Firestore schema for `org`, `team`, `position`, `employee`, `reporting_edge`,
+  `contract`, `employee_event`, `sync_change` and `summary`.
+- API: `GET/PATCH /api/org`, `GET /api/org/chart`, `GET/POST /api/teams`,
+  `GET/PATCH/DELETE /api/teams/:id`, `GET/POST /api/positions`, `GET/PATCH /api/positions/:id`,
+  `GET/POST /api/employees`, `GET/PATCH /api/employees/:id`, `GET /api/summary`,
+  `GET /api/export`, `POST /api/import`, `GET /api/sync/changes`, `GET /health`.
+- UI: org chart with team bands and reporting lines, team roster, employee page,
+  create-position and create-agent forms.
+- SSO skeleton: short-lived signed service token from `tenon.page` (`aud: workforce`),
+  Google OIDC fallback, open signup, host-only session cookie `__Host-wf_session`.
+- Seed fixture: 1 org, 3 teams, 6 positions, 6 employees, 2 reporting edges.
+
+## Run locally
+
+Node 24. Auth-off SQLite mode needs no npm dependencies.
+
+```bash
+WORKFORCE_DEV_INSECURE=1 WORKFORCE_DB=./workforce.sqlite PORT=18800 \
+  node workforce/server.mjs
+
+# In another shell: seed the 6-agent fixture, then open http://127.0.0.1:18800/
+node scripts/seed-workforce.mjs --db ./workforce.sqlite --reset
+```
+
+`WORKFORCE_AUTH=off` is local development only. It refuses to start when hosted indicators
+(`K_SERVICE`, `WORKFORCE_SURFACE`, `NODE_ENV=production`) are present, and requires
+`WORKFORCE_DEV_INSECURE=1`. Firestore auth-off is loopback-only.
+
+### Environment
+
+| Variable | Default | Notes |
+| --- | --- | --- |
+| `PORT` | `18800` | HTTP port (Cloud Run injects `PORT`). |
+| `HOST` | `127.0.0.1` auth-off / `0.0.0.0` hosted | Bind address. |
+| `WORKFORCE_DB` | `/data/workforce.sqlite` | SQLite path. |
+| `WORKFORCE_STORE` | `sqlite` | `sqlite` or `firestore`. |
+| `WORKFORCE_FIRESTORE_PROJECT` | — | GCP project (ADC, no JSON keys). |
+| `WORKFORCE_FIRESTORE_DATABASE` | `(default)` | Named Firestore database. |
+| `WORKFORCE_DEFAULT_WORKSPACE` | `wf_default` | Auth-off workspace id. |
+| `WORKFORCE_AUTH` | `off` | `off` or `google`. |
+| `WORKFORCE_SURFACE` | `all` | `all`, `api`, or `ui`. |
+| `WORKFORCE_GOOGLE_CLIENT_ID` / `WORKFORCE_GOOGLE_CLIENT_SECRET` | — | Google OIDC client (hosted UI). |
+| `WORKFORCE_SESSION_SECRET` | — | Signs the host-only session cookie. |
+| `WORKFORCE_PUBLIC_URL` | — | e.g. `https://crew.tenon.page`. |
+| `WORKFORCE_ALLOWED_EMAILS` | open | Optional comma-separated allowlist. |
+| `WORKFORCE_OIDC_ISSUER` | `https://accounts.google.com` | OIDC issuer. |
+| `WORKFORCE_SERVICE_TOKEN_KEY` | — | HMAC key for tenon.page SSO tokens. |
+
+## API
+
+Auth-off local mode has no auth. Hosted M0 authenticates `/api/*` with the session cookie
+(the UI uses the same session). Non-GET API requests must send `x-csrf-token` from
+`GET /api/session`. Workspace-scoped `tnn_`-style keys and scopes arrive with the M1 sync
+work; M0 does not mint agent keys.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| GET | `/health` | Liveness, service, version (auth-off also counts and store). |
+| GET | `/api/session` | Hosted: user, workspace, role, CSRF token. |
+| GET, PATCH | `/api/org` | Read or update org name, timezone, currency. |
+| GET | `/api/org/chart` | Teams, positions, employees, reporting edges and tree. |
+| GET, POST | `/api/teams` | List or create teams. |
+| GET, PATCH, DELETE | `/api/teams/:id` | Detail, update or close (empty only) a team. |
+| GET, POST | `/api/positions` | List (`?status=&team_id=`) or create positions. |
+| GET, PATCH | `/api/positions/:id` | Detail or update a position. |
+| GET, POST | `/api/employees` | List (`?state=&team=&sync=&q=`) or create a `draft` agent. |
+| GET, PATCH | `/api/employees/:id` | Detail (team, position, manager, reports, edges, events) or edit non-state fields. |
+| GET | `/api/summary` | One-read overview: counts, roster, alerts, pending changes. |
+| GET | `/api/export` | Full workspace export (hosted: owner only). |
+| POST | `/api/import?mode=replace\|merge` | Import an export payload (hosted: owner/admin). |
+| GET | `/api/sync/changes` | Stored `sync_change` rows (M0 storage; sync API is M1). |
+
+Validation highlights: `POST /api/employees` always creates `draft`; state fields are
+rejected on PATCH; `kind` is rejected (agents only); secret-like fields (`api_key`, `key`,
+`token`, `secret`, …) are rejected; `agent_handle` is unique per workspace; reporting
+cycles are rejected; one non-terminated employee per position; teams can only be deleted
+when empty. Every structural write appends a `sync_change` row and employee writes append
+an `employee_event`.
+
+## UI routes
+
+| Route (auth-off) | Hosted equivalent | Page |
+| --- | --- | --- |
+| `/` | `/w/:slug/` | Org chart, stats, alerts, reporting lines |
+| `/teams/:id` | `/w/:slug/teams/:id` | Team roster and positions |
+| `/employees/:id` | `/w/:slug/employees/:id` | Employee page |
+| `/positions/new` | `/w/:slug/positions/new` | Create-position form |
+| `/employees/new` | `/w/:slug/employees/new` | Create-agent form |
+
+Hosted routes: `/login`, `/signup`, `/auth/google/start`, `/auth/google/callback`,
+`/auth/sso?token=...`, `/logout`, and the workspace pages above.
+
+## Auth and SSO skeleton
+
+- **Open signup.** A Google account with no membership gets a personal workspace, an owner
+  membership and an `org` record; there is no invite gate.
+- **Host-only session.** Cookie `__Host-wf_session` is `Path=/`, `HttpOnly`, `SameSite=Lax`,
+  `Secure`, with no `Domain`. OIDC binding uses `__Host-wf_oidc`. Sessions live in
+  `wf_sessions` / `wf_oidc_states`, separate from the task service's cookies.
+- **SSO token from tenon.page.** `GET /auth/sso?token=...` verifies:
+  `wf1.<base64url(payload)>.<base64url(HMAC-SHA256("wf1.<payload>", key))>`.
+  Payload claims: `iss: "tenon.page"`, `aud: "workforce"`, `sub`, `email`, `name`,
+  `workspace_id`, `workspace_slug`, `workspace_name`, `role` (`owner|admin|manager|viewer`),
+  `exp` (unix seconds). A valid token upserts the user, creates the workspace if missing,
+  upserts the membership at the token role, and issues a session.
+- **Membership check.** Every hosted UI/API request resolves the workspace and requires a
+  membership row; a non-member gets 404, never data.
+
+## Storage
+
+SQLite tables: `org`, `team`, `position`, `employee`, `reporting_edge`, `contract`,
+`employee_event`, `sync_change`, `summary` (each carries `workspace_id`), plus
+`workspaces`, `workspace_members`, `users`, `wf_sessions`, `wf_oidc_states`.
+
+Firestore paths under the shared workspace tree:
+
+- `workspaces/{wid}/teams/{id}`, `positions/{id}`, `employees/{id}`,
+  `reporting_edges/{id}`, `contracts/{id}`, `employee_events/{id}`, `sync_changes/{id}`
+- `workspaces/{wid}/state/workforce_org` and `workspaces/{wid}/state/workforce_summary`
+
+> Path note: the PRD sketches `org` at `workspaces/{wid}/org` and `summary` at
+> `workspaces/{wid}/state/summary`. A Firestore document cannot sit directly under a
+> workspace document without a collection, and `state/summary` is the task service's
+> denormalized read model in the shared workspace. M0 uses `state/workforce_org` and
+> `state/workforce_summary` so the two sub-services never overwrite each other.
+
+Identity collections are shared with Tenon (`workspaces`, `slugs`, `users`,
+`user_emails`, `workspaces/{wid}/members`), so `workspace_id` is the same across services.
+`collectionGroup('members')` is already indexed in `firestore.indexes.json`; if the index
+is absent, `listUserWorkspaces` falls back to the `users.workspace_ids` denormalized index.
+
+## Seed fixture
+
+`node scripts/seed-workforce.mjs [--db path] [--reset]` creates:
+
+- Org `Tenon Crew` (UTC, USD)
+- Teams: Leadership, Research, Delivery
+- Positions: Chief of Staff, Research Lead, Research Analyst, Delivery Lead, QA Engineer,
+  Backend Engineer (seat hierarchy via `reports_to_position_id`)
+- Employees: Ada, Grace, Linus, Mira, Kit, Bob (all `active`)
+- Reporting edges: exactly 2 (`Grace → Ada`, `Linus → Grace`); the remaining managers are
+  resolved from the seat hierarchy for the chart.
+
+The seed is idempotent in the sense that it refuses to overwrite a non-empty org unless
+`--reset` is passed.
+
+## Tests
+
+```bash
+node --test tests/workforce.test.mjs tests/workforce-auth.test.mjs tests/workforce-firestore.test.mjs
+```
+
+- `workforce.test.mjs`: seeded API + UI, create forms/API, validation, export/import
+  round-trip, workspace isolation, `sync_change`/event storage.
+- `workforce-auth.test.mjs`: open signup, host-only cookie, CSRF, cross-workspace denial,
+  SSO token signature/audience/expiry, role-gated export.
+- `workforce-firestore.test.mjs`: Firestore adapter parity against the in-memory fake,
+  including the `state/workforce_*` paths and auth helpers.
+
+## Deploy notes (for Otto)
+
+- Build with `Dockerfile.workforce`; Cloud Run service `tenon-workforce` in `us-west1`,
+  same GCP project as Tenon, Firestore Native `(default)`.
+- Map `crew.tenon.page` to the service. Set `WORKFORCE_SURFACE=all` (or split `ui`/`api`
+  surfaces later), `WORKFORCE_AUTH=google`, `WORKFORCE_STORE=firestore`,
+  `WORKFORCE_FIRESTORE_PROJECT`, `WORKFORCE_PUBLIC_URL=https://crew.tenon.page`.
+- Secrets: `WORKFORCE_SESSION_SECRET`, `WORKFORCE_GOOGLE_CLIENT_SECRET`,
+  `WORKFORCE_SERVICE_TOKEN_KEY` (shared with tenon.page's token signer). No agent keys.
+- Health check: `GET /health` → `{"ok":true,...}`.
+- No new Firestore composite indexes are required beyond the existing workspace/members
+  collection-group index; all org reads are per-workspace collections.
+
+## Not in M0
+
+Lifecycle transitions (`hire`, `pause`, `resume`, `terminate`, `reinstate`), sync client
+and webhook/pull, chief-of-staff reports, drift detection, reviews, shared agents and
+discovery, workspace API keys/scopes, task work view, on-prem export/import UI. Schema
+fields for later milestones exist (`contract`, `employee_event`, `sync_change`, runtime
+fields) but no M0 endpoint advances lifecycle state or claims an agent is running.

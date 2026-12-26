@@ -9,6 +9,8 @@
   },
   "scripts": {
     "start": "node server.mjs",
+    "start:workforce": "node workforce/server.mjs",
+    "seed:workforce": "node scripts/seed-workforce.mjs",
     "test": "node --test",
     "migrate:dry-run": "node scripts/migrate-sqlite-to-firestore.mjs --dry-run",
     "release": "node scripts/release.mjs"
