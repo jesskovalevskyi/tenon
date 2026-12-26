@@ -99,3 +99,58 @@ test('Firestore auth helpers: users, memberships, sessions, OIDC state', async (
   assert.equal(await store.consumeOidcState('statehash2', { now }), null);
   assert.ok(fake.__get('wf_sessions/sessionhash'));
 });
+
+test('Firestore adapter enforces uniqueness invariants under concurrent writes', async () => {
+  const { store } = await setup();
+  const wf = store.forWorkspace('wf_default');
+  await wf.seedDefaultOrg({ reset: true });
+
+  const posA = await wf.createPosition({ team_id: 'team_delivery', title: 'Race Seat A' });
+  const posB = await wf.createPosition({ team_id: 'team_delivery', title: 'Race Seat B' });
+  const posC = await wf.createPosition({ team_id: 'team_delivery', title: 'Race Seat C' });
+
+  const sameHandle = await Promise.allSettled([
+    wf.createEmployee({ display_name: 'Race A', team_id: 'team_delivery', position_id: posA.id, agent_handle: 'race' }),
+    wf.createEmployee({ display_name: 'Race B', team_id: 'team_delivery', position_id: posB.id, agent_handle: 'race' }),
+  ]);
+  assert.equal(sameHandle.filter((r) => r.status === 'fulfilled').length, 1);
+  const handleReject = sameHandle.find((r) => r.status === 'rejected');
+  assert.equal(handleReject.reason.status, 409);
+
+  const samePosition = await Promise.allSettled([
+    wf.createEmployee({ display_name: 'Seat A', team_id: 'team_delivery', position_id: posC.id, agent_handle: 'seat_a' }),
+    wf.createEmployee({ display_name: 'Seat B', team_id: 'team_delivery', position_id: posC.id, agent_handle: 'seat_b' }),
+  ]);
+  assert.equal(samePosition.filter((r) => r.status === 'fulfilled').length, 1);
+  const posReject = samePosition.find((r) => r.status === 'rejected');
+  assert.equal(posReject.reason.status, 409);
+
+  const sameSlug = await Promise.allSettled([
+    wf.createTeam({ name: 'Dup Team', slug: 'dup-team' }),
+    wf.createTeam({ name: 'Dup Team', slug: 'dup-team' }),
+  ]);
+  assert.equal(sameSlug.filter((r) => r.status === 'fulfilled').length, 1);
+  const slugReject = sameSlug.find((r) => r.status === 'rejected');
+  assert.equal(slugReject.reason.status, 409);
+
+  const employees = await wf.listEmployees();
+  assert.equal(employees.filter((e) => e.agent_handle === 'race').length, 1);
+  assert.equal(employees.filter((e) => e.position_id === posC.id).length, 1);
+  assert.equal((await wf.listTeams()).filter((t) => t.slug === 'dup-team').length, 1);
+});
+
+test('Firestore user upsert stores SSO subjects separately and links by email', async () => {
+  const { store } = await setup();
+  const now = new Date().toISOString();
+  const googleUser = await store.upsertUser({ googleSub: 'sub_google_link', email: 'link@example.com', name: 'Link', now });
+  const linked = await store.upsertUser({ ssoSub: 'tenon_usr_link', email: 'link@example.com', name: 'Link SSO', now });
+  assert.equal(linked.id, googleUser.id);
+  assert.equal(linked.google_sub, 'sub_google_link');
+  assert.equal(linked.sso_sub, 'tenon_usr_link');
+  assert.equal((await store.getUserBySsoSub('tenon_usr_link')).id, googleUser.id);
+
+  const ssoOnly = await store.upsertUser({ ssoSub: 'tenon_usr_only', email: 'only@example.com', name: 'Only', now });
+  assert.equal(ssoOnly.google_sub, null);
+  assert.equal(ssoOnly.sso_sub, 'tenon_usr_only');
+  assert.equal((await store.getUserByEmail('only@example.com')).id, ssoOnly.id);
+});

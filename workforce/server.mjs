@@ -38,6 +38,7 @@ import {
   WORKSPACE_SLUG_RE,
   workspaceSlugFromEmail,
   validateMemberRole,
+  MEMBER_WRITE_ROLE_SET,
   orgOut,
 } from '../lib/workforce-core.mjs';
 import { verifyWorkforceServiceToken } from '../lib/workforce-sso.mjs';
@@ -469,12 +470,13 @@ function navHtml({ base = '', active = '', ctx = {} }) {
     ? `<div class="site-user"><span>${esc(ctx.workspace ? ctx.workspace.name : '')} · ${esc(ctx.user.email || ctx.user.id)}</span>
        <form method="post" action="/logout"><input type="hidden" name="_csrf" value="${esc(ctx.csrf || '')}"><button class="link-button" type="submit">Sign out</button></form></div>`
     : '';
+  const canWrite = ctx.canWrite !== false;
   return `<header class="site-header">
     ${brandHtml(base)}
     <nav class="site-tabs" aria-label="Primary">
       ${link(`${base}/`, 'Org chart', 'org')}
-      ${link(`${base}/employees/new`, 'New agent', 'employee-new')}
-      ${link(`${base}/positions/new`, 'New position', 'position-new')}
+      ${canWrite ? link(`${base}/employees/new`, 'New agent', 'employee-new') : ''}
+      ${canWrite ? link(`${base}/positions/new`, 'New position', 'position-new') : ''}
     </nav>
     ${user}
   </header>`;
@@ -642,7 +644,7 @@ async function renderTeamPage(wf, workspace, teamId, ctx, url) {
     <thead><tr><th>Agent</th><th>Title</th><th>State</th><th>Sync</th><th>Manager</th><th>Handle</th><th>Budget/mo</th></tr></thead>
     <tbody>${employees}</tbody>
   </table></div>
-  <p><a class="primary" href="${esc(ctx.base || '')}/employees/new?team=${encodeURIComponent(team.id)}">New agent in ${esc(team.name)}</a></p>`;
+  ${ctx.canWrite === false ? '' : `<p><a class="primary" href="${esc(ctx.base || '')}/employees/new?team=${encodeURIComponent(team.id)}">New agent in ${esc(team.name)}</a></p>`}`;
   return renderShell({ title: team.name, ctx, active: 'org', body, url });
 }
 
@@ -926,6 +928,9 @@ async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = 
     if (method !== 'DELETE') requireJsonContentType(req);
   }
   const isRead = method === 'GET' || method === 'HEAD';
+  if (!isRead && hosted && (!member || !MEMBER_WRITE_ROLE_SET.has(member.role))) {
+    throw new HttpError(403, 'Your role is read-only', undefined, 'read_only');
+  }
 
   if (seg.length === 2 && seg[1] === 'session') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
@@ -1356,7 +1361,7 @@ async function handleSso(req, res, url) {
   const claims = verified.claims;
   const now = nowIso();
   const user = await store.upsertUser({
-    googleSub: String(claims.sub),
+    ssoSub: String(claims.sub),
     email: String(claims.email).trim().toLowerCase(),
     name: claims.name ?? null,
     now,
@@ -1482,6 +1487,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
   const base = `/w/${encodeURIComponent(workspace.slug)}`;
+  const canWrite = MEMBER_WRITE_ROLE_SET.has(member.role);
   const ctx = {
     hosted: true,
     base,
@@ -1489,6 +1495,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     user: auth.user,
     workspace,
     member,
+    canWrite,
     actor: auth.user.email || auth.user.id,
   };
   const wf = store.forWorkspace(workspace.id);
@@ -1527,6 +1534,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
   }
 
   if (seg.length === 4 && seg[2] === 'employees' && seg[3] === 'new' && method === 'GET') {
+    if (!canWrite) { sendHtml(res, 403, renderMessagePage('Forbidden', 'Your role is read-only.', { link: `${base}/`, linkLabel: 'Back' })); return; }
     const values = { team_id: url.searchParams.get('team') || '' };
     sendHtml(res, 200, await renderEmployeeForm(wf, ctx, { values }));
     return;
@@ -1540,12 +1548,14 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
   }
 
   if (seg.length === 4 && seg[2] === 'positions' && seg[3] === 'new' && method === 'GET') {
+    if (!canWrite) { sendHtml(res, 403, renderMessagePage('Forbidden', 'Your role is read-only.', { link: `${base}/`, linkLabel: 'Back' })); return; }
     const values = { team_id: url.searchParams.get('team') || '' };
     sendHtml(res, 200, await renderPositionForm(wf, ctx, { values }));
     return;
   }
 
   if (seg.length === 3 && seg[2] === 'positions' && method === 'POST') {
+    if (!canWrite) { sendHtml(res, 403, renderMessagePage('Forbidden', 'Your role is read-only.', { link: `${base}/`, linkLabel: 'Back' })); return; }
     checkSameOrigin(req);
     const form = await readFormBody(req);
     if (!csrfMatches(auth.session.csrf_token, form._csrf)) throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
@@ -1563,6 +1573,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
   }
 
   if (seg.length === 3 && seg[2] === 'employees' && method === 'POST') {
+    if (!canWrite) { sendHtml(res, 403, renderMessagePage('Forbidden', 'Your role is read-only.', { link: `${base}/`, linkLabel: 'Back' })); return; }
     checkSameOrigin(req);
     const form = await readFormBody(req);
     if (!csrfMatches(auth.session.csrf_token, form._csrf)) throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');

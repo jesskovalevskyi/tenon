@@ -356,3 +356,131 @@ test('sync_change and employee_event storage update on writes', async () => {
   const detail = await api('GET', `/api/employees/${emp.json.employee.id}`);
   assert.ok(detail.json.events.some((e) => e.type === 'employee.created'));
 });
+
+test('SQLite uniqueness invariants hold under concurrent writes', async () => {
+  await store.createWorkspace({ id: 'ws_race', name: 'Race', slug: 'race', createdBy: 'test' });
+  const race = store.forWorkspace('ws_race');
+  await race.seedDefaultOrg({ reset: true });
+  const posA = await race.createPosition({ team_id: 'team_delivery', title: 'Race Seat A' });
+  const posB = await race.createPosition({ team_id: 'team_delivery', title: 'Race Seat B' });
+  const posC = await race.createPosition({ team_id: 'team_delivery', title: 'Race Seat C' });
+
+  const sameHandle = await Promise.allSettled([
+    race.createEmployee({ display_name: 'Race A', team_id: 'team_delivery', position_id: posA.id, agent_handle: 'race' }),
+    race.createEmployee({ display_name: 'Race B', team_id: 'team_delivery', position_id: posB.id, agent_handle: 'race' }),
+  ]);
+  assert.equal(sameHandle.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(sameHandle.find((r) => r.status === 'rejected').reason.status, 409);
+
+  const samePosition = await Promise.allSettled([
+    race.createEmployee({ display_name: 'Seat A', team_id: 'team_delivery', position_id: posC.id, agent_handle: 'seat_a' }),
+    race.createEmployee({ display_name: 'Seat B', team_id: 'team_delivery', position_id: posC.id, agent_handle: 'seat_b' }),
+  ]);
+  assert.equal(samePosition.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(samePosition.find((r) => r.status === 'rejected').reason.status, 409);
+
+  const sameSlug = await Promise.allSettled([
+    race.createTeam({ name: 'Dup Team', slug: 'dup-team' }),
+    race.createTeam({ name: 'Dup Team', slug: 'dup-team' }),
+  ]);
+  assert.equal(sameSlug.filter((r) => r.status === 'fulfilled').length, 1);
+  assert.equal(sameSlug.find((r) => r.status === 'rejected').reason.status, 409);
+
+  const employees = await race.listEmployees();
+  assert.equal(employees.filter((e) => e.agent_handle === 'race').length, 1);
+  assert.equal(employees.filter((e) => e.position_id === posC.id).length, 1);
+  assert.equal((await race.listTeams()).filter((t) => t.slug === 'dup-team').length, 1);
+});
+
+test('import merge enforces invariants and rejects nested secrets', async () => {
+  await store.createWorkspace({ id: 'ws_merge', name: 'Merge', slug: 'merge', createdBy: 'test' });
+  const merge = store.forWorkspace('ws_merge');
+  await merge.seedDefaultOrg({ reset: true });
+  const exported = await merge.exportData({ id: 'ws_merge', name: 'Merge', slug: 'merge' });
+
+  const dupHandle = {
+    ...exported,
+    employees: [{
+      ...exported.employees.find((e) => e.id === 'emp_ada'),
+      id: 'emp_dup_handle',
+      display_name: 'Dup Handle',
+      agent_handle: 'ada',
+      position_id: null,
+      state: 'draft',
+      desired_state: 'draft',
+    }],
+    reporting_edges: [],
+    contracts: [],
+    employee_events: [],
+    sync_changes: [],
+  };
+  const dupHandleRes = await api('POST', '/api/import?mode=merge', dupHandle, {
+    headers: { 'x-workforce-workspace': 'ws_merge' },
+  });
+  assert.equal(dupHandleRes.status, 409, dupHandleRes.text);
+  assert.match(dupHandleRes.json.error, /agent_handle/);
+
+  const dupPosition = {
+    ...exported,
+    employees: [{
+      ...exported.employees.find((e) => e.id === 'emp_ada'),
+      id: 'emp_dup_pos',
+      display_name: 'Dup Pos',
+      agent_handle: 'duppos',
+      team_id: 'team_leadership',
+      position_id: 'pos_chief_of_staff',
+    }],
+    reporting_edges: [],
+    contracts: [],
+    employee_events: [],
+    sync_changes: [],
+  };
+  const dupPositionRes = await api('POST', '/api/import?mode=merge', dupPosition, {
+    headers: { 'x-workforce-workspace': 'ws_merge' },
+  });
+  assert.equal(dupPositionRes.status, 409, dupPositionRes.text);
+  assert.match(dupPositionRes.json.error, /Position already has an employee/);
+
+  // A valid merge update still applies.
+  const validMerge = {
+    ...exported,
+    employees: [{ ...exported.employees.find((e) => e.id === 'emp_ada'), display_name: 'Ada Merged' }],
+    reporting_edges: [],
+    contracts: [],
+    employee_events: [],
+    sync_changes: [],
+  };
+  const validRes = await api('POST', '/api/import?mode=merge', validMerge, {
+    headers: { 'x-workforce-workspace': 'ws_merge' },
+  });
+  assert.equal(validRes.status, 200, validRes.text);
+  const mergedAda = await merge.getEmployee('emp_ada');
+  assert.equal(mergedAda.display_name, 'Ada Merged');
+
+  await store.createWorkspace({ id: 'ws_secret', name: 'Secret', slug: 'secret', createdBy: 'test' });
+  const secretExport = {
+    ...exported,
+    positions: exported.positions.map((p) => (p.id === 'pos_qa' ? { ...p, default_spec: { ...p.default_spec, api_key: 'sk-leak' } } : p)),
+  };
+  const secretPosRes = await api('POST', '/api/import', secretExport, {
+    headers: { 'x-workforce-workspace': 'ws_secret' },
+  });
+  assert.equal(secretPosRes.status, 400, secretPosRes.text);
+  assert.match(secretPosRes.json.error, /metadata only/);
+
+  const secretEmpExport = {
+    ...exported,
+    employees: exported.employees.map((e) => (e.id === 'emp_kit' ? { ...e, runtime: { ...e.runtime, api_key: 'sk-runtime' } } : e)),
+  };
+  const secretEmpRes = await api('POST', '/api/import', secretEmpExport, {
+    headers: { 'x-workforce-workspace': 'ws_secret' },
+  });
+  assert.equal(secretEmpRes.status, 400, secretEmpRes.text);
+  assert.match(secretEmpRes.json.error, /metadata only/);
+});
+
+test('POST /api/teams accepts lead_employee_id on creation', async () => {
+  const team = await api('POST', '/api/teams', { name: 'Lead Team', lead_employee_id: 'emp_ada' });
+  assert.equal(team.status, 201, team.text);
+  assert.equal(team.json.team.lead_employee_id, 'emp_ada');
+});

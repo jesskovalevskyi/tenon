@@ -85,10 +85,19 @@ work; M0 does not mint agent keys.
 
 Validation highlights: `POST /api/employees` always creates `draft`; state fields are
 rejected on PATCH; `kind` is rejected (agents only); secret-like fields (`api_key`, `key`,
-`token`, `secret`, …) are rejected; `agent_handle` is unique per workspace; reporting
-cycles are rejected; one non-terminated employee per position; teams can only be deleted
-when empty. Every structural write appends a `sync_change` row and employee writes append
-an `employee_event`.
+`token`, `secret`, …) are rejected at any nesting depth on import and in position specs;
+`agent_handle` is unique per workspace; reporting cycles are rejected; one non-terminated
+employee per position; teams can only be deleted when empty. Import `merge` validates the
+payload against existing rows and returns `409` on handle, team-slug or position-occupant
+conflicts; concurrent writes use SQLite unique indexes and Firestore claim documents and
+also return `409`. `POST /api/teams` accepts `lead_employee_id` for an existing employee.
+Every structural write appends a `sync_change` row and employee writes append an
+`employee_event`.
+
+**Roles.** Hosted workspace roles are `owner`, `admin`, `manager` and `viewer`.
+`owner`, `admin` and `manager` may create/update structural records; `viewer` is
+read-only in both the API and the hosted UI (write attempts return `403`). Export is
+owner-only; import is owner/admin-only.
 
 ## UI routes
 
@@ -114,8 +123,12 @@ Hosted routes: `/login`, `/signup`, `/auth/google/start`, `/auth/google/callback
   `wf1.<base64url(payload)>.<base64url(HMAC-SHA256("wf1.<payload>", key))>`.
   Payload claims: `iss: "tenon.page"`, `aud: "workforce"`, `sub`, `email`, `name`,
   `workspace_id`, `workspace_slug`, `workspace_name`, `role` (`owner|admin|manager|viewer`),
-  `exp` (unix seconds). A valid token upserts the user, creates the workspace if missing,
-  upserts the membership at the token role, and issues a session.
+  `iat` and `exp` (unix seconds). The verifier requires `iat`, rejects an `iat` more than
+  60s in the future, and rejects tokens whose lifetime (`exp - iat`) exceeds 300s. The SSO
+  subject `sub` is stored as `sso_sub`, separate from `google_sub`; an existing user with
+  the same verified email is linked to the SSO identity without overwriting `google_sub`.
+  A valid token upserts the user, creates the workspace if missing, upserts the membership
+  at the token role, and issues a session.
 - **Membership check.** Every hosted UI/API request resolves the workspace and requires a
   membership row; a non-member gets 404, never data.
 
@@ -166,7 +179,8 @@ node --test tests/workforce.test.mjs tests/workforce-auth.test.mjs tests/workfor
 - `workforce.test.mjs`: seeded API + UI, create forms/API, validation, export/import
   round-trip, workspace isolation, `sync_change`/event storage.
 - `workforce-auth.test.mjs`: open signup, host-only cookie, CSRF, cross-workspace denial,
-  SSO token signature/audience/expiry, role-gated export.
+  SSO token signature/audience/expiry/lifetime, SSO identity linking, viewer read-only
+  enforcement, role-gated export.
 - `workforce-firestore.test.mjs`: Firestore adapter parity against the in-memory fake,
   including the `state/workforce_*` paths and auth helpers.
 

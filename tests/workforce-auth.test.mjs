@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
 import { signWorkforceServiceToken } from '../lib/workforce-sso.mjs';
 
@@ -263,4 +264,164 @@ test('SSO service token verifies signature/audience/expiry and creates membershi
   assert.equal(viewerSession.json.role, 'viewer');
   const exportDenied = await req('GET', '/api/export', { cookie: viewerCookie });
   assert.equal(exportDenied.status, 403, exportDenied.text);
+});
+
+test('viewer role is read-only in the API and hosted UI', async () => {
+  const ownerClaims = {
+    sub: 'sub_owner_viewer_test',
+    email: 'ownerviewer@example.com',
+    name: 'Owner Viewer Test',
+    workspace_id: 'ws_viewer_test',
+    workspace_slug: 'viewer-test',
+    workspace_name: 'Viewer Test',
+    role: 'owner',
+  };
+  const ownerRes = await req('GET', `/auth/sso?token=${encodeURIComponent(signWorkforceServiceToken(ownerClaims, SERVICE_TOKEN_KEY))}`);
+  assert.equal(ownerRes.status, 303, ownerRes.text);
+  const ownerCookie = cookieFrom(ownerRes, '__Host-wf_session');
+  const ownerSession = await req('GET', '/api/session', { cookie: ownerCookie });
+  const ownerCsrf = ownerSession.json.csrf_token;
+  const team = await req('POST', '/api/teams', {
+    cookie: ownerCookie,
+    headers: { 'x-csrf-token': ownerCsrf },
+    body: { name: 'Viewer Team' },
+  });
+  assert.equal(team.status, 201, team.text);
+  const teamId = team.json.team.id;
+
+  const viewerClaims = {
+    ...ownerClaims,
+    sub: 'sub_viewer_role_test',
+    email: 'viewerrole@example.com',
+    name: 'Viewer Role Test',
+    role: 'viewer',
+  };
+  const viewerRes = await req('GET', `/auth/sso?token=${encodeURIComponent(signWorkforceServiceToken(viewerClaims, SERVICE_TOKEN_KEY))}`);
+  assert.equal(viewerRes.status, 303, viewerRes.text);
+  const viewerCookie = cookieFrom(viewerRes, '__Host-wf_session');
+  const viewerSession = await req('GET', '/api/session', { cookie: viewerCookie });
+  assert.equal(viewerSession.json.role, 'viewer');
+  const viewerCsrf = viewerSession.json.csrf_token;
+
+  const write = (method, pathname, body) => req(method, pathname, {
+    cookie: viewerCookie,
+    headers: { 'x-csrf-token': viewerCsrf },
+    body,
+  });
+  assert.equal((await write('POST', '/api/teams', { name: 'Viewer Made This' })).status, 403);
+  assert.equal((await write('PATCH', '/api/org', { name: 'Hacked by viewer' })).status, 403);
+  assert.equal((await write('POST', '/api/employees', { display_name: 'Viewer Agent', team_id: teamId })).status, 403);
+  assert.equal((await write('DELETE', `/api/teams/${teamId}`)).status, 403);
+  assert.equal((await write('POST', '/api/import', { format: 'tenon-workforce-export' })).status, 403);
+
+  const uiPost = await req('POST', '/w/viewer-test/positions', {
+    cookie: viewerCookie,
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ _csrf: viewerCsrf, title: 'Viewer Seat', team_id: teamId }).toString(),
+  });
+  assert.equal(uiPost.status, 403, uiPost.text);
+  const uiNew = await req('GET', '/w/viewer-test/positions/new', { cookie: viewerCookie });
+  assert.equal(uiNew.status, 403, uiNew.text);
+  const uiOrg = await req('GET', '/w/viewer-test/', { cookie: viewerCookie });
+  assert.equal(uiOrg.status, 200, uiOrg.text);
+  assert.ok(!uiOrg.text.includes('/positions/new'), 'viewer page should not show create-position link');
+
+  // Managers remain allowed to do structural writes.
+  const managerClaims = {
+    ...ownerClaims,
+    sub: 'sub_manager_role_test',
+    email: 'managerrole@example.com',
+    name: 'Manager Role Test',
+    role: 'manager',
+  };
+  const managerRes = await req('GET', `/auth/sso?token=${encodeURIComponent(signWorkforceServiceToken(managerClaims, SERVICE_TOKEN_KEY))}`);
+  assert.equal(managerRes.status, 303, managerRes.text);
+  const managerCookie = cookieFrom(managerRes, '__Host-wf_session');
+  const managerSession = await req('GET', '/api/session', { cookie: managerCookie });
+  const managerTeam = await req('POST', '/api/teams', {
+    cookie: managerCookie,
+    headers: { 'x-csrf-token': managerSession.json.csrf_token },
+    body: { name: 'Manager Team' },
+  });
+  assert.equal(managerTeam.status, 201, managerTeam.text);
+});
+
+test('SSO links an existing Google account by verified email and keeps google_sub separate', async () => {
+  const google = await login('linked@example.com', { sub: 'sub_google_linked', name: 'Linked Google' });
+  assert.equal(google.res.status, 303, google.res.text);
+  const before = await store.getUserByEmail('linked@example.com');
+  assert.equal(before.google_sub, 'sub_google_linked');
+
+  const claims = {
+    sub: 'tenon_usr_linked_123',
+    email: 'linked@example.com',
+    name: 'Linked SSO',
+    workspace_id: 'ws_linked_co',
+    workspace_slug: 'linked-co',
+    workspace_name: 'Linked Co',
+    role: 'admin',
+  };
+  const sso = await req('GET', `/auth/sso?token=${encodeURIComponent(signWorkforceServiceToken(claims, SERVICE_TOKEN_KEY))}`);
+  assert.equal(sso.status, 303, sso.text);
+  const cookie = cookieFrom(sso, '__Host-wf_session');
+  const session = await req('GET', '/api/session', { cookie, headers: { 'x-workforce-workspace': 'ws_linked_co' } });
+  assert.equal(session.status, 200, session.text);
+  assert.equal(session.json.user.id, before.id);
+  assert.equal(session.json.workspace.id, 'ws_linked_co');
+
+  const after = await store.getUserByEmail('linked@example.com');
+  assert.equal(after.id, before.id);
+  assert.equal(after.google_sub, 'sub_google_linked', 'SSO must never overwrite google_sub');
+  assert.equal(after.sso_sub, 'tenon_usr_linked_123');
+
+  // A brand-new SSO identity has no google_sub.
+  const onlyClaims = {
+    ...claims,
+    sub: 'tenon_usr_only_1',
+    email: 'only-sso@example.com',
+    workspace_id: 'ws_sso_only',
+    workspace_slug: 'sso-only',
+    workspace_name: 'SSO Only',
+  };
+  const only = await req('GET', `/auth/sso?token=${encodeURIComponent(signWorkforceServiceToken(onlyClaims, SERVICE_TOKEN_KEY))}`);
+  assert.equal(only.status, 303, only.text);
+  const onlyUser = await store.getUserByEmail('only-sso@example.com');
+  assert.equal(onlyUser.google_sub, null);
+  assert.equal(onlyUser.sso_sub, 'tenon_usr_only_1');
+});
+
+test('SSO verifier rejects far-future exp, missing iat, and future iat', async () => {
+  const claims = {
+    sub: 'sub_exp_test',
+    email: 'exp@example.com',
+    name: 'Exp Test',
+    workspace_id: 'ws_exp',
+    workspace_slug: 'exp',
+    workspace_name: 'Exp Co',
+    role: 'admin',
+  };
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const farFuture = signWorkforceServiceToken({ ...claims, exp: nowSeconds + 10 * 365 * 24 * 3600 }, SERVICE_TOKEN_KEY);
+  const farRes = await req('GET', `/auth/sso?token=${encodeURIComponent(farFuture)}`);
+  assert.equal(farRes.status, 401, farRes.text);
+  assert.equal(farRes.json.reason, 'token_lifetime_too_long');
+
+  function rawToken(payload) {
+    const body = `wf1.${Buffer.from(JSON.stringify(payload)).toString('base64url')}`;
+    const sig = crypto.createHmac('sha256', SERVICE_TOKEN_KEY).update(body).digest('base64url');
+    return `${body}.${sig}`;
+  }
+  const noIat = rawToken({
+    iss: 'tenon.page', aud: 'workforce', ...claims, exp: nowSeconds + 120,
+  });
+  const noIatRes = await req('GET', `/auth/sso?token=${encodeURIComponent(noIat)}`);
+  assert.equal(noIatRes.status, 401, noIatRes.text);
+  assert.equal(noIatRes.json.reason, 'missing_iat');
+
+  const futureIat = rawToken({
+    iss: 'tenon.page', aud: 'workforce', ...claims, iat: nowSeconds + 3600, exp: nowSeconds + 3700,
+  });
+  const futureIatRes = await req('GET', `/auth/sso?token=${encodeURIComponent(futureIat)}`);
+  assert.equal(futureIatRes.status, 401, futureIatRes.text);
+  assert.equal(futureIatRes.json.reason, 'iat_in_future');
 });
