@@ -140,7 +140,7 @@ test('goal page set state: ref, neutral Not verified badge, viewer link, set hel
   assert.equal(page.status, 200, page.text);
   assert.match(page.text, /<code class="ctx-ref">slava\/tenon-onboarding<\/code>/);
   assert.match(page.text, /<span class="badge ctx-badge">Not verified<\/span>/);
-  assert.match(page.text, /href="https:\/\/context4\.ai\/view-context\?id=tenon-onboarding&amp;owner=slava"/);
+  assert.match(page.text, /href="https:\/\/context4\.tenon\.page\/view-context\?id=tenon-onboarding&amp;owner=slava"/);
   assert.match(page.text, /target="_blank" rel="noopener noreferrer">Open in Context4<span class="sr-only"> \(opens in new tab\)<\/span><\/a>/);
   assert.match(page.text, /Tenon stores this link but does not read Context4, so it cannot confirm the pack exists or that your agent can open it\. If it is missing or unreadable, agents continue without it\./);
   assert.match(page.text, /<details class="ctx-edit"><summary>Edit context link<\/summary>/);

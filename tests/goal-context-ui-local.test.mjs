@@ -72,7 +72,7 @@ test('local POST saves, rejects invalid, and clears', async () => {
   assert.match(afterSave.text, /Context4 context saved\./);
   assert.match(afterSave.text, /<code class="ctx-ref">slava\/tenon-onboarding<\/code>/);
   assert.match(afterSave.text, /<span class="badge ctx-badge">Not verified<\/span>/);
-  assert.match(afterSave.text, /href="https:\/\/context4\.ai\/view-context\?id=tenon-onboarding&amp;owner=slava"/);
+  assert.match(afterSave.text, /href="https:\/\/context4\.tenon\.page\/view-context\?id=tenon-onboarding&amp;owner=slava"/);
 
   const bad = await req('POST', `/goals/${goal.id}`, {
     form: { action: 'save', context_ref: 'nope' },

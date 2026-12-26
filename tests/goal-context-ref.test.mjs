@@ -97,6 +97,12 @@ test('context_ref accepts the /context/ form and pasted Context4 URLs', async ()
 
   const urlContext = await makeGoal({ context_ref: 'https://context4.ai/p/slava/context/tenon-onboarding/' });
   assert.equal(urlContext.context_ref, 'slava/tenon-onboarding');
+
+  const newHost = await makeGoal({ context_ref: 'https://context4.tenon.page/p/slava/tenon-onboarding' });
+  assert.equal(newHost.context_ref, 'slava/tenon-onboarding');
+
+  const newHostBare = await makeGoal({ context_ref: 'context4.tenon.page/p/slava/context/tenon-onboarding?tab=text' });
+  assert.equal(newHostBare.context_ref, 'slava/tenon-onboarding');
 });
 
 test('context_ref accepts the Context4 viewer URL and normalizes to <login>/<id>', async () => {
@@ -120,6 +126,16 @@ test('context_ref accepts the Context4 viewer URL and normalizes to <login>/<id>
     context_ref: 'context4.ai/view-context?id=tenon-onboarding&owner=slava',
   });
   assert.equal(bare.context_ref, 'slava/tenon-onboarding');
+
+  const newHost = await makeGoal({
+    context_ref: 'https://context4.tenon.page/view-context?id=tenon-onboarding&owner=slava',
+  });
+  assert.equal(newHost.context_ref, 'slava/tenon-onboarding');
+
+  const newHostWww = await makeGoal({
+    context_ref: 'https://www.context4.tenon.page/view-context?owner=slava&id=tenon-onboarding',
+  });
+  assert.equal(newHostWww.context_ref, 'slava/tenon-onboarding');
 });
 
 test('context_ref shape validation rejects malformed values without writing', async () => {
@@ -138,6 +154,9 @@ test('context_ref shape validation rejects malformed values without writing', as
     'https://context4.ai/view-context?owner=slava&id=',
     'https://context4.ai/view-context?owner=slava&id=tenon%20onboarding',
     'https://context4.ai/view-context/extra?owner=slava&id=tenon-onboarding',
+    'https://context4.tenon.page/not-a-pack/slava/tenon-onboarding',
+    'https://context4.tenon.page/view-context?id=tenon-onboarding',
+    'https://context4.tenon.page/view-context?owner=slava',
     'x'.repeat(201),
     'slava/' + 'x'.repeat(195),
   ];

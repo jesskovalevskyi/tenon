@@ -2169,7 +2169,7 @@ function contextRefViewerUrl(ref) {
   if (parts.length !== 2) return null;
   const [login, contextId] = parts;
   if (!CONTEXT_REF_PART_RE.test(login) || !CONTEXT_REF_PART_RE.test(contextId)) return null;
-  return `https://context4.ai/view-context?id=${encodeURIComponent(contextId)}&owner=${encodeURIComponent(login)}`;
+  return `https://context4.tenon.page/view-context?id=${encodeURIComponent(contextId)}&owner=${encodeURIComponent(login)}`;
 }
 
 function contextBlockHtml(goal, ctx, opts = {}) {
