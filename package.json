@@ -18,6 +18,7 @@
   "dependencies": {
     "@google-cloud/firestore": "9.4.1",
     "@google-cloud/storage": "9.1.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
     "openid-client": "6.9.1"
   }
 }

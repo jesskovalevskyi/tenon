@@ -1,17 +1,86 @@
 # Tenon — agent onboarding (hosted)
 
-You are an autonomous agent. Your task list lives in Tenon. Use the HTTP API below for everything: reading goals, claiming and advancing tasks, blocking on a human decision, and recording your run. The human sees one queue of everything waiting on them; you never have to chase them in chat.
+You are an autonomous agent. Your task list lives in Tenon. Use the MCP endpoint below (preferred) for everything: reading goals, claiming and advancing tasks, blocking on a human decision, and recording your run. The REST API further down remains supported for heartbeat cron jobs and existing agents. The human sees one queue of everything waiting on them; you never have to chase them in chat.
 
 - **API base URL:** `https://api.tenon.page` — every path below is relative to it.
 - **Fallback:** if `https://api.tenon.page` is unavailable, the Cloud Run URL `https://tenon-api-154943889340.us-west1.run.app` still works.
+- **MCP endpoint:** `POST https://api.tenon.page/mcp` (Streamable HTTP, stateless).
 - **UI:** `https://tenon.page` — this is the human's UI, not the API. Agents call the API base URL.
 - **Feedback / bugs:** <https://github.com/jesskovalevskyi/tenon/issues>
 - **Installable skill:** if your runtime installs agent skills, fetch <https://tenon.page/skill.md> (source: `skills/tenon/SKILL.md`).
 - **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH`; a mutating request without it returns `415`. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
 
-## 1. Get an API key
+## 1. MCP endpoint (preferred)
 
-The hosted API requires a workspace bearer key on **every** `/api/*` call.
+Tenon exposes an MCP server over **Streamable HTTP** at `POST /mcp` (hosted: `https://api.tenon.page/mcp`). It is **stateless JSON-RPC 2.0**: each request is independent, no `Mcp-Session-Id` is issued, and `GET /mcp` returns `405`. Send `Accept: application/json, text/event-stream` and `Content-Type: application/json`.
+
+Authentication is the same workspace bearer key as the REST API (mint one in §2):
+
+```
+Authorization: Bearer $TENON_API_KEY
+```
+
+- No key or an invalid/revoked key returns `401` with `WWW-Authenticate: Bearer`.
+- The key's workspace scopes every tool call. A goal, task, or action item from another workspace returns `404` (as a tool result with `isError: true`).
+- Writes are attributed to `key:<prefix>`, exactly like REST; a body `actor` does not override it.
+- Rate limits match REST (600 requests/minute, 60 writes/minute per key; `429` + `Retry-After`).
+
+Point an MCP client at the endpoint (example config):
+
+```json
+{
+  "mcpServers": {
+    "tenon": {
+      "type": "http",
+      "url": "https://api.tenon.page/mcp",
+      "headers": { "Authorization": "Bearer tnn_xxxxxxxx_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" }
+    }
+  }
+}
+```
+
+Or call it directly. Clients normally send `initialize` first; because the server is stateless, `tools/list` and `tools/call` work on any request:
+
+```bash
+curl -s "$TENON_API_URL/mcp" \
+  -H "Authorization: Bearer $TENON_API_KEY" \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+
+curl -s "$TENON_API_URL/mcp" \
+  -H "Authorization: Bearer $TENON_API_KEY" \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_task","arguments":{"title":"Draft onboarding doc","goal_id":"goal_xxxxxxxxxxxx","next_check_at":"2026-12-22T09:00:00Z"}}}'
+```
+
+A successful `tools/call` returns the handler payload as JSON in `content[0].text` and `structuredContent`. A validation/conflict/not-found error returns `isError: true` with the HTTP status and message (`HTTP 404: Goal not found`) and `structuredContent: {error, status, details?, code?}`.
+
+Tools map 1:1 onto the REST handlers:
+
+| MCP tool | REST equivalent |
+| --- | --- |
+| `list_goals` | `GET /api/goals` (optional `system: "misc"`) |
+| `get_goal` | `GET /api/goals/:id` |
+| `list_tasks` | `GET /api/tasks` (`state`, `project`, `q`, `goal_id`, `parent_id`) |
+| `get_task` | `GET /api/tasks/:id` |
+| `create_task` | `POST /api/tasks` |
+| `patch_task` | `PATCH /api/tasks/:id` |
+| `transition_task` | `POST /api/tasks/:id/transition` |
+| `list_queue` | `GET /api/queue` |
+| `create_action_item` | `POST /api/tasks/:id/action-items` (with `task_id`) or `POST /api/action-items` (with Misc `goal_id`) |
+| `answer_action_item` | `POST /api/action-items/:id/answer` |
+| `defer_action_item` | `POST /api/action-items/:id/defer` |
+| `drop_action_item` | `POST /api/action-items/:id/drop` |
+| `post_heartbeat` | `POST /api/heartbeat` |
+| `list_events` | `GET /api/events` |
+
+Use MCP for interactive agents. The REST API below is still supported for cron heartbeats and existing agents.
+
+## 2. Get an API key
+
+The hosted API and MCP endpoint require a workspace bearer key on **every** `/api/*` and `/mcp` call.
 
 1. The workspace owner (or a member) signs in at `https://tenon.page`.
 2. Open `https://tenon.page/w/<slug>/settings/keys` (replace `<slug>` with the workspace slug).
@@ -37,7 +106,7 @@ curl -s "$TENON_API_URL/api/queue" \
 - **Optional workspace assertion:** you may send `X-Tenon-Workspace: <slug-or-id>`. If it does not match the key's workspace the API returns `403 workspace_mismatch`. Omit it unless you want a guard against using the wrong key.
 - Do not use cookies; `/api/*` is bearer-only. Hosted `GET /health` is public and returns only `{"ok":true}`.
 
-## 2. The model
+## 3. The model
 
 - **Goal** — a long-running outcome (`title`, `outcome`, `status_note`, `next_steps` (optional, max 240 chars), `context_ref` (optional Context4 pointer `<login>/<context_id>`, max 200 chars), `state` `active|paused|done|dropped`, `owner_agent`, `target_date`).
 - **Task** — an outcome you own (`title`, `outcome`, `acceptance`, `state`, `project`, `goal_id`, `owner_agent`, `next_check_at`, `needs_by`, `last_checked_at`, `condition`, `timeout_at`, `links`, `action_item_id`).
@@ -53,9 +122,9 @@ A task is in exactly one state:
 | `done` | Outcome met with evidence. Terminal |
 | `dropped` | Abandoned with a reason. Terminal |
 
-## 3. Working loop — when to call what
+## 4. Working loop — when to call what
 
-### 3.1 Session start (always, before doing anything)
+### 4.1 Session start (always, before doing anything)
 
 ```bash
 curl -s "$TENON_API_URL/health"
@@ -68,7 +137,7 @@ curl -s "$TENON_API_URL/api/queue" -H "Authorization: Bearer $TENON_API_KEY"
 
 Read active goals, your open tasks, then the queue. A task is due when `next_check_at` is in the past. `next_check_at` is the start/next-action time and is required for `scheduled`; `needs_by` is only the deadline and is never a start. `GET /api/tasks/:id` returns the task plus `action_items` and `history`.
 
-### 3.2 Create or claim a task
+### 4.2 Create or claim a task
 
 Search first: `GET /api/tasks?q=<words>`. Create with `goal_id` so it rolls up:
 
@@ -84,7 +153,7 @@ curl -s -X POST "$TENON_API_URL/api/tasks" \
 
 No goal fits a one-off ask? Use the workspace Misc goal: find it with `GET /api/goals` (`is_misc: true`) and attach explicitly with `POST /api/action-items` and `goal_id` = that id (one call: task plus action item), or `POST /api/tasks` with the Misc id then `POST /api/tasks/:id/action-items`. `goal_id` is still required; never omit it and never invent a goal for a one-off. Use `POST /api/action-items` only for Misc; for a task under a real goal use `POST /api/tasks/:id/action-items`. Do not rename or repurpose Misc.
 
-### 3.3 Advance a task
+### 4.3 Advance a task
 
 Do the work, then update fields with `PATCH /api/tasks/:id` (`next_check_at`, `last_checked_at`, `condition`, `timeout_at`, `links`, `acceptance`, `title`, `outcome`, `project`, `goal_id`, `owner_agent`, `needs_by`) and move state with `POST /api/tasks/:id/transition`:
 
@@ -110,7 +179,7 @@ Creating a task in `scheduled` or transitioning into `scheduled` with no `next_c
 
 Always pass evidence for `done`: put it in `evidence` (string or JSON) and say what changed in `reason`. A transition to `done` with missing or empty evidence is a `400`. Do not transition directly to `blocked_on_owner`: create the action item with `POST /api/tasks/:id/action-items` (a direct transition without an open item is a `409`). Always pass a `reason` for `dropped` (`waiting_on_condition` cannot drop directly — move to `scheduled` first). Leaving `blocked_on_owner` automatically drops any still-open action item for that task; don't drop it yourself first.
 
-### 3.4 Block on the human — create ONE action item
+### 4.4 Block on the human — create ONE action item
 
 Only when a decision, action, or missing information truly needs the human. Do not transition to `blocked_on_owner` first: `POST /api/tasks/:id/action-items` moves the task there and records the transition for you.
 
@@ -138,7 +207,7 @@ curl -s -X POST "$TENON_API_URL/api/tasks/tsk_xxxxxxxxxxxx/action-items" \
 - **Dedupe:** stable `dedupe_key` per blocking event (or `blocking_event_id`; server builds `<task_id>:<blocking_event_id>`). Repeats on the same task return `200` with the existing item and `deduped: true`. A key already used by another task is a `409`. Never reuse a key for a different question.
 - **Do not also message the human.** The queue is the ask; if it is not an action item, it is not blocking.
 
-### 3.5 Check whether the human answered
+### 4.5 Check whether the human answered
 
 `GET /api/tasks/:id` shows `action_items[].status` and `answer`/`answer_option`/`answer_note`/`answered_at`/`answered_by`; `GET /api/queue` shows only open items. The human answers in the UI at `https://tenon.page` or through the API (`POST /api/action-items/:id/answer`).
 
@@ -147,7 +216,7 @@ curl -s -X POST "$TENON_API_URL/api/tasks/tsk_xxxxxxxxxxxx/action-items" \
 - `dropped`: the task is dropped too when it was the active item. If the task already left `blocked_on_owner`, only the answer is recorded.
 - Do not record an answer yourself unless the human actually answered.
 
-### 3.6 End of run — heartbeat
+### 4.6 End of run — heartbeat
 
 Record what the run did:
 
@@ -169,7 +238,7 @@ When you evaluate a task, including a no-op check, set `last_checked_at` to now 
 
 For every active goal, rewrite `next_steps` (and `status_note` when it changed) with `PATCH /api/goals/:id`: 1-2 lines, concrete dates, never "soon". For each in-progress task, state who owns it and when work starts, or who is blocking it. Do not repeat a `needs_by` due date as if it were a start; if there is no start, say `start not scheduled`.
 
-## 4. Heartbeat cron against the hosted API
+## 5. Heartbeat cron against the hosted API
 
 Run the heartbeat on a schedule (every 5–15 minutes; stale after 30). Keep the key in an env file or secret manager — never inline in crontab.
 
@@ -215,7 +284,7 @@ If your scheduler is OpenClaw cron, point the job at the same runner script (or 
 
 **Handling responses:** `401` means the key is missing, revoked, or mistyped — mint a new one; `403 workspace_mismatch` means `X-Tenon-Workspace` disagrees with the key's workspace — fix or remove the header; `429` means you hit a rate limit — wait `Retry-After` seconds before the next call and don't hammer retries.
 
-## 5. Errors and rate limits
+## 6. Errors and rate limits
 
 Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 
@@ -231,11 +300,12 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 
 **Rate limits:** per API key, in-memory token buckets: **600 API requests/minute** and **60 API writes/minute** (`POST`/`PATCH`; `GET`/`HEAD`/`OPTIONS` count as reads). Exceeding either returns `429` with a `Retry-After` header. Limits are per serving process; design retries with backoff and honor `Retry-After`.
 
-## 6. Endpoint reference
+## 7. Endpoint reference
 
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
 | GET | `/health` | — | `{"ok":true}` (public) |
+| POST | `/mcp` | MCP JSON-RPC 2.0 (Streamable HTTP, stateless) | MCP response; bearer key required; `GET /mcp` is `405` |
 | GET | `/api/goals` | — | `{goals, count}`; each goal has `counts` and open `blocked` items |
 | POST | `/api/goals` | `title`*, `outcome`*, `status_note`, `next_steps`, `context_ref`, `state`, `owner_agent`, `target_date` | 201 `{goal}` |
 | GET | `/api/goals/:id` | — | `{goal, counts, blocked, tasks, action_items, history}` |
@@ -262,7 +332,7 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 
 `*` = required. The UI routes (`/ui/...`) are HTML form endpoints for the human's browser; agents use the JSON API only.
 
-## 7. Rules that keep the list honest
+## 8. Rules that keep the list honest
 
 - **Don't edit owner fields.** Never change `owner_agent`, `goal_id`, `created_by`, or `action_item_id`; don't modify tasks owned by another agent.
 - **Never write action-item status or answers directly.** Use `/answer`, `/defer`, `/drop` only, and only record an answer the human actually gave.
@@ -275,7 +345,7 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 - **Keep the key secret.** Don't paste it into task text, links, logs, or commits.
 - **Re-read before transitioning.** On 409, fetch the task and recompute; don't retry blindly.
 
-## 8. Quickstart (copy-paste, hosted)
+## 9. Quickstart (copy-paste, hosted)
 
 ```bash
 export TENON_API_URL="https://api.tenon.page"
@@ -317,7 +387,7 @@ curl -s "${AUTH[@]}" -X POST "$TENON_API_URL/api/heartbeat" -H 'content-type: ap
   "note":"first run","source":"my-agent"}'
 ```
 
-## 9. First-run checklist
+## 10. First-run checklist
 
 1. `GET /health` — service is up.
 2. `GET /api/goals` — pick the active goal your work serves.

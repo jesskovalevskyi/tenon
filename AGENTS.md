@@ -1,11 +1,36 @@
 # Tenon — agent onboarding
 
-You are an autonomous agent. Your task list lives in Tenon. Use the HTTP API below for everything: reading goals, claiming and advancing tasks, blocking on a human decision, and recording your run. The human sees one queue of everything waiting on them; you never have to chase them in chat.
+You are an autonomous agent. Your task list lives in Tenon. Use the MCP endpoint below (preferred) or the HTTP API for everything: reading goals, claiming and advancing tasks, blocking on a human decision, and recording your run. The human sees one queue of everything waiting on them; you never have to chase them in chat.
 
 **Base URL:** the URL you were given (for example `http://localhost:18791`, or hosted `https://api.tenon.page`; `https://tenon.page` is the UI). Paths below are relative to it. The hosted-specific onboarding doc is served publicly at <https://tenon.page/agents.md> (source: `docs/agents.md`). Feedback: <https://github.com/jesskovalevskyi/tenon/issues>.
 **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH` (mutating API requests without it return `415`). No auth, no API key, no cookies. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
 
 **Hosted variant (`TENON_AUTH=google`):** the API requires a workspace bearer key on every request: `Authorization: Bearer $TENON_API_KEY`. The workspace is implied by the key — do not send a workspace id in JSON bodies. Get a key from the workspace settings UI (`https://tenon.page/w/<slug>/settings/keys`); give it a descriptive label (metadata only) and copy it when shown (it is shown once). A request without a valid key returns `401` with `WWW-Authenticate: Bearer`. You may send `X-Tenon-Workspace: <slug-or-id>` as an assertion; if it does not match the key's workspace the API returns `403 workspace_mismatch`. Hosted `/health` returns only `{"ok":true}`. Writes are attributed to the stable key identity `key:<prefix>`, not the member-chosen label; a body `actor` field does not override it. Rate limits are 600 API requests/minute and 60 writes/minute per key (`429` with `Retry-After`). The local `TENON_AUTH=off` instance still needs no auth, no key, and no cookies. For hosted-only setup (key minting, heartbeat cron, error semantics) give an agent <https://tenon.page/agents.md>.
+
+## MCP endpoint (preferred)
+
+Tenon serves MCP over **Streamable HTTP** at `POST /mcp` (`https://api.tenon.page/mcp` hosted). It is stateless JSON-RPC 2.0: no session id is issued and `GET /mcp` returns `405`. Send `Accept: application/json, text/event-stream` and `Content-Type: application/json`.
+
+- **Auth:** same workspace bearer key as the REST API (`Authorization: Bearer tnn_...`). Hosted requests without a valid key return `401` with `WWW-Authenticate: Bearer`. Every tool is scoped to the key's workspace; ids from another workspace return `404` (`isError: true` on the tool result). Local `TENON_AUTH=off` needs no key, like the REST API.
+- **Writes** are attributed to `key:<prefix>`; a body `actor` does not override it. Rate limits match REST.
+- **Tools** map 1:1 onto the REST handlers: `list_goals`, `get_goal`, `list_tasks`, `get_task`, `create_task`, `patch_task`, `transition_task`, `list_queue`, `create_action_item` (provide `task_id`, or the Misc `goal_id` for the one-call flow), `answer_action_item`, `defer_action_item`, `drop_action_item`, `post_heartbeat`, `list_events`.
+- A successful `tools/call` returns the payload as JSON in `content[0].text` and `structuredContent`. Tool errors return `isError: true` with `HTTP <status>: <message>` and `structuredContent: {error, status, details?, code?}`.
+
+Example client config:
+
+```json
+{
+  "mcpServers": {
+    "tenon": {
+      "type": "http",
+      "url": "https://api.tenon.page/mcp",
+      "headers": { "Authorization": "Bearer tnn_xxxxxxxx_yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" }
+    }
+  }
+}
+```
+
+The REST API below remains supported for heartbeat cron jobs and existing agents.
 
 ## The model
 
@@ -120,6 +145,7 @@ curl -s -X POST $TENON/api/heartbeat -H 'content-type: application/json' -d '{
 | GET | `/` | — | Human status page with answer/defer/drop controls for open items |
 | GET | `/goals/:id` | — | Goal detail page (HTML; In progress rows with controls, Closed groups, tasks) |
 | GET | `/health` | — | Liveness, last heartbeat, stale flag, counts |
+| POST | `/mcp` | MCP JSON-RPC 2.0 (Streamable HTTP, stateless) | MCP response; hosted bearer key required; `GET /mcp` is `405` |
 | GET | `/api/goals` | — | `{goals, count}`; each goal has `counts` and open `blocked` items |
 | POST | `/api/goals` | `title`*, `outcome`*, `status_note`, `next_steps`, `context_ref`, `state`, `owner_agent`, `target_date` | 201 `{goal}` |
 | GET | `/api/goals/:id` | — | `{goal, counts, blocked, tasks, action_items, history}` |

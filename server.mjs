@@ -63,6 +63,7 @@ import {
   newOidcState,
   newOidcNonce,
 } from './lib/oidc.mjs';
+import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
   SERVICE_VERSION,
   STATES,
@@ -5587,7 +5588,7 @@ async function authenticateApiKey(req) {
   return key;
 }
 
-async function handleHostedApi(req, res, url, seg, method) {
+async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) {
   // Per-IP failed-auth budget is checked before any Firestore read so bogus keys
   // cannot amplify reads.
   const ip = clientIp(req, { trustProxy: TRUST_PROXY });
@@ -5608,7 +5609,10 @@ async function handleHostedApi(req, res, url, seg, method) {
     res.setHeader('Retry-After', String(reqLimit.retryAfter));
     throw new HttpError(429, 'Rate limit exceeded', { retry_after: reqLimit.retryAfter }, 'rate_limited');
   }
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+  const isWrite = countWrite === undefined
+    ? !['GET', 'HEAD', 'OPTIONS'].includes(method)
+    : countWrite;
+  if (isWrite) {
     const writeLimit = apiWriteLimiter.hit(`key:${key.id}`);
     if (!writeLimit.allowed) {
       res.setHeader('Retry-After', String(writeLimit.retryAfter));
@@ -5631,7 +5635,17 @@ async function handleHostedApi(req, res, url, seg, method) {
   const ws = store.forWorkspace(workspace.id);
   // Stable, non-user-chosen key identity; the label is metadata only.
   const actorOverride = `key:${key.prefix || key.id}`;
+  return { key, workspace, ws, actorOverride };
+}
+
+async function handleHostedApi(req, res, url, seg, method) {
+  const { ws, workspace, actorOverride } = await authorizeHostedApiRequest(req, res, method);
   await dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride });
+}
+
+async function handleHostedMcp(req, res, method) {
+  const { key, ws, actorOverride } = await authorizeHostedApiRequest(req, res, method, { countWrite: false });
+  await handleMcp(req, res, method, { ws, actorOverride, key });
 }
 
 async function handleHosted(req, res, url, seg, method) {
@@ -5698,6 +5712,13 @@ async function handleHosted(req, res, url, seg, method) {
   // API is bearer-only; never accept the session cookie here.
   if (seg[0] === 'api') {
     await handleHostedApi(req, res, url, seg, method);
+    return;
+  }
+
+  // MCP endpoint is bearer-only too; POST only (stateless Streamable HTTP).
+  if (seg.length === 1 && seg[0] === 'mcp') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    await handleHostedMcp(req, res, method);
     return;
   }
 
@@ -5775,6 +5796,118 @@ async function readApiBody(req, actorOverride) {
     body.created_by = actorOverride;
   }
   return body;
+}
+
+function mcpQueryUrl(params = {}) {
+  const sp = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value === undefined) continue;
+    sp.set(key, value === null ? 'null' : String(value));
+  }
+  const url = new URL('http://mcp.local/');
+  url.search = sp.toString();
+  return url;
+}
+
+function mcpApiBody(args, actorOverride) {
+  const body = { ...(args || {}) };
+  if (actorOverride) {
+    body.actor = actorOverride;
+    body.answered_by = actorOverride;
+    body.created_by = actorOverride;
+  }
+  return body;
+}
+
+// Tools map 1:1 onto the REST core handlers; no business logic lives here.
+function mcpToolHandlers(ws, actorOverride) {
+  return {
+    list_goals: (args) => handleListGoals(ws, mcpQueryUrl({ system: args.system })),
+    get_goal: (args) => handleGetGoal(ws, args.id),
+    list_tasks: (args) => handleListTasks(ws, mcpQueryUrl({
+      state: args.state,
+      project: args.project,
+      q: args.q,
+      goal_id: args.goal_id,
+      parent_id: args.parent_id,
+    })),
+    get_task: (args) => handleGetTask(ws, args.id),
+    create_task: (args) => handleCreateTask(ws, mcpApiBody(args, actorOverride)),
+    patch_task: (args) => {
+      const { id, ...rest } = args;
+      return handlePatchTask(ws, id, mcpApiBody(rest, actorOverride));
+    },
+    transition_task: (args) => {
+      const { id, ...rest } = args;
+      return handleTransition(ws, id, mcpApiBody(rest, actorOverride));
+    },
+    list_queue: (args) => handleQueue(ws, mcpQueryUrl({
+      project: args.project,
+      filter: args.filter,
+    })),
+    create_action_item: async (args) => {
+      const { task_id: taskId, goal_id: goalId, ...rest } = args;
+      if (taskId && goalId) {
+        throw new HttpError(400, 'Provide task_id or goal_id, not both');
+      }
+      if (taskId) {
+        const result = await handleCreateActionItem(ws, taskId, mcpApiBody(rest, actorOverride));
+        return result.payload;
+      }
+      if (goalId) {
+        const result = await handleCreateMiscActionItem(
+          ws,
+          mcpApiBody({ ...rest, goal_id: goalId }, actorOverride)
+        );
+        return result.payload;
+      }
+      throw new HttpError(400, 'task_id or goal_id is required');
+    },
+    answer_action_item: (args) => {
+      const { id, ...rest } = args;
+      return handleAnswerActionItem(ws, id, mcpApiBody(rest, actorOverride));
+    },
+    defer_action_item: (args) => {
+      const { id, ...rest } = args;
+      return handleDeferActionItem(ws, id, mcpApiBody(rest, actorOverride));
+    },
+    drop_action_item: (args) => {
+      const { id, ...rest } = args;
+      return handleDropActionItem(ws, id, mcpApiBody(rest, actorOverride));
+    },
+    post_heartbeat: (args) => handlePostHeartbeat(ws, mcpApiBody(args, actorOverride)),
+    list_events: (args) => handleEvents(ws, mcpQueryUrl({
+      task_id: args.task_id,
+      type: args.type,
+      limit: args.limit,
+    })),
+  };
+}
+
+async function handleMcp(req, res, method, { ws, actorOverride = null, key = null }) {
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  checkSameOrigin(req);
+  requireJsonContentType(req);
+  const body = await readBody(req);
+  if (key) {
+    const toolName = body && body.method === 'tools/call' && body.params
+      ? body.params.name
+      : null;
+    if (toolName && MCP_WRITE_TOOLS.has(toolName)) {
+      const writeLimit = apiWriteLimiter.hit(`key:${key.id}`);
+      if (!writeLimit.allowed) {
+        res.setHeader('Retry-After', String(writeLimit.retryAfter));
+        throw new HttpError(429, 'Write rate limit exceeded', { retry_after: writeLimit.retryAfter }, 'rate_limited');
+      }
+    }
+  }
+  await serveMcpRequest({
+    req,
+    res,
+    parsedBody: body,
+    handlers: mcpToolHandlers(ws, actorOverride),
+    serverInfo: { name: 'tenon', version: SERVICE_VERSION },
+  });
 }
 
 async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null }) {
@@ -6117,10 +6250,13 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (SURFACE === 'api' && !(seg[0] === 'api' || (seg.length === 1 && seg[0] === 'health'))) {
+    if (SURFACE === 'api' && !(
+      seg[0] === 'api' ||
+      (seg.length === 1 && (seg[0] === 'health' || seg[0] === 'mcp'))
+    )) {
       throw new HttpError(404, 'Not found');
     }
-    if (SURFACE === 'ui' && seg[0] === 'api') {
+    if (SURFACE === 'ui' && (seg[0] === 'api' || (seg.length === 1 && seg[0] === 'mcp'))) {
       throw new HttpError(404, 'Not found');
     }
 
@@ -6130,6 +6266,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     const { ws, workspace } = await resolveRequestWorkspace(req);
+
+    if (seg.length === 1 && seg[0] === 'mcp') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleMcp(req, res, method, { ws, actorOverride: null, key: null });
+      return;
+    }
 
     if (seg[0] === 'attachments' && seg.length === 2) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');

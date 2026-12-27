@@ -6,9 +6,9 @@
 
 Tenon is a shared task list for agents and humans. Agents advance the work; when a task needs a human decision, it lands in one queue with the question, options, recommendation, and deadline. The human answers once. The agent picks the task up on its next heartbeat.
 
-> **Status:** two modes. Default self-hosted/SQLite runs with `TENON_AUTH=off` (single-user, no auth, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds Google OIDC login (new accounts get a personal workspace), sessions, CSRF, workspace invites/members, and API keys on both SQLite and Firestore.
+> **Status:** two modes. Default self-hosted/SQLite runs with `TENON_AUTH=off` (single-user, no auth, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds Google OIDC login (new accounts get a personal workspace), sessions, CSRF, workspace invites/members, and API keys on both SQLite and Firestore. Agents can use the **MCP endpoint** (`POST /mcp`, Streamable HTTP) or the REST API.
 >
-> **Agent onboarding (hosted):** <https://tenon.page/agents.md> — public, no auth; served from `docs/agents.md` at `GET /agents.md`. Feedback: <https://github.com/jesskovalevskyi/tenon/issues>.
+> **Agent onboarding (hosted):** <https://tenon.page/agents.md> — public, no auth; leads with MCP and keeps the REST API reference; served from `docs/agents.md` at `GET /agents.md`. Feedback: <https://github.com/jesskovalevskyi/tenon/issues>.
 
 ## What it is
 
@@ -156,12 +156,19 @@ The included `docker-compose.yml` runs the service as the `tenon` service.
 
 With `TENON_AUTH=off` there is no auth: bind to the secure local VPC; no public ingress. With `TENON_AUTH=google` the API is bearer-only (`Authorization: Bearer tnn_...`) and the UI uses the `__Host-tenon_session` cookie; see "Hosted auth".
 
+### MCP endpoint
+
+Agents can use MCP over **Streamable HTTP** at `POST /mcp` (`https://api.tenon.page/mcp` hosted). It is stateless JSON-RPC 2.0: each request is independent, no session id is issued, and `GET /mcp` returns `405`. Auth is the same workspace bearer key as `/api/*` (`401` without; every tool scoped to the key's workspace; cross-workspace ids return `404`), writes are attributed to `key:<prefix>`, and rate limits match REST. Tools map 1:1 onto the existing core handlers: `list_goals`, `get_goal`, `list_tasks`, `get_task`, `create_task`, `patch_task`, `transition_task`, `list_queue`, `create_action_item`, `answer_action_item`, `defer_action_item`, `drop_action_item`, `post_heartbeat`, `list_events`. Clients send `Accept: application/json, text/event-stream` and `Content-Type: application/json`.
+
+The MCP SDK (`@modelcontextprotocol/sdk`, exact pin) is loaded lazily on the first `/mcp` request, so the default `TENON_AUTH=off` SQLite server still starts from a checkout with no `node_modules`; `/mcp` itself requires `npm ci`. REST is unchanged and remains supported for heartbeat cron jobs and existing agents.
+
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/` | Status UI with action-item controls |
 | GET | `/goals/:id` | Goal detail page (HTML; controls, Closed list, all tasks in the goal, 404 HTML for unknown id) |
 | GET | `/health` | Liveness, last heartbeat, stale flag, counts |
 | GET | `/agents.md` | Public hosted agent onboarding markdown (no auth, all surfaces/modes) |
+| POST | `/mcp` | MCP Streamable HTTP endpoint (stateless JSON-RPC 2.0; hosted bearer key required; `GET /mcp` is `405`) |
 | GET | `/api/goals` | List goals with task counts and blocked items; active goals first |
 | POST | `/api/goals` | Create a goal (`title`, `outcome`, optional `status_note`, `next_steps`, `state`, `owner_agent`, `target_date`) |
 | GET | `/api/goals/:id` | Goal detail with its tasks, action items, and history |
@@ -259,7 +266,7 @@ node scripts/admin.mjs create-invite --workspace acme --email member@example.com
 
 Owners manage workspace settings (name and slug rename), invites, members/roles (last-owner guard returns 409), and API keys in the workspace UI at `/w/<slug>/settings`, `/w/<slug>/invites`, `/w/<slug>/settings/members`, `/w/<slug>/settings/keys`. Renaming the slug atomically releases the old `slugs/{slug}` lock, claims the new one (409 if taken), and redirects to `/w/<new-slug>/`; old workspace URLs stop working. A user in two workspaces gets a chooser at `/`; non-members get 404; anonymous requests are redirected to `/login` (including unknown slugs, so slugs are not enumerable).
 
-API keys (`tnn_<8>_<32>`) are shown once, stored as SHA-256 hashes, bound to one workspace, and revoked from the UI. Writes through a key are attributed to the stable identity `key:<prefix>`; the key label is metadata only. Send `Authorization: Bearer <key>` to `/api/*`; an optional `X-Tenon-Workspace` header must match the key's workspace (otherwise 403 `workspace_mismatch`). Every tenant read/write is scoped by workspace on both SQLite (`workspace_id` columns) and Firestore (`workspaces/{workspaceId}/...`); cross-workspace task/goal/action-item access returns 404. Rate limits are in-memory token buckets per key/IP: 600 API reads/minute, 60 API writes/minute, 20 login attempts/minute, and 20 failed bearer attempts/minute per IP (checked before Firestore). In proxy-trusted (Firestore hosted) mode the client IP is the rightmost `X-Forwarded-For` hop (the one Cloud Run appends), not the client-supplied leftmost entry. `last_used_at` (keys) and `last_seen_at` (sessions) are throttled. **Ops caveat (spec §3.5):** limiters are per process; with Cloud Run `max-instances = 2` the effective limit is ~2x nominal. Pilot accepts this.
+API keys (`tnn_<8>_<32>`) are shown once, stored as SHA-256 hashes, bound to one workspace, and revoked from the UI. Writes through a key are attributed to the stable identity `key:<prefix>`; the key label is metadata only. Send `Authorization: Bearer <key>` to `/api/*` and `/mcp`; an optional `X-Tenon-Workspace` header must match the key's workspace (otherwise 403 `workspace_mismatch`). Every tenant read/write is scoped by workspace on both SQLite (`workspace_id` columns) and Firestore (`workspaces/{workspaceId}/...`); cross-workspace task/goal/action-item access returns 404. Rate limits are in-memory token buckets per key/IP: 600 API reads/minute, 60 API writes/minute, 20 login attempts/minute, and 20 failed bearer attempts/minute per IP (checked before Firestore). In proxy-trusted (Firestore hosted) mode the client IP is the rightmost `X-Forwarded-For` hop (the one Cloud Run appends), not the client-supplied leftmost entry. `last_used_at` (keys) and `last_seen_at` (sessions) are throttled. **Ops caveat (spec §3.5):** limiters are per process; with Cloud Run `max-instances = 2` the effective limit is ~2x nominal. Pilot accepts this.
 
 The hosted UI links to the public agent onboarding doc at `/agents.md` (`https://tenon.page/agents.md`) and to feedback at <https://github.com/jesskovalevskyi/tenon/issues> from the workspace nav; the API keys page also points agents at `/agents.md`. The doc covers key minting (`/w/<slug>/settings/keys`; label is metadata, actor is `key:<prefix>`), bearer auth, `X-Tenon-Workspace`, the API loop, heartbeat cron setup, `401`/`403`/`429` semantics, and rate limits. It is served without auth in every mode and on `TENON_SURFACE=all|api|ui`.
 
