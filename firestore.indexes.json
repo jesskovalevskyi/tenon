@@ -52,6 +52,10 @@
       { "fieldPath": "workspace_id", "order": "ASCENDING" },
       { "fieldPath": "created_at", "order": "DESCENDING" } ] },
 
+    { "collectionGroup": "workforce_webhook_deliveries", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "workspace_id", "order": "ASCENDING" },
+      { "fieldPath": "status", "order": "ASCENDING" } ] },
+
     { "collectionGroup": "audit_events", "queryScope": "COLLECTION", "fields": [
       { "fieldPath": "workspace_id", "order": "ASCENDING" },
       { "fieldPath": "created_at", "order": "DESCENDING" } ] },
@@ -66,6 +70,14 @@
       "fieldPath": "user_id",
       "indexes": [
         { "order": "ASCENDING", "queryScope": "COLLECTION_GROUP" }
+      ]
+    },
+    {
+      "collectionGroup": "workforce_rate_limits",
+      "fieldPath": "expiresAt",
+      "ttl": true,
+      "indexes": [
+        { "order": "ASCENDING", "queryScope": "COLLECTION" }
       ]
     }
   ]

@@ -14,6 +14,7 @@
 //      WORKFORCE_SURFACE=all|api|ui (default all).
 
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import {
@@ -26,7 +27,6 @@ import {
   csrfMatches,
   safeEqual,
   clientIp,
-  TokenBucketLimiter,
   emailFingerprint,
   generateApiKey,
   hashApiKey,
@@ -72,6 +72,51 @@ import {
   argsDigest,
   negotiateProtocolVersion,
 } from '../lib/workforce-keyed-mcp.mjs';
+import {
+  STALE_AFTER_MINUTES,
+  PULL_INTERVAL_SECONDS,
+} from '../lib/workforce-lifecycle.mjs';
+import {
+  normalizeWebhookUrl,
+  assertWebhookTargetAllowed,
+  pinnedLookup,
+  normalizeWebhookEvents,
+  normalizeWebhookDescription,
+  deriveWebhookSecret,
+  webhookEventAllowed,
+  signWebhookPayload,
+  webhookBackoffMs,
+  buildWebhookEvent,
+  WEBHOOK_SIGNATURE_HEADER,
+  WEBHOOK_EVENT_HEADER,
+  WEBHOOK_DELIVERY_HEADER,
+  WEBHOOK_TIMESTAMP_HEADER,
+  WEBHOOK_MAX_ATTEMPTS,
+} from '../lib/workforce-webhooks.mjs';
+import { buildWorkResponse } from '../lib/workforce-tasklink.mjs';
+import {
+  OAUTH_SCOPES,
+  OAUTH_DEFAULT_SCOPE,
+  OAUTH_WRITE_SCOPE,
+  CLIENT_TTL_SECONDS,
+  CODE_TTL_SECONDS,
+  CONSENT_TTL_SECONDS,
+  CONSENT_COOKIE,
+  normalizeOAuthScopes,
+  scopeString,
+  tokenHasScope,
+  validateRedirectUri,
+  redirectHost,
+  verifyPkce,
+  oauthClientOut,
+  consentSecret,
+  makeConsentToken,
+  verifyConsentToken,
+  randomOpaque,
+  sha256,
+  ttlForScopes,
+  nowSeconds,
+} from '../lib/workforce-oauth.mjs';
 
 const PORT = Number(process.env.PORT || 18800);
 const DB_PATH = process.env.WORKFORCE_DB || '/data/workforce.sqlite';
@@ -128,6 +173,11 @@ const TRUST_PROXY = STORE_KIND === 'firestore';
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_TOUCH_MS = 60 * 60 * 1000;
+const WEBHOOK_MASTER_SECRET = process.env.WORKFORCE_WEBHOOK_SECRET
+  || process.env.WORKFORCE_SESSION_SECRET
+  || (process.env.WORKFORCE_DEV_INSECURE === '1' ? 'dev-webhook-secret' : null);
+const WEBHOOK_INTERVAL_MS = Math.max(50, Number(process.env.WORKFORCE_WEBHOOK_INTERVAL_MS || 5000));
+const WEBHOOK_BACKOFF_MS = Math.max(10, Number(process.env.WORKFORCE_WEBHOOK_BACKOFF_MS || 1000));
 
 if (AUTH_ON && SURFACE !== 'api') {
   const missing = [];
@@ -150,11 +200,48 @@ const store = STORE_KIND === 'firestore'
 await store.init();
 await store.ensureDefaultWorkspace();
 
-const loginLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
-const apiRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 600 });
-const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
-const keyReadLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 120 });
-const keyFailedAuthLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
+// Shared fixed-window counters in the store (SQLite table / Firestore
+// collection) so limits hold across Cloud Run instances and across token
+// rotation. Keys are stable identities (user, session, key prefix, IP, client).
+function sharedLimiter({ windowMs, max }) {
+  return {
+    windowMs,
+    max,
+    hit: (key) => store.hitRateLimit({ key, windowMs, max, now: nowIso() }),
+    peek: (key) => store.peekRateLimit({ key, windowMs, max, now: nowIso() }),
+  };
+}
+
+const loginLimiter = sharedLimiter({ windowMs: 60_000, max: 20 });
+const apiRequestLimiter = sharedLimiter({ windowMs: 60_000, max: 600 });
+const apiWriteLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const keyReadLimiter = sharedLimiter({ windowMs: 60_000, max: 120 });
+const keyWriteLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const keyFailedAuthLimiter = sharedLimiter({ windowMs: 60_000, max: 20 });
+const oauthReadLimiter = sharedLimiter({ windowMs: 60_000, max: 120 });
+const oauthWriteLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const mcpUserLimiter = sharedLimiter({ windowMs: 60_000, max: 300 });
+const oauthRegisterLimiter = sharedLimiter({ windowMs: 60_000, max: 20 });
+const oauthTokenClientLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const oauthTokenIpLimiter = sharedLimiter({ windowMs: 60_000, max: 120 });
+const oauthRevokeLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const WEBHOOK_MAX_PER_WORKSPACE = 10;
+const WEBHOOK_FETCH_LIMIT = 200;
+// Kept below the global fetch window so a single tenant cannot fill it.
+const WEBHOOK_MAX_PENDING_PER_WORKSPACE = 100;
+const WEBHOOK_TIMEOUT_MS = Math.max(250, Number(process.env.WORKFORCE_WEBHOOK_TIMEOUT_MS || 3000));
+const WEBHOOK_WORKER_CONCURRENCY = 4;
+const WEBHOOK_MAX_PER_WORKSPACE_PER_TICK = 10;
+// Upper bound for one worker tick so a single slow/stalled endpoint cannot
+// hold webhookWorkerBusy and starve every tenant's deliveries.
+const WEBHOOK_TICK_TIMEOUT_MS = (() => {
+  const configured = Number(process.env.WORKFORCE_WEBHOOK_TICK_TIMEOUT_MS);
+  const fallback = WEBHOOK_TIMEOUT_MS + 1000;
+  return Math.max(fallback, Number.isFinite(configured) && configured > 0 ? configured : fallback);
+})();
+const DRIFT_INTERVAL_MS = Math.max(1000, Number(process.env.WORKFORCE_DRIFT_INTERVAL_MS || 60_000));
+const RATE_LIMIT_PRUNE_INTERVAL_MS = Math.max(1000, Number(process.env.WORKFORCE_RATE_LIMIT_PRUNE_INTERVAL_MS || 300_000));
+const OAUTH_AUDIT_WORKSPACE = 'oauth';
 let lastOidcPruneMs = 0;
 
 // --- Small HTTP helpers -----------------------------------------------------
@@ -411,9 +498,9 @@ async function getOidcProvider() {
   });
 }
 
-function rateLimitLogin(req) {
+async function rateLimitLogin(req) {
   const ip = clientIp(req, { trustProxy: TRUST_PROXY });
-  const r = loginLimiter.hit(ip);
+  const r = await loginLimiter.hit(ip);
   if (!r.allowed) {
     const err = new HttpError(429, 'Too many sign-in attempts', { retry_after: r.retryAfter }, 'rate_limited');
     err.headers = { 'retry-after': String(r.retryAfter) };
@@ -432,7 +519,7 @@ function requestMeta(req, res) {
 
 async function writeAudit(workspaceId, {
   actor = null, action, target = null, tool = null, outcome = null,
-  ip = null, requestId = null, argsDigest = null,
+  ip = null, requestId = null, argsDigest = null, clientId = null, clientName = null,
 }) {
   return store.createAuditEvent({
     id: newId('aud'),
@@ -445,27 +532,313 @@ async function writeAudit(workspaceId, {
     ip,
     requestId,
     argsDigest,
+    clientId,
+    clientName,
     now: nowIso(),
   });
 }
+
+// --- Webhooks (HMAC-signed, at-least-once with retries) ---------------------
+
+async function emitWebhookEvent(workspaceId, eventType, data = {}) {
+  if (!WEBHOOK_MASTER_SECRET) return;
+  const webhooks = (await store.listWebhooks(workspaceId))
+    .filter((w) => w.active && webhookEventAllowed(w, eventType))
+    .slice(0, WEBHOOK_MAX_PER_WORKSPACE);
+  if (webhooks.length === 0) return;
+  // Bound the per-workspace backlog so one tenant cannot fill the queue and
+  // starve other tenants' deliveries.
+  if (typeof store.countPendingWebhookDeliveries === 'function') {
+    const pending = await store.countPendingWebhookDeliveries(workspaceId);
+    if (pending + webhooks.length > WEBHOOK_MAX_PENDING_PER_WORKSPACE) return;
+  }
+  const now = nowIso();
+  const eventId = newId('evtwh');
+  const payload = buildWebhookEvent({ eventId, eventType, workspaceId, data, now });
+  for (const hook of webhooks) {
+    await store.createWebhookDelivery({
+      id: newId('whd'),
+      workspaceId,
+      webhookId: hook.id,
+      eventId,
+      eventType,
+      payload,
+      status: 'pending',
+      nextAttemptAt: now,
+      now,
+    });
+  }
+  setImmediate(() => { deliverDueWebhooks().catch(() => {}); });
+}
+
+let webhookWorkerBusy = false;
+// POST with the validated IP pinned as the connection target. Node's HTTP
+// client uses the supplied `lookup` instead of resolving the hostname again,
+// so a DNS answer that changes between validation and connect cannot redirect
+// the request to a private address.
+function postWebhookPinned(url, { headers, body, address, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const mod = target.protocol === 'https:' ? https : http;
+    const hostname = target.hostname.replace(/^\[|\]$/g, '');
+    let settled = false;
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(value);
+    };
+    const req = mod.request({
+      protocol: target.protocol,
+      hostname,
+      port: target.port || undefined,
+      path: `${target.pathname}${target.search}`,
+      method: 'POST',
+      headers: {
+        ...headers,
+        host: target.host,
+        'content-length': Buffer.byteLength(body),
+      },
+      lookup: pinnedLookup(address),
+      servername: target.protocol === 'https:' ? hostname : undefined,
+    }, (res) => {
+      res.resume();
+      res.on('end', () => finish(resolve, { status: res.statusCode }));
+      res.on('error', (err) => finish(reject, err));
+      res.on('aborted', () => finish(reject, new Error('webhook_response_aborted')));
+      res.on('close', () => {
+        if (!res.complete) finish(reject, new Error('webhook_response_incomplete'));
+      });
+    });
+    timer = setTimeout(() => {
+      const err = new Error('webhook_timeout');
+      err.code = 'ETIMEDOUT';
+      finish(reject, err);
+      req.destroy(err);
+    }, timeoutMs);
+    timer.unref?.();
+    req.on('error', (err) => finish(reject, err));
+    req.end(body);
+  });
+}
+
+async function deliverOneWebhook(delivery, { timeoutMs = WEBHOOK_TIMEOUT_MS } = {}) {
+  const hook = await store.getWebhook(delivery.workspace_id, delivery.webhook_id);
+  if (!hook || !hook.active) {
+    await store.updateWebhookDelivery(delivery.id, { status: 'dropped', last_error: 'webhook_inactive' });
+    return;
+  }
+  if (!WEBHOOK_MASTER_SECRET) {
+    await store.updateWebhookDelivery(delivery.id, { status: 'failed', last_error: 'no_signing_secret' });
+    return;
+  }
+  const secret = deriveWebhookSecret(hook.id, WEBHOOK_MASTER_SECRET);
+  const body = JSON.stringify(delivery.payload);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = signWebhookPayload({ secret, timestamp, body });
+  const attempts = Number(delivery.attempts || 0) + 1;
+  let ok = false;
+  let status = null;
+  let error = null;
+  // Re-check the target at delivery time (DNS may have changed) and never
+  // follow redirects, so an attacker cannot bounce to a private address.
+  let pinnedTarget;
+  try {
+    pinnedTarget = await assertWebhookTargetAllowed(hook.url, { allowLoopback: DEV_INSECURE });
+  } catch (err) {
+    await store.updateWebhookDelivery(delivery.id, {
+      status: 'failed',
+      attempts,
+      last_status: null,
+      last_error: String(err?.message || 'blocked_target').slice(0, 200),
+      next_attempt_at: null,
+    });
+    return;
+  }
+  try {
+    const res = await postWebhookPinned(hook.url, {
+      headers: {
+        'content-type': 'application/json',
+        [WEBHOOK_SIGNATURE_HEADER]: signature,
+        [WEBHOOK_EVENT_HEADER]: delivery.event_type,
+        [WEBHOOK_DELIVERY_HEADER]: delivery.id,
+        [WEBHOOK_TIMESTAMP_HEADER]: String(timestamp),
+      },
+      body,
+      address: pinnedTarget.address,
+      timeoutMs,
+    });
+    status = res.status;
+    if (status >= 300 && status < 400) {
+      ok = false;
+      error = `redirect_${status}`;
+    } else {
+      ok = status >= 200 && status < 300;
+      if (!ok) error = `http_${status}`;
+    }
+  } catch (err) {
+    error = String(err?.message || 'fetch_failed').slice(0, 200);
+  }
+  if (ok) {
+    await store.updateWebhookDelivery(delivery.id, {
+      status: 'delivered',
+      attempts,
+      last_status: status,
+      last_error: null,
+      delivered_at: nowIso(),
+      next_attempt_at: null,
+    });
+  } else if (attempts >= WEBHOOK_MAX_ATTEMPTS || String(error || '').startsWith('redirect_')) {
+    await store.updateWebhookDelivery(delivery.id, {
+      status: 'failed',
+      attempts,
+      last_status: status,
+      last_error: error,
+      next_attempt_at: null,
+    });
+  } else {
+    const nextAt = new Date(Date.now() + webhookBackoffMs(attempts, WEBHOOK_BACKOFF_MS)).toISOString();
+    await store.updateWebhookDelivery(delivery.id, {
+      status: 'retry',
+      attempts,
+      last_status: status,
+      last_error: error,
+      next_attempt_at: nextAt,
+    });
+  }
+}
+
+// Fair scheduler: interleave due deliveries across workspaces and cap how many
+// one workspace can take per tick, with bounded concurrency. A tenant with slow
+// endpoints cannot monopolize the worker.
+async function deliverDueWebhooks() {
+  if (webhookWorkerBusy) return;
+  webhookWorkerBusy = true;
+  try {
+    const deadline = Date.now() + WEBHOOK_TICK_TIMEOUT_MS;
+    const due = await store.listDueWebhookDeliveries({
+      now: nowIso(),
+      limit: WEBHOOK_FETCH_LIMIT,
+      perWorkspaceLimit: WEBHOOK_MAX_PER_WORKSPACE_PER_TICK,
+    });
+    if (due.length === 0) return;
+    const byWorkspace = new Map();
+    for (const delivery of due) {
+      const list = byWorkspace.get(delivery.workspace_id) || [];
+      if (list.length < WEBHOOK_MAX_PER_WORKSPACE_PER_TICK) list.push(delivery);
+      byWorkspace.set(delivery.workspace_id, list);
+    }
+    const queues = [...byWorkspace.values()];
+    const selected = [];
+    for (let idx = 0; selected.length < 100; idx += 1) {
+      let added = false;
+      for (const queue of queues) {
+        if (queue[idx]) {
+          selected.push(queue[idx]);
+          added = true;
+        }
+      }
+      if (!added) break;
+    }
+    let next = 0;
+    const workers = Array.from({ length: Math.min(WEBHOOK_WORKER_CONCURRENCY, selected.length) }, async () => {
+      for (;;) {
+        if (Date.now() >= deadline) return;
+        const i = next;
+        next += 1;
+        if (i >= selected.length) return;
+        try {
+          const remaining = Math.max(1, deadline - Date.now());
+          await deliverOneWebhook(selected[i], {
+            timeoutMs: Math.min(WEBHOOK_TIMEOUT_MS, remaining),
+          });
+        } catch {
+          // Keep the worker alive; a later tick retries the row.
+        }
+      }
+    });
+    let tickTimer = null;
+    const tickTimeout = new Promise((resolve) => {
+      tickTimer = setTimeout(() => {
+        console.error('[workforce] webhook tick exceeded its time budget');
+        resolve();
+      }, WEBHOOK_TICK_TIMEOUT_MS + 1000);
+      tickTimer.unref?.();
+    });
+    try {
+      await Promise.race([Promise.all(workers), tickTimeout]);
+    } finally {
+      clearTimeout(tickTimer);
+    }
+  } finally {
+    webhookWorkerBusy = false;
+  }
+}
+
+const webhookTimer = setInterval(() => { deliverDueWebhooks().catch(() => {}); }, WEBHOOK_INTERVAL_MS);
+webhookTimer.unref?.();
+
+// Drift/stale scanning is a write operation, so it runs on a schedule rather
+// than inside read-only status requests. Webhook events raised by the scan are
+// emitted here.
+let driftScanBusy = false;
+async function runScheduledDrift() {
+  if (driftScanBusy) return;
+  if (typeof store.listWorkspaceIds !== 'function') return;
+  driftScanBusy = true;
+  try {
+    const ids = await store.listWorkspaceIds();
+    for (const workspaceId of ids) {
+      try {
+        const wf = store.forWorkspace(workspaceId);
+        const events = await wf.runDriftScan();
+        for (const evt of Array.isArray(events) ? events : []) {
+          await emitWebhookEvent(workspaceId, evt.type, {
+            employee_id: evt.employee_id,
+            ...(evt.data || {}),
+          });
+        }
+      } catch {
+        // One workspace failing must not stop the scan for the rest.
+      }
+    }
+  } finally {
+    driftScanBusy = false;
+  }
+}
+const driftTimer = setInterval(() => { runScheduledDrift().catch(() => {}); }, DRIFT_INTERVAL_MS);
+driftTimer.unref?.();
+
+// Expired fixed-window rate-limit rows are pruned on a schedule (Firestore
+// also has a TTL policy on expiresAt).
+const rateLimitPruneTimer = setInterval(() => {
+  if (typeof store.pruneRateLimits !== 'function') return;
+  Promise.resolve()
+    .then(() => store.pruneRateLimits({ now: nowIso() }))
+    .catch((err) => {
+      console.error('[workforce] rate-limit prune failed:', err && err.message ? err.message : String(err));
+    });
+}, RATE_LIMIT_PRUNE_INTERVAL_MS);
+rateLimitPruneTimer.unref?.();
 
 async function authenticateKeyRequest(req) {
   const ip = clientIp(req, { trustProxy: TRUST_PROXY });
   const failKey = `keyfail:${ip}`;
   // Failed-auth limit is checked before any prefix lookup so a bad key cannot
   // be used to hammer the store.
-  const failState = keyFailedAuthLimiter.peek(failKey);
+  const failState = await keyFailedAuthLimiter.peek(failKey);
   if (!failState.allowed) {
     return { error: 'rate_limited', retryAfter: failState.retryAfter };
   }
   const token = parseBearerToken(req);
   if (!token) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
   const match = WORKFORCE_KEY_RE.exec(token);
   if (!match) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
   const prefix = match[1];
@@ -483,19 +856,19 @@ async function authenticateKeyRequest(req) {
     }
   }
   if (!matched || matched.revoked_at) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
   const workspace = await store.resolveWorkspace(matched.workspace_id);
   if (!workspace) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
   const lastUsedMs = matched.last_used_at ? Date.parse(matched.last_used_at) : 0;
   if (!lastUsedMs || Date.now() - lastUsedMs >= API_KEY_TOUCH_MS) {
     await store.touchApiKey(matched.id, { now: nowIso() });
   }
-  const limited = keyReadLimiter.hit(`key:${matched.prefix}`);
+  const limited = await keyReadLimiter.hit(`key:${matched.prefix}`);
   if (!limited.allowed) return { error: 'rate_limited', retryAfter: limited.retryAfter };
   return { key: matched, workspace, ip };
 }
@@ -506,7 +879,10 @@ function sendBearerAuthFailure(res, { status = 401, retryAfter = null, message =
     sendJson(res, 429, { error: 'Too many requests', retry_after: retryAfter });
     return;
   }
-  res.setHeader('www-authenticate', 'Bearer realm="workforce"');
+  res.setHeader(
+    'www-authenticate',
+    `Bearer realm="workforce", resource_metadata="${oauthResourceMetadataUrl()}"`
+  );
   sendJson(res, status, { error: message });
 }
 
@@ -537,13 +913,14 @@ function keyedEmployeeOut(e) {
 }
 
 async function buildKeyedOrgSnapshot(wf) {
-  const [chart, summary, changes, teams, positions, edges] = await Promise.all([
+  const [chart, summary, changes, teams, positions, edges, contracts] = await Promise.all([
     wf.getChart(),
     wf.getSummary(),
     wf.listSyncChanges({ limit: 100000 }),
     wf.listTeams(),
     wf.listPositions(),
     wf.listReportingEdges(),
+    wf.listContracts(),
   ]);
   const chartEmployees = [
     ...chart.teams.flatMap((t) => t.employees || []),
@@ -578,6 +955,15 @@ async function buildKeyedOrgSnapshot(wf) {
       effective_from: e.effective_from ?? null,
       effective_to: e.effective_to ?? null,
     })),
+    contracts: contracts.map((c) => ({
+      id: c.id,
+      employee_id: c.employee_id,
+      type: c.type,
+      terms_ref: c.terms_ref ?? null,
+      start_date: c.start_date ?? null,
+      end_date: c.end_date ?? null,
+      status: c.status ?? 'active',
+    })),
     cursor: encodeCursor(maxChangeVersion),
     version: summary.version ?? null,
     generated_at: now,
@@ -608,20 +994,12 @@ async function buildKeyedChangeFeed(wf, { cursor = null, limit = 100 } = {}) {
   };
 }
 
-async function buildKeyedSyncStatus(wf) {
-  const summary = await wf.getSummary();
-  const lastSync = summary.last_sync_at ?? null;
-  const lastMs = lastSync ? Date.parse(lastSync) : NaN;
-  const stale = !Number.isFinite(lastMs) || (Date.now() - lastMs) > 15 * 60 * 1000;
-  return {
-    last_synced_at: lastSync,
-    stale,
-    pending_changes: summary.pending_changes ?? 0,
-    drift_count: summary.drift_count ?? 0,
-    alerts: Array.isArray(summary.alerts) ? summary.alerts : [],
-    version: summary.version ?? null,
-    generated_at: nowIso(),
-  };
+async function buildKeyedSyncStatus(wf, workspaceId) {
+  // Read path is pure: no drift scan, no writes, no webhook emission. Drift
+  // runs from the scheduled worker (runScheduledDrift) and write paths.
+  const status = await wf.getSyncStatus({ scan: false });
+  delete status._events;
+  return status;
 }
 
 async function runKeyedTool(name, args, { key, workspace, wf }) {
@@ -640,7 +1018,24 @@ async function runKeyedTool(name, args, { key, workspace, wf }) {
     const limit = clampChangeLimit(args.limit, 100, 200);
     return buildKeyedChangeFeed(wf, { cursor: args.cursor ?? null, limit });
   }
-  if (name === 'get_sync_status') return buildKeyedSyncStatus(wf);
+  if (name === 'get_sync_status') return buildKeyedSyncStatus(wf, workspace.id);
+  if (name === 'submit_sync_report') {
+    const reportArgs = { ...args };
+    delete reportArgs.workspace_id;
+    const result = await wf.applySyncReport(reportArgs, { actor: `key:${key.prefix}` });
+    const events = Array.isArray(result.events) ? result.events : [];
+    delete result.events;
+    for (const evt of events) {
+      await emitWebhookEvent(workspace.id, evt.type, {
+        employee_id: evt.employee_id,
+        ...(evt.data || {}),
+      });
+    }
+    return result;
+  }
+  if (name === 'report_usage') {
+    return wf.recordUsage(args, { actor: `key:${key.prefix}` });
+  }
   throw new HttpError(400, `Unknown tool: ${name}`);
 }
 
@@ -661,13 +1056,129 @@ function toolTextResult(value, { isError = false } = {}) {
   };
 }
 
-async function handleKeyedMcp(req, res, method) {
+async function authenticateMcp(req) {
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const token = parseBearerToken(req);
+  if (!token) return { error: 'unauthorized', ip };
+  if (WORKFORCE_KEY_RE.test(token)) {
+    const auth = await authenticateKeyRequest(req);
+    if (auth.error) return { ...auth, ip };
+    // Key the MCP budget to the workspace so creating more keys does not
+    // multiply the per-user budget.
+    const keyUserLimit = await mcpUserLimiter.hit(`user:key:${auth.workspace.id}`);
+    if (!keyUserLimit.allowed) return { error: 'rate_limited', retryAfter: keyUserLimit.retryAfter, ip };
+    return {
+      type: 'key',
+      key: auth.key,
+      workspace: auth.workspace,
+      scopes: normalizeStoredScopes(auth.key.scopes),
+      actor: `key:${auth.key.prefix}`,
+      clientId: null,
+      clientName: 'workspace_key',
+      ip,
+      rateKey: auth.key.prefix,
+    };
+  }
+  const failKey = `mcpfail:${ip}`;
+  const failState = await keyFailedAuthLimiter.peek(failKey);
+  if (!failState.allowed) return { error: 'rate_limited', retryAfter: failState.retryAfter, ip };
+  const tokenHash = sha256(token);
+  let data = null;
+  try {
+    data = await store.getOauthToken(tokenHash);
+  } catch {
+    data = null;
+  }
+  if (!data || data.kind !== 'access') {
+    await keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized', ip };
+  }
+  const client = data.client_id ? await store.getOauthClient(data.client_id) : null;
+  if (!client) {
+    await keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized', ip };
+  }
+  let user = data.email ? await store.getUserByEmail(data.email) : null;
+  if (!user && data.subject) user = await store.getUserByGoogleSub(data.subject);
+  if (!user) {
+    await keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized', ip };
+  }
+  // Budgets are keyed to the stable session identity, not the rotating access
+  // token hash, so a refresh cannot reset the bucket.
+  const sessionKey = data.session_id ? `session:${data.session_id}` : `token:${tokenHash.slice(0, 16)}`;
+  const readLimit = await oauthReadLimiter.hit(`oauthread:${sessionKey}`);
+  if (!readLimit.allowed) return { error: 'rate_limited', retryAfter: readLimit.retryAfter, ip };
+  const userLimit = await mcpUserLimiter.hit(`user:${user.id}`);
+  if (!userLimit.allowed) return { error: 'rate_limited', retryAfter: userLimit.retryAfter, ip };
+  return {
+    type: 'oauth',
+    token: data,
+    tokenHash,
+    client,
+    user,
+    scopes: Array.isArray(data.scopes) ? data.scopes : [],
+    actor: data.email || user.email || user.id,
+    clientId: client.client_id,
+    clientName: client.client_name || client.client_id,
+    ip,
+    rateKey: sessionKey,
+  };
+}
+
+async function runOAuthTool(name, args, { principal, workspace, membership, wf }) {
+  if (name === 'whoami') {
+    const memberships = await store.listUserWorkspaces(principal.user.id);
+    return {
+      email: principal.user.email,
+      name: principal.user.name ?? null,
+      client_id: principal.clientId,
+      client_name: principal.clientName,
+      scopes: principal.scopes,
+      workspaces: memberships.map((m) => ({
+        id: m.workspace.id,
+        name: m.workspace.name,
+        slug: m.workspace.slug,
+        role: m.role,
+      })),
+      token_expires_at: principal.token.expires_at ?? null,
+      auth: 'oauth',
+      generated_at: nowIso(),
+    };
+  }
+  if (name === 'get_org_snapshot') return buildKeyedOrgSnapshot(wf);
+  if (name === 'get_change_feed') {
+    const limit = clampChangeLimit(args.limit, 100, 200);
+    return buildKeyedChangeFeed(wf, { cursor: args.cursor ?? null, limit });
+  }
+  if (name === 'get_sync_status') return buildKeyedSyncStatus(wf, workspace.id);
+  if (name === 'submit_sync_report') {
+    const reportArgs = { ...args };
+    delete reportArgs.workspace_id;
+    const result = await wf.applySyncReport(reportArgs, { actor: principal.actor });
+    const events = Array.isArray(result.events) ? result.events : [];
+    delete result.events;
+    for (const evt of events) {
+      await emitWebhookEvent(workspace.id, evt.type, {
+        employee_id: evt.employee_id,
+        ...(evt.data || {}),
+      });
+    }
+    return result;
+  }
+  if (name === 'report_usage') {
+    return wf.recordUsage(args, { actor: principal.actor });
+  }
+  throw new HttpError(400, `Unknown tool: ${name}`);
+}
+
+async function handleMcp(req, res, method) {
   if (method !== 'POST') {
     res.setHeader('allow', 'POST');
     sendJson(res, 405, { error: 'Method not allowed; POST JSON-RPC to /mcp' });
     return;
   }
-  const auth = await authenticateKeyRequest(req);
+  const auth = await authenticateMcp(req);
   if (auth.error === 'rate_limited') {
     sendBearerAuthFailure(res, { status: 429, retryAfter: auth.retryAfter });
     return;
@@ -676,7 +1187,7 @@ async function handleKeyedMcp(req, res, method) {
     sendBearerAuthFailure(res, { status: 401 });
     return;
   }
-  const { key, workspace, ip } = auth;
+  const principal = auth;
   const requestId = String(res.getHeader('x-request-id') || '') || null;
   const raw = await readRawBody(req);
   let message;
@@ -715,7 +1226,7 @@ async function handleKeyedMcp(req, res, method) {
       protocolVersion,
       capabilities: { tools: {} },
       serverInfo: { name: 'tenon-workforce', version: WORKFORCE_VERSION },
-      instructions: 'Tenon Workforce workspace MCP. Read-only workspace key access to the org chart, change feed and sync status.',
+      instructions: 'Tenon Workforce MCP. OAuth 2.1 (Google delegation) or workspace key. Six tools: whoami, get_org_snapshot, get_change_feed, get_sync_status, submit_sync_report, report_usage. No destructive tools.',
     }));
     return;
   }
@@ -724,7 +1235,9 @@ async function handleKeyedMcp(req, res, method) {
     return;
   }
   if (rpcMethod === 'tools/list') {
-    const tools = allowedToolsForKey(key).map(({ scope, ...tool }) => tool);
+    const tools = WORKFORCE_MCP_TOOLS
+      .filter((tool) => principal.scopes.includes(tool.scope))
+      .map(({ scope, ...tool }) => tool);
     respond(200, rpcResult(id, { tools }));
     return;
   }
@@ -734,38 +1247,30 @@ async function handleKeyedMcp(req, res, method) {
       ? params.arguments
       : {};
     const digest = argsDigest(args);
-    const audit = (outcome) => writeAudit(workspace.id, {
-      actor: `key:${key.prefix}`,
-      action: 'mcp.tools/call',
-      target: typeof name === 'string' ? name : null,
-      tool: typeof name === 'string' ? name : null,
-      outcome,
-      ip,
-      requestId,
-      argsDigest: digest,
-    });
+    const memberships = principal.type === 'oauth'
+      ? await store.listUserWorkspaces(principal.user.id)
+      : [];
+    const fallbackWorkspaceId = principal.type === 'key'
+      ? principal.workspace.id
+      : (memberships[0]?.workspace?.id || null);
+    const audit = (outcome, workspaceId = fallbackWorkspaceId) => {
+      if (!workspaceId) return Promise.resolve(null);
+      return writeAudit(workspaceId, {
+        actor: principal.actor,
+        action: 'mcp.tools/call',
+        target: typeof name === 'string' ? name : null,
+        tool: typeof name === 'string' ? name : null,
+        outcome,
+        ip: principal.ip,
+        requestId,
+        argsDigest: digest,
+        clientId: principal.clientId,
+        clientName: principal.clientName,
+      });
+    };
     if (typeof name !== 'string' || !name) {
       await audit('error');
       respond(200, rpcError(id, -32602, 'Invalid params: tool name is required'));
-      return;
-    }
-    // Workspace is selected only by the key. A supplied workspace_id must match
-    // or the call looks like a nonexistent resource (404).
-    if (Object.prototype.hasOwnProperty.call(args, 'workspace_id') && args.workspace_id !== key.workspace_id) {
-      await audit('not_found');
-      respond(404, rpcError(id, -32004, 'Not found'));
-      return;
-    }
-    if (WORKFORCE_SYNC_TOOLS.includes(name)) {
-      if (!keyHasScope(key, 'workforce:sync')) {
-        await audit('insufficient_scope');
-        respond(403, rpcError(id, -32003, 'insufficient_scope'), {
-          'www-authenticate': 'Bearer error="insufficient_scope", scope="workforce:sync"',
-        });
-        return;
-      }
-      await audit('not_available');
-      respond(200, rpcError(id, -32602, `Tool not available in the Monday read-only build: ${name}`));
       return;
     }
     const tool = WORKFORCE_MCP_TOOLS.find((t) => t.name === name);
@@ -774,21 +1279,89 @@ async function handleKeyedMcp(req, res, method) {
       respond(200, rpcError(id, -32602, `Unknown tool: ${name}`));
       return;
     }
-    if (!keyHasScope(key, tool.scope)) {
-      await audit('insufficient_scope');
+    let workspace = null;
+    let membership = null;
+    let wf = null;
+    if (principal.type === 'key') {
+      workspace = principal.workspace;
+      if (Object.prototype.hasOwnProperty.call(args, 'workspace_id')
+        && ![principal.key.workspace_id, workspace.id, workspace.slug].includes(args.workspace_id)) {
+        await audit('not_found', workspace.id);
+        respond(404, rpcError(id, -32004, 'Not found'));
+        return;
+      }
+      wf = store.forWorkspace(workspace.id);
+    } else if (name !== 'whoami') {
+      const ref = typeof args.workspace_id === 'string' ? args.workspace_id.trim() : '';
+      if (!ref) {
+        await audit('error');
+        respond(200, rpcError(id, -32602, 'Invalid params: workspace_id is required'));
+        return;
+      }
+      const found = await store.resolveWorkspace(ref);
+      if (!found) {
+        await audit('not_found');
+        respond(404, rpcError(id, -32004, 'Not found'));
+        return;
+      }
+      const member = await store.getMembership(found.id, principal.user.id);
+      if (!member) {
+        await audit('not_found');
+        respond(404, rpcError(id, -32004, 'Not found'));
+        return;
+      }
+      workspace = found;
+      membership = member;
+      wf = store.forWorkspace(found.id);
+    }
+    if (!principal.scopes.includes(tool.scope)) {
+      await audit('insufficient_scope', workspace?.id);
       respond(403, rpcError(id, -32003, 'insufficient_scope'), {
         'www-authenticate': `Bearer error="insufficient_scope", scope="${tool.scope}"`,
       });
       return;
     }
+    if (principal.type === 'oauth' && tool.scope === OAUTH_WRITE_SCOPE
+      && (!membership || !['owner', 'admin'].includes(membership.role))) {
+      await audit('insufficient_scope', workspace?.id);
+      respond(403, rpcError(id, -32003, 'insufficient_scope'), {
+        'www-authenticate': `Bearer error="insufficient_scope", scope="${tool.scope}"`,
+      });
+      return;
+    }
+    if (tool.scope === OAUTH_WRITE_SCOPE) {
+      const writeLimit = principal.type === 'key'
+        ? await keyWriteLimiter.hit(`keywrite:${principal.key.prefix}`)
+        : await oauthWriteLimiter.hit(`oauthwrite:${principal.rateKey}`);
+      if (!writeLimit.allowed) {
+        await audit('rate_limited', workspace?.id);
+        respond(429, rpcError(id, -32000, 'Rate limit exceeded'), {
+          'retry-after': String(writeLimit.retryAfter),
+        });
+        return;
+      }
+    }
     try {
-      const wf = store.forWorkspace(key.workspace_id);
-      const result = await runKeyedTool(name, args, { key, workspace, wf });
-      await audit('ok');
+      const result = principal.type === 'key'
+        ? await runKeyedTool(name, args, { key: principal.key, workspace, wf })
+        : await runOAuthTool(name, args, { principal, workspace, membership, wf });
+      await audit('ok', workspace?.id);
       respond(200, rpcResult(id, toolTextResult(result)));
     } catch (err) {
-      await audit('error');
-      if (err instanceof HttpError && (err.code === 'invalid_cursor' || err.status === 400)) {
+      if (err instanceof HttpError && err.status === 404) {
+        await audit('not_found', workspace?.id);
+        respond(404, rpcError(id, -32004, 'Not found'));
+        return;
+      }
+      if (err instanceof HttpError && err.status === 403) {
+        await audit('insufficient_scope', workspace?.id);
+        respond(403, rpcError(id, -32003, 'insufficient_scope'), {
+          'www-authenticate': `Bearer error="insufficient_scope", scope="${tool.scope}"`,
+        });
+        return;
+      }
+      await audit('error', workspace?.id);
+      if (err instanceof HttpError && (err.code === 'invalid_cursor' || err.status === 400 || err.status === 409)) {
         respond(200, rpcError(id, -32602, err.message));
         return;
       }
@@ -803,8 +1376,8 @@ async function handleKeyedMcp(req, res, method) {
   respond(200, rpcError(id, -32601, `Method not found: ${rpcMethod}`));
 }
 
-async function handleBearerSyncOrg(req, res, url, method) {
-  if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+async function handleBearerSync(req, res, url, seg, method) {
+  const endpoint = seg[2];
   const auth = await authenticateKeyRequest(req);
   if (auth.error === 'rate_limited') {
     sendBearerAuthFailure(res, { status: 429, retryAfter: auth.retryAfter });
@@ -814,31 +1387,741 @@ async function handleBearerSyncOrg(req, res, url, method) {
     sendBearerAuthFailure(res, { status: 401 });
     return;
   }
-  if (!keyHasScope(auth.key, 'workforce:read')) {
-    res.setHeader('www-authenticate', 'Bearer error="insufficient_scope", scope="workforce:read"');
-    sendJson(res, 403, { error: 'insufficient_scope' });
-    return;
-  }
+  const key = auth.key;
   const wf = store.forWorkspace(auth.workspace.id);
-  const snapshot = await buildKeyedOrgSnapshot(wf);
-  const since = url.searchParams.get('since');
-  if (since === null || since === '') {
+  if (endpoint === 'org') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    if (!keyHasScope(key, 'workforce:read')) {
+      res.setHeader('www-authenticate', 'Bearer error="insufficient_scope", scope="workforce:read"');
+      sendJson(res, 403, { error: 'insufficient_scope' });
+      return;
+    }
+    const snapshot = await buildKeyedOrgSnapshot(wf);
+    const since = url.searchParams.get('since');
+    if (since === null || since === '') {
+      sendJson(res, 200, {
+        ...snapshot,
+        changes: [],
+        next_cursor: snapshot.cursor,
+        has_more: false,
+      });
+      return;
+    }
+    const limit = clampChangeLimit(url.searchParams.get('limit'), 200, 200);
+    const feed = await buildKeyedChangeFeed(wf, { cursor: since, limit });
     sendJson(res, 200, {
       ...snapshot,
-      changes: [],
-      next_cursor: snapshot.cursor,
-      has_more: false,
+      changes: feed.changes,
+      next_cursor: feed.next_cursor,
+      has_more: feed.has_more,
     });
     return;
   }
-  const limit = clampChangeLimit(url.searchParams.get('limit'), 200, 200);
-  const feed = await buildKeyedChangeFeed(wf, { cursor: since, limit });
-  sendJson(res, 200, {
-    ...snapshot,
-    changes: feed.changes,
-    next_cursor: feed.next_cursor,
-    has_more: feed.has_more,
+  if (endpoint === 'status') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    if (!keyHasScope(key, 'workforce:read')) {
+      res.setHeader('www-authenticate', 'Bearer error="insufficient_scope", scope="workforce:read"');
+      sendJson(res, 403, { error: 'insufficient_scope' });
+      return;
+    }
+    sendJson(res, 200, await buildKeyedSyncStatus(wf, auth.workspace.id));
+    return;
+  }
+  if (endpoint === 'report') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    if (!keyHasScope(key, 'workforce:sync')) {
+      res.setHeader('www-authenticate', 'Bearer error="insufficient_scope", scope="workforce:sync"');
+      sendJson(res, 403, { error: 'insufficient_scope' });
+      return;
+    }
+    const writeLimit = await keyWriteLimiter.hit(`keywrite:${key.prefix}`);
+    if (!writeLimit.allowed) {
+      res.setHeader('retry-after', String(writeLimit.retryAfter));
+      sendJson(res, 429, { error: 'Rate limit exceeded', retry_after: writeLimit.retryAfter });
+      return;
+    }
+    const body = await readBody(req);
+    const actor = `key:${key.prefix}`;
+    const result = await wf.applySyncReport(body, { actor });
+    const events = Array.isArray(result.events) ? result.events : [];
+    delete result.events;
+    for (const evt of events) {
+      await emitWebhookEvent(auth.workspace.id, evt.type, {
+        employee_id: evt.employee_id,
+        ...(evt.data || {}),
+      });
+    }
+    await writeAudit(auth.workspace.id, {
+      actor,
+      action: 'sync.report',
+      target: result.report_id || null,
+      outcome: result.idempotent ? 'idempotent' : 'ok',
+      ...requestMeta(req, res),
+      argsDigest: argsDigest({ report_id: body.report_id }),
+    });
+    sendJson(res, 200, result);
+    return;
+  }
+  throw new HttpError(404, 'Not found');
+}
+
+async function handleBearerSyncOrg(req, res, url, method) {
+  await handleBearerSync(req, res, url, ['api', 'sync', 'org'], method);
+}
+
+// --- OAuth 2.1 authorization server (Google delegation) ---------------------
+
+function oauthIssuer() {
+  return String(PUBLIC_URL || 'https://crew.tenon.page').replace(/\/+$/, '');
+}
+
+function oauthResourceMetadataUrl() {
+  return `${oauthIssuer()}/.well-known/oauth-protected-resource`;
+}
+
+function sendOAuthJson(res, status, payload, headers = {}) {
+  for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+  sendJson(res, status, payload);
+}
+
+function sendOAuthError(res, status, error, description = undefined, headers = {}) {
+  const payload = { error };
+  if (description) payload.error_description = description;
+  sendOAuthJson(res, status, payload, headers);
+}
+
+function consentCookieHeader(nonce) {
+  return `${CONSENT_COOKIE}=${nonce}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${CONSENT_TTL_SECONDS}; Secure`;
+}
+
+function oauthAuthorizeUrl(base, params) {
+  const url = new URL(base);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+  }
+  return url.toString();
+}
+
+async function readOAuthBody(req) {
+  const rawType = req.headers['content-type'];
+  const type = typeof rawType === 'string' ? rawType.split(';')[0].trim().toLowerCase() : '';
+  if (type === 'application/x-www-form-urlencoded') return readFormBody(req);
+  if (type === 'application/json') return readBody(req);
+  // Tolerate clients that omit the content-type on the token endpoint.
+  return readBody(req);
+}
+
+function handleOAuthProtectedResourceMetadata(req, res) {
+  sendOAuthJson(res, 200, {
+    resource: `${oauthIssuer()}/mcp`,
+    authorization_servers: [oauthIssuer()],
+    scopes_supported: OAUTH_SCOPES,
+    bearer_methods_supported: ['header'],
+    resource_name: 'Tenon Workforce MCP',
   });
+}
+
+function handleOAuthServerMetadata(req, res) {
+  const issuer = oauthIssuer();
+  sendOAuthJson(res, 200, {
+    issuer,
+    authorization_endpoint: `${issuer}/authorize`,
+    token_endpoint: `${issuer}/token`,
+    registration_endpoint: `${issuer}/register`,
+    revocation_endpoint: `${issuer}/revoke`,
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    code_challenge_methods_supported: ['S256'],
+    token_endpoint_auth_methods_supported: ['none'],
+    scopes_supported: OAUTH_SCOPES,
+    service_documentation: `${issuer}/`,
+  });
+}
+
+async function handleOAuthRegister(req, res) {
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const limit = await oauthRegisterLimiter.hit(`register:${ip}`);
+  if (!limit.allowed) {
+    res.setHeader('retry-after', String(limit.retryAfter));
+    sendOAuthError(res, 429, 'too_many_requests', 'Registration rate limit exceeded');
+    return;
+  }
+  const body = await readBody(req);
+  const rawUris = body.redirect_uris;
+  if (!Array.isArray(rawUris) || rawUris.length === 0) {
+    sendOAuthError(res, 400, 'invalid_redirect_uri', 'redirect_uris must be a non-empty array');
+    return;
+  }
+  if (rawUris.length > 10) {
+    sendOAuthError(res, 400, 'invalid_redirect_uri', 'Too many redirect_uris (max 10)');
+    return;
+  }
+  let redirectUris;
+  try {
+    redirectUris = rawUris.map((uri) => validateRedirectUri(uri));
+  } catch (err) {
+    sendOAuthError(res, 400, 'invalid_redirect_uri', err.message);
+    return;
+  }
+  const authMethod = body.token_endpoint_auth_method === undefined ? 'none' : String(body.token_endpoint_auth_method);
+  if (authMethod !== 'none') {
+    sendOAuthError(res, 400, 'invalid_client_metadata', 'Only public clients (token_endpoint_auth_method=none) are supported');
+    return;
+  }
+  const grantTypes = Array.isArray(body.grant_types) && body.grant_types.length
+    ? body.grant_types
+    : ['authorization_code', 'refresh_token'];
+  if (grantTypes.some((g) => !['authorization_code', 'refresh_token'].includes(g))) {
+    sendOAuthError(res, 400, 'invalid_client_metadata', 'Unsupported grant_types');
+    return;
+  }
+  let scopes;
+  try {
+    scopes = body.scope === undefined || body.scope === null || body.scope === ''
+      ? [OAUTH_DEFAULT_SCOPE]
+      : normalizeOAuthScopes(body.scope);
+  } catch (err) {
+    sendOAuthError(res, 400, 'invalid_scope', err.message);
+    return;
+  }
+  const clientName = typeof body.client_name === 'string' && body.client_name.trim()
+    ? body.client_name.trim().slice(0, 120)
+    : 'MCP client';
+  const clientId = `wfclient_${randomOpaque(18)}`;
+  const issuedAt = nowSeconds();
+  const client = {
+    client_id: clientId,
+    client_name: clientName,
+    redirect_uris: redirectUris,
+    grant_types: grantTypes,
+    response_types: ['code'],
+    token_endpoint_auth_method: 'none',
+    scope: scopeString(scopes),
+    client_id_issued_at: issuedAt,
+  };
+  await store.saveOauthClient({
+    clientId,
+    data: client,
+    expiresAt: new Date((issuedAt + CLIENT_TTL_SECONDS) * 1000).toISOString(),
+    now: nowIso(),
+  });
+  await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+    actor: 'oauth-client',
+    action: 'oauth.client.register',
+    target: clientId,
+    outcome: 'ok',
+    ip,
+    clientId,
+    clientName,
+  });
+  sendOAuthJson(res, 201, oauthClientOut(client), { 'cache-control': 'no-store' });
+}
+
+function consentPageHtml({ client, redirectUri, scopes, params, consentToken, error = null }) {
+  const scopeRows = scopes.map((scope) => {
+    if (scope === OAUTH_WRITE_SCOPE) {
+      return `<li class="scope sync"><strong>${esc(scope)}</strong>: report runtime facts, acknowledge changes and record usage for your workspace. Requires a workspace owner or admin.</li>`;
+    }
+    return `<li class="scope"><strong>${esc(scope)}</strong>: read your workspace org, change feed and sync status.</li>`;
+  }).join('');
+  const hidden = Object.entries({ ...params, consent_token: consentToken })
+    .map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(String(v ?? ''))}">`).join('\n');
+  const warning = scopes.includes(OAUTH_WRITE_SCOPE)
+    ? `<p class="warn"><strong>This client can report runtime facts and acknowledge changes for your workspace.</strong></p>`
+    : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authorize ${esc(client.client_name)}</title>
+<style>body{font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f4f5f7;color:#1f2937;margin:0;padding:24px}
+main{max-width:560px;margin:32px auto;background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:20px 22px;box-shadow:0 2px 10px rgba(15,23,42,.06)}
+h1{font-size:1.25rem;margin:0 0 6px}.meta{color:#6b7280;font-size:.86rem}
+ul{padding-left:20px}.scope{margin:.4rem 0}.scope.sync{color:#991b1b}
+.warn{background:#fee2e2;color:#991b1b;border:1px solid #fecaca;border-radius:8px;padding:10px 12px;font-weight:600}
+.actions{display:flex;gap:10px;margin-top:18px}button{font:inherit;font-weight:700;padding:10px 16px;border-radius:8px;border:1px solid #d1d5db;background:#fff;cursor:pointer}
+button.primary{background:#0F172A;color:#fff;border-color:#0F172A}.err{background:#fee2e2;color:#991b1b;padding:8px 10px;border-radius:8px}</style></head>
+<body><main>
+<h1>Authorize ${esc(client.client_name)}</h1>
+<p class="meta">Client ID ${esc(client.client_id)} · redirects to <strong>${esc(redirectHost(redirectUri))}</strong></p>
+${error ? `<p class="err">${esc(error)}</p>` : ''}
+<p>This client is asking to access Tenon Workforce as your Google account.</p>
+<ul>${scopeRows}</ul>
+${warning}
+<form method="post" action="/authorize">
+${hidden}
+<div class="actions"><button type="submit" name="decision" value="deny">Cancel</button><button class="primary" type="submit" name="decision" value="approve">Approve</button></div>
+</form>
+</main></body></html>`;
+}
+
+async function handleOAuthAuthorizeGet(req, res, url) {
+  const clientId = url.searchParams.get('client_id') || '';
+  const redirectUriRaw = url.searchParams.get('redirect_uri') || '';
+  const responseType = url.searchParams.get('response_type') || '';
+  const state = url.searchParams.get('state');
+  const codeChallenge = url.searchParams.get('code_challenge') || '';
+  const codeChallengeMethod = url.searchParams.get('code_challenge_method') || '';
+  const client = clientId ? await store.getOauthClient(clientId) : null;
+  if (!client) {
+    sendOAuthError(res, 400, 'invalid_client', 'Unknown client_id');
+    return;
+  }
+  if (!client.redirect_uris.includes(redirectUriRaw)) {
+    sendOAuthError(res, 400, 'invalid_redirect_uri', 'redirect_uri is not registered for this client');
+    return;
+  }
+  const redirectError = (error, description) => {
+    const target = new URL(redirectUriRaw);
+    target.searchParams.set('error', error);
+    if (description) target.searchParams.set('error_description', description);
+    if (state) target.searchParams.set('state', state);
+    sendRedirect(res, target.toString(), 302);
+  };
+  if (responseType !== 'code') {
+    redirectError('unsupported_response_type', 'response_type must be code');
+    return;
+  }
+  if (codeChallengeMethod !== 'S256' || !codeChallenge) {
+    redirectError('invalid_request', 'PKCE with S256 code_challenge is required');
+    return;
+  }
+  let scopes;
+  try {
+    scopes = normalizeOAuthScopes(url.searchParams.get('scope'), { defaultScopes: [OAUTH_DEFAULT_SCOPE] });
+  } catch (err) {
+    redirectError('invalid_scope', err.message);
+    return;
+  }
+  // The consent screen is the opt-in gate for workforce:sync; a client
+  // registered with the default read scope may still request sync at consent.
+  const secret = consentSecret();
+  if (!secret) {
+    sendOAuthError(res, 503, 'consent_unavailable', 'Consent signing secret is not configured');
+    return;
+  }
+  const params = {
+    client_id: client.client_id,
+    redirect_uri: redirectUriRaw,
+    response_type: 'code',
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
+    state: state || '',
+    scope: scopeString(scopes),
+    resource: url.searchParams.get('resource') || `${oauthIssuer()}/mcp`,
+  };
+  const nonce = randomOpaque(16);
+  const consentToken = makeConsentToken({ params, nonce, secret });
+  res.setHeader('Set-Cookie', consentCookieHeader(nonce));
+  res.setHeader('cache-control', 'no-store');
+  sendHtml(res, 200, consentPageHtml({ client, redirectUri: redirectUriRaw, scopes, params, consentToken }));
+}
+
+async function handleOAuthAuthorizePost(req, res) {
+  const form = await readFormBody(req);
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const secret = consentSecret();
+  if (!secret) {
+    sendOAuthError(res, 503, 'consent_unavailable', 'Consent signing secret is not configured');
+    return;
+  }
+  // Both approve and deny must be bound to a verified consent token and the
+  // browser cookie, and may only redirect to a redirect_uri registered for the
+  // client. Never redirect to an unvalidated form value.
+  const payload = verifyConsentToken({ token: form.consent_token, secret });
+  if (!payload) {
+    sendOAuthError(res, 400, 'invalid_request', 'Consent token is invalid or expired');
+    return;
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  if (!cookies[CONSENT_COOKIE] || !safeEqual(cookies[CONSENT_COOKIE], payload.n)) {
+    sendOAuthError(res, 400, 'invalid_request', 'Consent is not bound to this browser');
+    return;
+  }
+  const p = payload.p || {};
+  for (const key of ['client_id', 'redirect_uri', 'response_type', 'code_challenge', 'code_challenge_method', 'state', 'scope', 'resource']) {
+    if ((form[key] || '') !== (p[key] || '')) {
+      sendOAuthError(res, 400, 'invalid_request', 'Consent parameters do not match the authorization request');
+      return;
+    }
+  }
+  const client = await store.getOauthClient(p.client_id);
+  if (!client || !client.redirect_uris.includes(p.redirect_uri)) {
+    sendOAuthError(res, 400, 'invalid_client', 'Unknown client or redirect_uri');
+    return;
+  }
+  if (form.decision === 'deny') {
+    await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+      actor: 'oauth-consent',
+      action: 'oauth.consent.deny',
+      target: client.client_id,
+      outcome: 'denied',
+      ip,
+      clientId: client.client_id,
+      clientName: client.client_name || null,
+    });
+    const target = new URL(p.redirect_uri);
+    target.searchParams.set('error', 'access_denied');
+    if (p.state) target.searchParams.set('state', p.state);
+    sendRedirect(res, target.toString(), 302);
+    return;
+  }
+  if (form.decision !== 'approve') {
+    sendOAuthError(res, 400, 'invalid_request', 'decision must be approve or deny');
+    return;
+  }
+  let scopes;
+  try {
+    scopes = normalizeOAuthScopes(p.scope, { defaultScopes: [OAUTH_DEFAULT_SCOPE] });
+  } catch (err) {
+    sendOAuthError(res, 400, 'invalid_scope', err.message);
+    return;
+  }
+  const internalState = randomOpaque(24);
+  const googleNonce = await newOidcNonce();
+  const { codeVerifier, codeChallenge } = await newPkce();
+  const now = nowIso();
+  await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+    actor: 'oauth-consent',
+    action: 'oauth.consent.approve',
+    target: client.client_id,
+    outcome: 'approved',
+    ip,
+    clientId: client.client_id,
+    clientName: client.client_name || null,
+  });
+  const pending = {
+    kind: 'pending',
+    client_id: client.client_id,
+    client_name: client.client_name || client.client_id,
+    redirect_uri: p.redirect_uri,
+    redirect_host: redirectHost(p.redirect_uri),
+    scopes,
+    code_challenge: p.code_challenge,
+    code_challenge_method: p.code_challenge_method,
+    client_state: p.state || null,
+    resource: p.resource || `${oauthIssuer()}/mcp`,
+    google_code_verifier: codeVerifier,
+    google_nonce: googleNonce,
+    created_at: now,
+  };
+  await store.saveOauthCode({
+    codeHash: sha256(internalState),
+    data: pending,
+    expiresAt: new Date(Date.now() + CODE_TTL_SECONDS * 1000).toISOString(),
+    now,
+  });
+  const provider = await getOidcProvider();
+  const authUrl = await provider.buildAuthorizationUrl({
+    redirectUri: `${oauthIssuer()}/callback`,
+    state: internalState,
+    nonce: googleNonce,
+    codeChallenge,
+  });
+  sendRedirect(res, authUrl, 302);
+}
+
+async function handleOAuthCallback(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  const error = url.searchParams.get('error');
+  const state = url.searchParams.get('state');
+  const code = url.searchParams.get('code');
+  if (error || !state || !code) {
+    sendOAuthError(res, 400, 'oauth_callback_failed', 'Missing code or state');
+    return;
+  }
+  const stateHash = sha256(state);
+  const pending = await store.getOauthCode(stateHash);
+  if (!pending || pending.kind !== 'pending') {
+    sendOAuthError(res, 400, 'oauth_callback_failed', 'Invalid or expired state');
+    return;
+  }
+  await store.deleteOauthCode(stateHash);
+  const provider = await getOidcProvider();
+  let claims;
+  try {
+    claims = await provider.exchangeCallback({
+      callbackUrl: `${oauthIssuer()}/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      state,
+      nonce: pending.google_nonce,
+      codeVerifier: pending.google_code_verifier,
+      redirectUri: `${oauthIssuer()}/callback`,
+    });
+  } catch {
+    sendOAuthError(res, 400, 'oauth_callback_failed', 'Google sign-in could not be verified');
+    return;
+  }
+  const email = claims && claims.email ? String(claims.email).trim().toLowerCase() : '';
+  if (!claims || !claims.sub || !email || claims.email_verified !== true) {
+    sendOAuthError(res, 403, 'access_denied', 'A verified Google email is required');
+    return;
+  }
+  if (ALLOWED_EMAILS && !ALLOWED_EMAILS.has(email)) {
+    sendOAuthError(res, 403, 'access_denied', 'This account is not allowed on this deployment');
+    return;
+  }
+  const now = nowIso();
+  await store.upsertUser({
+    googleSub: String(claims.sub),
+    email,
+    name: claims.name ?? null,
+    now,
+  });
+  const internalCode = randomOpaque(32);
+  const codeData = {
+    kind: 'code',
+    client_id: pending.client_id,
+    client_name: pending.client_name,
+    redirect_uri: pending.redirect_uri,
+    redirect_host: pending.redirect_host,
+    scopes: pending.scopes,
+    code_challenge: pending.code_challenge,
+    code_challenge_method: pending.code_challenge_method,
+    client_state: pending.client_state,
+    resource: pending.resource,
+    subject: String(claims.sub),
+    email,
+    name: claims.name ?? null,
+    created_at: now,
+  };
+  await store.saveOauthCode({
+    codeHash: sha256(internalCode),
+    data: codeData,
+    expiresAt: new Date(Date.now() + CODE_TTL_SECONDS * 1000).toISOString(),
+    now,
+  });
+  const target = new URL(pending.redirect_uri);
+  target.searchParams.set('code', internalCode);
+  if (pending.client_state) target.searchParams.set('state', pending.client_state);
+  sendRedirect(res, target.toString(), 302);
+}
+
+async function issueOAuthTokens({ clientId, scopes, subject, email, sessionId = null }) {
+  const now = nowIso();
+  const ttl = ttlForScopes(scopes);
+  const session = sessionId || randomOpaque(16);
+  const accessToken = randomOpaque(48);
+  const refreshToken = randomOpaque(48);
+  const accessHash = sha256(accessToken);
+  const refreshHash = sha256(refreshToken);
+  await store.saveOauthToken({
+    tokenHash: accessHash,
+    data: {
+      kind: 'access',
+      client_id: clientId,
+      scopes,
+      subject,
+      email,
+      session_id: session,
+      paired_refresh_hash: refreshHash,
+      expires_at: new Date(Date.now() + ttl.access * 1000).toISOString(),
+    },
+    expiresAt: new Date(Date.now() + ttl.access * 1000).toISOString(),
+    now,
+  });
+  await store.saveOauthToken({
+    tokenHash: refreshHash,
+    data: {
+      kind: 'refresh',
+      client_id: clientId,
+      scopes,
+      subject,
+      email,
+      session_id: session,
+      paired_access_hash: accessHash,
+      expires_at: new Date(Date.now() + ttl.refresh * 1000).toISOString(),
+    },
+    expiresAt: new Date(Date.now() + ttl.refresh * 1000).toISOString(),
+    now,
+  });
+  return {
+    access_token: accessToken,
+    token_type: 'Bearer',
+    expires_in: ttl.access,
+    refresh_token: refreshToken,
+    scope: scopeString(scopes),
+  };
+}
+
+async function handleOAuthToken(req, res) {
+  if ((req.method || 'POST') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const ipLimit = await oauthTokenIpLimiter.hit(`token:ip:${ip}`);
+  if (!ipLimit.allowed) {
+    res.setHeader('retry-after', String(ipLimit.retryAfter));
+    sendOAuthError(res, 429, 'too_many_requests', 'Token endpoint rate limit exceeded');
+    return;
+  }
+  const body = await readOAuthBody(req);
+  const grantType = body.grant_type;
+  const clientId = body.client_id;
+  if (!clientId) {
+    sendOAuthError(res, 400, 'invalid_request', 'client_id is required');
+    return;
+  }
+  const client = await store.getOauthClient(clientId);
+  if (!client) {
+    sendOAuthError(res, 400, 'invalid_client', 'Unknown client');
+    return;
+  }
+  const clientLimit = await oauthTokenClientLimiter.hit(`token:client:${client.client_id}`);
+  if (!clientLimit.allowed) {
+    res.setHeader('retry-after', String(clientLimit.retryAfter));
+    sendOAuthError(res, 429, 'too_many_requests', 'Token endpoint rate limit exceeded');
+    return;
+  }
+  if (grantType === 'authorization_code') {
+    const code = body.code;
+    const redirectUri = body.redirect_uri;
+    const codeVerifier = body.code_verifier;
+    if (!code || !redirectUri || !codeVerifier) {
+      sendOAuthError(res, 400, 'invalid_request', 'code, redirect_uri and code_verifier are required');
+      return;
+    }
+    // Atomic single-use consumption: only one concurrent request can win.
+    const codeData = await store.consumeOauthCode(sha256(code));
+    if (!codeData || codeData.kind !== 'code') {
+      sendOAuthError(res, 400, 'invalid_grant', 'Authorization code is invalid or expired');
+      return;
+    }
+    if (codeData.client_id !== client.client_id || codeData.redirect_uri !== redirectUri) {
+      sendOAuthError(res, 400, 'invalid_grant', 'Authorization code does not match this client or redirect_uri');
+      return;
+    }
+    if (!verifyPkce(codeVerifier, codeData.code_challenge, codeData.code_challenge_method || 'S256')) {
+      sendOAuthError(res, 400, 'invalid_grant', 'PKCE verification failed');
+      return;
+    }
+    const tokens = await issueOAuthTokens({
+      clientId: client.client_id,
+      scopes: codeData.scopes,
+      subject: codeData.subject,
+      email: codeData.email,
+    });
+    await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+      actor: codeData.email || codeData.subject || null,
+      action: 'oauth.token.issue',
+      target: client.client_id,
+      outcome: 'ok',
+      ip,
+      clientId: client.client_id,
+      clientName: client.client_name || null,
+    });
+    sendOAuthJson(res, 200, tokens, { 'cache-control': 'no-store', pragma: 'no-cache' });
+    return;
+  }
+  if (grantType === 'refresh_token') {
+    const refreshToken = body.refresh_token;
+    if (!refreshToken) {
+      sendOAuthError(res, 400, 'invalid_request', 'refresh_token is required');
+      return;
+    }
+    const refreshHash = sha256(refreshToken);
+    const handleRefreshReuse = async (tombstone) => {
+      // Replay of an already-rotated refresh token. If it is outside the brief
+      // concurrent-refresh grace window, assume theft and revoke the whole
+      // session family (access + refresh).
+      const consumedAt = Date.parse(tombstone?.consumed_at || '');
+      const withinGrace = Number.isFinite(consumedAt) && Date.now() - consumedAt <= 5000;
+      if (!withinGrace && tombstone?.session_id) {
+        await store.deleteOauthTokensBySession(tombstone.session_id);
+      }
+      sendOAuthError(res, 400, 'invalid_grant', 'Refresh token has already been used');
+    };
+    // Do not burn the row for a request from the wrong client.
+    const pre = await store.getOauthToken(refreshHash);
+    if (pre && pre.kind === 'consumed_refresh') {
+      await handleRefreshReuse(pre);
+      return;
+    }
+    if (!pre || pre.kind !== 'refresh' || pre.client_id !== client.client_id) {
+      sendOAuthError(res, 400, 'invalid_grant', 'Refresh token is invalid or expired');
+      return;
+    }
+    const consumed = await store.consumeOauthRefreshToken(refreshHash);
+    if (consumed.status === 'reused') {
+      await handleRefreshReuse(consumed.data);
+      return;
+    }
+    const tokenData = consumed.data;
+    if (consumed.status !== 'ok' || !tokenData || tokenData.kind !== 'refresh' || tokenData.client_id !== client.client_id) {
+      sendOAuthError(res, 400, 'invalid_grant', 'Refresh token is invalid or expired');
+      return;
+    }
+    let scopes = Array.isArray(tokenData.scopes) ? tokenData.scopes : [];
+    if (body.scope !== undefined && body.scope !== null && body.scope !== '') {
+      try {
+        const requested = normalizeOAuthScopes(body.scope);
+        if (requested.some((s) => !scopes.includes(s))) {
+          sendOAuthError(res, 400, 'invalid_scope', 'Requested scope exceeds the refresh token grant');
+          return;
+        }
+        scopes = requested;
+      } catch (err) {
+        sendOAuthError(res, 400, 'invalid_scope', err.message);
+        return;
+      }
+    }
+    // Rotation: revoke the paired access token. The refresh token row was
+    // already replaced with a reuse-detection tombstone atomically above.
+    if (tokenData.paired_access_hash) await store.deleteOauthToken(tokenData.paired_access_hash);
+    const tokens = await issueOAuthTokens({
+      clientId: client.client_id,
+      scopes,
+      subject: tokenData.subject,
+      email: tokenData.email,
+      sessionId: tokenData.session_id || null,
+    });
+    await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+      actor: tokenData.email || tokenData.subject || null,
+      action: 'oauth.token.refresh',
+      target: client.client_id,
+      outcome: 'ok',
+      ip,
+      clientId: client.client_id,
+      clientName: client.client_name || null,
+    });
+    sendOAuthJson(res, 200, tokens, { 'cache-control': 'no-store', pragma: 'no-cache' });
+    return;
+  }
+  sendOAuthError(res, 400, 'unsupported_grant_type', 'grant_type must be authorization_code or refresh_token');
+}
+
+async function handleOAuthRevoke(req, res) {
+  if ((req.method || 'POST') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const ipLimit = await oauthRevokeLimiter.hit(`revoke:ip:${ip}`);
+  if (!ipLimit.allowed) {
+    res.setHeader('retry-after', String(ipLimit.retryAfter));
+    sendOAuthError(res, 429, 'too_many_requests', 'Revocation endpoint rate limit exceeded');
+    return;
+  }
+  const body = await readOAuthBody(req);
+  const token = typeof body.token === 'string' ? body.token : '';
+  if (!token) {
+    sendOAuthError(res, 400, 'invalid_request', 'token is required');
+    return;
+  }
+  const hash = sha256(token);
+  const data = await store.getOauthToken(hash);
+  if (data) {
+    if (data.kind === 'refresh' && data.paired_access_hash) {
+      await store.deleteOauthToken(data.paired_access_hash);
+    }
+    if (data.kind === 'access' && data.paired_refresh_hash) {
+      await store.deleteOauthToken(data.paired_refresh_hash);
+    }
+    // Revoking either token kills the whole session (access + refresh).
+    if (data.session_id) await store.deleteOauthTokensBySession(data.session_id);
+    await store.deleteOauthToken(hash);
+  }
+  await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+    actor: data?.email || data?.subject || null,
+    action: 'oauth.token.revoke',
+    target: data?.client_id || null,
+    outcome: data ? 'revoked' : 'unknown',
+    ip,
+    clientId: data?.client_id || null,
+    clientName: null,
+  });
+  sendOAuthJson(res, 200, { revoked: Boolean(data) }, { 'cache-control': 'no-store' });
 }
 
 // --- HTML shell / UI --------------------------------------------------------
@@ -1865,12 +3148,189 @@ async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = 
       }
       throw new HttpError(405, 'Method not allowed');
     }
+    if (seg.length === 4) {
+      const id = seg[2];
+      const action = seg[3];
+      const meta = requestMeta(req, res);
+      const lifecycle = async (fn, { auditAction, webhookType, roleGate = null }) => {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        if (roleGate && hosted && (!member || !roleGate.includes(member.role))) {
+          throw new HttpError(403, 'Only workspace owners or admins can terminate agents', undefined, 'owner_admin_only');
+        }
+        const result = await fn();
+        await writeAudit(workspace.id, {
+          actor,
+          action: auditAction,
+          target: id,
+          outcome: 'ok',
+          ...meta,
+        });
+        if (webhookType) {
+          await emitWebhookEvent(workspace.id, webhookType, {
+            employee: result.employee,
+            ...(result.event?.data || {}),
+          });
+        }
+        sendJson(res, 200, { employee: result.employee, event: result.event });
+        return result;
+      };
+      if (action === 'hire') {
+        await lifecycle(() => wf.hireEmployee(id, { actor }), {
+          auditAction: 'employee.hire', webhookType: 'employee.hire_requested',
+        });
+        return;
+      }
+      if (action === 'pause') {
+        await lifecycle(() => wf.pauseEmployee(id, { actor }), {
+          auditAction: 'employee.pause', webhookType: 'employee.paused',
+        });
+        return;
+      }
+      if (action === 'resume') {
+        await lifecycle(() => wf.resumeEmployee(id, { actor }), {
+          auditAction: 'employee.resume', webhookType: 'employee.resumed',
+        });
+        return;
+      }
+      if (action === 'terminate') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readBody(req);
+        await lifecycle(() => wf.terminateEmployee(id, body, { actor }), {
+          auditAction: 'employee.terminate',
+          webhookType: 'employee.termination_requested',
+          roleGate: ['owner', 'admin'],
+        });
+        return;
+      }
+      if (action === 'reinstate') {
+        await lifecycle(() => wf.reinstateEmployee(id, { actor }), {
+          auditAction: 'employee.reinstate', webhookType: 'employee.reinstated',
+        });
+        return;
+      }
+      if (action === 'archive') {
+        await lifecycle(() => wf.archiveEmployee(id, { actor }), {
+          auditAction: 'employee.archive', webhookType: 'employee.archived',
+        });
+        return;
+      }
+      if (action === 'sync') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const current = await wf.getEmployee(id);
+        if (!current) throw new HttpError(404, 'Employee not found');
+        if (['draft', 'archived'].includes(current.state)) {
+          throw new HttpError(409, `Nothing to resync from state ${current.state}`, undefined, 'illegal_transition');
+        }
+        const now = nowIso();
+        await wf._internals.appendChange({
+          entity: 'employee', entity_id: id, op: 'update', payload: current, actor, at: now,
+        });
+        const eventType = current.state === 'onboarding' ? 'employee.hire_requested'
+          : current.state === 'paused' ? 'employee.paused'
+            : current.state === 'terminating' ? 'employee.termination_requested'
+              : 'employee.resumed';
+        const event = await wf._internals.appendEvent({
+          employee_id: id, type: eventType, actor, data: { resync_requested: true, state: current.state }, at: now,
+        });
+        await writeAudit(workspace.id, { actor, action: 'employee.sync', target: id, outcome: 'ok', ...meta });
+        await emitWebhookEvent(workspace.id, eventType, { employee: current, resync_requested: true });
+        sendJson(res, 200, { employee: current, event, resync: true });
+        return;
+      }
+      if (action === 'usage') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readBody(req);
+        const result = await wf.recordUsage({ ...body, employee_id: id }, { actor });
+        await writeAudit(workspace.id, { actor, action: 'employee.usage', target: id, outcome: 'ok', ...meta });
+        sendJson(res, 200, result);
+        return;
+      }
+      if (action === 'work') {
+        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+        const employee = await wf.getEmployee(id);
+        if (!employee) throw new HttpError(404, 'Employee not found');
+        const linked = employee.agent_handle
+          ? await store.listTasksByOwner(workspace.id, employee.agent_handle)
+          : { tasks: [], action_items: [] };
+        sendJson(res, 200, buildWorkResponse(employee, linked));
+        return;
+      }
+      throw new HttpError(404, 'Not found');
+    }
   }
 
   if (seg.length === 2 && seg[1] === 'summary') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
     sendJson(res, 200, await wf.getSummary());
     return;
+  }
+
+  if (seg[1] === 'webhooks') {
+    if (hosted && (!member || !['owner', 'admin'].includes(member.role))) {
+      throw new HttpError(403, 'Only workspace owners or admins can manage webhooks', undefined, 'owner_admin_only');
+    }
+    const meta = requestMeta(req, res);
+    if (seg.length === 2) {
+      if (method === 'GET' || method === 'HEAD') {
+        const webhooks = await store.listWebhooks(workspace.id);
+        sendJson(res, 200, { webhooks, count: webhooks.length });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readBody(req);
+        const url = normalizeWebhookUrl(body.url, { allowLoopback: DEV_INSECURE });
+        const events = normalizeWebhookEvents(body.events);
+        const description = normalizeWebhookDescription(body.description);
+        const existingHooks = await store.listWebhooks(workspace.id);
+        if (existingHooks.length >= WEBHOOK_MAX_PER_WORKSPACE) {
+          throw new HttpError(409, `Webhook limit reached (max ${WEBHOOK_MAX_PER_WORKSPACE} per workspace)`, undefined, 'webhook_limit');
+        }
+        const id = newId('wh');
+        const row = await store.createWebhook({
+          id,
+          workspaceId: workspace.id,
+          url,
+          events,
+          description,
+          active: body.active === undefined ? true : Boolean(body.active),
+          createdBy: actor,
+          now: nowIso(),
+        });
+        await writeAudit(workspace.id, {
+          actor, action: 'webhook.create', target: id, outcome: 'ok', ...meta,
+        });
+        const secret = WEBHOOK_MASTER_SECRET ? deriveWebhookSecret(id, WEBHOOK_MASTER_SECRET) : null;
+        sendJson(res, 201, {
+          webhook: row,
+          signing_secret: secret,
+          secret_shown_once: true,
+        });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 3) {
+      const id = seg[2];
+      if (method === 'DELETE') {
+        const existing = await store.getWebhook(workspace.id, id);
+        if (!existing) throw new HttpError(404, 'Webhook not found');
+        const result = await store.deleteWebhook(workspace.id, id);
+        await writeAudit(workspace.id, {
+          actor, action: 'webhook.delete', target: id, outcome: 'ok', ...meta,
+        });
+        sendJson(res, 200, { ok: true, ...result });
+        return;
+      }
+      if (method === 'GET') {
+        const webhook = await store.getWebhook(workspace.id, id);
+        if (!webhook) throw new HttpError(404, 'Webhook not found');
+        const deliveries = await store.listWebhookDeliveries(workspace.id, { webhookId: id, limit: 50 });
+        sendJson(res, 200, { webhook, deliveries });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    throw new HttpError(404, 'Not found');
   }
 
   if (seg.length === 2 && seg[1] === 'export') {
@@ -1988,8 +3448,8 @@ async function handleLocal(req, res, url, seg, method) {
     return;
   }
   if (seg[0] === 'api') {
-    if (seg.length === 3 && seg[1] === 'sync' && seg[2] === 'org') {
-      await handleBearerSyncOrg(req, res, url, method);
+    if (seg.length === 3 && seg[1] === 'sync' && ['org', 'report', 'status'].includes(seg[2])) {
+      await handleBearerSync(req, res, url, seg, method);
       return;
     }
     await dispatchApi(req, res, url, seg, method, { wf, workspace, actor: 'local', hosted: false });
@@ -2049,7 +3509,7 @@ async function createPersonalWorkspace(user, email, claims) {
 
 async function handleGoogleStart(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
-  rateLimitLogin(req);
+  await rateLimitLogin(req);
   if (Date.now() - lastOidcPruneMs >= 60_000) {
     lastOidcPruneMs = Date.now();
     try { await store.pruneOidcStates({ now: nowIso() }); } catch { /* best effort */ }
@@ -2079,7 +3539,7 @@ async function handleGoogleStart(req, res, url) {
 
 async function handleGoogleCallback(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
-  rateLimitLogin(req);
+  await rateLimitLogin(req);
   res.setHeader('Set-Cookie', clearOidcCookieHeader());
   const error = url.searchParams.get('error');
   const state = url.searchParams.get('state');
@@ -2225,13 +3685,13 @@ async function handleHostedApi(req, res, url, seg, method) {
     res.setHeader('www-authenticate', 'Bearer');
     throw new HttpError(401, 'Unauthorized');
   }
-  const reqLimit = apiRequestLimiter.hit(`user:${auth.user.id}`);
+  const reqLimit = await apiRequestLimiter.hit(`user:${auth.user.id}`);
   if (!reqLimit.allowed) {
     res.setHeader('retry-after', String(reqLimit.retryAfter));
     throw new HttpError(429, 'Rate limit exceeded', { retry_after: reqLimit.retryAfter }, 'rate_limited');
   }
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-    const writeLimit = apiWriteLimiter.hit(`user:${auth.user.id}`);
+    const writeLimit = await apiWriteLimiter.hit(`user:${auth.user.id}`);
     if (!writeLimit.allowed) {
       res.setHeader('retry-after', String(writeLimit.retryAfter));
       throw new HttpError(429, 'Write rate limit exceeded', { retry_after: writeLimit.retryAfter }, 'rate_limited');
@@ -2489,7 +3949,7 @@ async function handleHosted(req, res, url, seg, method) {
   }
   if (seg.length === 1 && seg[0] === 'login') {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-    rateLimitLogin(req);
+    await rateLimitLogin(req);
     const redirectTo = safeLocalPath(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/', '/');
     const auth = await loadSessionAuth(req);
     if (auth) { sendRedirect(res, redirectTo, 303); return; }
@@ -2507,7 +3967,7 @@ async function handleHosted(req, res, url, seg, method) {
   }
   if (seg.length === 1 && seg[0] === 'signup') {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-    rateLimitLogin(req);
+    await rateLimitLogin(req);
     const redirectTo = safeLocalPath(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/', '/');
     const auth = await loadSessionAuth(req);
     if (auth) {
@@ -2544,8 +4004,32 @@ async function handleHosted(req, res, url, seg, method) {
     await handleLogout(req, res);
     return;
   }
-  if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'sync' && seg[2] === 'org') {
-    await handleBearerSyncOrg(req, res, url, method);
+  if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'sync' && ['org', 'report', 'status'].includes(seg[2])) {
+    await handleBearerSync(req, res, url, seg, method);
+    return;
+  }
+  if (seg.length >= 2 && seg[0] === 'api' && seg[1] === 'webhooks' && parseBearerToken(req)) {
+    const auth = await authenticateKeyRequest(req);
+    if (auth.error === 'rate_limited') {
+      sendBearerAuthFailure(res, { status: 429, retryAfter: auth.retryAfter });
+      return;
+    }
+    if (auth.error) {
+      sendBearerAuthFailure(res, { status: 401 });
+      return;
+    }
+    if (!keyHasScope(auth.key, 'workforce:sync')) {
+      res.setHeader('www-authenticate', 'Bearer error="insufficient_scope", scope="workforce:sync"');
+      sendJson(res, 403, { error: 'insufficient_scope' });
+      return;
+    }
+    await dispatchApi(req, res, url, seg, method, {
+      wf: store.forWorkspace(auth.workspace.id),
+      workspace: auth.workspace,
+      actor: `key:${auth.key.prefix}`,
+      member: null,
+      hosted: false,
+    });
     return;
   }
   if (seg[0] === 'api') {
@@ -2631,13 +4115,55 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (seg[0] === '.well-known' && seg[1] === 'oauth-protected-resource'
+      && (seg.length === 2 || (seg.length === 3 && seg[2] === 'mcp'))) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      handleOAuthProtectedResourceMetadata(req, res);
+      return;
+    }
+    if (seg.length === 2 && seg[0] === '.well-known' && seg[1] === 'oauth-authorization-server') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      handleOAuthServerMetadata(req, res);
+      return;
+    }
+    if (seg.length === 1 && seg[0] === 'register') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleOAuthRegister(req, res);
+      return;
+    }
+    if (seg.length === 1 && seg[0] === 'authorize') {
+      if (method === 'GET' || method === 'HEAD') {
+        await handleOAuthAuthorizeGet(req, res, url);
+        return;
+      }
+      if (method === 'POST') {
+        await handleOAuthAuthorizePost(req, res);
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 1 && seg[0] === 'callback') {
+      await handleOAuthCallback(req, res, url);
+      return;
+    }
+    if (seg.length === 1 && seg[0] === 'token') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleOAuthToken(req, res);
+      return;
+    }
+    if (seg.length === 1 && seg[0] === 'revoke') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleOAuthRevoke(req, res);
+      return;
+    }
+
     if (seg.length >= 1 && seg[0] === 'public') {
       await handlePublic(req, res, url, seg, method);
       return;
     }
 
     if (seg.length === 1 && seg[0] === 'mcp') {
-      await handleKeyedMcp(req, res, method);
+      await handleMcp(req, res, method);
       return;
     }
 
@@ -2672,6 +4198,10 @@ const server = http.createServer(async (req, res) => {
     }
   }
 });
+// Keep idle keep-alive sockets open longer than a proxy idle timeout so a
+// client reusing a pooled connection does not race a server-side close.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 
 server.listen(PORT, HOST, () => {
   const addr = server.address();

@@ -320,14 +320,16 @@ test('MCP auth: 401 with WWW-Authenticate, no cookies, GET 405, protocol negotia
   // Missing bearer -> 401.
   const missing = await req('POST', '/mcp', { body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
   assert.equal(missing.status, 401, missing.text);
-  assert.equal(missing.headers.get('www-authenticate'), 'Bearer realm="workforce"');
+  assert.match(missing.headers.get('www-authenticate'), /^Bearer realm="workforce"/);
+  assert.match(missing.headers.get('www-authenticate'), /resource_metadata="http:\/\/crew\.test\/\.well-known\/oauth-protected-resource"/);
   assert.equal(missing.headers.get('set-cookie'), null);
 
   // Bad and unknown-prefix tokens -> 401.
   for (const bad of ['tnn_bad', 'tnn_AAAAAAAA_' + 'A'.repeat(32)]) {
     const res = await mcp(bad, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     assert.equal(res.status, 401, res.text);
-    assert.equal(res.headers.get('www-authenticate'), 'Bearer realm="workforce"');
+    assert.match(res.headers.get('www-authenticate'), /^Bearer realm="workforce"/);
+    assert.match(res.headers.get('www-authenticate'), /resource_metadata=/);
   }
 
   // A session cookie alone on /mcp is 401.
@@ -463,11 +465,11 @@ test('MCP scope and workspace isolation: read-only sees no write tools, insuffic
   const readKey = globalThis.__readKey;
   const syncKey = globalThis.__syncKey;
 
-  // Sync key also lists only the four read tools on Monday.
+  // M1: a sync key lists all six tools; a read key lists only the four read tools.
   const syncList = await mcp(syncKey, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
   assert.equal(syncList.status, 200, syncList.text);
   assert.deepEqual(syncList.json.result.tools.map((t) => t.name).sort(), [
-    'get_change_feed', 'get_org_snapshot', 'get_sync_status', 'whoami',
+    'get_change_feed', 'get_org_snapshot', 'get_sync_status', 'report_usage', 'submit_sync_report', 'whoami',
   ]);
 
   // Read-only key calling a write tool is refused with 403 -32003 + WWW-Authenticate.
@@ -481,14 +483,14 @@ test('MCP scope and workspace isolation: read-only sees no write tools, insuffic
   assert.equal(denied.headers.get('www-authenticate'), 'Bearer error="insufficient_scope", scope="workforce:sync"');
   assert.equal(denied.headers.get('set-cookie'), null);
 
-  // Sync key still gets no write tool today (not in Monday build).
-  const unavailable = await mcp(syncKey, {
+  // M1: the sync key can call the write tool; missing report_id is an invalid-params error.
+  const missingReportId = await mcp(syncKey, {
     jsonrpc: '2.0', id: 3, method: 'tools/call',
     params: { name: 'submit_sync_report', arguments: {} },
   });
-  assert.equal(unavailable.status, 200, unavailable.text);
-  assert.ok(unavailable.json.error);
-  assert.match(unavailable.json.error.message, /not available/i);
+  assert.equal(missingReportId.status, 200, missingReportId.text);
+  assert.ok(missingReportId.json.error);
+  assert.match(missingReportId.json.error.message, /report_id/i);
 
   // Cross-workspace selector must look nonexistent (404), never reveal existence.
   const cross = await mcp(readKey, {
@@ -567,7 +569,8 @@ test('REST GET /api/sync/org: bearer-only, snapshot + change feed, no cookies, 4
   const key = globalThis.__readKey;
   const noKey = await req('GET', '/api/sync/org');
   assert.equal(noKey.status, 401, noKey.text);
-  assert.equal(noKey.headers.get('www-authenticate'), 'Bearer realm="workforce"');
+  assert.match(noKey.headers.get('www-authenticate'), /^Bearer realm="workforce"/);
+  assert.match(noKey.headers.get('www-authenticate'), /resource_metadata=/);
 
   const cookieOnly = await req('GET', '/api/sync/org', { cookie: owner.cookie });
   assert.equal(cookieOnly.status, 401, cookieOnly.text);
