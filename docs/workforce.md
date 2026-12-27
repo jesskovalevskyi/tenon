@@ -121,9 +121,10 @@ workspace pages above.
 
 - **Keys.** Workspace keys use the Tenon format `tnn_<8>_<32>`; only SHA-256 is stored.
   Fields: `id, workspace_id, key_hash, prefix, label, scopes[], created_by, created_at,
-  last_used_at, revoked_at`. SQLite table `api_keys`; Firestore top-level collection
-  `api_keys` (shared with Tenon). Plaintext is returned only by create/rotate with
-  `Cache-Control: no-store`.
+  last_used_at, revoked_at`. SQLite table `workforce_api_keys`; Firestore top-level
+  collection `workforce_api_keys` (separate from Tenon's `api_keys`, so a Workforce key
+  never authorizes the Tenon task API and Tenon keys never resolve here). Plaintext is
+  returned only by create/rotate with `Cache-Control: no-store`.
 - **Scopes.** `workforce:read` (default) and `workforce:sync` (implies read; read-only
   tools on Monday). `workforce:write`, `workforce:admin`, `sharing:publish` return 400
   `unsupported_scope`. Only `owner`/`admin` may create/list/revoke/rotate.
@@ -172,14 +173,14 @@ workspace pages above.
 
 SQLite tables: `org`, `team`, `position`, `employee`, `reporting_edge`, `contract`,
 `employee_event`, `sync_change`, `summary` (each carries `workspace_id`), plus
-`workspaces`, `workspace_members`, `users`, `wf_sessions`, `wf_oidc_states`, `api_keys`
+`workspaces`, `workspace_members`, `users`, `wf_sessions`, `wf_oidc_states`, `workforce_api_keys`
 and `audit`.
 
 Firestore paths under the shared workspace tree:
 
 - `workspaces/{wid}/teams/{id}`, `positions/{id}`, `employees/{id}`,
   `reporting_edges/{id}`, `contracts/{id}`, `employee_events/{id}`, `sync_changes/{id}`
-- `workspaces/{wid}/audit/{audit_id}`; top-level `api_keys/{key_id}`
+- `workspaces/{wid}/audit/{audit_id}`; top-level `workforce_api_keys/{key_id}`
 - `workspaces/{wid}/state/workforce_org` and `workspaces/{wid}/state/workforce_summary`
 
 > Path note: the PRD sketches `org` at `workspaces/{wid}/org` and `summary` at

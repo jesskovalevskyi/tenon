@@ -103,6 +103,10 @@ await wfKeyed.seedDefaultOrg({ reset: true });
 // Add two more sync changes so the change feed has something to page through.
 await wfKeyed.updateOrg({ currency: 'USD' }, { actor: 'test' });
 await wfKeyed.updateOrg({ currency: 'USD' }, { actor: 'test' });
+// Reassign Linus twice to create historical (effective_to) reporting-edge rows.
+// The snapshot must still return only the two active edges.
+await wfKeyed.updateEmployee('emp_linus', { reports_to_employee_id: 'emp_ada' }, { actor: 'test' });
+await wfKeyed.updateEmployee('emp_linus', { reports_to_employee_id: 'emp_grace' }, { actor: 'test' });
 await wfOther.seedDefaultOrg({ reset: true });
 await wfOther.updateOrg({ name: 'Other Crew Org' }, { actor: 'test' });
 
@@ -389,6 +393,9 @@ test('MCP auth: 401 with WWW-Authenticate, no cookies, GET 405, protocol negotia
   assert.equal(snap.positions.length, 6);
   assert.equal(snap.employees.length, 6);
   assert.equal(snap.reporting_edges.length, 2);
+  for (const edge of snap.reporting_edges) {
+    assert.ok(edge.effective_to === null || edge.effective_to === undefined);
+  }
   const ada = snap.employees.find((e) => e.id === 'emp_ada');
   assert.ok(ada);
   for (const field of [
@@ -572,6 +579,7 @@ test('REST GET /api/sync/org: bearer-only, snapshot + change feed, no cookies, 4
   assert.equal(snapRes.headers.get('set-cookie'), null);
   assert.equal(snapRes.json.org.name, 'Tenon Crew');
   assert.equal(snapRes.json.employees.length, 6);
+  assert.equal(snapRes.json.reporting_edges.length, 2);
   assert.deepEqual(snapRes.json.changes, []);
   assert.ok(snapRes.json.cursor);
   assert.ok(snapRes.json.next_cursor);

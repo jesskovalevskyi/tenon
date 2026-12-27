@@ -550,6 +550,8 @@ async function buildKeyedOrgSnapshot(wf) {
     ...(chart.unassigned_employees || []),
   ];
   const maxChangeVersion = changes.reduce((max, c) => Math.max(max, Number(c.version) || 0), 0);
+  const now = nowIso();
+  const activeEdges = edges.filter((e) => !e.effective_to || String(e.effective_to) > now);
   return {
     org: chart.org,
     teams: teams.map((t) => ({
@@ -569,7 +571,7 @@ async function buildKeyedOrgSnapshot(wf) {
       status: p.status ?? 'open',
     })),
     employees: chartEmployees.map(keyedEmployeeOut),
-    reporting_edges: edges.map((e) => ({
+    reporting_edges: activeEdges.map((e) => ({
       employee_id: e.employee_id,
       manager_employee_id: e.manager_employee_id,
       kind: e.kind ?? 'line',
@@ -578,7 +580,7 @@ async function buildKeyedOrgSnapshot(wf) {
     })),
     cursor: encodeCursor(maxChangeVersion),
     version: summary.version ?? null,
-    generated_at: nowIso(),
+    generated_at: now,
   };
 }
 

@@ -14,7 +14,7 @@ async function setup() {
   return { fake, store };
 }
 
-test('Firestore api_keys store: create, prefix lookup, list, touch, revoke, isolation', async () => {
+test('Firestore workforce_api_keys store: create, prefix lookup, list, touch, revoke, isolation', async () => {
   const { fake, store } = await setup();
   const generated = generateApiKey();
   const row = await store.createApiKey({
@@ -29,7 +29,7 @@ test('Firestore api_keys store: create, prefix lookup, list, touch, revoke, isol
   });
   assert.equal(row.id, 'key_fs_1');
   assert.deepEqual(row.scopes, ['workforce:read', 'workforce:sync']);
-  const raw = fake.__get('api_keys/key_fs_1');
+  const raw = fake.__get('workforce_api_keys/key_fs_1');
   assert.equal(raw.workspace_id, 'ws_a');
   assert.equal(raw.key_hash, generated.keyHash);
   assert.equal(raw.prefix, generated.prefix);
@@ -37,6 +37,7 @@ test('Firestore api_keys store: create, prefix lookup, list, touch, revoke, isol
   assert.equal(raw.revoked_at, null);
   assert.equal(raw.last_used_at, null);
   assert.ok(!JSON.stringify(raw).includes(generated.key));
+  assert.equal(fake.__get('api_keys/key_fs_1'), undefined);
 
   const byPrefix = await store.findApiKeysByPrefix(generated.prefix);
   assert.equal(byPrefix.length, 1);
