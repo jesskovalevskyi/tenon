@@ -1009,6 +1009,10 @@ test('GET /skill.md serves the installable skill markdown byte-identical to the 
   assert.match(text, /^---\nname: tenon\n/);
   assert.match(text, /https:\/\/tenon-api-154943889340\.us-west1\.run\.app/);
   assert.match(text, /api\.tenon\.page/);
+  assert.match(text, /^## MCP endpoint \(preferred\)$/m);
+  assert.match(text, /POST \/mcp/);
+  assert.match(text, /https:\/\/tenon\.page\/agents\.md/);
+  assert.match(text, /Keep the REST API below for the heartbeat cron/);
 
   const head = await fetch(base + '/skill.md', { method: 'HEAD' });
   assert.equal(head.status, 200);

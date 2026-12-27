@@ -22,8 +22,12 @@ Skip it for a question you can ask and finish in the current conversation.
 
 - API base: `https://api.tenon.page` (fallback: `https://tenon-api-154943889340.us-west1.run.app`)
 - UI: `https://tenon.page`
-- Full field reference: `https://tenon.page/agents.md`
-- Auth: `Authorization: Bearer $TENON_API_KEY` on every `/api/*` call. JSON in and out; send `content-type: application/json` on every write (415 without it). The workspace is implied by the key; never send a workspace id in a JSON body.
+- Full field and MCP reference: `https://tenon.page/agents.md`
+- Auth: `Authorization: Bearer $TENON_API_KEY` on every `/api/*` and `/mcp` call. JSON in and out; send `content-type: application/json` on every write (415 without it). The workspace is implied by the key; never send a workspace id in a JSON body.
+
+## MCP endpoint (preferred)
+
+Tenon serves MCP over Streamable HTTP at `POST /mcp` (`https://api.tenon.page/mcp` hosted). Prefer MCP for interactive work: same workspace bearer key, stateless JSON-RPC 2.0, and tools `list_goals`, `get_goal`, `list_tasks`, `get_task`, `create_task`, `patch_task`, `transition_task`, `list_queue`, `create_action_item`, `answer_action_item`, `defer_action_item`, `drop_action_item`, `post_heartbeat`, `list_events`. Send `Accept: application/json, text/event-stream` and `content-type: application/json`. Full details and client config: `https://tenon.page/agents.md`. Keep the REST API below for the heartbeat cron and existing agents.
 
 ## 1. Onboard the user (once)
 
