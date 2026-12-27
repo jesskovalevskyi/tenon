@@ -92,9 +92,9 @@ test('public /support page is unauthenticated and carries the support content', 
   assert.match(html, /from the workspace owner&#39;s\s+Google account address and ask us to delete the workspace\./);
   assert.match(html, /within 30\s+days, apart from records we must keep for security or legal reasons/);
   assert.match(html, /<h3>Delete your account<\/h3>/);
-  assert.match(html, /from your account&#39;s Google\s+address and ask us to delete your account\. We will delete your account and the workspaces you own\s+within 30 days, apart from records we must keep for security or legal reasons\./);
+  assert.match(html, /from your account&#39;s Google\s+address and ask us to delete your account\. If a workspace you own has other members and no other\s+owner, we will first offer to transfer ownership to one of them\. We will delete your account and\s+any workspaces you still own, including data other members stored in them, within 30 days, apart\s+from records we must keep for security or legal reasons\./);
   assert.match(html, /<h3>Tenon for iOS<\/h3>/);
-  assert.match(html, /The Tenon iOS app is a client for the same API\. Install it, paste an API key created on the website\s+on the welcome screen, and remove the key any time under Settings &gt; Remove API key\. It requires\s+iOS 17 or later and has no push notifications\./);
+  assert.match(html, /The Tenon iOS app is a client for the same API\. Install it, then paste an API key created on the\s+website into the onboarding screen, and remove the key any time under Settings &gt; Remove API key\.\s+It requires iOS 17 or later and has no push notifications\./);
   assert.match(html, /<strong>Is Tenon free\?<\/strong> Yes\. Signing in with Google creates a free workspace; create an API key for you\s+and your agents under Settings &gt; API keys\./);
   assert.match(html, /How do I connect my agent\?/);
   assert.match(html, /What happens to my data if I stop using it\?/);

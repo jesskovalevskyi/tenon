@@ -1,6 +1,6 @@
 # Workspace deletion runbook
 
-Date: 2026-12-24. Owner: Bob (engineering). Operator: Jess / Otto.
+Date: 2026-12-27. Owner: Bob (engineering). Operator: Jess / Otto.
 Commitment: `docs/privacy.md` says a workspace deletion request is completed within 30 days.
 This is the procedure that honours it.
 
@@ -196,7 +196,7 @@ be reused).
 Commitment: `docs/privacy.md` and the `/support` page say an account deletion request is completed
 within 30 days, apart from records we must keep for security or legal reasons. Account deletion
 combines the workspace procedure above with removing the user record; there is no separate
-`delete-account` CLI, so use the store helpers or the Firestore console.
+`delete-account` CLI, so use raw SQL (SQLite) or the Firestore console (hosted).
 
 ### Preconditions
 
@@ -212,13 +212,30 @@ combines the workspace procedure above with removing the user record; there is n
 
 ### Procedure
 
-1. **Workspaces owned by the user.** Run the workspace deletion procedure above for each
-   workspace where the user's role is `owner` (dry run, quiesce writes, execute, verify). This
-   deletes the workspace data, memberships, invites and API keys.
+1. **Workspaces owned by the user.** For each workspace where the user's role is `owner`, check
+   the other members.
+   - If another owner already exists, do not delete the workspace; continue with step 2 for it.
+   - Otherwise, if other members exist, offer to transfer ownership to one of them. If they
+     accept, make them an owner in Settings > Members (or
+     `store.setMemberRole(workspaceId, userId, 'owner')`) and continue with step 2 for that
+     workspace instead of deleting it.
+   - If the workspace has no other members, or no other member accepts, notify the remaining
+     members by email that the workspace and their data in it will be deleted, then run the
+     workspace deletion procedure above (dry run, quiesce writes, execute, verify). This deletes
+     the workspace data, memberships, invites and API keys.
 2. **Workspaces owned by someone else.** Remove the user's membership with
    `store.removeMember(workspaceId, userId)` (or have the workspace owner remove them in the
    Members page). This deletes the membership, revokes the user's sessions and revokes keys the
-   user created in that workspace; the other workspace's data stays.
+   user created in that workspace; the other workspace's data stays. Also, in every workspace that
+   was not deleted in step 1, remove the user's email address from invite history:
+   - SQLite: `UPDATE invites SET email = 'removed-' || id || '@deleted.invalid' WHERE lower(email) = lower(?);`
+     and `UPDATE invites SET invited_by = 'removed@deleted.invalid' WHERE lower(invited_by) = lower(?);`
+   - Firestore: query the `invites` collection group for documents where `email == <address>`,
+     and separately where `invited_by == <address>`; set `email` to
+     `removed-<invite id>@deleted.invalid` and `invited_by` to `removed@deleted.invalid`. Delete
+     any `workspaces/{wid}/invite_locks/{sha256(email)}` document whose `email` is the address.
+   The placeholder includes the invite id so the unique pending index still holds; the invite
+   keeps its role, status and dates.
 3. **User record.**
    - SQLite: `DELETE FROM users WHERE id = ?` and `DELETE FROM sessions WHERE user_id = ?`.
    - Firestore: delete `users/{uid}`, the `user_emails/{email}` lock, and every `sessions`
@@ -230,8 +247,8 @@ combines the workspace procedure above with removing the user record; there is n
 
 - **Audit events** (`audit_events`) for up to 12 months; they hold actor, workspace, target,
   request id and counts, not task/goal content.
-- **Workspace invite history** in workspaces the user did not own (the invitee email and role are
-  the workspace's record).
+- **Workspace invite history** in workspaces not deleted with the account, with the user's email
+  address replaced by a non-identifying placeholder; the role, status and dates are kept.
 - **Google Cloud request logs** (up to 30 days).
 
 ## Failure and retry
