@@ -82,6 +82,10 @@ work; M0 does not mint agent keys.
 | GET | `/api/export` | Full workspace export (hosted: owner only). |
 | POST | `/api/import?mode=replace\|merge` | Import an export payload (hosted: owner/admin). |
 | GET | `/api/sync/changes` | Stored `sync_change` rows (M0 storage; sync API is M1). |
+| GET, POST | `/api/keys` | Hosted owner/admin: list key metadata or create a key (`{label, scopes?}`; plaintext returned once). |
+| DELETE | `/api/keys/:id` | Hosted owner/admin + CSRF: revoke a key (idempotent). |
+| POST | `/api/keys/:id/rotate` | Hosted owner/admin + CSRF: revoke and mint a replacement with the same label/scopes. |
+| GET | `/api/sync/org?since=<cursor>` | Bearer workspace key (`workforce:read`): org snapshot plus change feed; no cookies. |
 
 Validation highlights: `POST /api/employees` always creates `draft`; state fields are
 rejected on PATCH; `kind` is rejected (agents only); secret-like fields (`api_key`, `key`,
@@ -110,7 +114,39 @@ owner-only; import is owner/admin-only.
 | `/employees/new` | `/w/:slug/employees/new` | Create-agent form |
 
 Hosted routes: `/login`, `/signup`, `/auth/google/start`, `/auth/google/callback`,
-`/auth/sso?token=...`, `/logout`, and the workspace pages above.
+`/auth/sso?token=...`, `/logout`, `/w/:slug/keys` (owner/admin keys page) and the
+workspace pages above.
+
+## Keyed MCP (Monday slice)
+
+- **Keys.** Workspace keys use the Tenon format `tnn_<8>_<32>`; only SHA-256 is stored.
+  Fields: `id, workspace_id, key_hash, prefix, label, scopes[], created_by, created_at,
+  last_used_at, revoked_at`. SQLite table `api_keys`; Firestore top-level collection
+  `api_keys` (shared with Tenon). Plaintext is returned only by create/rotate with
+  `Cache-Control: no-store`.
+- **Scopes.** `workforce:read` (default) and `workforce:sync` (implies read; read-only
+  tools on Monday). `workforce:write`, `workforce:admin`, `sharing:publish` return 400
+  `unsupported_scope`. Only `owner`/`admin` may create/list/revoke/rotate.
+- **Endpoint.** `POST /mcp` is stateless Streamable HTTP JSON-RPC 2.0
+  (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`),
+  bearer-only, no cookies, no session id, `GET /mcp` 405. Missing/bad/revoked key is 401
+  with `WWW-Authenticate: Bearer realm="workforce"`; a tool outside scope is 403 JSON-RPC
+  `-32003 insufficient_scope` with `WWW-Authenticate: Bearer error="insufficient_scope",
+  scope="..."`. Protocol versions `2025-06-18` and `2025-03-26` are supported (default
+  `2025-06-18`; arbitrary client values are never echoed).
+- **Tools (read-only Monday):** `whoami`, `get_org_snapshot`, `get_change_feed`,
+  `get_sync_status` (`workforce:read`). Write tools `submit_sync_report` and
+  `report_usage` are M1 and are not listed. The workspace comes only from the key; a
+  supplied `workspace_id` that differs returns 404.
+- **Audit.** SQLite table `audit` / Firestore `workspaces/{wid}/audit`: `key.create`,
+  `key.revoke`, `key.rotate`, and one row per MCP `tools/call` with actor
+  `key:<prefix>`, tool, outcome, request_id, IP and args digest (never raw payload or key
+  material).
+- **Limits.** 120 requests/min per key; 20 failed-auth attempts/min per IP (checked
+  before prefix lookup); 429 with `Retry-After`.
+- **Client config (Antigravity):** `~/.gemini/config/mcp_config.json`:
+  `{"mcpServers":{"tenon-workforce":{"serverUrl":"https://crew.tenon.page/mcp","headers":{"Authorization":"Bearer tnn_<8>_<32>"}}}}`.
+  Probe: `WORKFORCE_KEY=... scripts/probe-keyed-mcp.sh`.
 
 ## Auth and SSO skeleton
 
@@ -136,12 +172,14 @@ Hosted routes: `/login`, `/signup`, `/auth/google/start`, `/auth/google/callback
 
 SQLite tables: `org`, `team`, `position`, `employee`, `reporting_edge`, `contract`,
 `employee_event`, `sync_change`, `summary` (each carries `workspace_id`), plus
-`workspaces`, `workspace_members`, `users`, `wf_sessions`, `wf_oidc_states`.
+`workspaces`, `workspace_members`, `users`, `wf_sessions`, `wf_oidc_states`, `api_keys`
+and `audit`.
 
 Firestore paths under the shared workspace tree:
 
 - `workspaces/{wid}/teams/{id}`, `positions/{id}`, `employees/{id}`,
   `reporting_edges/{id}`, `contracts/{id}`, `employee_events/{id}`, `sync_changes/{id}`
+- `workspaces/{wid}/audit/{audit_id}`; top-level `api_keys/{key_id}`
 - `workspaces/{wid}/state/workforce_org` and `workspaces/{wid}/state/workforce_summary`
 
 > Path note: the PRD sketches `org` at `workspaces/{wid}/org` and `summary` at

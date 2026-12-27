@@ -28,6 +28,10 @@ import {
   clientIp,
   TokenBucketLimiter,
   emailFingerprint,
+  generateApiKey,
+  hashApiKey,
+  parseBearerToken,
+  API_KEY_TOUCH_MS,
 } from '../lib/auth.mjs';
 import { createOidcProvider, newPkce, newOidcState, newOidcNonce } from '../lib/oidc.mjs';
 import { HttpError, nowIso, newId, esc, fmtTime } from '../lib/core.mjs';
@@ -52,6 +56,22 @@ import {
 } from '../lib/workforce-public.mjs';
 import { createSqliteWorkforceStore } from '../lib/workforce-store-sqlite.mjs';
 import { createFirestoreWorkforceStore } from '../lib/workforce-store-firestore.mjs';
+import {
+  WORKFORCE_KEY_RE,
+  WORKFORCE_MCP_TOOLS,
+  WORKFORCE_SYNC_TOOLS,
+  normalizeKeyLabel,
+  normalizeKeyScopes,
+  normalizeStoredScopes,
+  apiKeyMetaOut,
+  apiKeyCreateOut,
+  keyHasScope,
+  allowedToolsForKey,
+  encodeCursor,
+  decodeCursor,
+  argsDigest,
+  negotiateProtocolVersion,
+} from '../lib/workforce-keyed-mcp.mjs';
 
 const PORT = Number(process.env.PORT || 18800);
 const DB_PATH = process.env.WORKFORCE_DB || '/data/workforce.sqlite';
@@ -133,6 +153,8 @@ await store.ensureDefaultWorkspace();
 const loginLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
 const apiRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 600 });
 const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
+const keyReadLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 120 });
+const keyFailedAuthLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
 let lastOidcPruneMs = 0;
 
 // --- Small HTTP helpers -----------------------------------------------------
@@ -255,6 +277,8 @@ function readFormBody(req) {
       const out = {};
       for (const [key, value] of params) {
         if (!Object.prototype.hasOwnProperty.call(out, key)) out[key] = value;
+        else if (Array.isArray(out[key])) out[key].push(value);
+        else out[key] = [out[key], value];
       }
       resolve(out);
     });
@@ -397,6 +421,424 @@ function rateLimitLogin(req) {
   }
 }
 
+// --- Keyed auth, audit and MCP ---------------------------------------------
+
+function requestMeta(req, res) {
+  return {
+    ip: clientIp(req, { trustProxy: TRUST_PROXY }),
+    requestId: String(res.getHeader('x-request-id') || '') || null,
+  };
+}
+
+async function writeAudit(workspaceId, {
+  actor = null, action, target = null, tool = null, outcome = null,
+  ip = null, requestId = null, argsDigest = null,
+}) {
+  return store.createAuditEvent({
+    id: newId('aud'),
+    workspaceId,
+    actor,
+    action,
+    target,
+    tool,
+    outcome,
+    ip,
+    requestId,
+    argsDigest,
+    now: nowIso(),
+  });
+}
+
+async function authenticateKeyRequest(req) {
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const failKey = `keyfail:${ip}`;
+  // Failed-auth limit is checked before any prefix lookup so a bad key cannot
+  // be used to hammer the store.
+  const failState = keyFailedAuthLimiter.peek(failKey);
+  if (!failState.allowed) {
+    return { error: 'rate_limited', retryAfter: failState.retryAfter };
+  }
+  const token = parseBearerToken(req);
+  if (!token) {
+    keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized' };
+  }
+  const match = WORKFORCE_KEY_RE.exec(token);
+  if (!match) {
+    keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized' };
+  }
+  const prefix = match[1];
+  let candidates = [];
+  try {
+    candidates = await store.findApiKeysByPrefix(prefix);
+  } catch {
+    candidates = [];
+  }
+  const digest = hashApiKey(token);
+  let matched = null;
+  for (const candidate of candidates) {
+    if (candidate && typeof candidate.key_hash === 'string' && safeEqual(candidate.key_hash, digest)) {
+      matched = candidate;
+    }
+  }
+  if (!matched || matched.revoked_at) {
+    keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized' };
+  }
+  const workspace = await store.resolveWorkspace(matched.workspace_id);
+  if (!workspace) {
+    keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized' };
+  }
+  const lastUsedMs = matched.last_used_at ? Date.parse(matched.last_used_at) : 0;
+  if (!lastUsedMs || Date.now() - lastUsedMs >= API_KEY_TOUCH_MS) {
+    await store.touchApiKey(matched.id, { now: nowIso() });
+  }
+  const limited = keyReadLimiter.hit(`key:${matched.prefix}`);
+  if (!limited.allowed) return { error: 'rate_limited', retryAfter: limited.retryAfter };
+  return { key: matched, workspace, ip };
+}
+
+function sendBearerAuthFailure(res, { status = 401, retryAfter = null, message = 'Unauthorized' } = {}) {
+  if (status === 429) {
+    if (retryAfter !== null) res.setHeader('retry-after', String(retryAfter));
+    sendJson(res, 429, { error: 'Too many requests', retry_after: retryAfter });
+    return;
+  }
+  res.setHeader('www-authenticate', 'Bearer realm="workforce"');
+  sendJson(res, status, { error: message });
+}
+
+function clampChangeLimit(raw, fallback = 100, max = 200) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) throw new HttpError(400, 'limit must be a number');
+  return Math.max(1, Math.min(max, Math.trunc(n)));
+}
+
+function keyedEmployeeOut(e) {
+  return {
+    id: e.id,
+    display_name: e.display_name ?? null,
+    title: e.title ?? null,
+    role_key: e.role_key ?? null,
+    agent_handle: e.agent_handle ?? null,
+    team_id: e.team_id ?? null,
+    position_id: e.position_id ?? null,
+    reports_to_employee_id: e.reports_to_employee_id ?? null,
+    manager_employee_id: e.manager_employee_id ?? null,
+    program: e.program ?? null,
+    model: e.model ?? null,
+    tools: Array.isArray(e.tools) ? e.tools : [],
+    instructions: e.instructions ?? null,
+    state: e.state ?? 'draft',
+  };
+}
+
+async function buildKeyedOrgSnapshot(wf) {
+  const [chart, summary, changes, teams, positions, edges] = await Promise.all([
+    wf.getChart(),
+    wf.getSummary(),
+    wf.listSyncChanges({ limit: 100000 }),
+    wf.listTeams(),
+    wf.listPositions(),
+    wf.listReportingEdges(),
+  ]);
+  const chartEmployees = [
+    ...chart.teams.flatMap((t) => t.employees || []),
+    ...(chart.unassigned_employees || []),
+  ];
+  const maxChangeVersion = changes.reduce((max, c) => Math.max(max, Number(c.version) || 0), 0);
+  return {
+    org: chart.org,
+    teams: teams.map((t) => ({
+      id: t.id,
+      name: t.name,
+      slug: t.slug ?? null,
+      parent_team_id: t.parent_team_id ?? null,
+      lead_employee_id: t.lead_employee_id ?? null,
+      charter: t.charter ?? null,
+    })),
+    positions: positions.map((p) => ({
+      id: p.id,
+      team_id: p.team_id ?? null,
+      title: p.title,
+      role_key: p.role_key ?? null,
+      reports_to_position_id: p.reports_to_position_id ?? null,
+      status: p.status ?? 'open',
+    })),
+    employees: chartEmployees.map(keyedEmployeeOut),
+    reporting_edges: edges.map((e) => ({
+      employee_id: e.employee_id,
+      manager_employee_id: e.manager_employee_id,
+      kind: e.kind ?? 'line',
+      effective_from: e.effective_from ?? null,
+      effective_to: e.effective_to ?? null,
+    })),
+    cursor: encodeCursor(maxChangeVersion),
+    version: summary.version ?? null,
+    generated_at: nowIso(),
+  };
+}
+
+async function buildKeyedChangeFeed(wf, { cursor = null, limit = 100 } = {}) {
+  const startVersion = decodeCursor(cursor);
+  const all = await wf.listSyncChanges({ limit: 100000 });
+  const filtered = all
+    .filter((c) => Number(c.version || 0) > startVersion)
+    .sort((a, b) => Number(a.version || 0) - Number(b.version || 0)
+      || String(a.id || '').localeCompare(String(b.id || '')));
+  const page = filtered.slice(0, limit);
+  const lastVersion = page.length ? Number(page[page.length - 1].version || 0) : startVersion;
+  return {
+    changes: page.map((c) => ({
+      change_id: c.id,
+      entity: c.entity,
+      entity_id: c.entity_id ?? null,
+      op: c.op,
+      payload: c.payload ?? {},
+      version: c.version ?? null,
+      created_at: c.created_at ?? null,
+    })),
+    next_cursor: encodeCursor(lastVersion),
+    has_more: filtered.length > page.length,
+  };
+}
+
+async function buildKeyedSyncStatus(wf) {
+  const summary = await wf.getSummary();
+  const lastSync = summary.last_sync_at ?? null;
+  const lastMs = lastSync ? Date.parse(lastSync) : NaN;
+  const stale = !Number.isFinite(lastMs) || (Date.now() - lastMs) > 15 * 60 * 1000;
+  return {
+    last_synced_at: lastSync,
+    stale,
+    pending_changes: summary.pending_changes ?? 0,
+    drift_count: summary.drift_count ?? 0,
+    alerts: Array.isArray(summary.alerts) ? summary.alerts : [],
+    version: summary.version ?? null,
+    generated_at: nowIso(),
+  };
+}
+
+async function runKeyedTool(name, args, { key, workspace, wf }) {
+  if (name === 'whoami') {
+    return {
+      prefix: key.prefix,
+      label: key.label ?? null,
+      scopes: normalizeStoredScopes(key.scopes),
+      workspace: { id: workspace.id, slug: workspace.slug, name: workspace.name },
+      auth: 'workspace_key',
+      generated_at: nowIso(),
+    };
+  }
+  if (name === 'get_org_snapshot') return buildKeyedOrgSnapshot(wf);
+  if (name === 'get_change_feed') {
+    const limit = clampChangeLimit(args.limit, 100, 200);
+    return buildKeyedChangeFeed(wf, { cursor: args.cursor ?? null, limit });
+  }
+  if (name === 'get_sync_status') return buildKeyedSyncStatus(wf);
+  throw new HttpError(400, `Unknown tool: ${name}`);
+}
+
+function rpcResult(id, result) {
+  return { jsonrpc: '2.0', id, result };
+}
+
+function rpcError(id, code, message, data = undefined) {
+  const error = { code, message };
+  if (data !== undefined) error.data = data;
+  return { jsonrpc: '2.0', id: id ?? null, error };
+}
+
+function toolTextResult(value, { isError = false } = {}) {
+  return {
+    content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value) }],
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
+async function handleKeyedMcp(req, res, method) {
+  if (method !== 'POST') {
+    res.setHeader('allow', 'POST');
+    sendJson(res, 405, { error: 'Method not allowed; POST JSON-RPC to /mcp' });
+    return;
+  }
+  const auth = await authenticateKeyRequest(req);
+  if (auth.error === 'rate_limited') {
+    sendBearerAuthFailure(res, { status: 429, retryAfter: auth.retryAfter });
+    return;
+  }
+  if (auth.error) {
+    sendBearerAuthFailure(res, { status: 401 });
+    return;
+  }
+  const { key, workspace, ip } = auth;
+  const requestId = String(res.getHeader('x-request-id') || '') || null;
+  const raw = await readRawBody(req);
+  let message;
+  try {
+    message = raw.trim() ? JSON.parse(raw) : null;
+  } catch {
+    sendJson(res, 200, rpcError(null, -32700, 'Parse error'));
+    return;
+  }
+  const respond = (status, body, headers = {}) => {
+    for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+    if (body === null) {
+      res.writeHead(202, { 'cache-control': 'no-store', 'content-length': 0 });
+      res.end();
+      return;
+    }
+    sendJson(res, status, body);
+  };
+  if (!message || typeof message !== 'object' || Array.isArray(message)) {
+    respond(200, rpcError(null, -32600, 'Invalid Request'));
+    return;
+  }
+  const { id, method: rpcMethod, params } = message;
+  const isNotification = !Object.prototype.hasOwnProperty.call(message, 'id');
+  if (typeof rpcMethod !== 'string' || !rpcMethod) {
+    respond(isNotification ? 202 : 200, isNotification ? null : rpcError(id, -32600, 'Invalid Request'));
+    return;
+  }
+  if (rpcMethod.startsWith('notifications/')) {
+    respond(202, null);
+    return;
+  }
+  if (rpcMethod === 'initialize') {
+    const protocolVersion = negotiateProtocolVersion(params?.protocolVersion);
+    respond(200, rpcResult(id, {
+      protocolVersion,
+      capabilities: { tools: {} },
+      serverInfo: { name: 'tenon-workforce', version: WORKFORCE_VERSION },
+      instructions: 'Tenon Workforce workspace MCP. Read-only workspace key access to the org chart, change feed and sync status.',
+    }));
+    return;
+  }
+  if (rpcMethod === 'ping') {
+    respond(200, rpcResult(id, {}));
+    return;
+  }
+  if (rpcMethod === 'tools/list') {
+    const tools = allowedToolsForKey(key).map(({ scope, ...tool }) => tool);
+    respond(200, rpcResult(id, { tools }));
+    return;
+  }
+  if (rpcMethod === 'tools/call') {
+    const name = params?.name;
+    const args = params?.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+      ? params.arguments
+      : {};
+    const digest = argsDigest(args);
+    const audit = (outcome) => writeAudit(workspace.id, {
+      actor: `key:${key.prefix}`,
+      action: 'mcp.tools/call',
+      target: typeof name === 'string' ? name : null,
+      tool: typeof name === 'string' ? name : null,
+      outcome,
+      ip,
+      requestId,
+      argsDigest: digest,
+    });
+    if (typeof name !== 'string' || !name) {
+      await audit('error');
+      respond(200, rpcError(id, -32602, 'Invalid params: tool name is required'));
+      return;
+    }
+    // Workspace is selected only by the key. A supplied workspace_id must match
+    // or the call looks like a nonexistent resource (404).
+    if (Object.prototype.hasOwnProperty.call(args, 'workspace_id') && args.workspace_id !== key.workspace_id) {
+      await audit('not_found');
+      respond(404, rpcError(id, -32004, 'Not found'));
+      return;
+    }
+    if (WORKFORCE_SYNC_TOOLS.includes(name)) {
+      if (!keyHasScope(key, 'workforce:sync')) {
+        await audit('insufficient_scope');
+        respond(403, rpcError(id, -32003, 'insufficient_scope'), {
+          'www-authenticate': 'Bearer error="insufficient_scope", scope="workforce:sync"',
+        });
+        return;
+      }
+      await audit('not_available');
+      respond(200, rpcError(id, -32602, `Tool not available in the Monday read-only build: ${name}`));
+      return;
+    }
+    const tool = WORKFORCE_MCP_TOOLS.find((t) => t.name === name);
+    if (!tool) {
+      await audit('error');
+      respond(200, rpcError(id, -32602, `Unknown tool: ${name}`));
+      return;
+    }
+    if (!keyHasScope(key, tool.scope)) {
+      await audit('insufficient_scope');
+      respond(403, rpcError(id, -32003, 'insufficient_scope'), {
+        'www-authenticate': `Bearer error="insufficient_scope", scope="${tool.scope}"`,
+      });
+      return;
+    }
+    try {
+      const wf = store.forWorkspace(key.workspace_id);
+      const result = await runKeyedTool(name, args, { key, workspace, wf });
+      await audit('ok');
+      respond(200, rpcResult(id, toolTextResult(result)));
+    } catch (err) {
+      await audit('error');
+      if (err instanceof HttpError && (err.code === 'invalid_cursor' || err.status === 400)) {
+        respond(200, rpcError(id, -32602, err.message));
+        return;
+      }
+      respond(200, rpcError(id, -32603, 'Internal error'));
+    }
+    return;
+  }
+  if (isNotification) {
+    respond(202, null);
+    return;
+  }
+  respond(200, rpcError(id, -32601, `Method not found: ${rpcMethod}`));
+}
+
+async function handleBearerSyncOrg(req, res, url, method) {
+  if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  const auth = await authenticateKeyRequest(req);
+  if (auth.error === 'rate_limited') {
+    sendBearerAuthFailure(res, { status: 429, retryAfter: auth.retryAfter });
+    return;
+  }
+  if (auth.error) {
+    sendBearerAuthFailure(res, { status: 401 });
+    return;
+  }
+  if (!keyHasScope(auth.key, 'workforce:read')) {
+    res.setHeader('www-authenticate', 'Bearer error="insufficient_scope", scope="workforce:read"');
+    sendJson(res, 403, { error: 'insufficient_scope' });
+    return;
+  }
+  const wf = store.forWorkspace(auth.workspace.id);
+  const snapshot = await buildKeyedOrgSnapshot(wf);
+  const since = url.searchParams.get('since');
+  if (since === null || since === '') {
+    sendJson(res, 200, {
+      ...snapshot,
+      changes: [],
+      next_cursor: snapshot.cursor,
+      has_more: false,
+    });
+    return;
+  }
+  const limit = clampChangeLimit(url.searchParams.get('limit'), 200, 200);
+  const feed = await buildKeyedChangeFeed(wf, { cursor: since, limit });
+  sendJson(res, 200, {
+    ...snapshot,
+    changes: feed.changes,
+    next_cursor: feed.next_cursor,
+    has_more: feed.has_more,
+  });
+}
+
 // --- HTML shell / UI --------------------------------------------------------
 
 const PAGE_CSS = `
@@ -533,12 +975,14 @@ function navHtml({ base = '', active = '', ctx = {} }) {
        <form method="post" action="/logout"><input type="hidden" name="_csrf" value="${esc(ctx.csrf || '')}"><button class="link-button" type="submit">Sign out</button></form></div>`
     : '';
   const canWrite = ctx.canWrite !== false;
+  const canManageKeys = ctx.canManageKeys === true;
   return `<header class="site-header">
     ${brandHtml(base)}
     <nav class="site-tabs" aria-label="Primary">
       ${link(`${base}/`, 'Org chart', 'org')}
       ${canWrite ? link(`${base}/employees/new`, 'New agent', 'employee-new') : ''}
       ${canWrite ? link(`${base}/positions/new`, 'New position', 'position-new') : ''}
+      ${canManageKeys ? link(`${base}/keys`, 'Keys', 'keys') : ''}
     </nav>
     ${productsMenuHtml()}
     ${user}
@@ -865,6 +1309,68 @@ async function renderEmployeeForm(wf, ctx, { values = {}, error = null } = {}) {
   return renderShell({ title: 'New agent', ctx, active: 'employee-new', body });
 }
 
+async function renderKeysPage(workspace, ctx, url, { created = null, error = null } = {}) {
+  const base = ctx.base || '';
+  const keys = await store.listApiKeys(workspace.id);
+  const csrf = ctx.csrf || '';
+  const showOnce = created
+    ? `<div class="banner ok" role="status" data-key-show-once>
+        <div><strong>New key:</strong> <code>${esc(created.key)}</code></div>
+        <div>Copy now; shown once; stored hashed.</div>
+        <div class="meta">Prefix ${esc(created.api_key.prefix)} · label ${esc(created.api_key.label || '')}</div>
+      </div>`
+    : '';
+  const rows = keys.length
+    ? keys.map((k) => {
+        const scopes = normalizeStoredScopes(k.scopes);
+        const active = !k.revoked_at;
+        const revoke = active
+          ? `<form method="post" action="${esc(base)}/keys/${encodeURIComponent(k.id)}/revoke">
+              <input type="hidden" name="_csrf" value="${esc(csrf)}">
+              <button class="link-button" type="submit">Revoke</button>
+            </form>`
+          : '<span class="meta">—</span>';
+        return `<tr>
+          <td><code>${esc(k.prefix)}</code></td>
+          <td>${esc(k.label || '')}</td>
+          <td>${scopes.map((s) => `<span class="chip">${esc(s)}</span>`).join(' ')}</td>
+          <td>${esc(k.created_by || '—')}</td>
+          <td>${esc(fmtTime(k.created_at))}</td>
+          <td>${k.last_used_at ? esc(fmtTime(k.last_used_at)) : '<span class="meta">Never</span>'}</td>
+          <td><span class="badge ${active ? 'state-active' : 'state-archived'}">${active ? 'active' : 'revoked'}</span></td>
+          <td>${revoke}</td>
+        </tr>`;
+      }).join('')
+    : '<tr><td colspan="8" class="meta">No keys yet.</td></tr>';
+  const body = `
+  <h1>Keys</h1>
+  <div class="sub">Workspace API keys for the keyed MCP endpoint at <code>POST /mcp</code>. Keys are shown once and stored hashed.</div>
+  ${error ? `<div class="banner err" role="alert">${esc(error)}</div>` : ''}
+  ${showOnce}
+  <form class="form" method="post" action="${esc(base)}/keys">
+    <input type="hidden" name="_csrf" value="${esc(csrf)}">
+    <div class="field">
+      <label for="key-label">Label</label>
+      <input id="key-label" type="text" name="label" maxlength="100" required placeholder="e.g. slava-work-agent">
+      <div class="hint">A name to recognize this key in the list (1-100 characters).</div>
+    </div>
+    <div class="field">
+      <label>Scopes</label>
+      <label><input type="checkbox" name="scopes" value="workforce:read" checked> <code>workforce:read</code> — read org snapshot, change feed, sync status</label>
+      <label><input type="checkbox" name="scopes" value="workforce:sync"> <code>workforce:sync</code> — M1 sync/write tools; read-only today</label>
+    </div>
+    <button class="primary" type="submit">Generate key</button>
+  </form>
+  <h2>Workspace keys</h2>
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>Prefix</th><th>Label</th><th>Scopes</th><th>Created by</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+  </div>`;
+  return renderShell({ title: 'Keys', ctx, active: 'keys', body, url });
+}
+
 function renderAuthPage({ title, heading, sub, redirectTo = '/', entry = 'login', error = false }) {
   const qs = new URLSearchParams();
   if (redirectTo && redirectTo !== '/') qs.set('redirect_to', redirectTo);
@@ -1089,7 +1595,8 @@ async function handlePublic(req, res, url, seg, method) {
 async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = null, member = null, hosted = false }) {
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     checkSameOrigin(req);
-    if (method !== 'DELETE') requireJsonContentType(req);
+    const isKeyRotate = method === 'POST' && seg[1] === 'keys' && seg.length === 4 && seg[3] === 'rotate';
+    if (method !== 'DELETE' && !isKeyRotate) requireJsonContentType(req);
   }
   const isRead = method === 'GET' || method === 'HEAD';
   if (!isRead && hosted && (!member || !MEMBER_WRITE_ROLE_SET.has(member.role))) {
@@ -1105,6 +1612,87 @@ async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = 
       csrf_token: member?.csrf_token || null,
     });
     return;
+  }
+
+  if (seg[1] === 'keys') {
+    if (hosted && (!member || !['owner', 'admin'].includes(member.role))) {
+      throw new HttpError(403, 'Only workspace owners or admins can manage keys', undefined, 'owner_admin_only');
+    }
+    const meta = requestMeta(req, res);
+    const createdBy = actor || 'local';
+    if (seg.length === 2) {
+      if (method === 'GET' || method === 'HEAD') {
+        const keys = (await store.listApiKeys(workspace.id)).map(apiKeyMetaOut);
+        sendJson(res, 200, { keys, count: keys.length });
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readBody(req);
+        const label = normalizeKeyLabel(body.label);
+        const scopes = normalizeKeyScopes(body.scopes);
+        const generated = generateApiKey();
+        const row = await store.createApiKey({
+          id: newId('key'),
+          workspaceId: workspace.id,
+          keyHash: generated.keyHash,
+          prefix: generated.prefix,
+          label,
+          scopes,
+          createdBy,
+          now: nowIso(),
+        });
+        await writeAudit(workspace.id, {
+          actor: createdBy, action: 'key.create', target: row.id, outcome: 'ok', ...meta,
+        });
+        sendJson(res, 201, { key: generated.key, api_key: apiKeyCreateOut(row) });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 3) {
+      const id = seg[2];
+      if (method === 'DELETE') {
+        const before = (await store.listApiKeys(workspace.id)).find((k) => k.id === id);
+        const row = await store.revokeApiKey(workspace.id, id, { now: nowIso() });
+        await writeAudit(workspace.id, {
+          actor: createdBy,
+          action: 'key.revoke',
+          target: row.id,
+          outcome: before && before.revoked_at ? 'already_revoked' : 'revoked',
+          ...meta,
+        });
+        sendJson(res, 200, { ok: true, revoked_at: row.revoked_at });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 4 && seg[3] === 'rotate') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const old = (await store.listApiKeys(workspace.id)).find((k) => k.id === seg[2]);
+      if (!old) throw new HttpError(404, 'API key not found');
+      const revoked = await store.revokeApiKey(workspace.id, old.id, { now: nowIso() });
+      const generated = generateApiKey();
+      const row = await store.createApiKey({
+        id: newId('key'),
+        workspaceId: workspace.id,
+        keyHash: generated.keyHash,
+        prefix: generated.prefix,
+        label: old.label || 'rotated key',
+        scopes: normalizeKeyScopes(normalizeStoredScopes(old.scopes)),
+        createdBy,
+        now: nowIso(),
+      });
+      await writeAudit(workspace.id, {
+        actor: createdBy,
+        action: 'key.rotate',
+        target: revoked.id,
+        outcome: 'ok',
+        ...meta,
+      });
+      sendJson(res, 201, { key: generated.key, api_key: apiKeyCreateOut(row) });
+      return;
+    }
+    throw new HttpError(404, 'Not found');
   }
 
   if (seg.length === 2 && seg[1] === 'org') {
@@ -1398,6 +1986,10 @@ async function handleLocal(req, res, url, seg, method) {
     return;
   }
   if (seg[0] === 'api') {
+    if (seg.length === 3 && seg[1] === 'sync' && seg[2] === 'org') {
+      await handleBearerSyncOrg(req, res, url, method);
+      return;
+    }
     await dispatchApi(req, res, url, seg, method, { wf, workspace, actor: 'local', hosted: false });
     return;
   }
@@ -1702,6 +2294,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     workspace,
     member,
     canWrite,
+    canManageKeys: ['owner', 'admin'].includes(member.role),
     actor: auth.user.email || auth.user.id,
   };
   const wf = store.forWorkspace(workspace.id);
@@ -1729,6 +2322,93 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       'content-length': Buffer.byteLength(body),
     });
     res.end(method === 'HEAD' ? undefined : body);
+    return;
+  }
+
+  if (seg.length === 3 && seg[2] === 'keys') {
+    if (!ctx.canManageKeys) {
+      sendHtml(res, 403, renderMessagePage('Forbidden', 'Only workspace owners or admins can manage keys.', { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (method === 'GET' || method === 'HEAD') {
+      const html = await renderKeysPage(workspace, ctx, url);
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    if (method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      try {
+        const label = normalizeKeyLabel(form.label);
+        const scopes = [];
+        const addScopes = (value) => {
+          if (Array.isArray(value)) scopes.push(...value);
+          else if (typeof value === 'string' && value) scopes.push(value);
+        };
+        addScopes(form.scopes);
+        // Backwards-compatible aliases for the earlier checkbox names.
+        if (form.scope_read) scopes.push('workforce:read');
+        if (form.scope_sync) scopes.push('workforce:sync');
+        const normalizedScopes = normalizeKeyScopes(scopes);
+        const generated = generateApiKey();
+        const row = await store.createApiKey({
+          id: newId('key'),
+          workspaceId: workspace.id,
+          keyHash: generated.keyHash,
+          prefix: generated.prefix,
+          label,
+          scopes: normalizedScopes,
+          createdBy: ctx.actor,
+          now: nowIso(),
+        });
+        await writeAudit(workspace.id, {
+          actor: ctx.actor,
+          action: 'key.create',
+          target: row.id,
+          outcome: 'ok',
+          ...requestMeta(req, res),
+        });
+        const html = await renderKeysPage(workspace, ctx, url, {
+          created: { key: generated.key, api_key: apiKeyCreateOut(row) },
+        });
+        sendHtml(res, 201, html);
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 400) {
+          sendHtml(res, 400, await renderKeysPage(workspace, ctx, url, { error: err.message }));
+          return;
+        }
+        throw err;
+      }
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+
+  if (seg.length === 5 && seg[2] === 'keys' && seg[4] === 'revoke') {
+    if (!ctx.canManageKeys) {
+      sendHtml(res, 403, renderMessagePage('Forbidden', 'Only workspace owners or admins can manage keys.', { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const before = (await store.listApiKeys(workspace.id)).find((k) => k.id === seg[3]);
+    const row = await store.revokeApiKey(workspace.id, seg[3], { now: nowIso() });
+    await writeAudit(workspace.id, {
+      actor: ctx.actor,
+      action: 'key.revoke',
+      target: row.id,
+      outcome: before && before.revoked_at ? 'already_revoked' : 'revoked',
+      ...requestMeta(req, res),
+    });
+    sendRedirect(res, `${base}/keys`, 303);
     return;
   }
 
@@ -1862,6 +2542,10 @@ async function handleHosted(req, res, url, seg, method) {
     await handleLogout(req, res);
     return;
   }
+  if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'sync' && seg[2] === 'org') {
+    await handleBearerSyncOrg(req, res, url, method);
+    return;
+  }
   if (seg[0] === 'api') {
     await handleHostedApi(req, res, url, seg, method);
     return;
@@ -1950,7 +2634,12 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
-    if (SURFACE === 'api' && !(seg[0] === 'api' || (seg.length === 1 && seg[0] === 'health'))) {
+    if (seg.length === 1 && seg[0] === 'mcp') {
+      await handleKeyedMcp(req, res, method);
+      return;
+    }
+
+    if (SURFACE === 'api' && !(seg[0] === 'api' || seg[0] === 'mcp' || (seg.length === 1 && seg[0] === 'health'))) {
       throw new HttpError(404, 'Not found');
     }
     if (SURFACE === 'ui' && seg[0] === 'api') {
