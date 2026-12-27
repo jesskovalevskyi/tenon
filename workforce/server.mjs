@@ -11,6 +11,7 @@
 //      WORKFORCE_SESSION_SECRET, WORKFORCE_PUBLIC_URL, WORKFORCE_ALLOWED_EMAILS,
 //      WORKFORCE_OIDC_ISSUER (default https://accounts.google.com),
 //      WORKFORCE_SERVICE_TOKEN_KEY (SSO token from tenon.page),
+//      WORKFORCE_SPACES_SERVICE_KEY (svc1 key for Spaces POST /api/org/transfer),
 //      WORKFORCE_SURFACE=all|api|ui (default all).
 
 import http from 'node:http';
@@ -34,7 +35,7 @@ import {
   API_KEY_TOUCH_MS,
 } from '../lib/auth.mjs';
 import { createOidcProvider, newPkce, newOidcState, newOidcNonce } from '../lib/oidc.mjs';
-import { HttpError, nowIso, newId, esc, fmtTime } from '../lib/core.mjs';
+import { HttpError, nowIso, newId, esc, fmtTime, sha256Hex } from '../lib/core.mjs';
 import {
   WORKFORCE_VERSION,
   WORKFORCE_SERVICE,
@@ -45,7 +46,11 @@ import {
   MEMBER_WRITE_ROLE_SET,
   orgOut,
 } from '../lib/workforce-core.mjs';
-import { verifyWorkforceServiceToken } from '../lib/workforce-sso.mjs';
+import {
+  verifyWorkforceServiceToken,
+  verifySpacesToWorkforceToken,
+} from '../lib/workforce-sso.mjs';
+import { hasOrgData, planCrewCopy } from '../lib/workforce-transfer.mjs';
 import {
   buildPublicOrg,
   redactRecord,
@@ -165,6 +170,9 @@ const GOOGLE_CLIENT_SECRET = process.env.WORKFORCE_GOOGLE_CLIENT_SECRET || null;
 const SESSION_SECRET = process.env.WORKFORCE_SESSION_SECRET || null;
 const OIDC_ISSUER = process.env.WORKFORCE_OIDC_ISSUER || 'https://accounts.google.com';
 const SERVICE_TOKEN_KEY = process.env.WORKFORCE_SERVICE_TOKEN_KEY || null;
+// Spaces -> Workforce service token key for POST /api/org/transfer. Separate from the
+// tenon.page SSO key and from SPACES_SSO_KEY.
+const SPACES_SERVICE_KEY = process.env.WORKFORCE_SPACES_SERVICE_KEY || null;
 const ALLOWED_EMAILS = process.env.WORKFORCE_ALLOWED_EMAILS
   ? new Set(String(process.env.WORKFORCE_ALLOWED_EMAILS).split(',').map((e) => e.trim().toLowerCase()).filter(Boolean))
   : null;
@@ -3941,6 +3949,129 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
   throw new HttpError(404, 'Not found');
 }
 
+// --- Spaces -> Workforce crew transfer (service token only) -----------------
+//
+// POST /api/org/transfer. The caller is Spaces, authenticated by a short-lived svc1
+// HMAC token. The actor named in the token is still re-checked as owner/admin in BOTH
+// workspaces from the shared members collection; a service token never grants a role.
+async function handleOrgTransfer(req, res, url, method) {
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const headerToken = parseBearerToken(req)
+    || (typeof req.headers['x-workforce-service-token'] === 'string'
+      ? req.headers['x-workforce-service-token'].trim()
+      : null);
+  const verified = verifySpacesToWorkforceToken(headerToken, SPACES_SERVICE_KEY);
+  if (!verified.ok) {
+    res.setHeader('www-authenticate', 'Bearer');
+    throw new HttpError(401, 'Unauthorized service token', { reason: verified.error }, 'service_auth_failed');
+  }
+  const claims = verified.claims;
+  requireJsonContentType(req);
+  const body = await readBody(req);
+  const fromWorkspaceId = typeof body.from_workspace_id === 'string' ? body.from_workspace_id.trim() : '';
+  const toWorkspaceId = typeof body.to_workspace_id === 'string' ? body.to_workspace_id.trim() : '';
+  const mode = typeof body.mode === 'string' ? body.mode.trim() : 'copy';
+  if (!fromWorkspaceId || !toWorkspaceId) {
+    throw new HttpError(400, 'from_workspace_id and to_workspace_id are required', undefined, 'invalid_request');
+  }
+  if (fromWorkspaceId === toWorkspaceId) {
+    throw new HttpError(400, 'Source and target workspaces must differ', undefined, 'same_workspace');
+  }
+  if (mode !== 'copy') {
+    throw new HttpError(400, 'Only mode=copy is supported in M0.2', undefined, 'unsupported_mode');
+  }
+  if (claims.from_workspace_id !== fromWorkspaceId
+    || claims.to_workspace_id !== toWorkspaceId
+    || claims.mode !== mode) {
+    throw new HttpError(400, 'Service token does not match the transfer request', undefined, 'token_mismatch');
+  }
+
+  const fromWs = await store.resolveWorkspace(fromWorkspaceId);
+  const toWs = await store.resolveWorkspace(toWorkspaceId);
+  if (!fromWs || !toWs) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+  if (fromWs.archived_at || toWs.archived_at) {
+    throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+  }
+
+  const fromMember = await store.getMembership(fromWs.id, claims.actor_user_id);
+  const toMember = await store.getMembership(toWs.id, claims.actor_user_id);
+  if (!fromMember || !toMember) throw new HttpError(404, 'Not found', undefined, 'not_found');
+  const isAdmin = (m) => ['owner', 'admin'].includes(String(m.role || '').toLowerCase());
+  if (!isAdmin(fromMember) || !isAdmin(toMember)) {
+    throw new HttpError(403, 'Caller must be owner or admin in both workspaces', undefined, 'forbidden');
+  }
+
+  const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : null;
+  const dryRun = body.dry_run === true;
+  if (dryRun) {
+    const target = await store.readOrgData(toWs.id);
+    if (hasOrgData(target)) {
+      throw new HttpError(409, 'Target workspace already has a Workforce org', undefined, 'target_has_org');
+    }
+    const source = await store.readOrgData(fromWs.id);
+    if (!source.org) {
+      throw new HttpError(404, 'Source workspace has no Workforce org', undefined, 'source_no_org');
+    }
+    const plan = planCrewCopy({
+      source,
+      fromWorkspaceId: fromWs.id,
+      toWorkspaceId: toWs.id,
+      name,
+      actor: claims.actor_email,
+      now: nowIso(),
+    });
+    sendJson(res, 200, {
+      dry_run: true,
+      mode: 'copy',
+      from_workspace_id: fromWs.id,
+      to_workspace_id: toWs.id,
+      name: plan.org.name,
+      counts: plan.counts,
+      source: plan.source,
+      target: { has_org: false },
+    });
+    return;
+  }
+
+  const headerKey = typeof req.headers['idempotency-key'] === 'string'
+    ? req.headers['idempotency-key'].trim()
+    : '';
+  const bodyKey = typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : '';
+  if (headerKey && bodyKey && headerKey !== bodyKey) {
+    throw new HttpError(400, 'Idempotency-Key header and body idempotency_key differ', undefined, 'idempotency_conflict');
+  }
+  const idempotencyKey = headerKey || bodyKey;
+  if (!idempotencyKey) {
+    throw new HttpError(400, 'Idempotency-Key header or idempotency_key is required', undefined, 'idempotency_key_required');
+  }
+  if (idempotencyKey.length > 200) {
+    throw new HttpError(400, 'Idempotency key is too long', undefined, 'invalid_request');
+  }
+  const idempotencyKeyHash = sha256Hex(idempotencyKey);
+  const digest = sha256Hex(JSON.stringify({
+    from_workspace_id: fromWs.id,
+    to_workspace_id: toWs.id,
+    mode,
+    name,
+    actor_user_id: claims.actor_user_id,
+  }));
+  const meta = requestMeta(req, res);
+  const result = await store.copyCrewAtomic({
+    fromWorkspaceId: fromWs.id,
+    toWorkspaceId: toWs.id,
+    name,
+    actor: claims.actor_email || claims.actor_user_id,
+    actorUserId: claims.actor_user_id,
+    actorEmail: claims.actor_email,
+    idempotencyKeyHash,
+    digest,
+    ip: meta.ip,
+    requestId: meta.requestId,
+    now: nowIso(),
+  });
+  sendJson(res, result.replayed ? 200 : 201, result);
+}
+
 async function handleHosted(req, res, url, seg, method) {
   if (seg.length === 1 && seg[0] === 'health') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
@@ -4172,6 +4303,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (SURFACE === 'ui' && seg[0] === 'api') {
       throw new HttpError(404, 'Not found');
+    }
+
+    if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'org' && seg[2] === 'transfer') {
+      await handleOrgTransfer(req, res, url, method);
+      return;
     }
 
     if (AUTH_ON) {
