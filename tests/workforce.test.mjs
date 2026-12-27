@@ -122,6 +122,16 @@ test('seeded org renders in the UI (chart, team roster, employee page, forms)', 
     assert.ok(org.text.includes(needle), `org page should include ${needle}`);
   }
   assert.ok(org.text.includes('Work data unavailable'));
+  const header = (org.text.match(/<header class="site-header">[\s\S]*?<\/header>/) || [''])[0];
+  assert.match(header, /<details class="products-menu">/);
+  assert.match(header, /<summary class="products-toggle">/);
+  assert.match(header, /href="https:\/\/tenon\.page"/);
+  assert.match(header, /href="https:\/\/context4\.tenon\.page"/);
+  assert.match(header, /href="https:\/\/crew\.tenon\.page" aria-current="page">Crew /);
+  assert.match(header, /class="products-current">Current</);
+  assert.match(org.text, /\.products-toggle \{[^}]*min-height: 44px/);
+  assert.match(org.text, /\.products-menu a \{[^}]*min-height: 44px/);
+  assert.match(org.text, /\.products-toggle:focus-visible \{ outline: 2px solid/);
 
   const team = await getPage('/teams/team_research');
   assert.equal(team.status, 200);

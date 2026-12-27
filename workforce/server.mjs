@@ -380,6 +380,20 @@ a { color: #1d4ed8; }
 .site-tabs a { display: inline-block; padding: 7px 10px; border-radius: 8px; border-bottom: 3px solid transparent; color: #475569; font-size: .9rem; font-weight: 600; text-decoration: none; }
 .site-tabs a:hover { color: #0F172A; background: #eef2f7; }
 .site-tabs a[aria-current="page"] { color: #0F172A; background: #fff; border-bottom-color: #F5A524; }
+.products-menu { position: relative; }
+.products-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 7px 10px; border-radius: 8px; font: inherit; font-size: .9rem; font-weight: 600; color: #475569; cursor: pointer; list-style: none; white-space: nowrap; }
+.products-toggle::-webkit-details-marker { display: none; }
+.products-toggle:hover { color: #0F172A; background: #eef2f7; }
+.products-toggle:focus-visible { outline: 2px solid #0F172A; outline-offset: 2px; }
+.products-caret { font-size: .75em; line-height: 1; }
+.products-menu[open] .products-caret { display: inline-block; transform: rotate(180deg); }
+.products-list { position: absolute; right: 0; top: calc(100% + 6px); z-index: 30; min-width: 12rem; max-width: calc(100vw - 32px); margin: 0; padding: 4px; list-style: none; background: #fff; border: 1px solid #d1d5db; border-radius: 10px; box-shadow: 0 12px 30px rgba(15,23,42,.14); }
+.products-list li { list-style: none; }
+.products-menu a { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 8px 10px; border-radius: 8px; font-size: .9rem; font-weight: 600; color: #1f2937; text-decoration: none; }
+.products-menu a:hover { background: #f4f5f7; color: #0F172A; }
+.products-menu a:focus-visible { outline: 2px solid #0F172A; outline-offset: 2px; }
+.products-menu a[aria-current="page"] { background: #FEF3C7; color: #0F172A; }
+.products-current { font-size: .64rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #6b7280; }
 .site-user { margin-left: auto; display: flex; align-items: center; gap: 8px; color: #6b7280; font-size: .8rem; }
 .site-user form { margin: 0; }
 .link-button { border: 0; background: none; color: #1d4ed8; font: inherit; cursor: pointer; padding: 0; text-decoration: underline; }
@@ -471,6 +485,14 @@ function navHtml({ base = '', active = '', ctx = {} }) {
        <form method="post" action="/logout"><input type="hidden" name="_csrf" value="${esc(ctx.csrf || '')}"><button class="link-button" type="submit">Sign out</button></form></div>`
     : '';
   const canWrite = ctx.canWrite !== false;
+  const products = `<details class="products-menu">
+      <summary class="products-toggle">Products <span class="products-caret" aria-hidden="true">▾</span></summary>
+      <ul class="products-list" role="list">
+        <li><a href="https://tenon.page">Tenon</a></li>
+        <li><a href="https://context4.tenon.page">Context4</a></li>
+        <li><a href="https://crew.tenon.page" aria-current="page">Crew <span class="products-current">Current</span></a></li>
+      </ul>
+    </details>`;
   return `<header class="site-header">
     ${brandHtml(base)}
     <nav class="site-tabs" aria-label="Primary">
@@ -478,6 +500,7 @@ function navHtml({ base = '', active = '', ctx = {} }) {
       ${canWrite ? link(`${base}/employees/new`, 'New agent', 'employee-new') : ''}
       ${canWrite ? link(`${base}/positions/new`, 'New position', 'position-new') : ''}
     </nav>
+    ${products}
     ${user}
   </header>`;
 }
