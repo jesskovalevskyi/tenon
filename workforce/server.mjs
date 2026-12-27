@@ -3868,6 +3868,10 @@ const server = http.createServer(async (req, res) => {
     }
   }
 });
+// Keep idle keep-alive sockets open longer than a proxy idle timeout so a
+// client reusing a pooled connection does not race a server-side close.
+server.keepAliveTimeout = 65_000;
+server.headersTimeout = 66_000;
 
 server.listen(PORT, HOST, () => {
   const addr = server.address();
