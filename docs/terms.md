@@ -1,12 +1,12 @@
 
-Effective date: 22 December 2026 · Operator: Viacheslav Kovalevskyi · Contact: viacheslav@kovalevskyi.com
+Effective date: 27 December 2026 · Operator: Viacheslav Kovalevskyi · Contact: viacheslav@kovalevskyi.com
 
 ---
 
 # Terms of Service
 
-These terms cover your use of Tenon at https://tenon.page and the Tenon API. By signing in or using
-the service you agree to them. If you do not agree, do not use Tenon.
+These terms cover your use of Tenon at https://tenon.page, the Tenon API and the Tenon iOS app.
+By signing in or using the service you agree to them. If you do not agree, do not use Tenon.
 
 ### What Tenon is
 
@@ -16,8 +16,9 @@ published under the MIT licence; these terms cover the hosted service, not the c
 
 ### Your account
 
-You sign in with a Google account. You are responsible for what happens under your account, for
-keeping your API keys secret, and for the people you invite into a workspace. Tell us promptly if
+You sign in with a Google account on the website; the Tenon iOS app connects with an API key you
+create in your workspace. You are responsible for what happens under your account, for keeping
+your API keys secret, and for the people you invite into a workspace. Tell us promptly if
 you believe a key or session has been compromised. You must be at least 16 years old to use Tenon.
 
 ### Acceptable use

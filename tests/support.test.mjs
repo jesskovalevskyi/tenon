@@ -81,14 +81,26 @@ test('public /support page is unauthenticated and carries the support content', 
   assert.match(html, /<meta property="og:url" content="http:\/\/tenon\.test\/support">/);
   assert.match(html, /<h1>Support<\/h1>/);
   assert.match(html, /viacheslav@kovalevskyi\.com/);
+  assert.match(html, /Tenon is a small,\s+independently run service operated by Viacheslav Kovalevskyi\./);
+  assert.match(html, /<a href="mailto:viacheslav@kovalevskyi\.com">viacheslav@kovalevskyi\.com<\/a>/);
   assert.match(html, /<a href="https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues">https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues<\/a>/);
+  assert.match(html, /Do not include API keys, workspace content or\s+personal data in a public issue; email us instead\./);
   assert.match(html, /<a href="https:\/\/tenon\.page">https:\/\/tenon\.page<\/a>/);
   assert.match(html, /Settings &gt; API keys/);
   assert.match(html, /<a href="https:\/\/tenon\.page\/agents\.md">https:\/\/tenon\.page\/agents\.md<\/a>/);
-  assert.match(html, /within 30 days/);
-  assert.match(html, /Is there a free tier\?/);
+  assert.match(html, /<h3>Delete a workspace<\/h3>/);
+  assert.match(html, /from the workspace owner&#39;s\s+Google account address and ask us to delete the workspace\./);
+  assert.match(html, /within 30\s+days, apart from records we must keep for security or legal reasons/);
+  assert.match(html, /<h3>Delete your account<\/h3>/);
+  assert.match(html, /from your account&#39;s Google\s+address and ask us to delete your account\. We will delete your account and the workspaces you own\s+within 30 days, apart from records we must keep for security or legal reasons\./);
+  assert.match(html, /<h3>Tenon for iOS<\/h3>/);
+  assert.match(html, /The Tenon iOS app is a client for the same API\. Install it, paste an API key created on the website\s+on the welcome screen, and remove the key any time under Settings &gt; Remove API key\. It requires\s+iOS 17 or later and has no push notifications\./);
+  assert.match(html, /<strong>Is Tenon free\?<\/strong> Yes\. Signing in with Google creates a free workspace; create an API key for you\s+and your agents under Settings &gt; API keys\./);
   assert.match(html, /How do I connect my agent\?/);
   assert.match(html, /What happens to my data if I stop using it\?/);
+  assert.match(html, /You can export your workspace data at any time, and deletion requests\s+are completed within 30 days\./);
+  assert.doesNotMatch(html, /Is there a free tier\?/);
+  assert.doesNotMatch(html, /from an address with access to the workspace/);
 
   const head = await req('HEAD', '/support');
   assert.equal(head.status, 200);
@@ -122,17 +134,23 @@ test('every public footer and the workspace footer link /support', async () => {
 test('privacy policy covers the iOS app and its key handling', async () => {
   const page = await req('GET', '/privacy');
   assert.equal(page.status, 200);
-  assert.match(page.text, /It covers https:\/\/tenon\.page, the Tenon API and the Tenon iOS app\./);
+  assert.match(page.text, /Effective date: 27 December 2026/);
+  assert.match(page.text, /It covers https:\/\/tenon\.page, the Tenon API and the Tenon iOS\s+app\./);
   assert.match(
     page.text,
-    /The Tenon iOS app stores the API key in the iOS Keychain \(AfterFirstUnlockThisDeviceOnly\), sends it as a bearer token to the Tenon API, has no analytics or telemetry SDK, and reads no advertising or device identifier\./,
+    /<strong>Tenon iOS app\.<\/strong> The Tenon iOS app has no sign-in of its own: you connect it with an API key\s+you create on the website\. It keeps that key on your device in the iOS Keychain, accessible\s+after first unlock on this device only, and sends it as a bearer token to the Tenon API\. The\s+app collects no analytics or telemetry and reads no advertising or device identifier\. Requests\s+from the app are logged as described under Technical data\./,
   );
+  assert.match(page.text, /On the website, we set the cookies needed to keep you signed in:/);
+  assert.match(page.text, /You can correct workspace settings on the website,\s+correct task and goal data through the API/);
+  assert.doesNotMatch(page.text, /AfterFirstUnlockThisDeviceOnly/);
+  assert.doesNotMatch(page.text, /We set the cookies needed to keep you signed in:/);
 
   const md = await req('GET', '/privacy.md');
   assert.equal(md.status, 200);
+  assert.match(md.text, /Effective date: 27 December 2026/);
   assert.match(md.text, /It covers https:\/\/tenon\.page, the Tenon API and the Tenon iOS\napp\./);
   assert.match(
     md.text,
-    /The Tenon iOS app stores the API key in the iOS Keychain\n\(AfterFirstUnlockThisDeviceOnly\), sends it as a bearer token to the Tenon API, has no analytics or\ntelemetry SDK, and reads no advertising or device identifier\./,
+    /\*\*Tenon iOS app\.\*\* The Tenon iOS app has no sign-in of its own: you connect it with an API key\nyou create on the website\. It keeps that key on your device in the iOS Keychain, accessible\nafter first unlock on this device only, and sends it as a bearer token to the Tenon API\. The\napp collects no analytics or telemetry and reads no advertising or device identifier\. Requests\nfrom the app are logged as described under Technical data\./,
   );
 });

@@ -4202,7 +4202,7 @@ function renderInlineMarkdown(text) {
   // Markdown autolinks: <https://example.com/path>
   s = s.replace(/&lt;(https?:\/\/[^\s<>]+)&gt;/g, (match, url) => `<a href="${url}">${url}</a>`);
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, href) => {
-    if (!/^(https?:\/\/|\/)/.test(href)) return match;
+    if (!/^(https?:\/\/|\/|mailto:)/.test(href)) return match;
     return `<a href="${href}">${label}</a>`;
   });
   s = s.replace(/\u0000CODE(\d+)\u0000/g, (match, i) => `<code>${esc(codeSpans[Number(i)])}</code>`);

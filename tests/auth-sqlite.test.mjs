@@ -413,7 +413,7 @@ test('public privacy page is unauthenticated; workspace links it', async () => {
   assert.match(page.headers.get('content-type'), /text\/html/);
   assert.match(page.text, /<title>Privacy Policy — Tenon<\/title>/);
   assert.match(page.text, /<h1>Privacy Policy<\/h1>/);
-  assert.match(page.text, /23 December 2026/);
+  assert.match(page.text, /27 December 2026/);
   assert.match(page.text, /viacheslav@kovalevskyi\.com/);
   assert.match(page.text, /<li><code>__Host-tenon_session<\/code> — your signed-in session\.<\/li>/);
   assert.match(page.text, /<p><strong>Invites\.<\/strong> When a workspace owner invites someone/);
@@ -441,7 +441,7 @@ test('public privacy page is unauthenticated; workspace links it', async () => {
   assert.equal(md.status, 200);
   assert.match(md.headers.get('content-type'), /text\/markdown/);
   assert.match(md.text, /# Privacy Policy/);
-  assert.match(md.text, /23 December 2026/);
+  assert.match(md.text, /27 December 2026/);
   const mdHead = await req('HEAD', '/privacy.md');
   assert.equal(mdHead.status, 200);
   const mdPost = await req('POST', '/privacy.md', { json: {} });
@@ -458,7 +458,7 @@ test('public terms page is unauthenticated; workspace links it', async () => {
   assert.match(page.headers.get('content-type'), /text\/html/);
   assert.match(page.text, /<title>Terms of Service — Tenon<\/title>/);
   assert.match(page.text, /<h1>Terms of Service<\/h1>/);
-  assert.match(page.text, /22 December 2026/);
+  assert.match(page.text, /27 December 2026/);
   assert.match(page.text, /viacheslav@kovalevskyi\.com/);
   assert.match(page.text, /<a href="\/privacy">Privacy Policy<\/a>/);
   assert.match(page.text, /<li>break the law or help someone else do so;<\/li>/);
@@ -480,7 +480,7 @@ test('public terms page is unauthenticated; workspace links it', async () => {
   assert.equal(md.status, 200);
   assert.match(md.headers.get('content-type'), /text\/markdown/);
   assert.match(md.text, /# Terms of Service/);
-  assert.match(md.text, /22 December 2026/);
+  assert.match(md.text, /27 December 2026/);
   const mdHead = await req('HEAD', '/terms.md');
   assert.equal(mdHead.status, 200);
   const mdPost = await req('POST', '/terms.md', { json: {} });

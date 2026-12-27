@@ -1028,7 +1028,7 @@ test('GET /privacy serves public HTML and /privacy.md serves markdown without au
   const html = await res.text();
   assert.match(html, /<title>Privacy Policy — Tenon<\/title>/);
   assert.match(html, /<h1>Privacy Policy<\/h1>/);
-  assert.match(html, /23 December 2026/);
+  assert.match(html, /27 December 2026/);
   assert.match(html, /viacheslav@kovalevskyi\.com/);
   assert.match(html, /<p><strong>Invites\.<\/strong> When a workspace owner invites someone/);
   assert.match(html, /Google Tag Manager \(container <code>GTM-53TVQKXN<\/code>\)/);
@@ -1048,7 +1048,7 @@ test('GET /privacy serves public HTML and /privacy.md serves markdown without au
   assert.match(md.headers.get('content-type'), /text\/markdown/);
   const text = await md.text();
   assert.match(text, /# Privacy Policy/);
-  assert.match(text, /23 December 2026/);
+  assert.match(text, /27 December 2026/);
 
   const post = await fetch(base + '/privacy', { method: 'POST' });
   assert.equal(post.status, 405);
@@ -1065,7 +1065,7 @@ test('GET /terms serves public HTML and /terms.md serves markdown without auth',
   const html = await res.text();
   assert.match(html, /<title>Terms of Service — Tenon<\/title>/);
   assert.match(html, /<h1>Terms of Service<\/h1>/);
-  assert.match(html, /22 December 2026/);
+  assert.match(html, /27 December 2026/);
   assert.match(html, /viacheslav@kovalevskyi\.com/);
   assert.match(html, /<a href="\/privacy">Privacy Policy<\/a>/);
   assert.match(html, /maliciously probe/);
@@ -1077,7 +1077,7 @@ test('GET /terms serves public HTML and /terms.md serves markdown without auth',
   assert.match(md.headers.get('content-type'), /text\/markdown/);
   const text = await md.text();
   assert.match(text, /# Terms of Service/);
-  assert.match(text, /22 December 2026/);
+  assert.match(text, /27 December 2026/);
 
   const post = await fetch(base + '/terms', { method: 'POST' });
   assert.equal(post.status, 405);
