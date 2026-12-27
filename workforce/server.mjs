@@ -1360,7 +1360,7 @@ async function handleOAuthRegister(req, res) {
   let scopes;
   try {
     scopes = body.scope === undefined || body.scope === null || body.scope === ''
-      ? [...OAUTH_SCOPES]
+      ? [OAUTH_DEFAULT_SCOPE]
       : normalizeOAuthScopes(body.scope);
   } catch (err) {
     sendOAuthError(res, 400, 'invalid_scope', err.message);
@@ -1463,11 +1463,8 @@ async function handleOAuthAuthorizeGet(req, res, url) {
     redirectError('invalid_scope', err.message);
     return;
   }
-  const clientScopes = String(client.scope || '').split(/\s+/).filter(Boolean);
-  if (scopes.some((s) => !clientScopes.includes(s))) {
-    redirectError('invalid_scope', 'Requested scope is not allowed for this client');
-    return;
-  }
+  // The consent screen is the opt-in gate for workforce:sync; a client
+  // registered with the default read scope may still request sync at consent.
   const secret = consentSecret();
   if (!secret) {
     sendOAuthError(res, 503, 'consent_unavailable', 'Consent signing secret is not configured');
