@@ -1848,7 +1848,7 @@ async function handleOAuthCallback(req, res, url) {
   let claims;
   try {
     claims = await provider.exchangeCallback({
-      callbackUrl: `${oauthIssuer()}/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      callbackUrl: `${oauthIssuer()}/callback?${url.searchParams.toString()}`,
       state,
       nonce: pending.google_nonce,
       codeVerifier: pending.google_code_verifier,

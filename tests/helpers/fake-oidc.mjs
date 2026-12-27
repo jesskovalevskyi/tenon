@@ -8,6 +8,8 @@ export function createFakeOidc() {
   const states = new Map();
   const claimsByState = new Map();
   let startCount = 0;
+  let requireIssuer = null;
+  const callbackUrls = [];
 
   const provider = {
     buildAuthorizationUrl({ redirectUri, state, nonce, codeChallenge }) {
@@ -23,6 +25,7 @@ export function createFakeOidc() {
       return url.href;
     },
     async exchangeCallback({ callbackUrl, state, nonce, codeVerifier }) {
+      callbackUrls.push(callbackUrl);
       const pending = states.get(state);
       if (!pending) throw new Error('unknown state');
       if (pending.nonce !== nonce) throw new Error('nonce mismatch');
@@ -30,6 +33,11 @@ export function createFakeOidc() {
       if (challenge !== pending.codeChallenge) throw new Error('pkce mismatch');
       const url = new URL(callbackUrl);
       if (!url.searchParams.get('code')) throw new Error('missing code');
+      if (requireIssuer) {
+        const iss = url.searchParams.get('iss');
+        if (!iss) throw new Error('response parameter "iss" (issuer) missing');
+        if (iss !== requireIssuer) throw new Error('unexpected "iss" (issuer)');
+      }
       const claims = claimsByState.get(state);
       if (!claims) throw new Error('no claims registered for state');
       claimsByState.delete(state);
@@ -44,6 +52,12 @@ export function createFakeOidc() {
     },
     setClaimsForState(state, claims) {
       claimsByState.set(state, claims);
+    },
+    setRequireIssuer(issuer) {
+      requireIssuer = issuer;
+    },
+    get lastCallbackUrl() {
+      return callbackUrls.length ? callbackUrls[callbackUrls.length - 1] : null;
     },
   };
 }

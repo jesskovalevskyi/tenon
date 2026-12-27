@@ -111,7 +111,7 @@ async function registerClient({ clientName = 'OpenClaw', scopes = null } = {}) {
   return res.json;
 }
 
-async function authorizeAndExchange({ client, scope = 'workforce:read workforce:sync', claims, verifier = null, redirectUri = REDIRECT_URI }) {
+async function authorizeAndExchange({ client, scope = 'workforce:read workforce:sync', claims, verifier = null, redirectUri = REDIRECT_URI, extraCallbackParams = null }) {
   const pkce = verifier ? { verifier, challenge: crypto.createHash('sha256').update(verifier).digest('base64url') } : pkcePair();
   const state = `clientstate_${++claimSeq}`;
   const authUrl = `/authorize?client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}`
@@ -139,7 +139,9 @@ async function authorizeAndExchange({ client, scope = 'workforce:read workforce:
   assert.ok(googleState);
   fakeOidc.setClaimsForState(googleState, claims);
 
-  const callback = await req('GET', `/callback?code=google-code-${claimSeq}&state=${encodeURIComponent(googleState)}`);
+  let callbackPath = `/callback?code=google-code-${claimSeq}&state=${encodeURIComponent(googleState)}`;
+  if (extraCallbackParams) callbackPath += `&${new URLSearchParams(extraCallbackParams).toString()}`;
+  const callback = await req('GET', callbackPath);
   assert.equal(callback.status, 302, callback.text);
   const redirect = new URL(callback.location);
   assert.equal(redirect.origin + redirect.pathname, redirectUri);
@@ -814,4 +816,26 @@ test('15. OAuth lifecycle writes audit rows with client_id, actor and IP but no 
   assert.ok(!serialized.includes('refresh_token'));
   assert.ok(!serialized.includes('authorization_code'));
   assert.ok(!serialized.includes('"code"'));
+});
+
+test('16. MCP OAuth callback forwards Google iss and the full query string to exchangeCallback', async () => {
+  fakeOidc.setRequireIssuer('https://accounts.google.com');
+  try {
+    const issClient = await registerClient({ clientName: 'OpenClaw ISS' });
+    const auth = await authorizeAndExchange({
+      client: issClient,
+      claims: ownerClaims,
+      extraCallbackParams: { iss: 'https://accounts.google.com', hd: 'example.com' },
+    });
+    assert.ok(auth.token.access_token);
+    const forwarded = new URL(fakeOidc.lastCallbackUrl);
+    assert.equal(forwarded.origin + forwarded.pathname, `${PUBLIC_URL}/callback`);
+    assert.equal(forwarded.searchParams.get('iss'), 'https://accounts.google.com');
+    assert.equal(forwarded.searchParams.get('hd'), 'example.com');
+    assert.ok(forwarded.searchParams.get('state'));
+    assert.notEqual(forwarded.searchParams.get('state'), auth.state);
+    assert.ok(forwarded.searchParams.get('code'));
+  } finally {
+    fakeOidc.setRequireIssuer(null);
+  }
 });
