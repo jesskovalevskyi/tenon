@@ -63,6 +63,7 @@ import {
   newOidcState,
   newOidcNonce,
 } from './lib/oidc.mjs';
+import { signSpacesServiceToken, safeSpacesReturnPath } from './lib/spaces-sso.mjs';
 import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
   SERVICE_VERSION,
@@ -186,6 +187,8 @@ const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
 const TENON_URL = 'https://tenon.page';
 const CONTEXT4_URL = 'https://context4.tenon.page';
 const CREW_URL = 'https://crew.tenon.page';
+const SPACES_URL = (process.env.SPACES_PUBLIC_URL || 'https://spaces.tenon.page').replace(/\/+$/, '');
+const SPACES_SSO_KEY = process.env.SPACES_SSO_KEY || null;
 const TENON_CREW_URL = 'https://tenoncrew.com';
 const ENTERPRISE_EMAIL = 'viacheslav@kovalevskyi.com';
 const SERVICE_FOOTER_LINKS = `<a href="${TENON_CREW_URL}">Built by Tenon Crew</a>
@@ -4771,6 +4774,37 @@ async function renderInvitesPage(workspace, ctx) {
   `, ctx, { active: 'settings' });
 }
 
+// Short-lived handoff to spaces.tenon.page: only a Tenon session can mint an
+// sp1 token (aud=spaces, sub/email/name only). Spaces resolves memberships from
+// the shared workspace tree; no workspace or role claims travel in the token.
+async function handleSpacesAuth(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  rateLimitLogin(req);
+  const auth = await loadSessionAuth(req);
+  const redirectTo = safeSpacesReturnPath(url.searchParams.get('redirect_to'), '/');
+  if (!auth) {
+    const back = `/auth/spaces${redirectTo !== '/' ? `?redirect_to=${encodeURIComponent(redirectTo)}` : ''}`;
+    sendRedirect(res, `/login?redirect_to=${encodeURIComponent(back)}`, 303);
+    return;
+  }
+  if (!SPACES_SSO_KEY) {
+    sendHtml(res, 503, renderMessagePage('Spaces sign-in unavailable', 'Spaces SSO is not configured on this server.'));
+    return;
+  }
+  const token = signSpacesServiceToken({
+    sub: auth.user.google_sub || auth.user.id,
+    email: auth.user.email,
+    name: auth.user.name ?? null,
+  }, SPACES_SSO_KEY);
+  const target = new URL('/auth/sso', SPACES_URL);
+  target.searchParams.set('token', token);
+  if (redirectTo !== '/') target.searchParams.set('redirect_to', redirectTo);
+  // The token is in the query string: no caching, no Referer leak, no log of it.
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('referrer-policy', 'no-referrer');
+  sendRedirect(res, target.toString(), 303);
+}
+
 async function handleGoogleStart(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
   rateLimitLogin(req);
@@ -5802,6 +5836,10 @@ async function handleHosted(req, res, url, seg, method) {
   }
   if (seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'start' && seg.length === 3) {
     await handleGoogleStart(req, res, url);
+    return;
+  }
+  if (seg.length === 2 && seg[0] === 'auth' && seg[1] === 'spaces') {
+    await handleSpacesAuth(req, res, url);
     return;
   }
   if (seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'callback' && seg.length === 3) {
