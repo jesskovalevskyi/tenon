@@ -664,3 +664,130 @@ test('11. host isolation: UI session cookie has no Domain; /mcp sets no cookie',
   assert.ok(consentCookie);
   assert.ok(!/;\s*Domain=/i.test(consentCookie));
 });
+
+async function authorizeCodeOnly({ client, scope = 'workforce:read', claims, redirectUri = REDIRECT_URI }) {
+  const pkce = pkcePair();
+  const state = `clientstate_${++claimSeq}`;
+  const authUrl = `/authorize?client_id=${encodeURIComponent(client.client_id)}&redirect_uri=${encodeURIComponent(redirectUri)}`
+    + `&response_type=code&code_challenge=${encodeURIComponent(pkce.challenge)}&code_challenge_method=S256`
+    + `&scope=${encodeURIComponent(scope)}&state=${encodeURIComponent(state)}`;
+  const consentGet = await req('GET', authUrl);
+  assert.equal(consentGet.status, 200, consentGet.text);
+  const consentCookie = cookieFrom(consentGet, '__Host-wf_consent');
+  const hidden = parseHiddenInputs(consentGet.text);
+  const consentPost = await req('POST', '/authorize', {
+    cookie: consentCookie,
+    form: { ...hidden, decision: 'approve' },
+  });
+  assert.equal(consentPost.status, 302, consentPost.text);
+  const googleState = stateFromAuthUrl(consentPost.location);
+  fakeOidc.setClaimsForState(googleState, claims);
+  const callback = await req('GET', `/callback?code=google-code-${claimSeq}&state=${encodeURIComponent(googleState)}`);
+  assert.equal(callback.status, 302, callback.text);
+  const redirect = new URL(callback.location);
+  assert.equal(redirect.origin + redirect.pathname, redirectUri);
+  return { code: redirect.searchParams.get('code'), verifier: pkce.verifier, state };
+}
+
+test('12. authorize deny requires a valid consent token and a registered redirect_uri', async () => {
+  const denyClient = await registerClient({ clientName: 'Deny Client' });
+
+  // Unauthenticated/forged deny POST with an arbitrary redirect must not redirect.
+  const forged = await req('POST', '/authorize', {
+    form: { decision: 'deny', redirect_uri: 'https://evil.example/phish', state: 'x' },
+  });
+  assert.equal(forged.status, 400, forged.text);
+  assert.equal(forged.location, null);
+  assert.equal(forged.json.error, 'invalid_request');
+
+  const pkce = pkcePair();
+  const state = `deny_${++claimSeq}`;
+  const authUrl = `/authorize?client_id=${encodeURIComponent(denyClient.client_id)}&redirect_uri=${encodeURIComponent(REDIRECT_URI)}`
+    + `&response_type=code&code_challenge=${encodeURIComponent(pkce.challenge)}&code_challenge_method=S256`
+    + `&scope=${encodeURIComponent('workforce:read')}&state=${encodeURIComponent(state)}`;
+  const consentGet = await req('GET', authUrl);
+  assert.equal(consentGet.status, 200, consentGet.text);
+  const cookie = cookieFrom(consentGet, '__Host-wf_consent');
+  const hidden = parseHiddenInputs(consentGet.text);
+
+  // Valid consent token but tampered redirect_uri: rejected, no redirect.
+  const tampered = await req('POST', '/authorize', {
+    cookie,
+    form: { ...hidden, redirect_uri: 'https://evil.example/phish', decision: 'deny' },
+  });
+  assert.equal(tampered.status, 400, tampered.text);
+  assert.equal(tampered.location, null);
+
+  // Genuine deny redirects only to the registered redirect_uri.
+  const deny = await req('POST', '/authorize', {
+    cookie,
+    form: { ...hidden, decision: 'deny' },
+  });
+  assert.equal(deny.status, 302, deny.text);
+  const location = new URL(deny.location);
+  assert.equal(location.origin + location.pathname, REDIRECT_URI);
+  assert.equal(location.searchParams.get('error'), 'access_denied');
+  assert.equal(location.searchParams.get('state'), state);
+});
+
+test('13. revoking an access token also revokes its paired refresh token', async () => {
+  const revokeClient = await registerClient({ clientName: 'Revoke Access Client' });
+  const auth = await authorizeAndExchange({ client: revokeClient, scope: 'workforce:read', claims: ownerClaims });
+  const revoke = await req('POST', '/revoke', { form: { token: auth.token.access_token } });
+  assert.equal(revoke.status, 200, revoke.text);
+  assert.equal(revoke.json.revoked, true);
+
+  const refreshed = await req('POST', '/token', {
+    form: {
+      grant_type: 'refresh_token',
+      refresh_token: auth.token.refresh_token,
+      client_id: revokeClient.client_id,
+    },
+  });
+  assert.equal(refreshed.status, 400, refreshed.text);
+  assert.equal(refreshed.json.error, 'invalid_grant');
+  assert.equal(refreshed.json.access_token, undefined);
+
+  const after = await mcp(auth.token.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' });
+  assert.equal(after.status, 401, after.text);
+});
+
+test('14. authorization code and refresh token consumption is atomic under concurrent replay', async () => {
+  const concurrentClient = await registerClient({ clientName: 'Concurrent Client' });
+  const { code, verifier } = await authorizeCodeOnly({ client: concurrentClient, scope: 'workforce:read', claims: ownerClaims });
+  const codeForm = {
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: REDIRECT_URI,
+    client_id: concurrentClient.client_id,
+    code_verifier: verifier,
+  };
+  const codeResults = await Promise.all([
+    req('POST', '/token', { form: codeForm }),
+    req('POST', '/token', { form: codeForm }),
+  ]);
+  const codeWinners = codeResults.filter((r) => r.status === 200);
+  const codeLosers = codeResults.filter((r) => r.status === 400 && r.json?.error === 'invalid_grant');
+  assert.equal(codeWinners.length, 1, codeResults.map((r) => `${r.status} ${r.text}`).join(' | '));
+  assert.equal(codeLosers.length, 1, codeResults.map((r) => `${r.status} ${r.text}`).join(' | '));
+  const winner = codeWinners[0].json;
+  assert.equal((await mcp(winner.access_token, { jsonrpc: '2.0', id: 1, method: 'ping' })).status, 200);
+
+  const refreshForm = {
+    grant_type: 'refresh_token',
+    refresh_token: winner.refresh_token,
+    client_id: concurrentClient.client_id,
+  };
+  const refreshResults = await Promise.all([
+    req('POST', '/token', { form: refreshForm }),
+    req('POST', '/token', { form: refreshForm }),
+  ]);
+  const refreshWinners = refreshResults.filter((r) => r.status === 200);
+  const refreshLosers = refreshResults.filter((r) => r.status === 400 && r.json?.error === 'invalid_grant');
+  assert.equal(refreshWinners.length, 1, refreshResults.map((r) => `${r.status} ${r.text}`).join(' | '));
+  assert.equal(refreshLosers.length, 1, refreshResults.map((r) => `${r.status} ${r.text}`).join(' | '));
+  const rotated = refreshWinners[0].json;
+  assert.notEqual(rotated.access_token, winner.access_token);
+  // The concurrent loser is inside the grace window, so the winner stays valid.
+  assert.equal((await mcp(rotated.access_token, { jsonrpc: '2.0', id: 2, method: 'ping' })).status, 200);
+});

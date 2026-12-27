@@ -26,7 +26,6 @@ import {
   csrfMatches,
   safeEqual,
   clientIp,
-  TokenBucketLimiter,
   emailFingerprint,
   generateApiKey,
   hashApiKey,
@@ -78,6 +77,7 @@ import {
 } from '../lib/workforce-lifecycle.mjs';
 import {
   normalizeWebhookUrl,
+  assertWebhookTargetAllowed,
   normalizeWebhookEvents,
   normalizeWebhookDescription,
   deriveWebhookSecret,
@@ -198,16 +198,36 @@ const store = STORE_KIND === 'firestore'
 await store.init();
 await store.ensureDefaultWorkspace();
 
-const loginLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
-const apiRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 600 });
-const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
-const keyReadLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 120 });
-const keyWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
-const keyFailedAuthLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
-const oauthReadLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 120 });
-const oauthWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
-const mcpUserLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 300 });
-const oauthRegisterLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
+// Shared fixed-window counters in the store (SQLite table / Firestore
+// collection) so limits hold across Cloud Run instances and across token
+// rotation. Keys are stable identities (user, session, key prefix, IP, client).
+function sharedLimiter({ windowMs, max }) {
+  return {
+    windowMs,
+    max,
+    hit: (key) => store.hitRateLimit({ key, windowMs, max, now: nowIso() }),
+    peek: (key) => store.peekRateLimit({ key, windowMs, max, now: nowIso() }),
+  };
+}
+
+const loginLimiter = sharedLimiter({ windowMs: 60_000, max: 20 });
+const apiRequestLimiter = sharedLimiter({ windowMs: 60_000, max: 600 });
+const apiWriteLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const keyReadLimiter = sharedLimiter({ windowMs: 60_000, max: 120 });
+const keyWriteLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const keyFailedAuthLimiter = sharedLimiter({ windowMs: 60_000, max: 20 });
+const oauthReadLimiter = sharedLimiter({ windowMs: 60_000, max: 120 });
+const oauthWriteLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const mcpUserLimiter = sharedLimiter({ windowMs: 60_000, max: 300 });
+const oauthRegisterLimiter = sharedLimiter({ windowMs: 60_000, max: 20 });
+const oauthTokenClientLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const oauthTokenIpLimiter = sharedLimiter({ windowMs: 60_000, max: 120 });
+const oauthRevokeLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
+const WEBHOOK_MAX_PER_WORKSPACE = 10;
+const WEBHOOK_MAX_PENDING_PER_WORKSPACE = 500;
+const WEBHOOK_TIMEOUT_MS = Math.max(250, Number(process.env.WORKFORCE_WEBHOOK_TIMEOUT_MS || 3000));
+const WEBHOOK_WORKER_CONCURRENCY = 4;
+const WEBHOOK_MAX_PER_WORKSPACE_PER_TICK = 10;
 let lastOidcPruneMs = 0;
 
 // --- Small HTTP helpers -----------------------------------------------------
@@ -464,9 +484,9 @@ async function getOidcProvider() {
   });
 }
 
-function rateLimitLogin(req) {
+async function rateLimitLogin(req) {
   const ip = clientIp(req, { trustProxy: TRUST_PROXY });
-  const r = loginLimiter.hit(ip);
+  const r = await loginLimiter.hit(ip);
   if (!r.allowed) {
     const err = new HttpError(429, 'Too many sign-in attempts', { retry_after: r.retryAfter }, 'rate_limited');
     err.headers = { 'retry-after': String(r.retryAfter) };
@@ -508,8 +528,16 @@ async function writeAudit(workspaceId, {
 
 async function emitWebhookEvent(workspaceId, eventType, data = {}) {
   if (!WEBHOOK_MASTER_SECRET) return;
-  const webhooks = (await store.listWebhooks(workspaceId)).filter((w) => w.active && webhookEventAllowed(w, eventType));
+  const webhooks = (await store.listWebhooks(workspaceId))
+    .filter((w) => w.active && webhookEventAllowed(w, eventType))
+    .slice(0, WEBHOOK_MAX_PER_WORKSPACE);
   if (webhooks.length === 0) return;
+  // Bound the per-workspace backlog so one tenant cannot fill the queue and
+  // starve other tenants' deliveries.
+  if (typeof store.countPendingWebhookDeliveries === 'function') {
+    const pending = await store.countPendingWebhookDeliveries(workspaceId);
+    if (pending + webhooks.length > WEBHOOK_MAX_PENDING_PER_WORKSPACE) return;
+  }
   const now = nowIso();
   const eventId = newId('evtwh');
   const payload = buildWebhookEvent({ eventId, eventType, workspaceId, data, now });
@@ -530,76 +558,133 @@ async function emitWebhookEvent(workspaceId, eventType, data = {}) {
 }
 
 let webhookWorkerBusy = false;
+async function deliverOneWebhook(delivery) {
+  const hook = await store.getWebhook(delivery.workspace_id, delivery.webhook_id);
+  if (!hook || !hook.active) {
+    await store.updateWebhookDelivery(delivery.id, { status: 'dropped', last_error: 'webhook_inactive' });
+    return;
+  }
+  if (!WEBHOOK_MASTER_SECRET) {
+    await store.updateWebhookDelivery(delivery.id, { status: 'failed', last_error: 'no_signing_secret' });
+    return;
+  }
+  const secret = deriveWebhookSecret(hook.id, WEBHOOK_MASTER_SECRET);
+  const body = JSON.stringify(delivery.payload);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = signWebhookPayload({ secret, timestamp, body });
+  const attempts = Number(delivery.attempts || 0) + 1;
+  let ok = false;
+  let status = null;
+  let error = null;
+  // Re-check the target at delivery time (DNS may have changed) and never
+  // follow redirects, so an attacker cannot bounce to a private address.
+  try {
+    await assertWebhookTargetAllowed(hook.url, { allowLoopback: DEV_INSECURE });
+  } catch (err) {
+    await store.updateWebhookDelivery(delivery.id, {
+      status: 'failed',
+      attempts,
+      last_status: null,
+      last_error: String(err?.message || 'blocked_target').slice(0, 200),
+      next_attempt_at: null,
+    });
+    return;
+  }
+  try {
+    const res = await fetch(hook.url, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: {
+        'content-type': 'application/json',
+        [WEBHOOK_SIGNATURE_HEADER]: signature,
+        [WEBHOOK_EVENT_HEADER]: delivery.event_type,
+        [WEBHOOK_DELIVERY_HEADER]: delivery.id,
+        [WEBHOOK_TIMESTAMP_HEADER]: String(timestamp),
+      },
+      body,
+      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+    });
+    status = res.status;
+    if (status >= 300 && status < 400) {
+      ok = false;
+      error = `redirect_${status}`;
+    } else {
+      ok = status >= 200 && status < 300;
+      if (!ok) error = `http_${status}`;
+    }
+  } catch (err) {
+    error = String(err?.message || 'fetch_failed').slice(0, 200);
+  }
+  if (ok) {
+    await store.updateWebhookDelivery(delivery.id, {
+      status: 'delivered',
+      attempts,
+      last_status: status,
+      last_error: null,
+      delivered_at: nowIso(),
+      next_attempt_at: null,
+    });
+  } else if (attempts >= WEBHOOK_MAX_ATTEMPTS || String(error || '').startsWith('redirect_')) {
+    await store.updateWebhookDelivery(delivery.id, {
+      status: 'failed',
+      attempts,
+      last_status: status,
+      last_error: error,
+      next_attempt_at: null,
+    });
+  } else {
+    const nextAt = new Date(Date.now() + webhookBackoffMs(attempts, WEBHOOK_BACKOFF_MS)).toISOString();
+    await store.updateWebhookDelivery(delivery.id, {
+      status: 'retry',
+      attempts,
+      last_status: status,
+      last_error: error,
+      next_attempt_at: nextAt,
+    });
+  }
+}
+
+// Fair scheduler: interleave due deliveries across workspaces and cap how many
+// one workspace can take per tick, with bounded concurrency. A tenant with slow
+// endpoints cannot monopolize the worker.
 async function deliverDueWebhooks() {
   if (webhookWorkerBusy) return;
   webhookWorkerBusy = true;
   try {
-    const due = await store.listDueWebhookDeliveries({ now: nowIso(), limit: 50 });
+    const due = await store.listDueWebhookDeliveries({ now: nowIso(), limit: 200 });
+    if (due.length === 0) return;
+    const byWorkspace = new Map();
     for (const delivery of due) {
-      const hook = await store.getWebhook(delivery.workspace_id, delivery.webhook_id);
-      if (!hook || !hook.active) {
-        await store.updateWebhookDelivery(delivery.id, { status: 'dropped', last_error: 'webhook_inactive' });
-        continue;
-      }
-      if (!WEBHOOK_MASTER_SECRET) {
-        await store.updateWebhookDelivery(delivery.id, { status: 'failed', last_error: 'no_signing_secret' });
-        continue;
-      }
-      const secret = deriveWebhookSecret(hook.id, WEBHOOK_MASTER_SECRET);
-      const body = JSON.stringify(delivery.payload);
-      const timestamp = Math.floor(Date.now() / 1000);
-      const signature = signWebhookPayload({ secret, timestamp, body });
-      const attempts = Number(delivery.attempts || 0) + 1;
-      let ok = false;
-      let status = null;
-      let error = null;
-      try {
-        const res = await fetch(hook.url, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            [WEBHOOK_SIGNATURE_HEADER]: signature,
-            [WEBHOOK_EVENT_HEADER]: delivery.event_type,
-            [WEBHOOK_DELIVERY_HEADER]: delivery.id,
-            [WEBHOOK_TIMESTAMP_HEADER]: String(timestamp),
-          },
-          body,
-          signal: AbortSignal.timeout(5000),
-        });
-        status = res.status;
-        ok = res.status >= 200 && res.status < 300;
-        if (!ok) error = `http_${res.status}`;
-      } catch (err) {
-        error = String(err?.message || 'fetch_failed').slice(0, 200);
-      }
-      if (ok) {
-        await store.updateWebhookDelivery(delivery.id, {
-          status: 'delivered',
-          attempts,
-          last_status: status,
-          last_error: null,
-          delivered_at: nowIso(),
-          next_attempt_at: null,
-        });
-      } else if (attempts >= WEBHOOK_MAX_ATTEMPTS) {
-        await store.updateWebhookDelivery(delivery.id, {
-          status: 'failed',
-          attempts,
-          last_status: status,
-          last_error: error,
-          next_attempt_at: null,
-        });
-      } else {
-        const nextAt = new Date(Date.now() + webhookBackoffMs(attempts, WEBHOOK_BACKOFF_MS)).toISOString();
-        await store.updateWebhookDelivery(delivery.id, {
-          status: 'retry',
-          attempts,
-          last_status: status,
-          last_error: error,
-          next_attempt_at: nextAt,
-        });
-      }
+      const list = byWorkspace.get(delivery.workspace_id) || [];
+      if (list.length < WEBHOOK_MAX_PER_WORKSPACE_PER_TICK) list.push(delivery);
+      byWorkspace.set(delivery.workspace_id, list);
     }
+    const queues = [...byWorkspace.values()];
+    const selected = [];
+    for (let idx = 0; selected.length < 100; idx += 1) {
+      let added = false;
+      for (const queue of queues) {
+        if (queue[idx]) {
+          selected.push(queue[idx]);
+          added = true;
+        }
+      }
+      if (!added) break;
+    }
+    let next = 0;
+    const workers = Array.from({ length: Math.min(WEBHOOK_WORKER_CONCURRENCY, selected.length) }, async () => {
+      for (;;) {
+        const i = next;
+        next += 1;
+        if (i >= selected.length) return;
+        try {
+          await deliverOneWebhook(selected[i]);
+        } catch {
+          // Keep the worker alive; a later tick retries the row.
+        }
+      }
+    });
+    await Promise.all(workers);
   } finally {
     webhookWorkerBusy = false;
   }
@@ -613,18 +698,18 @@ async function authenticateKeyRequest(req) {
   const failKey = `keyfail:${ip}`;
   // Failed-auth limit is checked before any prefix lookup so a bad key cannot
   // be used to hammer the store.
-  const failState = keyFailedAuthLimiter.peek(failKey);
+  const failState = await keyFailedAuthLimiter.peek(failKey);
   if (!failState.allowed) {
     return { error: 'rate_limited', retryAfter: failState.retryAfter };
   }
   const token = parseBearerToken(req);
   if (!token) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
   const match = WORKFORCE_KEY_RE.exec(token);
   if (!match) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
   const prefix = match[1];
@@ -642,19 +727,19 @@ async function authenticateKeyRequest(req) {
     }
   }
   if (!matched || matched.revoked_at) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
   const workspace = await store.resolveWorkspace(matched.workspace_id);
   if (!workspace) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
   const lastUsedMs = matched.last_used_at ? Date.parse(matched.last_used_at) : 0;
   if (!lastUsedMs || Date.now() - lastUsedMs >= API_KEY_TOUCH_MS) {
     await store.touchApiKey(matched.id, { now: nowIso() });
   }
-  const limited = keyReadLimiter.hit(`key:${matched.prefix}`);
+  const limited = await keyReadLimiter.hit(`key:${matched.prefix}`);
   if (!limited.allowed) return { error: 'rate_limited', retryAfter: limited.retryAfter };
   return { key: matched, workspace, ip };
 }
@@ -813,7 +898,9 @@ async function runKeyedTool(name, args, { key, workspace, wf }) {
   }
   if (name === 'get_sync_status') return buildKeyedSyncStatus(wf, workspace.id);
   if (name === 'submit_sync_report') {
-    const result = await wf.applySyncReport(args, { actor: `key:${key.prefix}` });
+    const reportArgs = { ...args };
+    delete reportArgs.workspace_id;
+    const result = await wf.applySyncReport(reportArgs, { actor: `key:${key.prefix}` });
     const events = Array.isArray(result.events) ? result.events : [];
     delete result.events;
     for (const evt of events) {
@@ -854,6 +941,8 @@ async function authenticateMcp(req) {
   if (WORKFORCE_KEY_RE.test(token)) {
     const auth = await authenticateKeyRequest(req);
     if (auth.error) return { ...auth, ip };
+    const keyUserLimit = await mcpUserLimiter.hit(`user:key:${auth.workspace.id}:${auth.key.prefix}`);
+    if (!keyUserLimit.allowed) return { error: 'rate_limited', retryAfter: keyUserLimit.retryAfter, ip };
     return {
       type: 'key',
       key: auth.key,
@@ -867,7 +956,7 @@ async function authenticateMcp(req) {
     };
   }
   const failKey = `mcpfail:${ip}`;
-  const failState = keyFailedAuthLimiter.peek(failKey);
+  const failState = await keyFailedAuthLimiter.peek(failKey);
   if (!failState.allowed) return { error: 'rate_limited', retryAfter: failState.retryAfter, ip };
   const tokenHash = sha256(token);
   let data = null;
@@ -877,23 +966,26 @@ async function authenticateMcp(req) {
     data = null;
   }
   if (!data || data.kind !== 'access') {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized', ip };
   }
   const client = data.client_id ? await store.getOauthClient(data.client_id) : null;
   if (!client) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized', ip };
   }
   let user = data.email ? await store.getUserByEmail(data.email) : null;
   if (!user && data.subject) user = await store.getUserByGoogleSub(data.subject);
   if (!user) {
-    keyFailedAuthLimiter.hit(failKey);
+    await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized', ip };
   }
-  const readLimit = oauthReadLimiter.hit(`oauth:${tokenHash.slice(0, 16)}`);
+  // Budgets are keyed to the stable session identity, not the rotating access
+  // token hash, so a refresh cannot reset the bucket.
+  const sessionKey = data.session_id ? `session:${data.session_id}` : `token:${tokenHash.slice(0, 16)}`;
+  const readLimit = await oauthReadLimiter.hit(`oauthread:${sessionKey}`);
   if (!readLimit.allowed) return { error: 'rate_limited', retryAfter: readLimit.retryAfter, ip };
-  const userLimit = mcpUserLimiter.hit(`user:${user.id}`);
+  const userLimit = await mcpUserLimiter.hit(`user:${user.id}`);
   if (!userLimit.allowed) return { error: 'rate_limited', retryAfter: userLimit.retryAfter, ip };
   return {
     type: 'oauth',
@@ -906,7 +998,7 @@ async function authenticateMcp(req) {
     clientId: client.client_id,
     clientName: client.client_name || client.client_id,
     ip,
-    rateKey: tokenHash.slice(0, 16),
+    rateKey: sessionKey,
   };
 }
 
@@ -937,7 +1029,9 @@ async function runOAuthTool(name, args, { principal, workspace, membership, wf }
   }
   if (name === 'get_sync_status') return buildKeyedSyncStatus(wf, workspace.id);
   if (name === 'submit_sync_report') {
-    const result = await wf.applySyncReport(args, { actor: principal.actor });
+    const reportArgs = { ...args };
+    delete reportArgs.workspace_id;
+    const result = await wf.applySyncReport(reportArgs, { actor: principal.actor });
     const events = Array.isArray(result.events) ? result.events : [];
     delete result.events;
     for (const evt of events) {
@@ -1113,8 +1207,8 @@ async function handleMcp(req, res, method) {
     }
     if (tool.scope === OAUTH_WRITE_SCOPE) {
       const writeLimit = principal.type === 'key'
-        ? keyWriteLimiter.hit(`keywrite:${principal.key.prefix}`)
-        : oauthWriteLimiter.hit(`oauthwrite:${principal.rateKey}`);
+        ? await keyWriteLimiter.hit(`keywrite:${principal.key.prefix}`)
+        : await oauthWriteLimiter.hit(`oauthwrite:${principal.rateKey}`);
       if (!writeLimit.allowed) {
         await audit('rate_limited', workspace?.id);
         respond(429, rpcError(id, -32000, 'Rate limit exceeded'), {
@@ -1216,7 +1310,7 @@ async function handleBearerSync(req, res, url, seg, method) {
       sendJson(res, 403, { error: 'insufficient_scope' });
       return;
     }
-    const writeLimit = keyWriteLimiter.hit(`keywrite:${key.prefix}`);
+    const writeLimit = await keyWriteLimiter.hit(`keywrite:${key.prefix}`);
     if (!writeLimit.allowed) {
       res.setHeader('retry-after', String(writeLimit.retryAfter));
       sendJson(res, 429, { error: 'Rate limit exceeded', retry_after: writeLimit.retryAfter });
@@ -1322,7 +1416,7 @@ function handleOAuthServerMetadata(req, res) {
 
 async function handleOAuthRegister(req, res) {
   const ip = clientIp(req, { trustProxy: TRUST_PROXY });
-  const limit = oauthRegisterLimiter.hit(`register:${ip}`);
+  const limit = await oauthRegisterLimiter.hit(`register:${ip}`);
   if (!limit.allowed) {
     res.setHeader('retry-after', String(limit.retryAfter));
     sendOAuthError(res, 429, 'too_many_requests', 'Registration rate limit exceeded');
@@ -1494,18 +1588,9 @@ async function handleOAuthAuthorizePost(req, res) {
     sendOAuthError(res, 503, 'consent_unavailable', 'Consent signing secret is not configured');
     return;
   }
-  if (form.decision === 'deny') {
-    const redirect = form.redirect_uri || '';
-    if (redirect) {
-      const target = new URL(redirect);
-      target.searchParams.set('error', 'access_denied');
-      if (form.state) target.searchParams.set('state', form.state);
-      sendRedirect(res, target.toString(), 302);
-      return;
-    }
-    sendOAuthError(res, 400, 'access_denied', 'Authorization denied');
-    return;
-  }
+  // Both approve and deny must be bound to a verified consent token and the
+  // browser cookie, and may only redirect to a redirect_uri registered for the
+  // client. Never redirect to an unvalidated form value.
   const payload = verifyConsentToken({ token: form.consent_token, secret });
   if (!payload) {
     sendOAuthError(res, 400, 'invalid_request', 'Consent token is invalid or expired');
@@ -1526,6 +1611,17 @@ async function handleOAuthAuthorizePost(req, res) {
   const client = await store.getOauthClient(p.client_id);
   if (!client || !client.redirect_uris.includes(p.redirect_uri)) {
     sendOAuthError(res, 400, 'invalid_client', 'Unknown client or redirect_uri');
+    return;
+  }
+  if (form.decision === 'deny') {
+    const target = new URL(p.redirect_uri);
+    target.searchParams.set('error', 'access_denied');
+    if (p.state) target.searchParams.set('state', p.state);
+    sendRedirect(res, target.toString(), 302);
+    return;
+  }
+  if (form.decision !== 'approve') {
+    sendOAuthError(res, 400, 'invalid_request', 'decision must be approve or deny');
     return;
   }
   let scopes;
@@ -1651,8 +1747,10 @@ async function issueOAuthTokens({ clientId, scopes, subject, email, sessionId = 
   const session = sessionId || randomOpaque(16);
   const accessToken = randomOpaque(48);
   const refreshToken = randomOpaque(48);
+  const accessHash = sha256(accessToken);
+  const refreshHash = sha256(refreshToken);
   await store.saveOauthToken({
-    tokenHash: sha256(accessToken),
+    tokenHash: accessHash,
     data: {
       kind: 'access',
       client_id: clientId,
@@ -1660,13 +1758,14 @@ async function issueOAuthTokens({ clientId, scopes, subject, email, sessionId = 
       subject,
       email,
       session_id: session,
+      paired_refresh_hash: refreshHash,
       expires_at: new Date(Date.now() + ttl.access * 1000).toISOString(),
     },
     expiresAt: new Date(Date.now() + ttl.access * 1000).toISOString(),
     now,
   });
   await store.saveOauthToken({
-    tokenHash: sha256(refreshToken),
+    tokenHash: refreshHash,
     data: {
       kind: 'refresh',
       client_id: clientId,
@@ -1674,7 +1773,7 @@ async function issueOAuthTokens({ clientId, scopes, subject, email, sessionId = 
       subject,
       email,
       session_id: session,
-      paired_access_hash: sha256(accessToken),
+      paired_access_hash: accessHash,
       expires_at: new Date(Date.now() + ttl.refresh * 1000).toISOString(),
     },
     expiresAt: new Date(Date.now() + ttl.refresh * 1000).toISOString(),
@@ -1691,6 +1790,13 @@ async function issueOAuthTokens({ clientId, scopes, subject, email, sessionId = 
 
 async function handleOAuthToken(req, res) {
   if ((req.method || 'POST') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const ipLimit = await oauthTokenIpLimiter.hit(`token:ip:${ip}`);
+  if (!ipLimit.allowed) {
+    res.setHeader('retry-after', String(ipLimit.retryAfter));
+    sendOAuthError(res, 429, 'too_many_requests', 'Token endpoint rate limit exceeded');
+    return;
+  }
   const body = await readOAuthBody(req);
   const grantType = body.grant_type;
   const clientId = body.client_id;
@@ -1703,6 +1809,12 @@ async function handleOAuthToken(req, res) {
     sendOAuthError(res, 400, 'invalid_client', 'Unknown client');
     return;
   }
+  const clientLimit = await oauthTokenClientLimiter.hit(`token:client:${client.client_id}`);
+  if (!clientLimit.allowed) {
+    res.setHeader('retry-after', String(clientLimit.retryAfter));
+    sendOAuthError(res, 429, 'too_many_requests', 'Token endpoint rate limit exceeded');
+    return;
+  }
   if (grantType === 'authorization_code') {
     const code = body.code;
     const redirectUri = body.redirect_uri;
@@ -1711,7 +1823,8 @@ async function handleOAuthToken(req, res) {
       sendOAuthError(res, 400, 'invalid_request', 'code, redirect_uri and code_verifier are required');
       return;
     }
-    const codeData = await store.getOauthCode(sha256(code));
+    // Atomic single-use consumption: only one concurrent request can win.
+    const codeData = await store.consumeOauthCode(sha256(code));
     if (!codeData || codeData.kind !== 'code') {
       sendOAuthError(res, 400, 'invalid_grant', 'Authorization code is invalid or expired');
       return;
@@ -1724,7 +1837,6 @@ async function handleOAuthToken(req, res) {
       sendOAuthError(res, 400, 'invalid_grant', 'PKCE verification failed');
       return;
     }
-    await store.deleteOauthCode(sha256(code));
     const tokens = await issueOAuthTokens({
       clientId: client.client_id,
       scopes: codeData.scopes,
@@ -1741,8 +1853,34 @@ async function handleOAuthToken(req, res) {
       return;
     }
     const refreshHash = sha256(refreshToken);
-    const tokenData = await store.getOauthToken(refreshHash);
-    if (!tokenData || tokenData.kind !== 'refresh' || tokenData.client_id !== client.client_id) {
+    const handleRefreshReuse = async (tombstone) => {
+      // Replay of an already-rotated refresh token. If it is outside the brief
+      // concurrent-refresh grace window, assume theft and revoke the whole
+      // session family (access + refresh).
+      const consumedAt = Date.parse(tombstone?.consumed_at || '');
+      const withinGrace = Number.isFinite(consumedAt) && Date.now() - consumedAt <= 5000;
+      if (!withinGrace && tombstone?.session_id) {
+        await store.deleteOauthTokensBySession(tombstone.session_id);
+      }
+      sendOAuthError(res, 400, 'invalid_grant', 'Refresh token has already been used');
+    };
+    // Do not burn the row for a request from the wrong client.
+    const pre = await store.getOauthToken(refreshHash);
+    if (pre && pre.kind === 'consumed_refresh') {
+      await handleRefreshReuse(pre);
+      return;
+    }
+    if (!pre || pre.kind !== 'refresh' || pre.client_id !== client.client_id) {
+      sendOAuthError(res, 400, 'invalid_grant', 'Refresh token is invalid or expired');
+      return;
+    }
+    const consumed = await store.consumeOauthRefreshToken(refreshHash);
+    if (consumed.status === 'reused') {
+      await handleRefreshReuse(consumed.data);
+      return;
+    }
+    const tokenData = consumed.data;
+    if (consumed.status !== 'ok' || !tokenData || tokenData.kind !== 'refresh' || tokenData.client_id !== client.client_id) {
       sendOAuthError(res, 400, 'invalid_grant', 'Refresh token is invalid or expired');
       return;
     }
@@ -1760,9 +1898,9 @@ async function handleOAuthToken(req, res) {
         return;
       }
     }
-    // Rotation: revoke the paired access token and the old refresh token.
+    // Rotation: revoke the paired access token. The refresh token row was
+    // already replaced with a reuse-detection tombstone atomically above.
     if (tokenData.paired_access_hash) await store.deleteOauthToken(tokenData.paired_access_hash);
-    await store.deleteOauthToken(refreshHash);
     const tokens = await issueOAuthTokens({
       clientId: client.client_id,
       scopes,
@@ -1778,6 +1916,13 @@ async function handleOAuthToken(req, res) {
 
 async function handleOAuthRevoke(req, res) {
   if ((req.method || 'POST') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const ipLimit = await oauthRevokeLimiter.hit(`revoke:ip:${ip}`);
+  if (!ipLimit.allowed) {
+    res.setHeader('retry-after', String(ipLimit.retryAfter));
+    sendOAuthError(res, 429, 'too_many_requests', 'Revocation endpoint rate limit exceeded');
+    return;
+  }
   const body = await readOAuthBody(req);
   const token = typeof body.token === 'string' ? body.token : '';
   if (!token) {
@@ -1790,6 +1935,11 @@ async function handleOAuthRevoke(req, res) {
     if (data.kind === 'refresh' && data.paired_access_hash) {
       await store.deleteOauthToken(data.paired_access_hash);
     }
+    if (data.kind === 'access' && data.paired_refresh_hash) {
+      await store.deleteOauthToken(data.paired_refresh_hash);
+    }
+    // Revoking either token kills the whole session (access + refresh).
+    if (data.session_id) await store.deleteOauthTokensBySession(data.session_id);
     await store.deleteOauthToken(hash);
   }
   sendOAuthJson(res, 200, { revoked: Boolean(data) }, { 'cache-control': 'no-store' });
@@ -2949,9 +3099,13 @@ async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = 
       }
       if (method === 'POST') {
         const body = await readBody(req);
-        const url = normalizeWebhookUrl(body.url);
+        const url = normalizeWebhookUrl(body.url, { allowLoopback: DEV_INSECURE });
         const events = normalizeWebhookEvents(body.events);
         const description = normalizeWebhookDescription(body.description);
+        const existingHooks = await store.listWebhooks(workspace.id);
+        if (existingHooks.length >= WEBHOOK_MAX_PER_WORKSPACE) {
+          throw new HttpError(409, `Webhook limit reached (max ${WEBHOOK_MAX_PER_WORKSPACE} per workspace)`, undefined, 'webhook_limit');
+        }
         const id = newId('wh');
         const row = await store.createWebhook({
           id,
@@ -3176,7 +3330,7 @@ async function createPersonalWorkspace(user, email, claims) {
 
 async function handleGoogleStart(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
-  rateLimitLogin(req);
+  await rateLimitLogin(req);
   if (Date.now() - lastOidcPruneMs >= 60_000) {
     lastOidcPruneMs = Date.now();
     try { await store.pruneOidcStates({ now: nowIso() }); } catch { /* best effort */ }
@@ -3206,7 +3360,7 @@ async function handleGoogleStart(req, res, url) {
 
 async function handleGoogleCallback(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
-  rateLimitLogin(req);
+  await rateLimitLogin(req);
   res.setHeader('Set-Cookie', clearOidcCookieHeader());
   const error = url.searchParams.get('error');
   const state = url.searchParams.get('state');
@@ -3352,13 +3506,13 @@ async function handleHostedApi(req, res, url, seg, method) {
     res.setHeader('www-authenticate', 'Bearer');
     throw new HttpError(401, 'Unauthorized');
   }
-  const reqLimit = apiRequestLimiter.hit(`user:${auth.user.id}`);
+  const reqLimit = await apiRequestLimiter.hit(`user:${auth.user.id}`);
   if (!reqLimit.allowed) {
     res.setHeader('retry-after', String(reqLimit.retryAfter));
     throw new HttpError(429, 'Rate limit exceeded', { retry_after: reqLimit.retryAfter }, 'rate_limited');
   }
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
-    const writeLimit = apiWriteLimiter.hit(`user:${auth.user.id}`);
+    const writeLimit = await apiWriteLimiter.hit(`user:${auth.user.id}`);
     if (!writeLimit.allowed) {
       res.setHeader('retry-after', String(writeLimit.retryAfter));
       throw new HttpError(429, 'Write rate limit exceeded', { retry_after: writeLimit.retryAfter }, 'rate_limited');
@@ -3616,7 +3770,7 @@ async function handleHosted(req, res, url, seg, method) {
   }
   if (seg.length === 1 && seg[0] === 'login') {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-    rateLimitLogin(req);
+    await rateLimitLogin(req);
     const redirectTo = safeLocalPath(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/', '/');
     const auth = await loadSessionAuth(req);
     if (auth) { sendRedirect(res, redirectTo, 303); return; }
@@ -3634,7 +3788,7 @@ async function handleHosted(req, res, url, seg, method) {
   }
   if (seg.length === 1 && seg[0] === 'signup') {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-    rateLimitLogin(req);
+    await rateLimitLogin(req);
     const redirectTo = safeLocalPath(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/', '/');
     const auth = await loadSessionAuth(req);
     if (auth) {

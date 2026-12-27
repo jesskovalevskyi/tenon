@@ -24,6 +24,7 @@ process.env.WORKFORCE_SESSION_SECRET = 'test-session-secret-0123456789abcdef0123
 process.env.WORKFORCE_PUBLIC_URL = 'http://crew.test';
 process.env.WORKFORCE_SERVICE_TOKEN_KEY = SERVICE_TOKEN_KEY;
 process.env.WORKFORCE_WEBHOOK_SECRET = WEBHOOK_SECRET;
+process.env.WORKFORCE_DEV_INSECURE = '1';
 process.env.WORKFORCE_WEBHOOK_INTERVAL_MS = '50';
 process.env.WORKFORCE_WEBHOOK_BACKOFF_MS = '50';
 delete process.env.WORKFORCE_ALLOWED_EMAILS;
@@ -103,6 +104,8 @@ const owner = await ssoLogin('owner', { sub: 'sub_owner', email: 'owner@example.
 const admin = await ssoLogin('admin', { sub: 'sub_admin', email: 'admin@example.com', workspaceId: 'ws_m1', workspaceSlug: 'm1' });
 const manager = await ssoLogin('manager', { sub: 'sub_manager', email: 'manager@example.com', workspaceId: 'ws_m1', workspaceSlug: 'm1' });
 const viewer = await ssoLogin('viewer', { sub: 'sub_viewer', email: 'viewer@example.com', workspaceId: 'ws_m1', workspaceSlug: 'm1' });
+const owner2 = await ssoLogin('owner', { sub: 'sub_owner2', email: 'owner2@example.com', workspaceId: 'ws_m1', workspaceSlug: 'm1' });
+const owner3 = await ssoLogin('owner', { sub: 'sub_owner3', email: 'owner3@example.com', workspaceId: 'ws_m1', workspaceSlug: 'm1' });
 
 // Create one sync key and one read key for REST sync tests.
 const syncKeyRes = await api(owner, 'POST', '/api/keys', { label: 'sync', scopes: ['workforce:sync'] });
@@ -112,8 +115,8 @@ const readKeyRes = await api(owner, 'POST', '/api/keys', { label: 'read', scopes
 assert.equal(readKeyRes.status, 201, readKeyRes.text);
 const READ_KEY = readKeyRes.json.key;
 
-async function createDraft(name, handle) {
-  const res = await api(owner, 'POST', '/api/employees', {
+async function createDraft(name, handle, who = owner) {
+  const res = await api(who, 'POST', '/api/employees', {
     display_name: name,
     title: 'Test Agent',
     team_id: 'team_delivery',
@@ -131,6 +134,11 @@ test('lifecycle: hire -> active -> pause/resume -> terminate -> terminated -> ar
   const badPause = await api(owner, 'POST', `/api/employees/${draft.id}/pause`);
   assert.equal(badPause.status, 409, badPause.text);
   assert.equal(badPause.json.code, 'illegal_transition');
+
+  // Illegal: archive a draft (only terminated -> archived).
+  const badArchiveDraft = await api(owner, 'POST', `/api/employees/${draft.id}/archive`);
+  assert.equal(badArchiveDraft.status, 409, badArchiveDraft.text);
+  assert.equal(badArchiveDraft.json.code, 'illegal_transition');
 
   // Hire: draft -> onboarding, event + audit + sync_change.
   const hired = await api(owner, 'POST', `/api/employees/${draft.id}/hire`);
@@ -485,7 +493,7 @@ test('webhooks: HMAC-signed delivery, event filter, retry and delete', async () 
   await once(receiver, 'listening');
   const port = receiver.address().port;
 
-  const created = await api(owner, 'POST', '/api/webhooks', {
+  const created = await api(owner2, 'POST', '/api/webhooks', {
     url: `http://127.0.0.1:${port}/hook`,
     events: ['employee.hire_requested'],
     description: 'test receiver',
@@ -498,8 +506,8 @@ test('webhooks: HMAC-signed delivery, event filter, retry and delete', async () 
   const denied = await api(viewer, 'POST', '/api/webhooks', { url: `http://127.0.0.1:${port}/hook` });
   assert.equal(denied.status, 403, denied.text);
 
-  const draft = await createDraft('Webhook Agent', 'webhook-agent');
-  const hired = await api(owner, 'POST', `/api/employees/${draft.id}/hire`);
+  const draft = await createDraft('Webhook Agent', 'webhook-agent', owner2);
+  const hired = await api(owner2, 'POST', `/api/employees/${draft.id}/hire`);
   assert.equal(hired.status, 200, hired.text);
 
   // Wait for the first failed attempt + retry to succeed.
@@ -524,24 +532,24 @@ test('webhooks: HMAC-signed delivery, event filter, retry and delete', async () 
 
   // Event filter: a pause should not be delivered to a hire-only webhook.
   const beforePause = received.length;
-  await api(owner, 'POST', `/api/employees/${draft.id}/hire`).catch(() => {});
+  await api(owner2, 'POST', `/api/employees/${draft.id}/hire`).catch(() => {});
   // Employee is onboarding; activate then pause to produce employee.paused.
   await req('POST', '/api/sync/report', {
     headers: { authorization: `Bearer ${SYNC_KEY}` },
     body: { report_id: 'rep_wh_activate', employees: [{ agent_handle: 'webhook-agent', reported_state: 'active' }] },
   });
-  await api(owner, 'POST', `/api/employees/${draft.id}/pause`);
+  await api(owner2, 'POST', `/api/employees/${draft.id}/pause`);
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(received.length, beforePause, 'filtered event must not be delivered');
 
-  const list = await api(owner, 'GET', '/api/webhooks');
+  const list = await api(owner2, 'GET', '/api/webhooks');
   assert.equal(list.status, 200, list.text);
   assert.ok(list.json.webhooks.some((w) => w.id === hookId));
-  const detail = await api(owner, 'GET', `/api/webhooks/${hookId}`);
+  const detail = await api(owner2, 'GET', `/api/webhooks/${hookId}`);
   assert.equal(detail.status, 200, detail.text);
   assert.ok(detail.json.deliveries.some((d) => d.status === 'delivered'));
 
-  const del = await api(owner, 'DELETE', `/api/webhooks/${hookId}`);
+  const del = await api(owner2, 'DELETE', `/api/webhooks/${hookId}`);
   assert.equal(del.status, 200, del.text);
   assert.equal(del.json.deleted, true);
 
@@ -579,4 +587,151 @@ test('task link by agent_handle: GET /api/employees/:id/work', async () => {
   assert.equal(work.json.action_items.length, 1);
   assert.equal(work.json.action_items[0].id, 'ai_link_1');
   assert.equal(work.json.counts.open_action_items, 1);
+});
+
+test('sync reported_at is informational: server receipt time drives last_synced_at and stale', async () => {
+  const draft = await createDraft('Reported At Agent', 'reported-at-agent', owner2);
+  const past = await req('POST', '/api/sync/report', {
+    headers: { authorization: `Bearer ${SYNC_KEY}` },
+    body: {
+      report_id: 'rep_past_at',
+      reported_at: '2020-01-01T00:00:00.000Z',
+      employees: [{ agent_handle: 'reported-at-agent', reported_state: 'draft' }],
+    },
+  });
+  assert.equal(past.status, 200, past.text);
+  let status = await req('GET', '/api/sync/status', { headers: { authorization: `Bearer ${READ_KEY}` } });
+  assert.equal(status.status, 200, status.text);
+  assert.equal(status.json.stale, false, status.text);
+  assert.ok(Date.parse(status.json.last_synced_at) > Date.now() - 60_000, status.text);
+  assert.equal((await wf.getEmployee(draft.id)).runtime.reported_at, '2020-01-01T00:00:00.000Z');
+
+  const future = await req('POST', '/api/sync/report', {
+    headers: { authorization: `Bearer ${SYNC_KEY}` },
+    body: {
+      report_id: 'rep_future_at',
+      reported_at: '2035-01-01T00:00:00.000Z',
+      employees: [{ agent_handle: 'reported-at-agent', reported_state: 'active' }],
+    },
+  });
+  assert.equal(future.status, 400, future.text);
+  status = await req('GET', '/api/sync/status', { headers: { authorization: `Bearer ${READ_KEY}` } });
+  assert.equal(status.status, 200, status.text);
+  assert.equal(status.json.stale, false, status.text);
+  assert.ok(!String(status.json.last_synced_at).startsWith('2035'), status.text);
+  assert.equal((await wf.getEmployee(draft.id)).state, 'draft');
+});
+
+test('webhooks reject private/internal targets and never follow redirects', async () => {
+  for (const url of [
+    'https://10.0.0.1/hook',
+    'https://192.168.1.5/hook',
+    'http://169.254.169.254/latest/meta-data',
+    'https://metadata.google.internal/hook',
+    'https://service.local/hook',
+  ]) {
+    const res = await api(owner2, 'POST', '/api/webhooks', { url });
+    assert.equal(res.status, 400, `${url}: ${res.text}`);
+  }
+
+  let hits = 0;
+  const receiver = http.createServer((request, response) => {
+    hits += 1;
+    response.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data' });
+    response.end();
+  });
+  receiver.listen(0, '127.0.0.1');
+  await once(receiver, 'listening');
+  const port = receiver.address().port;
+  const created = await api(owner2, 'POST', '/api/webhooks', {
+    url: `http://127.0.0.1:${port}/redirect`,
+    events: ['employee.hire_requested'],
+  });
+  assert.equal(created.status, 201, created.text);
+  const hookId = created.json.webhook.id;
+  const draft = await createDraft('Redirect Agent', 'redirect-agent', owner2);
+  const hired = await api(owner2, 'POST', `/api/employees/${draft.id}/hire`);
+  assert.equal(hired.status, 200, hired.text);
+
+  let detail = null;
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    detail = await api(owner2, 'GET', `/api/webhooks/${hookId}`);
+    if (detail.json.deliveries?.some((d) => d.status === 'failed')) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  const delivery = detail.json.deliveries.find((d) => d.event_type === 'employee.hire_requested');
+  assert.ok(delivery, JSON.stringify(detail.json));
+  assert.equal(delivery.status, 'failed');
+  assert.equal(delivery.last_status, 302);
+  assert.match(delivery.last_error, /redirect_302/);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(hits, 1, 'redirect target must not be followed');
+
+  await api(owner2, 'DELETE', `/api/webhooks/${hookId}`);
+  receiver.closeAllConnections?.();
+  await new Promise((resolve) => receiver.close(resolve));
+});
+
+test('webhook creation is capped per workspace', async () => {
+  const ids = [];
+  for (let i = 0; i < 10; i += 1) {
+    const res = await api(owner3, 'POST', '/api/webhooks', { url: `https://example.com/hook/${i}` });
+    assert.equal(res.status, 201, res.text);
+    ids.push(res.json.webhook.id);
+  }
+  const eleventh = await api(owner3, 'POST', '/api/webhooks', { url: 'https://example.com/hook/10' });
+  assert.equal(eleventh.status, 409, eleventh.text);
+  assert.equal(eleventh.json.code, 'webhook_limit');
+  for (const id of ids) await api(owner3, 'DELETE', `/api/webhooks/${id}`);
+});
+
+test('idempotent sync report replay does not re-emit webhook deliveries', async () => {
+  const received = [];
+  const receiver = http.createServer((request, response) => {
+    const chunks = [];
+    request.on('data', (c) => chunks.push(c));
+    request.on('end', () => {
+      received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      response.writeHead(204);
+      response.end();
+    });
+  });
+  receiver.listen(0, '127.0.0.1');
+  await once(receiver, 'listening');
+  const port = receiver.address().port;
+  const created = await api(owner2, 'POST', '/api/webhooks', {
+    url: `http://127.0.0.1:${port}/replay`,
+    events: ['employee.activated'],
+  });
+  assert.equal(created.status, 201, created.text);
+  const hookId = created.json.webhook.id;
+
+  const draft = await createDraft('Replay Agent', 'replay-agent', owner2);
+  await api(owner2, 'POST', `/api/employees/${draft.id}/hire`);
+  const body = {
+    report_id: 'rep_wh_replay',
+    employees: [{ agent_handle: 'replay-agent', reported_state: 'active' }],
+  };
+  const first = await req('POST', '/api/sync/report', {
+    headers: { authorization: `Bearer ${SYNC_KEY}` }, body,
+  });
+  assert.equal(first.status, 200, first.text);
+  const deadline = Date.now() + 5000;
+  while (received.length < 1 && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  assert.equal(received.length, 1);
+  const firstEventId = received[0].event_id;
+
+  const replay = await req('POST', '/api/sync/report', {
+    headers: { authorization: `Bearer ${SYNC_KEY}` }, body,
+  });
+  assert.equal(replay.status, 200, replay.text);
+  assert.equal(replay.json.idempotent, true);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(received.length, 1, 'replay must not emit a second delivery');
+  assert.equal(received[0].event_id, firstEventId);
+
+  await api(owner2, 'DELETE', `/api/webhooks/${hookId}`);
+  receiver.closeAllConnections?.();
+  await new Promise((resolve) => receiver.close(resolve));
 });
