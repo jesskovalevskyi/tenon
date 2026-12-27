@@ -2615,6 +2615,25 @@ function applySecurityHeaders(res) {
   for (const [key, value] of Object.entries(SECURITY_HEADERS)) res.setHeader(key, value);
 }
 
+// Canonical-host redirect: www.<apex> gets a 301 to the apex so cookies set on
+// the apex (e.g. the OIDC state cookie) are present when the OAuth callback lands.
+const CANONICAL_HOST_REDIRECTS = new Map([
+  ['www.tenon.page', 'https://tenon.page'],
+]);
+function canonicalHostRedirect(hostHeader) {
+  const raw = String(hostHeader || '').trim().toLowerCase();
+  if (!raw) return null;
+  let host = raw;
+  if (raw.startsWith('[')) {
+    const end = raw.indexOf(']');
+    if (end !== -1) host = raw.slice(0, end + 1);
+  } else {
+    const colon = raw.lastIndexOf(':');
+    if (colon !== -1) host = raw.slice(0, colon);
+  }
+  return CANONICAL_HOST_REDIRECTS.get(host) || null;
+}
+
 function sendJson(res, status, payload) {
   const body = JSON.stringify(payload, null, 2);
   res.writeHead(status, {
@@ -5911,6 +5930,18 @@ const server = http.createServer(async (req, res) => {
   const requestId = newId('req');
   req.tenonRequestId = requestId;
   res.setHeader('x-request-id', requestId);
+  // Canonical-host redirect runs before routing and before auth.
+  const canonicalOrigin = canonicalHostRedirect(req.headers.host);
+  if (canonicalOrigin) {
+    const pathAndQuery = req.url && req.url.startsWith('/') ? req.url : `/${req.url || ''}`;
+    res.writeHead(301, {
+      location: `${canonicalOrigin}${pathAndQuery}`,
+      'cache-control': 'no-store',
+      'content-length': 0,
+    });
+    res.end();
+    return;
+  }
   try {
     const url = new URL(req.url, 'http://localhost');
     let seg;
