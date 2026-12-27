@@ -157,7 +157,8 @@ test('Workforce keys and Tenon task keys are isolated namespaces across API, MCP
     body: { jsonrpc: '2.0', id: 1, method: 'tools/list' },
   });
   assert.equal(tenonOnWfMcp.status, 401, tenonOnWfMcp.text);
-  assert.equal(tenonOnWfMcp.headers.get('www-authenticate'), 'Bearer realm="workforce"');
+  assert.match(tenonOnWfMcp.headers.get('www-authenticate'), /^Bearer realm="workforce"/);
+  assert.match(tenonOnWfMcp.headers.get('www-authenticate'), /resource_metadata=/);
   const tenonOnWfKeys = await req(wfBase, 'GET', '/api/keys', {
     headers: { authorization: `Bearer ${tenonKey}` },
   });

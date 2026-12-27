@@ -192,3 +192,75 @@ test('Firestore public_orgs: publish, live lookup, slug ownership, replace and u
   assert.equal(await store.getPublicOrgBySlug('fs-crew-v2'), null);
   assert.equal((await store.listPublicOrgs()).length, 0);
 });
+
+test('Firestore adapter: OAuth collections, webhooks, sync reports and usage', async () => {
+  const { fake, store } = await setup();
+  const now = new Date().toISOString();
+  const future = new Date(Date.now() + 60_000).toISOString();
+
+  // OAuth client/code/token TTL collections.
+  await store.saveOauthClient({
+    clientId: 'wfclient_test', data: { client_name: 'Test', redirect_uris: ['https://x.test/cb'] }, expiresAt: future, now,
+  });
+  assert.equal((await store.getOauthClient('wfclient_test')).client_name, 'Test');
+  await store.saveOauthClient({
+    clientId: 'wfclient_expired', data: { client_name: 'Old' }, expiresAt: '1970-01-01T00:00:00.000Z', now,
+  });
+  assert.equal(await store.getOauthClient('wfclient_expired'), null);
+
+  await store.saveOauthCode({ codeHash: 'codehash', data: { kind: 'code', client_id: 'wfclient_test' }, expiresAt: future, now });
+  assert.equal((await store.getOauthCode('codehash')).client_id, 'wfclient_test');
+  await store.deleteOauthCode('codehash');
+  assert.equal(await store.getOauthCode('codehash'), null);
+
+  await store.saveOauthToken({ tokenHash: 'tokhash', data: { kind: 'access', scopes: ['workforce:read'] }, expiresAt: future, now });
+  assert.equal((await store.getOauthToken('tokhash')).kind, 'access');
+  await store.deleteOauthToken('tokhash');
+  assert.equal(await store.getOauthToken('tokhash'), null);
+
+  // Webhooks + deliveries.
+  const hook = await store.createWebhook({
+    id: 'wh_test', workspaceId: 'wf_default', url: 'https://hook.test/x', events: ['employee.hired'], now,
+  });
+  assert.equal(hook.id, 'wh_test');
+  assert.equal((await store.listWebhooks('wf_default')).length, 1);
+  assert.equal((await store.getWebhook('wf_default', 'wh_test')).url, 'https://hook.test/x');
+  await store.createWebhookDelivery({
+    id: 'whd_test', workspaceId: 'wf_default', webhookId: 'wh_test', eventId: 'evt1',
+    eventType: 'employee.hired', payload: { a: 1 }, nextAttemptAt: now, now,
+  });
+  assert.equal((await store.listDueWebhookDeliveries({ now: future })).length, 1);
+  await store.updateWebhookDelivery('whd_test', { status: 'delivered', attempts: 1, delivered_at: now });
+  assert.equal((await store.listWebhookDeliveries('wf_default')).length, 1);
+  assert.equal((await store.listDueWebhookDeliveries({ now: future })).length, 0);
+  await store.deleteWebhook('wf_default', 'wh_test');
+  assert.equal(await store.getWebhook('wf_default', 'wh_test'), null);
+
+  // Sync report / sync status / usage through the workspace repo on Firestore.
+  const wf = store.forWorkspace('wf_default');
+  await wf.seedDefaultOrg({ reset: true });
+  const draft = await wf.createEmployee({
+    display_name: 'FS M1', title: 'Agent', team_id: 'team_delivery',
+    reports_to_employee_id: 'emp_mira', agent_handle: 'fs-m1',
+  });
+  await wf.hireEmployee(draft.id);
+  const report = await wf.applySyncReport({
+    report_id: 'rep_fs_1',
+    employees: [{ agent_handle: 'fs-m1', reported_state: 'active' }],
+  });
+  assert.equal(report.applied.find((a) => a.agent_handle === 'fs-m1').state, 'active');
+  assert.equal((await wf.getEmployee(draft.id)).state, 'active');
+  const status = await wf.getSyncStatus();
+  assert.equal(typeof status.stale, 'boolean');
+  assert.ok(Array.isArray(status.drift));
+  const usage = await wf.recordUsage({
+    employee_id: draft.id,
+    period_start: '2026-12-01T00:00:00.000Z',
+    period_end: '2026-12-08T00:00:00.000Z',
+    cost_usd: 2.5,
+    tokens: { input: 10, output: 5 },
+  });
+  assert.equal(usage.recorded, true);
+  assert.equal((await wf.getEmployee(draft.id)).budget_used_usd, 2.5);
+  assert.ok(fake.__get('workspaces/wf_default/state/workforce_sync'));
+});

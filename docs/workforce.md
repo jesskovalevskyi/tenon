@@ -1,13 +1,15 @@
-# Tenon Workforce — M0 (org chart and manual agent records)
+# Tenon Workforce — M0 + M1 (org chart, lifecycle, sync and authenticated MCP)
 
 Tenon Workforce is the org layer for agent workers: teams, positions, agent employees,
 reporting lines and the metadata the chief of staff uses to provision and run them. It is
 the fourth sub-service of tenon.page and is intended for `crew.tenon.page`.
 
-**M0 is metadata only.** Workforce stores the org record. It does not run agents, mint or
-revoke keys, register heartbeats, grant tools or load context. Employees are agents only:
-there is no human employee record and no `kind` field. Open signup is enabled; the shared
-agent directory, lifecycle confirmation, sync client, reviews and sharing are not in M0.
+**Workforce stores metadata only.** It does not run agents, mint or revoke keys, register
+heartbeats, grant tools or load context. Employees are agents only: there is no human
+employee record and no `kind` field. Open signup is enabled. M1 adds the desired-state
+lifecycle, the REST sync API, HMAC-signed webhooks, drift/stale detection, the task link
+by `agent_handle`, and the authenticated MCP surface at `/mcp` (OAuth 2.1 with Google
+delegation plus workspace keys).
 
 ## What ships in M0
 
@@ -125,8 +127,8 @@ workspace pages above.
   collection `workforce_api_keys` (separate from Tenon's `api_keys`, so a Workforce key
   never authorizes the Tenon task API and Tenon keys never resolve here). Plaintext is
   returned only by create/rotate with `Cache-Control: no-store`.
-- **Scopes.** `workforce:read` (default) and `workforce:sync` (implies read; read-only
-  tools on Monday). `workforce:write`, `workforce:admin`, `sharing:publish` return 400
+- **Scopes.** `workforce:read` (default) and `workforce:sync` (implies read; M1 enables the
+  two write tools). `workforce:write`, `workforce:admin`, `sharing:publish` return 400
   `unsupported_scope`. Only `owner`/`admin` may create/list/revoke/rotate.
 - **Endpoint.** `POST /mcp` is stateless Streamable HTTP JSON-RPC 2.0
   (`initialize`, `notifications/initialized`, `ping`, `tools/list`, `tools/call`),
@@ -135,10 +137,10 @@ workspace pages above.
   `-32003 insufficient_scope` with `WWW-Authenticate: Bearer error="insufficient_scope",
   scope="..."`. Protocol versions `2025-06-18` and `2025-03-26` are supported (default
   `2025-06-18`; arbitrary client values are never echoed).
-- **Tools (read-only Monday):** `whoami`, `get_org_snapshot`, `get_change_feed`,
-  `get_sync_status` (`workforce:read`). Write tools `submit_sync_report` and
-  `report_usage` are M1 and are not listed. The workspace comes only from the key; a
-  supplied `workspace_id` that differs returns 404.
+- **Tools (M1):** `whoami`, `get_org_snapshot`, `get_change_feed`, `get_sync_status`
+  (`workforce:read`); `submit_sync_report`, `report_usage` (`workforce:sync`). No
+  destructive tools. The workspace comes only from the key; a supplied `workspace_id` that
+  differs returns 404.
 - **Audit.** SQLite table `audit` / Firestore `workspaces/{wid}/audit`: `key.create`,
   `key.revoke`, `key.rotate`, and one row per MCP `tools/call` with actor
   `key:<prefix>`, tool, outcome, request_id, IP and args digest (never raw payload or key
@@ -148,6 +150,104 @@ workspace pages above.
 - **Client config (Antigravity):** `~/.gemini/config/mcp_config.json`:
   `{"mcpServers":{"tenon-workforce":{"serverUrl":"https://crew.tenon.page/mcp","headers":{"Authorization":"Bearer tnn_<8>_<32>"}}}}`.
   Probe: `WORKFORCE_KEY=... scripts/probe-keyed-mcp.sh`.
+
+## M1 — lifecycle, sync, webhooks, task link
+
+### Desired-state lifecycle
+
+`draft -> onboarding -> active <-> paused -> terminating -> terminated -> archived`.
+Illegal transitions return `409 illegal_transition`. Every transition appends an
+`employee_event`, a `sync_change` and an `audit` row.
+
+| Action | Path | Rule |
+| --- | --- | --- |
+| Hire | `POST /api/employees/:id/hire` | `draft -> onboarding`; requires `team_id`; emits `employee.hire_requested` |
+| Pause / resume | `POST /api/employees/:id/pause`, `/resume` | `active <-> paused`; emits `employee.paused` / `employee.resumed` |
+| Terminate | `POST /api/employees/:id/terminate` | owner/admin; `onboarding\|active\|paused -> terminating`; body `{reason, effective_at?, task_disposition, reassign_to_employee_id?}`; emits `employee.termination_requested` |
+| Reinstate | `POST /api/employees/:id/reinstate` | `terminated -> onboarding` within 30 days; emits `employee.reinstated` |
+| Archive | `POST /api/employees/:id/archive` | `terminated -> archived`; auto-archive after 30 days on the drift scan |
+| Resync | `POST /api/employees/:id/sync` | re-emits the pending request/change |
+| Usage | `POST /api/employees/:id/usage` | period cost/tokens; idempotent per employee + period |
+| Work | `GET /api/employees/:id/work` | tasks/action items linked by `agent_handle == owner_agent` |
+
+**Termination confirmation.** A sync report with `reported_state: terminated` moves
+`terminating -> terminated` only when all offboard checklist steps are confirmed
+(`task_assignment_blocked`, `heartbeat_stopped`, `keys_revoked`, `tasks_reassigned`,
+`context_access_revoked`, `agent_stopped`) and zero live keys remain
+(`keys_revoked >= key_count`). `terminated_at` is the confirmation time. Otherwise the
+employee stays `terminating`, `sync_state` becomes `drift`, and the report returns
+`rejected[{reason: "termination_not_confirmed", missing, live_keys}]`.
+
+**Drift / stale.** Reported state that differs from desired state sets `sync_state: drift`
+and emits `employee.drift_detected`. Onboarding or termination unconfirmed after 15
+minutes is marked `drift` by the scan. Sync status is `stale` when no report arrived in
+15 minutes; the status lists `drift[]` and `unconfirmed_terminations[]`. The chief of staff
+polls every 5 minutes (`pull_interval_seconds: 300`).
+
+### REST sync (bearer workspace key, no cookies)
+
+| Method | Path | Scope | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/sync/org?since=<cursor>&limit=<n>` | `workforce:read` | Org snapshot (org, teams, positions, employees, active reporting edges, contracts, cursor, version) plus change feed after `since` |
+| POST | `/api/sync/report` | `workforce:sync` | Runtime facts, acks, discovered agents. Idempotent by `report_id` and `change_id`; structure fields rejected |
+| GET | `/api/sync/status` | `workforce:read` | `last_synced_at`, `stale`, `pending_changes`, `drift[]`, `unconfirmed_terminations[]`, alerts, version |
+
+Report body: `{report_id, ack_change_ids[], employees[], discovered_agents[], reported_at}`.
+Employee entries accept only runtime fields: `employee_id` or `agent_handle`,
+`reported_state`, `last_heartbeat_at`, `key_count`, `keys_revoked`, `cost_monthly_usd`,
+`offboard_checklist{}`, `notes`, `error`. Structure fields (`display_name`, `team_id`,
+`model`, `tools`, ...) are returned in `rejected[{reason: "structure_field_not_allowed"}]`.
+Discovered agents land as `draft` with `source: reported` in the caller's workspace only.
+
+### Webhooks (HMAC-signed, at-least-once)
+
+`GET/POST /api/webhooks`, `GET/DELETE /api/webhooks/:id` (hosted owner/admin session, or
+bearer key with `workforce:sync`). `POST {url, events?, description?}` returns the webhook
+and a one-time `signing_secret` (derived from `WORKFORCE_WEBHOOK_SECRET` + webhook id; no
+per-webhook secret is stored). Deliveries send:
+
+- `X-Tenon-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<body>")>`
+- `X-Tenon-Event`, `X-Tenon-Delivery`, `X-Tenon-Timestamp`
+- body `{event_id, event_type, workspace_id, created_at, data}`
+
+Retries use exponential backoff (up to 5 attempts); `GET /api/webhooks/:id` lists recent
+deliveries. Events: `employee.hire_requested`, `employee.activated`, `employee.paused`,
+`employee.resumed`, `employee.termination_requested`, `employee.terminated`,
+`employee.reinstated`, `employee.archived`, `employee.drift_detected`,
+`employee.sync_failed`, `employee.created`.
+
+### Authenticated MCP — OAuth 2.1 + Google delegation
+
+`POST https://crew.tenon.page/mcp` is stateless Streamable HTTP JSON-RPC. It accepts either
+an OAuth access token or a workspace key (`tnn_...`). Unauthenticated requests return 401
+with `WWW-Authenticate: Bearer realm="workforce", resource_metadata="<issuer>/.well-known/oauth-protected-resource"`.
+
+- Discovery: `GET /.well-known/oauth-protected-resource` (and `/mcp` suffix),
+  `GET /.well-known/oauth-authorization-server`.
+- Endpoints: `POST /register` (DCR; `https://` or loopback redirect URIs only),
+  `GET/POST /authorize` (consent interstitial naming client, redirect host and scopes;
+  `workforce:sync` is called out), `GET /callback` (Google code exchange; only `sub`/`email`
+  are kept, never Google tokens), `POST /token` (authorization code + PKCE S256, refresh
+  rotation), `POST /revoke`.
+- Storage: top-level `workforce_oauth_clients`, `workforce_oauth_codes`,
+  `workforce_oauth_tokens` (Firestore) / matching SQLite tables, each with an `expiresAt`
+  TTL field. Tokens and codes are stored by SHA-256 hash only.
+- Lifetimes: read access 1h / refresh 30d; `workforce:sync` access 15m / refresh 7d;
+  refresh rotates and revokes the paired access token.
+- Identity: token `sub`/`email` -> shared Tenon user -> membership. `workspace_id` is a
+  selector and is required for every tool except `whoami`; a non-member workspace returns
+  `404` (JSON-RPC `-32004`). `workforce:sync` writes additionally require an `owner` or
+  `admin` role.
+- Tools: `whoami`, `get_org_snapshot`, `get_change_feed`, `get_sync_status` (read);
+  `submit_sync_report`, `report_usage` (sync). No destructive tools.
+- Audit: one `mcp.tools/call` row per call with actor email, `client_id`, `client_name`,
+  tool, workspace, outcome, request id, IP and args digest. Tokens/codes are never logged.
+- Limits: 120 reads/min per token, 60 writes/min per token, 300/min per user; 429 with
+  `Retry-After`.
+
+Deploy env additions: `WORKFORCE_OAUTH_CONSENT_SECRET` (required in production; consent
+fails closed without it) and `WORKFORCE_WEBHOOK_SECRET` (webhook signing master secret).
+`WORKFORCE_PUBLIC_URL` is the OAuth issuer (`https://crew.tenon.page`).
 
 ## Auth and SSO skeleton
 

@@ -92,6 +92,29 @@ import {
   WEBHOOK_MAX_ATTEMPTS,
 } from '../lib/workforce-webhooks.mjs';
 import { buildWorkResponse } from '../lib/workforce-tasklink.mjs';
+import {
+  OAUTH_SCOPES,
+  OAUTH_DEFAULT_SCOPE,
+  OAUTH_WRITE_SCOPE,
+  CLIENT_TTL_SECONDS,
+  CODE_TTL_SECONDS,
+  CONSENT_TTL_SECONDS,
+  CONSENT_COOKIE,
+  normalizeOAuthScopes,
+  scopeString,
+  tokenHasScope,
+  validateRedirectUri,
+  redirectHost,
+  verifyPkce,
+  oauthClientOut,
+  consentSecret,
+  makeConsentToken,
+  verifyConsentToken,
+  randomOpaque,
+  sha256,
+  ttlForScopes,
+  nowSeconds,
+} from '../lib/workforce-oauth.mjs';
 
 const PORT = Number(process.env.PORT || 18800);
 const DB_PATH = process.env.WORKFORCE_DB || '/data/workforce.sqlite';
@@ -181,6 +204,10 @@ const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
 const keyReadLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 120 });
 const keyWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
 const keyFailedAuthLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
+const oauthReadLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 120 });
+const oauthWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
+const mcpUserLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 300 });
+const oauthRegisterLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
 let lastOidcPruneMs = 0;
 
 // --- Small HTTP helpers -----------------------------------------------------
@@ -638,7 +665,10 @@ function sendBearerAuthFailure(res, { status = 401, retryAfter = null, message =
     sendJson(res, 429, { error: 'Too many requests', retry_after: retryAfter });
     return;
   }
-  res.setHeader('www-authenticate', 'Bearer realm="workforce"');
+  res.setHeader(
+    'www-authenticate',
+    `Bearer realm="workforce", resource_metadata="${oauthResourceMetadataUrl()}"`
+  );
   sendJson(res, status, { error: message });
 }
 
@@ -817,13 +847,120 @@ function toolTextResult(value, { isError = false } = {}) {
   };
 }
 
-async function handleKeyedMcp(req, res, method) {
+async function authenticateMcp(req) {
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const token = parseBearerToken(req);
+  if (!token) return { error: 'unauthorized', ip };
+  if (WORKFORCE_KEY_RE.test(token)) {
+    const auth = await authenticateKeyRequest(req);
+    if (auth.error) return { ...auth, ip };
+    return {
+      type: 'key',
+      key: auth.key,
+      workspace: auth.workspace,
+      scopes: normalizeStoredScopes(auth.key.scopes),
+      actor: `key:${auth.key.prefix}`,
+      clientId: null,
+      clientName: 'workspace_key',
+      ip,
+      rateKey: auth.key.prefix,
+    };
+  }
+  const failKey = `mcpfail:${ip}`;
+  const failState = keyFailedAuthLimiter.peek(failKey);
+  if (!failState.allowed) return { error: 'rate_limited', retryAfter: failState.retryAfter, ip };
+  const tokenHash = sha256(token);
+  let data = null;
+  try {
+    data = await store.getOauthToken(tokenHash);
+  } catch {
+    data = null;
+  }
+  if (!data || data.kind !== 'access') {
+    keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized', ip };
+  }
+  const client = data.client_id ? await store.getOauthClient(data.client_id) : null;
+  if (!client) {
+    keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized', ip };
+  }
+  let user = data.email ? await store.getUserByEmail(data.email) : null;
+  if (!user && data.subject) user = await store.getUserByGoogleSub(data.subject);
+  if (!user) {
+    keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized', ip };
+  }
+  const readLimit = oauthReadLimiter.hit(`oauth:${tokenHash.slice(0, 16)}`);
+  if (!readLimit.allowed) return { error: 'rate_limited', retryAfter: readLimit.retryAfter, ip };
+  const userLimit = mcpUserLimiter.hit(`user:${user.id}`);
+  if (!userLimit.allowed) return { error: 'rate_limited', retryAfter: userLimit.retryAfter, ip };
+  return {
+    type: 'oauth',
+    token: data,
+    tokenHash,
+    client,
+    user,
+    scopes: Array.isArray(data.scopes) ? data.scopes : [],
+    actor: data.email || user.email || user.id,
+    clientId: client.client_id,
+    clientName: client.client_name || client.client_id,
+    ip,
+    rateKey: tokenHash.slice(0, 16),
+  };
+}
+
+async function runOAuthTool(name, args, { principal, workspace, membership, wf }) {
+  if (name === 'whoami') {
+    const memberships = await store.listUserWorkspaces(principal.user.id);
+    return {
+      email: principal.user.email,
+      name: principal.user.name ?? null,
+      client_id: principal.clientId,
+      client_name: principal.clientName,
+      scopes: principal.scopes,
+      workspaces: memberships.map((m) => ({
+        id: m.workspace.id,
+        name: m.workspace.name,
+        slug: m.workspace.slug,
+        role: m.role,
+      })),
+      token_expires_at: principal.token.expires_at ?? null,
+      auth: 'oauth',
+      generated_at: nowIso(),
+    };
+  }
+  if (name === 'get_org_snapshot') return buildKeyedOrgSnapshot(wf);
+  if (name === 'get_change_feed') {
+    const limit = clampChangeLimit(args.limit, 100, 200);
+    return buildKeyedChangeFeed(wf, { cursor: args.cursor ?? null, limit });
+  }
+  if (name === 'get_sync_status') return buildKeyedSyncStatus(wf, workspace.id);
+  if (name === 'submit_sync_report') {
+    const result = await wf.applySyncReport(args, { actor: principal.actor });
+    const events = Array.isArray(result.events) ? result.events : [];
+    delete result.events;
+    for (const evt of events) {
+      await emitWebhookEvent(workspace.id, evt.type, {
+        employee_id: evt.employee_id,
+        ...(evt.data || {}),
+      });
+    }
+    return result;
+  }
+  if (name === 'report_usage') {
+    return wf.recordUsage(args, { actor: principal.actor });
+  }
+  throw new HttpError(400, `Unknown tool: ${name}`);
+}
+
+async function handleMcp(req, res, method) {
   if (method !== 'POST') {
     res.setHeader('allow', 'POST');
     sendJson(res, 405, { error: 'Method not allowed; POST JSON-RPC to /mcp' });
     return;
   }
-  const auth = await authenticateKeyRequest(req);
+  const auth = await authenticateMcp(req);
   if (auth.error === 'rate_limited') {
     sendBearerAuthFailure(res, { status: 429, retryAfter: auth.retryAfter });
     return;
@@ -832,7 +969,7 @@ async function handleKeyedMcp(req, res, method) {
     sendBearerAuthFailure(res, { status: 401 });
     return;
   }
-  const { key, workspace, ip } = auth;
+  const principal = auth;
   const requestId = String(res.getHeader('x-request-id') || '') || null;
   const raw = await readRawBody(req);
   let message;
@@ -871,7 +1008,7 @@ async function handleKeyedMcp(req, res, method) {
       protocolVersion,
       capabilities: { tools: {} },
       serverInfo: { name: 'tenon-workforce', version: WORKFORCE_VERSION },
-      instructions: 'Tenon Workforce workspace MCP. Read-only workspace key access to the org chart, change feed and sync status.',
+      instructions: 'Tenon Workforce MCP. OAuth 2.1 (Google delegation) or workspace key. Six tools: whoami, get_org_snapshot, get_change_feed, get_sync_status, submit_sync_report, report_usage. No destructive tools.',
     }));
     return;
   }
@@ -880,7 +1017,9 @@ async function handleKeyedMcp(req, res, method) {
     return;
   }
   if (rpcMethod === 'tools/list') {
-    const tools = allowedToolsForKey(key).map(({ scope, ...tool }) => tool);
+    const tools = WORKFORCE_MCP_TOOLS
+      .filter((tool) => principal.scopes.includes(tool.scope))
+      .map(({ scope, ...tool }) => tool);
     respond(200, rpcResult(id, { tools }));
     return;
   }
@@ -890,27 +1029,30 @@ async function handleKeyedMcp(req, res, method) {
       ? params.arguments
       : {};
     const digest = argsDigest(args);
-    const audit = (outcome) => writeAudit(workspace.id, {
-      actor: `key:${key.prefix}`,
-      action: 'mcp.tools/call',
-      target: typeof name === 'string' ? name : null,
-      tool: typeof name === 'string' ? name : null,
-      outcome,
-      ip,
-      requestId,
-      argsDigest: digest,
-    });
+    const memberships = principal.type === 'oauth'
+      ? await store.listUserWorkspaces(principal.user.id)
+      : [];
+    const fallbackWorkspaceId = principal.type === 'key'
+      ? principal.workspace.id
+      : (memberships[0]?.workspace?.id || null);
+    const audit = (outcome, workspaceId = fallbackWorkspaceId) => {
+      if (!workspaceId) return Promise.resolve(null);
+      return writeAudit(workspaceId, {
+        actor: principal.actor,
+        action: 'mcp.tools/call',
+        target: typeof name === 'string' ? name : null,
+        tool: typeof name === 'string' ? name : null,
+        outcome,
+        ip: principal.ip,
+        requestId,
+        argsDigest: digest,
+        clientId: principal.clientId,
+        clientName: principal.clientName,
+      });
+    };
     if (typeof name !== 'string' || !name) {
       await audit('error');
       respond(200, rpcError(id, -32602, 'Invalid params: tool name is required'));
-      return;
-    }
-    // Workspace is selected only by the key. A supplied workspace_id must match
-    // or the call looks like a nonexistent resource (404).
-    if (Object.prototype.hasOwnProperty.call(args, 'workspace_id')
-      && ![key.workspace_id, workspace.id, workspace.slug].includes(args.workspace_id)) {
-      await audit('not_found');
-      respond(404, rpcError(id, -32004, 'Not found'));
       return;
     }
     const tool = WORKFORCE_MCP_TOOLS.find((t) => t.name === name);
@@ -919,21 +1061,89 @@ async function handleKeyedMcp(req, res, method) {
       respond(200, rpcError(id, -32602, `Unknown tool: ${name}`));
       return;
     }
-    if (!keyHasScope(key, tool.scope)) {
-      await audit('insufficient_scope');
+    let workspace = null;
+    let membership = null;
+    let wf = null;
+    if (principal.type === 'key') {
+      workspace = principal.workspace;
+      if (Object.prototype.hasOwnProperty.call(args, 'workspace_id')
+        && ![principal.key.workspace_id, workspace.id, workspace.slug].includes(args.workspace_id)) {
+        await audit('not_found', workspace.id);
+        respond(404, rpcError(id, -32004, 'Not found'));
+        return;
+      }
+      wf = store.forWorkspace(workspace.id);
+    } else if (name !== 'whoami') {
+      const ref = typeof args.workspace_id === 'string' ? args.workspace_id.trim() : '';
+      if (!ref) {
+        await audit('error');
+        respond(200, rpcError(id, -32602, 'Invalid params: workspace_id is required'));
+        return;
+      }
+      const found = await store.resolveWorkspace(ref);
+      if (!found) {
+        await audit('not_found');
+        respond(404, rpcError(id, -32004, 'Not found'));
+        return;
+      }
+      const member = await store.getMembership(found.id, principal.user.id);
+      if (!member) {
+        await audit('not_found');
+        respond(404, rpcError(id, -32004, 'Not found'));
+        return;
+      }
+      workspace = found;
+      membership = member;
+      wf = store.forWorkspace(found.id);
+    }
+    if (!principal.scopes.includes(tool.scope)) {
+      await audit('insufficient_scope', workspace?.id);
       respond(403, rpcError(id, -32003, 'insufficient_scope'), {
         'www-authenticate': `Bearer error="insufficient_scope", scope="${tool.scope}"`,
       });
       return;
     }
+    if (principal.type === 'oauth' && tool.scope === OAUTH_WRITE_SCOPE
+      && (!membership || !['owner', 'admin'].includes(membership.role))) {
+      await audit('insufficient_scope', workspace?.id);
+      respond(403, rpcError(id, -32003, 'insufficient_scope'), {
+        'www-authenticate': `Bearer error="insufficient_scope", scope="${tool.scope}"`,
+      });
+      return;
+    }
+    if (tool.scope === OAUTH_WRITE_SCOPE) {
+      const writeLimit = principal.type === 'key'
+        ? keyWriteLimiter.hit(`keywrite:${principal.key.prefix}`)
+        : oauthWriteLimiter.hit(`oauthwrite:${principal.rateKey}`);
+      if (!writeLimit.allowed) {
+        await audit('rate_limited', workspace?.id);
+        respond(429, rpcError(id, -32000, 'Rate limit exceeded'), {
+          'retry-after': String(writeLimit.retryAfter),
+        });
+        return;
+      }
+    }
     try {
-      const wf = store.forWorkspace(key.workspace_id);
-      const result = await runKeyedTool(name, args, { key, workspace, wf });
-      await audit('ok');
+      const result = principal.type === 'key'
+        ? await runKeyedTool(name, args, { key: principal.key, workspace, wf })
+        : await runOAuthTool(name, args, { principal, workspace, membership, wf });
+      await audit('ok', workspace?.id);
       respond(200, rpcResult(id, toolTextResult(result)));
     } catch (err) {
-      await audit('error');
-      if (err instanceof HttpError && (err.code === 'invalid_cursor' || err.status === 400)) {
+      if (err instanceof HttpError && err.status === 404) {
+        await audit('not_found', workspace?.id);
+        respond(404, rpcError(id, -32004, 'Not found'));
+        return;
+      }
+      if (err instanceof HttpError && err.status === 403) {
+        await audit('insufficient_scope', workspace?.id);
+        respond(403, rpcError(id, -32003, 'insufficient_scope'), {
+          'www-authenticate': `Bearer error="insufficient_scope", scope="${tool.scope}"`,
+        });
+        return;
+      }
+      await audit('error', workspace?.id);
+      if (err instanceof HttpError && (err.code === 'invalid_cursor' || err.status === 400 || err.status === 409)) {
         respond(200, rpcError(id, -32602, err.message));
         return;
       }
@@ -1039,6 +1249,553 @@ async function handleBearerSync(req, res, url, seg, method) {
 
 async function handleBearerSyncOrg(req, res, url, method) {
   await handleBearerSync(req, res, url, ['api', 'sync', 'org'], method);
+}
+
+// --- OAuth 2.1 authorization server (Google delegation) ---------------------
+
+function oauthIssuer() {
+  return String(PUBLIC_URL || 'https://crew.tenon.page').replace(/\/+$/, '');
+}
+
+function oauthResourceMetadataUrl() {
+  return `${oauthIssuer()}/.well-known/oauth-protected-resource`;
+}
+
+function sendOAuthJson(res, status, payload, headers = {}) {
+  for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
+  sendJson(res, status, payload);
+}
+
+function sendOAuthError(res, status, error, description = undefined, headers = {}) {
+  const payload = { error };
+  if (description) payload.error_description = description;
+  sendOAuthJson(res, status, payload, headers);
+}
+
+function consentCookieHeader(nonce) {
+  return `${CONSENT_COOKIE}=${nonce}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${CONSENT_TTL_SECONDS}; Secure`;
+}
+
+function oauthAuthorizeUrl(base, params) {
+  const url = new URL(base);
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
+  }
+  return url.toString();
+}
+
+async function readOAuthBody(req) {
+  const rawType = req.headers['content-type'];
+  const type = typeof rawType === 'string' ? rawType.split(';')[0].trim().toLowerCase() : '';
+  if (type === 'application/x-www-form-urlencoded') return readFormBody(req);
+  if (type === 'application/json') return readBody(req);
+  // Tolerate clients that omit the content-type on the token endpoint.
+  return readBody(req);
+}
+
+function handleOAuthProtectedResourceMetadata(req, res) {
+  sendOAuthJson(res, 200, {
+    resource: `${oauthIssuer()}/mcp`,
+    authorization_servers: [oauthIssuer()],
+    scopes_supported: OAUTH_SCOPES,
+    bearer_methods_supported: ['header'],
+    resource_name: 'Tenon Workforce MCP',
+  });
+}
+
+function handleOAuthServerMetadata(req, res) {
+  const issuer = oauthIssuer();
+  sendOAuthJson(res, 200, {
+    issuer,
+    authorization_endpoint: `${issuer}/authorize`,
+    token_endpoint: `${issuer}/token`,
+    registration_endpoint: `${issuer}/register`,
+    revocation_endpoint: `${issuer}/revoke`,
+    response_types_supported: ['code'],
+    grant_types_supported: ['authorization_code', 'refresh_token'],
+    code_challenge_methods_supported: ['S256'],
+    token_endpoint_auth_methods_supported: ['none'],
+    scopes_supported: OAUTH_SCOPES,
+    service_documentation: `${issuer}/`,
+  });
+}
+
+async function handleOAuthRegister(req, res) {
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const limit = oauthRegisterLimiter.hit(`register:${ip}`);
+  if (!limit.allowed) {
+    res.setHeader('retry-after', String(limit.retryAfter));
+    sendOAuthError(res, 429, 'too_many_requests', 'Registration rate limit exceeded');
+    return;
+  }
+  const body = await readBody(req);
+  const rawUris = body.redirect_uris;
+  if (!Array.isArray(rawUris) || rawUris.length === 0) {
+    sendOAuthError(res, 400, 'invalid_redirect_uri', 'redirect_uris must be a non-empty array');
+    return;
+  }
+  if (rawUris.length > 10) {
+    sendOAuthError(res, 400, 'invalid_redirect_uri', 'Too many redirect_uris (max 10)');
+    return;
+  }
+  let redirectUris;
+  try {
+    redirectUris = rawUris.map((uri) => validateRedirectUri(uri));
+  } catch (err) {
+    sendOAuthError(res, 400, 'invalid_redirect_uri', err.message);
+    return;
+  }
+  const authMethod = body.token_endpoint_auth_method === undefined ? 'none' : String(body.token_endpoint_auth_method);
+  if (authMethod !== 'none') {
+    sendOAuthError(res, 400, 'invalid_client_metadata', 'Only public clients (token_endpoint_auth_method=none) are supported');
+    return;
+  }
+  const grantTypes = Array.isArray(body.grant_types) && body.grant_types.length
+    ? body.grant_types
+    : ['authorization_code', 'refresh_token'];
+  if (grantTypes.some((g) => !['authorization_code', 'refresh_token'].includes(g))) {
+    sendOAuthError(res, 400, 'invalid_client_metadata', 'Unsupported grant_types');
+    return;
+  }
+  let scopes;
+  try {
+    scopes = body.scope === undefined || body.scope === null || body.scope === ''
+      ? [...OAUTH_SCOPES]
+      : normalizeOAuthScopes(body.scope);
+  } catch (err) {
+    sendOAuthError(res, 400, 'invalid_scope', err.message);
+    return;
+  }
+  const clientName = typeof body.client_name === 'string' && body.client_name.trim()
+    ? body.client_name.trim().slice(0, 120)
+    : 'MCP client';
+  const clientId = `wfclient_${randomOpaque(18)}`;
+  const issuedAt = nowSeconds();
+  const client = {
+    client_id: clientId,
+    client_name: clientName,
+    redirect_uris: redirectUris,
+    grant_types: grantTypes,
+    response_types: ['code'],
+    token_endpoint_auth_method: 'none',
+    scope: scopeString(scopes),
+    client_id_issued_at: issuedAt,
+  };
+  await store.saveOauthClient({
+    clientId,
+    data: client,
+    expiresAt: new Date((issuedAt + CLIENT_TTL_SECONDS) * 1000).toISOString(),
+    now: nowIso(),
+  });
+  sendOAuthJson(res, 201, oauthClientOut(client), { 'cache-control': 'no-store' });
+}
+
+function consentPageHtml({ client, redirectUri, scopes, params, consentToken, error = null }) {
+  const scopeRows = scopes.map((scope) => {
+    if (scope === OAUTH_WRITE_SCOPE) {
+      return `<li class="scope sync"><strong>${esc(scope)}</strong>: report runtime facts, acknowledge changes and record usage for your workspace. Requires a workspace owner or admin.</li>`;
+    }
+    return `<li class="scope"><strong>${esc(scope)}</strong>: read your workspace org, change feed and sync status.</li>`;
+  }).join('');
+  const hidden = Object.entries({ ...params, consent_token: consentToken })
+    .map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(String(v ?? ''))}">`).join('\n');
+  const warning = scopes.includes(OAUTH_WRITE_SCOPE)
+    ? `<p class="warn"><strong>This client can report runtime facts and acknowledge changes for your workspace.</strong></p>`
+    : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Authorize ${esc(client.client_name)}</title>
+<style>body{font:16px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#f4f5f7;color:#1f2937;margin:0;padding:24px}
+main{max-width:560px;margin:32px auto;background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:20px 22px;box-shadow:0 2px 10px rgba(15,23,42,.06)}
+h1{font-size:1.25rem;margin:0 0 6px}.meta{color:#6b7280;font-size:.86rem}
+ul{padding-left:20px}.scope{margin:.4rem 0}.scope.sync{color:#991b1b}
+.warn{background:#fee2e2;color:#991b1b;border:1px solid #fecaca;border-radius:8px;padding:10px 12px;font-weight:600}
+.actions{display:flex;gap:10px;margin-top:18px}button{font:inherit;font-weight:700;padding:10px 16px;border-radius:8px;border:1px solid #d1d5db;background:#fff;cursor:pointer}
+button.primary{background:#0F172A;color:#fff;border-color:#0F172A}.err{background:#fee2e2;color:#991b1b;padding:8px 10px;border-radius:8px}</style></head>
+<body><main>
+<h1>Authorize ${esc(client.client_name)}</h1>
+<p class="meta">Client ID ${esc(client.client_id)} · redirects to <strong>${esc(redirectHost(redirectUri))}</strong></p>
+${error ? `<p class="err">${esc(error)}</p>` : ''}
+<p>This client is asking to access Tenon Workforce as your Google account.</p>
+<ul>${scopeRows}</ul>
+${warning}
+<form method="post" action="/authorize">
+${hidden}
+<div class="actions"><button type="submit" name="decision" value="deny">Cancel</button><button class="primary" type="submit" name="decision" value="approve">Approve</button></div>
+</form>
+</main></body></html>`;
+}
+
+async function handleOAuthAuthorizeGet(req, res, url) {
+  const clientId = url.searchParams.get('client_id') || '';
+  const redirectUriRaw = url.searchParams.get('redirect_uri') || '';
+  const responseType = url.searchParams.get('response_type') || '';
+  const state = url.searchParams.get('state');
+  const codeChallenge = url.searchParams.get('code_challenge') || '';
+  const codeChallengeMethod = url.searchParams.get('code_challenge_method') || '';
+  const client = clientId ? await store.getOauthClient(clientId) : null;
+  if (!client) {
+    sendOAuthError(res, 400, 'invalid_client', 'Unknown client_id');
+    return;
+  }
+  if (!client.redirect_uris.includes(redirectUriRaw)) {
+    sendOAuthError(res, 400, 'invalid_redirect_uri', 'redirect_uri is not registered for this client');
+    return;
+  }
+  const redirectError = (error, description) => {
+    const target = new URL(redirectUriRaw);
+    target.searchParams.set('error', error);
+    if (description) target.searchParams.set('error_description', description);
+    if (state) target.searchParams.set('state', state);
+    sendRedirect(res, target.toString(), 302);
+  };
+  if (responseType !== 'code') {
+    redirectError('unsupported_response_type', 'response_type must be code');
+    return;
+  }
+  if (codeChallengeMethod !== 'S256' || !codeChallenge) {
+    redirectError('invalid_request', 'PKCE with S256 code_challenge is required');
+    return;
+  }
+  let scopes;
+  try {
+    scopes = normalizeOAuthScopes(url.searchParams.get('scope'), { defaultScopes: [OAUTH_DEFAULT_SCOPE] });
+  } catch (err) {
+    redirectError('invalid_scope', err.message);
+    return;
+  }
+  const clientScopes = String(client.scope || '').split(/\s+/).filter(Boolean);
+  if (scopes.some((s) => !clientScopes.includes(s))) {
+    redirectError('invalid_scope', 'Requested scope is not allowed for this client');
+    return;
+  }
+  const secret = consentSecret();
+  if (!secret) {
+    sendOAuthError(res, 503, 'consent_unavailable', 'Consent signing secret is not configured');
+    return;
+  }
+  const params = {
+    client_id: client.client_id,
+    redirect_uri: redirectUriRaw,
+    response_type: 'code',
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
+    state: state || '',
+    scope: scopeString(scopes),
+    resource: url.searchParams.get('resource') || `${oauthIssuer()}/mcp`,
+  };
+  const nonce = randomOpaque(16);
+  const consentToken = makeConsentToken({ params, nonce, secret });
+  res.setHeader('Set-Cookie', consentCookieHeader(nonce));
+  res.setHeader('cache-control', 'no-store');
+  sendHtml(res, 200, consentPageHtml({ client, redirectUri: redirectUriRaw, scopes, params, consentToken }));
+}
+
+async function handleOAuthAuthorizePost(req, res) {
+  const form = await readFormBody(req);
+  const secret = consentSecret();
+  if (!secret) {
+    sendOAuthError(res, 503, 'consent_unavailable', 'Consent signing secret is not configured');
+    return;
+  }
+  if (form.decision === 'deny') {
+    const redirect = form.redirect_uri || '';
+    if (redirect) {
+      const target = new URL(redirect);
+      target.searchParams.set('error', 'access_denied');
+      if (form.state) target.searchParams.set('state', form.state);
+      sendRedirect(res, target.toString(), 302);
+      return;
+    }
+    sendOAuthError(res, 400, 'access_denied', 'Authorization denied');
+    return;
+  }
+  const payload = verifyConsentToken({ token: form.consent_token, secret });
+  if (!payload) {
+    sendOAuthError(res, 400, 'invalid_request', 'Consent token is invalid or expired');
+    return;
+  }
+  const cookies = parseCookieHeader(req.headers.cookie);
+  if (!cookies[CONSENT_COOKIE] || !safeEqual(cookies[CONSENT_COOKIE], payload.n)) {
+    sendOAuthError(res, 400, 'invalid_request', 'Consent is not bound to this browser');
+    return;
+  }
+  const p = payload.p || {};
+  for (const key of ['client_id', 'redirect_uri', 'response_type', 'code_challenge', 'code_challenge_method', 'state', 'scope', 'resource']) {
+    if ((form[key] || '') !== (p[key] || '')) {
+      sendOAuthError(res, 400, 'invalid_request', 'Consent parameters do not match the authorization request');
+      return;
+    }
+  }
+  const client = await store.getOauthClient(p.client_id);
+  if (!client || !client.redirect_uris.includes(p.redirect_uri)) {
+    sendOAuthError(res, 400, 'invalid_client', 'Unknown client or redirect_uri');
+    return;
+  }
+  let scopes;
+  try {
+    scopes = normalizeOAuthScopes(p.scope, { defaultScopes: [OAUTH_DEFAULT_SCOPE] });
+  } catch (err) {
+    sendOAuthError(res, 400, 'invalid_scope', err.message);
+    return;
+  }
+  const internalState = randomOpaque(24);
+  const googleNonce = await newOidcNonce();
+  const { codeVerifier, codeChallenge } = await newPkce();
+  const now = nowIso();
+  const pending = {
+    kind: 'pending',
+    client_id: client.client_id,
+    client_name: client.client_name || client.client_id,
+    redirect_uri: p.redirect_uri,
+    redirect_host: redirectHost(p.redirect_uri),
+    scopes,
+    code_challenge: p.code_challenge,
+    code_challenge_method: p.code_challenge_method,
+    client_state: p.state || null,
+    resource: p.resource || `${oauthIssuer()}/mcp`,
+    google_code_verifier: codeVerifier,
+    google_nonce: googleNonce,
+    created_at: now,
+  };
+  await store.saveOauthCode({
+    codeHash: sha256(internalState),
+    data: pending,
+    expiresAt: new Date(Date.now() + CODE_TTL_SECONDS * 1000).toISOString(),
+    now,
+  });
+  const provider = await getOidcProvider();
+  const authUrl = await provider.buildAuthorizationUrl({
+    redirectUri: `${oauthIssuer()}/callback`,
+    state: internalState,
+    nonce: googleNonce,
+    codeChallenge,
+  });
+  sendRedirect(res, authUrl, 302);
+}
+
+async function handleOAuthCallback(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  const error = url.searchParams.get('error');
+  const state = url.searchParams.get('state');
+  const code = url.searchParams.get('code');
+  if (error || !state || !code) {
+    sendOAuthError(res, 400, 'oauth_callback_failed', 'Missing code or state');
+    return;
+  }
+  const stateHash = sha256(state);
+  const pending = await store.getOauthCode(stateHash);
+  if (!pending || pending.kind !== 'pending') {
+    sendOAuthError(res, 400, 'oauth_callback_failed', 'Invalid or expired state');
+    return;
+  }
+  await store.deleteOauthCode(stateHash);
+  const provider = await getOidcProvider();
+  let claims;
+  try {
+    claims = await provider.exchangeCallback({
+      callbackUrl: `${oauthIssuer()}/callback?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      state,
+      nonce: pending.google_nonce,
+      codeVerifier: pending.google_code_verifier,
+      redirectUri: `${oauthIssuer()}/callback`,
+    });
+  } catch {
+    sendOAuthError(res, 400, 'oauth_callback_failed', 'Google sign-in could not be verified');
+    return;
+  }
+  const email = claims && claims.email ? String(claims.email).trim().toLowerCase() : '';
+  if (!claims || !claims.sub || !email || claims.email_verified !== true) {
+    sendOAuthError(res, 403, 'access_denied', 'A verified Google email is required');
+    return;
+  }
+  if (ALLOWED_EMAILS && !ALLOWED_EMAILS.has(email)) {
+    sendOAuthError(res, 403, 'access_denied', 'This account is not allowed on this deployment');
+    return;
+  }
+  const now = nowIso();
+  await store.upsertUser({
+    googleSub: String(claims.sub),
+    email,
+    name: claims.name ?? null,
+    now,
+  });
+  const internalCode = randomOpaque(32);
+  const codeData = {
+    kind: 'code',
+    client_id: pending.client_id,
+    client_name: pending.client_name,
+    redirect_uri: pending.redirect_uri,
+    redirect_host: pending.redirect_host,
+    scopes: pending.scopes,
+    code_challenge: pending.code_challenge,
+    code_challenge_method: pending.code_challenge_method,
+    client_state: pending.client_state,
+    resource: pending.resource,
+    subject: String(claims.sub),
+    email,
+    name: claims.name ?? null,
+    created_at: now,
+  };
+  await store.saveOauthCode({
+    codeHash: sha256(internalCode),
+    data: codeData,
+    expiresAt: new Date(Date.now() + CODE_TTL_SECONDS * 1000).toISOString(),
+    now,
+  });
+  const target = new URL(pending.redirect_uri);
+  target.searchParams.set('code', internalCode);
+  if (pending.client_state) target.searchParams.set('state', pending.client_state);
+  sendRedirect(res, target.toString(), 302);
+}
+
+async function issueOAuthTokens({ clientId, scopes, subject, email, sessionId = null }) {
+  const now = nowIso();
+  const ttl = ttlForScopes(scopes);
+  const session = sessionId || randomOpaque(16);
+  const accessToken = randomOpaque(48);
+  const refreshToken = randomOpaque(48);
+  await store.saveOauthToken({
+    tokenHash: sha256(accessToken),
+    data: {
+      kind: 'access',
+      client_id: clientId,
+      scopes,
+      subject,
+      email,
+      session_id: session,
+      expires_at: new Date(Date.now() + ttl.access * 1000).toISOString(),
+    },
+    expiresAt: new Date(Date.now() + ttl.access * 1000).toISOString(),
+    now,
+  });
+  await store.saveOauthToken({
+    tokenHash: sha256(refreshToken),
+    data: {
+      kind: 'refresh',
+      client_id: clientId,
+      scopes,
+      subject,
+      email,
+      session_id: session,
+      paired_access_hash: sha256(accessToken),
+      expires_at: new Date(Date.now() + ttl.refresh * 1000).toISOString(),
+    },
+    expiresAt: new Date(Date.now() + ttl.refresh * 1000).toISOString(),
+    now,
+  });
+  return {
+    access_token: accessToken,
+    token_type: 'Bearer',
+    expires_in: ttl.access,
+    refresh_token: refreshToken,
+    scope: scopeString(scopes),
+  };
+}
+
+async function handleOAuthToken(req, res) {
+  if ((req.method || 'POST') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const body = await readOAuthBody(req);
+  const grantType = body.grant_type;
+  const clientId = body.client_id;
+  if (!clientId) {
+    sendOAuthError(res, 400, 'invalid_request', 'client_id is required');
+    return;
+  }
+  const client = await store.getOauthClient(clientId);
+  if (!client) {
+    sendOAuthError(res, 400, 'invalid_client', 'Unknown client');
+    return;
+  }
+  if (grantType === 'authorization_code') {
+    const code = body.code;
+    const redirectUri = body.redirect_uri;
+    const codeVerifier = body.code_verifier;
+    if (!code || !redirectUri || !codeVerifier) {
+      sendOAuthError(res, 400, 'invalid_request', 'code, redirect_uri and code_verifier are required');
+      return;
+    }
+    const codeData = await store.getOauthCode(sha256(code));
+    if (!codeData || codeData.kind !== 'code') {
+      sendOAuthError(res, 400, 'invalid_grant', 'Authorization code is invalid or expired');
+      return;
+    }
+    if (codeData.client_id !== client.client_id || codeData.redirect_uri !== redirectUri) {
+      sendOAuthError(res, 400, 'invalid_grant', 'Authorization code does not match this client or redirect_uri');
+      return;
+    }
+    if (!verifyPkce(codeVerifier, codeData.code_challenge, codeData.code_challenge_method || 'S256')) {
+      sendOAuthError(res, 400, 'invalid_grant', 'PKCE verification failed');
+      return;
+    }
+    await store.deleteOauthCode(sha256(code));
+    const tokens = await issueOAuthTokens({
+      clientId: client.client_id,
+      scopes: codeData.scopes,
+      subject: codeData.subject,
+      email: codeData.email,
+    });
+    sendOAuthJson(res, 200, tokens, { 'cache-control': 'no-store', pragma: 'no-cache' });
+    return;
+  }
+  if (grantType === 'refresh_token') {
+    const refreshToken = body.refresh_token;
+    if (!refreshToken) {
+      sendOAuthError(res, 400, 'invalid_request', 'refresh_token is required');
+      return;
+    }
+    const refreshHash = sha256(refreshToken);
+    const tokenData = await store.getOauthToken(refreshHash);
+    if (!tokenData || tokenData.kind !== 'refresh' || tokenData.client_id !== client.client_id) {
+      sendOAuthError(res, 400, 'invalid_grant', 'Refresh token is invalid or expired');
+      return;
+    }
+    let scopes = Array.isArray(tokenData.scopes) ? tokenData.scopes : [];
+    if (body.scope !== undefined && body.scope !== null && body.scope !== '') {
+      try {
+        const requested = normalizeOAuthScopes(body.scope);
+        if (requested.some((s) => !scopes.includes(s))) {
+          sendOAuthError(res, 400, 'invalid_scope', 'Requested scope exceeds the refresh token grant');
+          return;
+        }
+        scopes = requested;
+      } catch (err) {
+        sendOAuthError(res, 400, 'invalid_scope', err.message);
+        return;
+      }
+    }
+    // Rotation: revoke the paired access token and the old refresh token.
+    if (tokenData.paired_access_hash) await store.deleteOauthToken(tokenData.paired_access_hash);
+    await store.deleteOauthToken(refreshHash);
+    const tokens = await issueOAuthTokens({
+      clientId: client.client_id,
+      scopes,
+      subject: tokenData.subject,
+      email: tokenData.email,
+      sessionId: tokenData.session_id || null,
+    });
+    sendOAuthJson(res, 200, tokens, { 'cache-control': 'no-store', pragma: 'no-cache' });
+    return;
+  }
+  sendOAuthError(res, 400, 'unsupported_grant_type', 'grant_type must be authorization_code or refresh_token');
+}
+
+async function handleOAuthRevoke(req, res) {
+  if ((req.method || 'POST') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const body = await readOAuthBody(req);
+  const token = typeof body.token === 'string' ? body.token : '';
+  if (!token) {
+    sendOAuthError(res, 400, 'invalid_request', 'token is required');
+    return;
+  }
+  const hash = sha256(token);
+  const data = await store.getOauthToken(hash);
+  if (data) {
+    if (data.kind === 'refresh' && data.paired_access_hash) {
+      await store.deleteOauthToken(data.paired_access_hash);
+    }
+    await store.deleteOauthToken(hash);
+  }
+  sendOAuthJson(res, 200, { revoked: Boolean(data) }, { 'cache-control': 'no-store' });
 }
 
 // --- HTML shell / UI --------------------------------------------------------
@@ -3028,13 +3785,55 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (seg[0] === '.well-known' && seg[1] === 'oauth-protected-resource'
+      && (seg.length === 2 || (seg.length === 3 && seg[2] === 'mcp'))) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      handleOAuthProtectedResourceMetadata(req, res);
+      return;
+    }
+    if (seg.length === 2 && seg[0] === '.well-known' && seg[1] === 'oauth-authorization-server') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      handleOAuthServerMetadata(req, res);
+      return;
+    }
+    if (seg.length === 1 && seg[0] === 'register') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleOAuthRegister(req, res);
+      return;
+    }
+    if (seg.length === 1 && seg[0] === 'authorize') {
+      if (method === 'GET' || method === 'HEAD') {
+        await handleOAuthAuthorizeGet(req, res, url);
+        return;
+      }
+      if (method === 'POST') {
+        await handleOAuthAuthorizePost(req, res);
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 1 && seg[0] === 'callback') {
+      await handleOAuthCallback(req, res, url);
+      return;
+    }
+    if (seg.length === 1 && seg[0] === 'token') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleOAuthToken(req, res);
+      return;
+    }
+    if (seg.length === 1 && seg[0] === 'revoke') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleOAuthRevoke(req, res);
+      return;
+    }
+
     if (seg.length >= 1 && seg[0] === 'public') {
       await handlePublic(req, res, url, seg, method);
       return;
     }
 
     if (seg.length === 1 && seg[0] === 'mcp') {
-      await handleKeyedMcp(req, res, method);
+      await handleMcp(req, res, method);
       return;
     }
 

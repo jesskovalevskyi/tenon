@@ -320,14 +320,16 @@ test('MCP auth: 401 with WWW-Authenticate, no cookies, GET 405, protocol negotia
   // Missing bearer -> 401.
   const missing = await req('POST', '/mcp', { body: { jsonrpc: '2.0', id: 1, method: 'tools/list' } });
   assert.equal(missing.status, 401, missing.text);
-  assert.equal(missing.headers.get('www-authenticate'), 'Bearer realm="workforce"');
+  assert.match(missing.headers.get('www-authenticate'), /^Bearer realm="workforce"/);
+  assert.match(missing.headers.get('www-authenticate'), /resource_metadata="http:\/\/crew\.test\/\.well-known\/oauth-protected-resource"/);
   assert.equal(missing.headers.get('set-cookie'), null);
 
   // Bad and unknown-prefix tokens -> 401.
   for (const bad of ['tnn_bad', 'tnn_AAAAAAAA_' + 'A'.repeat(32)]) {
     const res = await mcp(bad, { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     assert.equal(res.status, 401, res.text);
-    assert.equal(res.headers.get('www-authenticate'), 'Bearer realm="workforce"');
+    assert.match(res.headers.get('www-authenticate'), /^Bearer realm="workforce"/);
+    assert.match(res.headers.get('www-authenticate'), /resource_metadata=/);
   }
 
   // A session cookie alone on /mcp is 401.
@@ -567,7 +569,8 @@ test('REST GET /api/sync/org: bearer-only, snapshot + change feed, no cookies, 4
   const key = globalThis.__readKey;
   const noKey = await req('GET', '/api/sync/org');
   assert.equal(noKey.status, 401, noKey.text);
-  assert.equal(noKey.headers.get('www-authenticate'), 'Bearer realm="workforce"');
+  assert.match(noKey.headers.get('www-authenticate'), /^Bearer realm="workforce"/);
+  assert.match(noKey.headers.get('www-authenticate'), /resource_metadata=/);
 
   const cookieOnly = await req('GET', '/api/sync/org', { cookie: owner.cookie });
   assert.equal(cookieOnly.status, 401, cookieOnly.text);
