@@ -173,6 +173,7 @@ const TRUST_PROXY = STORE_KIND === 'firestore';
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_TOUCH_MS = 60 * 60 * 1000;
+const SKILL_MD = fs.readFileSync(new URL('../skills/crew/SKILL.md', import.meta.url), 'utf8');
 const WEBHOOK_MASTER_SECRET = process.env.WORKFORCE_WEBHOOK_SECRET
   || process.env.WORKFORCE_SESSION_SECRET
   || (process.env.WORKFORCE_DEV_INSECURE === '1' ? 'dev-webhook-secret' : null);
@@ -295,6 +296,15 @@ function sendHtml(res, status, html) {
 function sendRedirect(res, location, status = 303) {
   res.writeHead(status, { location, 'cache-control': 'no-store', 'content-length': 0 });
   res.end();
+}
+
+function sendMarkdown(res, status, text) {
+  res.writeHead(status, {
+    'content-type': 'text/markdown; charset=utf-8',
+    'cache-control': 'public, max-age=300',
+    'x-content-type-options': 'nosniff',
+  });
+  res.end(text);
 }
 
 function readBody(req) {
@@ -2295,6 +2305,7 @@ ${body}
   <a href="/api/summary">summary JSON</a>
   <a href="/api/export">export JSON</a>
   <a href="/health">health</a>
+  <a href="/skill.md">Agent skill</a>
 </footer>
 </main>
 </body>
@@ -2629,7 +2640,7 @@ async function renderKeysPage(workspace, ctx, url, { created = null, error = nul
     : '<tr><td colspan="8" class="meta">No keys yet.</td></tr>';
   const body = `
   <h1>Keys</h1>
-  <div class="sub">Workspace API keys for the keyed MCP endpoint at <code>POST /mcp</code>. Keys are shown once and stored hashed.</div>
+  <div class="sub">Workspace API keys for the keyed MCP endpoint at <code>POST /mcp</code>. Keys are shown once and stored hashed. Read the <a href="/skill.md">Crew skill</a> for onboarding and import steps.</div>
   ${error ? `<div class="banner err" role="alert">${esc(error)}</div>` : ''}
   ${showOnce}
   <form class="form" method="post" action="${esc(base)}/keys">
@@ -2681,6 +2692,7 @@ function renderAuthPage({ title, heading, sub, redirectTo = '/', entry = 'login'
     ${error ? '<div class="banner err" role="alert">Google sign-in did not complete. Try again.</div>' : ''}
     <a class="primary" href="${esc(href)}">Continue with Google</a>
     <p class="meta" style="margin-top:14px">Open signup: a Google account with no workspace gets a new personal workspace.</p>
+    <p class="meta" style="margin-top:10px"><a href="/skill.md">Agent skill</a> — install the Crew skill in your agent.</p>
   </div>
 </main>
 </body>
@@ -4154,6 +4166,22 @@ const server = http.createServer(async (req, res) => {
     if (seg.length === 1 && seg[0] === 'revoke') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
       await handleOAuthRevoke(req, res);
+      return;
+    }
+
+    // Public Crew agent skill: no auth, available in every mode/surface.
+    if (seg.length === 1 && seg[0] === 'skill.md') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      if (method === 'HEAD') {
+        res.writeHead(200, {
+          'content-type': 'text/markdown; charset=utf-8',
+          'cache-control': 'public, max-age=300',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end();
+      } else {
+        sendMarkdown(res, 200, SKILL_MD);
+      }
       return;
     }
 

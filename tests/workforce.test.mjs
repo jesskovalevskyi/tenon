@@ -494,3 +494,14 @@ test('POST /api/teams accepts lead_employee_id on creation', async () => {
   assert.equal(team.status, 201, team.text);
   assert.equal(team.json.team.lead_employee_id, 'emp_ada');
 });
+
+test('GET /skill.md is public in local mode', async () => {
+  const res = await fetch(base + '/skill.md');
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('content-type'), 'text/markdown; charset=utf-8');
+  assert.equal(res.headers.get('cache-control'), 'public, max-age=300');
+  assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
+  const text = await res.text();
+  assert.match(text, /^---\nname: crew\n/);
+  assert.match(text, /source of truth/);
+});

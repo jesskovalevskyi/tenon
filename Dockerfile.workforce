@@ -13,6 +13,7 @@ RUN npm ci --omit=dev --ignore-scripts
 COPY workforce ./workforce
 COPY lib ./lib
 COPY assets ./assets
+COPY skills/crew ./skills/crew
 
 USER node
 
