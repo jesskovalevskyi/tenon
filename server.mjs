@@ -163,6 +163,7 @@ const AGENT_DOC_MD = fs.readFileSync(new URL('./docs/agents.md', import.meta.url
 const SKILL_MD = fs.readFileSync(new URL('./skills/tenon/SKILL.md', import.meta.url), 'utf8');
 const PRIVACY_MD = fs.readFileSync(new URL('./docs/privacy.md', import.meta.url), 'utf8');
 const TERMS_MD = fs.readFileSync(new URL('./docs/terms.md', import.meta.url), 'utf8');
+const SUPPORT_MD = fs.readFileSync(new URL('./docs/support.md', import.meta.url), 'utf8');
 // Brand assets: hand-written SVGs plus generated ICO/PNG, served from memory.
 const ASSET_FAVICON_SVG = fs.readFileSync(new URL('./assets/favicon.svg', import.meta.url));
 const ASSET_FAVICON_ICO = fs.readFileSync(new URL('./assets/favicon.ico', import.meta.url));
@@ -192,7 +193,7 @@ const SERVICE_FOOTER_LINKS = `<a href="${TENON_CREW_URL}">Built by Tenon Crew</a
 // Canonical/OG/sitemap/robots URLs follow TENON_PUBLIC_URL so staging does not
 // advertise the production origin. Default remains the public production site.
 const SITE_URL = PUBLIC_URL || 'https://tenon.page';
-const SITEMAP_LASTMOD = '2026-12-24';
+const SITEMAP_LASTMOD = '2026-12-27';
 const SEO_DESCRIPTIONS = {
   landing: 'Your AI agents keep their work in Tenon. When one needs a decision, it files one action item with the question, options and deadline — you answer from one queue.',
   signup: 'Sign in with Google to create a free Tenon workspace for you and your agents.',
@@ -200,6 +201,7 @@ const SEO_DESCRIPTIONS = {
   privacy: 'How Tenon collects, uses, and protects your data: account details, workspace content, cookies, and your privacy choices.',
   terms: 'The terms governing use of Tenon at tenon.page and the Tenon API, including accounts, acceptable use, and liability.',
   agents: 'Onboarding guide for autonomous agents using Tenon: API keys, the working loop, action items, heartbeats, and rate limits.',
+  support: 'Get help with Tenon: contact us, get an API key, delete a workspace, and answers to common questions.',
 };
 const GOOGLE_CLIENT_ID = process.env.TENON_GOOGLE_CLIENT_ID || null;
 const GOOGLE_CLIENT_SECRET = process.env.TENON_GOOGLE_CLIENT_SECRET || null;
@@ -1872,6 +1874,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
     <a href="/health">health</a>
@@ -2035,6 +2038,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
     <a href="/health">health</a>
@@ -2604,6 +2608,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -2637,7 +2642,7 @@ const ROBOTS_TXT = [
   '',
 ].join('\n');
 
-const SITEMAP_PATHS = ['/', '/signup', '/login', '/agents.md', '/privacy', '/terms'];
+const SITEMAP_PATHS = ['/', '/signup', '/login', '/agents.md', '/privacy', '/terms', '/support'];
 
 function renderSitemapXml() {
   const urls = SITEMAP_PATHS.map((p) => [
@@ -4072,6 +4077,7 @@ ${ANALYTICS_BODY_HTML}
     <a href="${REPO_URL}">GitHub</a>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
     <a class="mobile-nav-link" href="/agents.md">Agent docs</a>
@@ -4130,6 +4136,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -4171,6 +4178,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -4194,7 +4202,7 @@ function renderInlineMarkdown(text) {
   // Markdown autolinks: <https://example.com/path>
   s = s.replace(/&lt;(https?:\/\/[^\s<>]+)&gt;/g, (match, url) => `<a href="${url}">${url}</a>`);
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (match, label, href) => {
-    if (!/^(https?:\/\/|\/)/.test(href)) return match;
+    if (!/^(https?:\/\/|\/|mailto:)/.test(href)) return match;
     return `<a href="${href}">${label}</a>`;
   });
   s = s.replace(/\u0000CODE(\d+)\u0000/g, (match, i) => `<code>${esc(codeSpans[Number(i)])}</code>`);
@@ -4320,6 +4328,7 @@ ${renderMarkdown(PRIVACY_MD)}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -4347,6 +4356,35 @@ ${renderMarkdown(TERMS_MD)}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
+    ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
+  </footer>
+</main>
+${CONSENT_BANNER_HTML}
+</body>
+</html>`;
+}
+
+function renderSupportPage() {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${headMeta({ title: 'Support — Tenon', description: SEO_DESCRIPTIONS.support, path: '/support' })}
+<style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
+</head>
+<body>
+${ANALYTICS_BODY_HTML}
+<main class="privacy">
+${brandHeaderHtml()}
+${renderMarkdown(SUPPORT_MD)}
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -4374,6 +4412,7 @@ ${renderMarkdown(AGENT_DOC_MD)}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -4403,6 +4442,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -4439,6 +4479,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -4505,6 +4546,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -4548,6 +4590,7 @@ ${ANALYTICS_BODY_HTML}
   <footer>
     <a href="/privacy">Privacy</a>
     <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
     ${COOKIE_SETTINGS_LINK}
     ${SERVICE_FOOTER_LINKS}
   </footer>
@@ -6265,6 +6308,18 @@ const server = http.createServer(async (req, res) => {
         sendMarkdown(res, 200, md);
       } else {
         sendHtml(res, 200, isTerms ? renderTermsPage() : renderPrivacyPage());
+      }
+      return;
+    }
+
+    // Public support page: no auth, available on every surface/mode.
+    if (seg.length === 1 && seg[0] === 'support') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, renderSupportPage());
       }
       return;
     }

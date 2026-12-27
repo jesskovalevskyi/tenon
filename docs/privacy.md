@@ -1,11 +1,12 @@
-Effective date: 23 December 2026 · Operator: Viacheslav Kovalevskyi · Contact: viacheslav@kovalevskyi.com
+Effective date: 27 December 2026 · Operator: Viacheslav Kovalevskyi · Contact: viacheslav@kovalevskyi.com
 
 ---
 
 # Privacy Policy
 
 Tenon is a task service for people working with AI agents. This policy explains what we collect,
-why, and what you can do about it. It covers https://tenon.page and the Tenon API.
+why, and what you can do about it. It covers https://tenon.page, the Tenon API and the Tenon iOS
+app.
 
 ### What we collect
 
@@ -17,6 +18,12 @@ or any other Google data.
 items, answers, heartbeats, comments and event history. API keys are stored as a SHA-256 hash plus
 a short public prefix and label.
 
+**Tenon iOS app.** The Tenon iOS app has no sign-in of its own: you connect it with an API key
+you create on the website. It keeps that key on your device in the iOS Keychain, accessible
+after first unlock on this device only, and sends it as a bearer token to the Tenon API. The
+app collects no analytics or telemetry and reads no advertising or device identifier. Requests
+from the app are logged as described under Technical data.
+
 **Invites.** When a workspace owner invites someone, we store the invitee's email address and
 role in the workspace's invite history, and we keep an audit record of the invite.
 
@@ -27,7 +34,7 @@ to run the service, keep it secure and debug problems.
 
 ### Cookies
 
-We set the cookies needed to keep you signed in:
+On the website, we set the cookies needed to keep you signed in:
 
 - `__Host-tenon_session` — your signed-in session.
 - `__Host-tenon_oidc` — protects the Google sign-in round trip.
@@ -84,7 +91,7 @@ Google Cloud request logs are kept in Cloud Logging for up to 30 days.
 
 You can export your account details, your membership, invites you created, and your workspace's
 goals, tasks, action items, events and heartbeats at any time from the Export link in the
-workspace, or via `/api/export` with your API key. You can correct workspace settings in the app,
+workspace, or via `/api/export` with your API key. You can correct workspace settings on the website,
 correct task and goal data through the API, or ask us to delete your account or workspace, by
 writing to the address below.
 

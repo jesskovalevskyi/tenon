@@ -40,9 +40,10 @@ Kept:
 
 ## Preconditions
 
-1. The request is verified (the requester is authorised for the workspace; record the ticket or
-   email in the request id). Do not delete on an unverified chat message alone. A real delete
-   requires `--actor` (who ran it); `--request-id` is recommended and recorded in the audit event.
+1. The request is verified: the requester is the workspace owner and emails from the workspace
+   owner's Google account address. Record the ticket or email in the request id. Do not delete on
+   an unverified chat message alone. A real delete requires `--actor` (who ran it); `--request-id`
+   is recommended and recorded in the audit event.
 2. Identify the exact workspace slug or id. Prefer the id (`ws_…`) if the slug is ambiguous.
 3. Authenticate Application Default Credentials for the target project and confirm the target
    database. For hosted production the project is `your-gcp-project-id` and the database is
@@ -189,6 +190,49 @@ await store.close();
 Expected: `workspace: null`, and one `workspace.delete` event with the operator (`actor`),
 `request_id` and `metadata.counts`. The slug can be reused by a new workspace (the old id must not
 be reused).
+
+## Account deletion
+
+Commitment: `docs/privacy.md` and the `/support` page say an account deletion request is completed
+within 30 days, apart from records we must keep for security or legal reasons. Account deletion
+combines the workspace procedure above with removing the user record; there is no separate
+`delete-account` CLI, so use the store helpers or the Firestore console.
+
+### Preconditions
+
+1. The request is verified: the requester emails from the account's Google address (the email on
+   the `users` record). Record the ticket or email in the request id. Do not delete on an
+   unverified message alone.
+2. Identify the user id (`usr_…`) from the account email:
+   - SQLite: `SELECT id, email FROM users WHERE email = ?` (lowercase the address).
+   - Firestore: read `user_emails/{email}` for `user_id`; the user document is `users/{uid}`.
+3. List the workspaces the user belongs to and their role (`owner` or `member`).
+4. Confirm with the requester whether they want an export before deletion; complete it first if
+   so (`/w/:slug/export` or `/api/export`).
+
+### Procedure
+
+1. **Workspaces owned by the user.** Run the workspace deletion procedure above for each
+   workspace where the user's role is `owner` (dry run, quiesce writes, execute, verify). This
+   deletes the workspace data, memberships, invites and API keys.
+2. **Workspaces owned by someone else.** Remove the user's membership with
+   `store.removeMember(workspaceId, userId)` (or have the workspace owner remove them in the
+   Members page). This deletes the membership, revokes the user's sessions and revokes keys the
+   user created in that workspace; the other workspace's data stays.
+3. **User record.**
+   - SQLite: `DELETE FROM users WHERE id = ?` and `DELETE FROM sessions WHERE user_id = ?`.
+   - Firestore: delete `users/{uid}`, the `user_emails/{email}` lock, and every `sessions`
+     document where `user_id == uid`.
+4. **Verify.** The user record, email lock and sessions are gone; owned workspaces no longer
+   resolve; the user has no remaining `workspace_members` rows / member documents.
+
+### What is kept
+
+- **Audit events** (`audit_events`) for up to 12 months; they hold actor, workspace, target,
+  request id and counts, not task/goal content.
+- **Workspace invite history** in workspaces the user did not own (the invitee email and role are
+  the workspace's record).
+- **Google Cloud request logs** (up to 30 days).
 
 ## Failure and retry
 
