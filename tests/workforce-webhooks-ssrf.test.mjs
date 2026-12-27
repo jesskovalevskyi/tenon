@@ -4,6 +4,7 @@ import {
   normalizeWebhookUrl,
   isBlockedAddress,
   assertWebhookTargetAllowed,
+  pinnedLookup,
 } from '../lib/workforce-webhooks.mjs';
 
 function isHttp400(err) {
@@ -54,6 +55,7 @@ test('blocked address classification covers IPv4 and IPv6 special ranges', () =>
     '192.0.2.10', '192.168.0.1', '198.18.0.1', '224.0.0.1', '255.255.255.255',
     '::', '::1', '::ffff:127.0.0.1', '::ffff:10.0.0.1', 'fc00::1', 'fd12:3456::1',
     'fe80::1', 'ff02::1', '2001:db8::1', '64:ff9b::7f00:1',
+    '::ffff:0:127.0.0.1', '::ffff:0:10.0.0.1', '2002:7f00:1::',
   ]) {
     assert.equal(isBlockedAddress(address), true, `${address} should be blocked`);
   }
@@ -85,4 +87,33 @@ test('delivery-time DNS check rejects hostnames resolving to private addresses',
     /blocked_target/,
   );
   await assertWebhookTargetAllowed('http://localhost:9000/x', { lookup: lookupLoopback, allowLoopback: true });
+});
+
+test('delivery pins the validated address so a rebinding lookup cannot redirect the connection', async () => {
+  let calls = 0;
+  const alternating = async () => {
+    calls += 1;
+    return calls === 1
+      ? [{ address: '93.184.216.34', family: 4 }]
+      : [{ address: '127.0.0.1', family: 4 }];
+  };
+  const target = await assertWebhookTargetAllowed('https://rebind.example.com/hook', { lookup: alternating });
+  assert.equal(target.address, '93.184.216.34');
+  assert.equal(calls, 1, 'validation resolves once');
+
+  // The connection-time lookup is pinned and never calls DNS again.
+  const lookup = pinnedLookup(target.address);
+  const resolved = await new Promise((resolve, reject) => {
+    lookup('rebind.example.com', { all: true }, (err, list) => (err ? reject(err) : resolve(list)));
+  });
+  assert.deepEqual(resolved, [{ address: '93.184.216.34', family: 4 }]);
+  assert.equal(calls, 1, 'no second DNS resolution after validation');
+
+  // A later rebinding answer is irrelevant: the pinned lookup still returns the checked IP.
+  const secondAnswer = await alternating();
+  assert.equal(secondAnswer[0].address, '127.0.0.1');
+  const again = await new Promise((resolve, reject) => {
+    lookup('rebind.example.com', {}, (err, address, family) => (err ? reject(err) : resolve({ address, family })));
+  });
+  assert.deepEqual(again, { address: '93.184.216.34', family: 4 });
 });

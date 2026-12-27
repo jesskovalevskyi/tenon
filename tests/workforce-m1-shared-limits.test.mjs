@@ -122,3 +122,20 @@ test('rate-limit counters are shared across two server instances using the same 
   assert.equal(statuses.filter((s) => s === 200).length, 120);
   assert.equal(sawFromBoth, true, 'both instances must see the shared counter');
 });
+
+test('expired SQLite rate-limit rows are pruned', async () => {
+  const db2 = path.join(tmpDir, 'prune.sqlite');
+  const store = createSqliteWorkforceStore({ dbPath: db2 });
+  await store.init();
+  await store.ensureDefaultWorkspace();
+  const old = '2020-01-01T00:00:00.000Z';
+  const fresh = nowIso();
+  await store.hitRateLimit({ key: 'old:key', windowMs: 60_000, max: 10, now: old });
+  await store.hitRateLimit({ key: 'fresh:key', windowMs: 60_000, max: 10, now: fresh });
+  assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM workforce_rate_limits').get().c, 2);
+  const removed = store.pruneRateLimits({ now: fresh });
+  assert.equal(removed, 1);
+  const rows = store.db.prepare('SELECT key FROM workforce_rate_limits').all();
+  assert.deepEqual(rows.map((r) => r.key), ['fresh:key']);
+  await store.close();
+});

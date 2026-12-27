@@ -27,6 +27,7 @@ process.env.WORKFORCE_WEBHOOK_SECRET = WEBHOOK_SECRET;
 process.env.WORKFORCE_DEV_INSECURE = '1';
 process.env.WORKFORCE_WEBHOOK_INTERVAL_MS = '50';
 process.env.WORKFORCE_WEBHOOK_BACKOFF_MS = '50';
+process.env.WORKFORCE_DRIFT_INTERVAL_MS = '3600000';
 delete process.env.WORKFORCE_ALLOWED_EMAILS;
 delete process.env.NODE_ENV;
 delete process.env.K_SERVICE;
@@ -347,6 +348,10 @@ test('drift detection and stale after 15 minutes', async () => {
   assert.ok(overdue, 'unconfirmed termination must be listed');
   assert.equal(overdue.overdue, true);
   assert.ok(overdue.minutes_since >= 19);
+  // A read-only status request must not mutate state or run drift.
+  const beforeScan = await wf.getEmployee(draft2.id);
+  assert.notEqual(beforeScan.sync_state, 'drift', 'GET status must not run the drift scan');
+  await wf.runDriftScan();
   const afterScan = await wf.getEmployee(draft2.id);
   assert.equal(afterScan.sync_state, 'drift');
 });
@@ -684,6 +689,67 @@ test('webhook creation is capped per workspace', async () => {
   assert.equal(eleventh.status, 409, eleventh.text);
   assert.equal(eleventh.json.code, 'webhook_limit');
   for (const id of ids) await api(owner3, 'DELETE', `/api/webhooks/${id}`);
+});
+
+test('webhook selection is fair before the global limit: a large ws_a backlog cannot starve ws_b', async () => {
+  await store.createWorkspace({ id: 'ws_starve', name: 'Starve', slug: 'starve', createdBy: 'test' });
+  await store.createWorkspace({ id: 'ws_victim', name: 'Victim', slug: 'victim', createdBy: 'test' });
+  const receiver = http.createServer((request, response) => {
+    request.resume();
+    request.on('end', () => { response.writeHead(204); response.end(); });
+  });
+  receiver.listen(0, '127.0.0.1');
+  await once(receiver, 'listening');
+  const port = receiver.address().port;
+  const url = `http://127.0.0.1:${port}/fair`;
+  await store.createWebhook({ id: 'wh_starve', workspaceId: 'ws_starve', url, events: ['*'] });
+  await store.createWebhook({ id: 'wh_victim', workspaceId: 'ws_victim', url, events: ['*'] });
+
+  const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+  const later = new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString();
+  for (let i = 0; i < 250; i += 1) {
+    await store.createWebhookDelivery({
+      id: `whd_starve_${i}`, workspaceId: 'ws_starve', webhookId: 'wh_starve',
+      eventId: `evt_starve_${i}`, eventType: 'employee.hired',
+      payload: { event_id: `evt_starve_${i}`, event_type: 'employee.hired', data: {} },
+      nextAttemptAt: future, now: future,
+    });
+  }
+  await store.createWebhookDelivery({
+    id: 'whd_victim_0', workspaceId: 'ws_victim', webhookId: 'wh_victim',
+    eventId: 'evt_victim_0', eventType: 'employee.hired',
+    payload: { event_id: 'evt_victim_0', event_type: 'employee.hired', data: {} },
+    nextAttemptAt: future, now: future,
+  });
+
+  // Fair selection: ws_a has 250 pending rows (> the 200-row fetch window),
+  // but the window still contains ws_b's row and at most 10 from ws_a.
+  const selected = await store.listDueWebhookDeliveries({ now: later, limit: 200, perWorkspaceLimit: 10 });
+  assert.ok(selected.some((d) => d.workspace_id === 'ws_victim'), 'ws_b row must be in the due window');
+  assert.ok(selected.filter((d) => d.workspace_id === 'ws_starve').length <= 10);
+  assert.ok(selected.length >= 11 && selected.length <= 200);
+
+  // Make the backlog due and verify ws_b is actually delivered by the worker.
+  const dueNow = new Date().toISOString();
+  store.db.prepare('UPDATE workforce_webhook_deliveries SET next_attempt_at = ? WHERE workspace_id = ?')
+    .run(dueNow, 'ws_starve');
+  store.db.prepare('UPDATE workforce_webhook_deliveries SET next_attempt_at = ? WHERE workspace_id = ?')
+    .run(dueNow, 'ws_victim');
+  const deadline = Date.now() + 5000;
+  let victim = null;
+  while (Date.now() < deadline) {
+    const rows = await store.listWebhookDeliveries('ws_victim', { limit: 10 });
+    victim = rows.find((d) => d.id === 'whd_victim_0');
+    if (victim && victim.status === 'delivered') break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.equal(victim?.status, 'delivered', 'ws_b must be delivered despite the ws_a backlog');
+
+  // Drop the synthetic backlog so later tests do not wait on its retries.
+  store.db.prepare('DELETE FROM workforce_webhook_deliveries WHERE workspace_id = ?').run('ws_starve');
+  store.db.prepare('DELETE FROM workforce_webhook_deliveries WHERE workspace_id = ?').run('ws_victim');
+  receiver.closeAllConnections?.();
+  await new Promise((resolve) => receiver.close(resolve));
 });
 
 test('idempotent sync report replay does not re-emit webhook deliveries', async () => {

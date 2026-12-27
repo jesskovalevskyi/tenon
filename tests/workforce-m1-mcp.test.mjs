@@ -791,3 +791,27 @@ test('14. authorization code and refresh token consumption is atomic under concu
   // The concurrent loser is inside the grace window, so the winner stays valid.
   assert.equal((await mcp(rotated.access_token, { jsonrpc: '2.0', id: 2, method: 'ping' })).status, 200);
 });
+
+test('15. OAuth lifecycle writes audit rows with client_id, actor and IP but no token or code values', async () => {
+  const rows = await store.listAuditEvents('oauth', { limit: 1000 });
+  const actions = new Set(rows.map((r) => r.action));
+  for (const action of [
+    'oauth.client.register',
+    'oauth.consent.approve',
+    'oauth.consent.deny',
+    'oauth.token.issue',
+    'oauth.token.refresh',
+    'oauth.token.revoke',
+  ]) {
+    assert.ok(actions.has(action), `missing audit action ${action}`);
+  }
+  const issue = rows.find((r) => r.action === 'oauth.token.issue');
+  assert.ok(issue.client_id, 'token audit row must carry client_id');
+  assert.ok(issue.ip, 'token audit row must carry IP');
+  assert.match(String(issue.actor), /@example\.com$/, 'token audit row must identify the user');
+  const serialized = JSON.stringify(rows);
+  assert.ok(!serialized.includes('access_token'));
+  assert.ok(!serialized.includes('refresh_token'));
+  assert.ok(!serialized.includes('authorization_code'));
+  assert.ok(!serialized.includes('"code"'));
+});

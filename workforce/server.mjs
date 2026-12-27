@@ -14,6 +14,7 @@
 //      WORKFORCE_SURFACE=all|api|ui (default all).
 
 import http from 'node:http';
+import https from 'node:https';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import {
@@ -78,6 +79,7 @@ import {
 import {
   normalizeWebhookUrl,
   assertWebhookTargetAllowed,
+  pinnedLookup,
   normalizeWebhookEvents,
   normalizeWebhookDescription,
   deriveWebhookSecret,
@@ -224,10 +226,15 @@ const oauthTokenClientLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
 const oauthTokenIpLimiter = sharedLimiter({ windowMs: 60_000, max: 120 });
 const oauthRevokeLimiter = sharedLimiter({ windowMs: 60_000, max: 60 });
 const WEBHOOK_MAX_PER_WORKSPACE = 10;
-const WEBHOOK_MAX_PENDING_PER_WORKSPACE = 500;
+const WEBHOOK_FETCH_LIMIT = 200;
+// Kept below the global fetch window so a single tenant cannot fill it.
+const WEBHOOK_MAX_PENDING_PER_WORKSPACE = 100;
 const WEBHOOK_TIMEOUT_MS = Math.max(250, Number(process.env.WORKFORCE_WEBHOOK_TIMEOUT_MS || 3000));
 const WEBHOOK_WORKER_CONCURRENCY = 4;
 const WEBHOOK_MAX_PER_WORKSPACE_PER_TICK = 10;
+const DRIFT_INTERVAL_MS = Math.max(1000, Number(process.env.WORKFORCE_DRIFT_INTERVAL_MS || 60_000));
+const RATE_LIMIT_PRUNE_INTERVAL_MS = Math.max(1000, Number(process.env.WORKFORCE_RATE_LIMIT_PRUNE_INTERVAL_MS || 300_000));
+const OAUTH_AUDIT_WORKSPACE = 'oauth';
 let lastOidcPruneMs = 0;
 
 // --- Small HTTP helpers -----------------------------------------------------
@@ -558,6 +565,38 @@ async function emitWebhookEvent(workspaceId, eventType, data = {}) {
 }
 
 let webhookWorkerBusy = false;
+// POST with the validated IP pinned as the connection target. Node's HTTP
+// client uses the supplied `lookup` instead of resolving the hostname again,
+// so a DNS answer that changes between validation and connect cannot redirect
+// the request to a private address.
+function postWebhookPinned(url, { headers, body, address, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    const mod = target.protocol === 'https:' ? https : http;
+    const hostname = target.hostname.replace(/^\[|\]$/g, '');
+    const req = mod.request({
+      protocol: target.protocol,
+      hostname,
+      port: target.port || undefined,
+      path: `${target.pathname}${target.search}`,
+      method: 'POST',
+      headers: {
+        ...headers,
+        host: target.host,
+        'content-length': Buffer.byteLength(body),
+      },
+      lookup: pinnedLookup(address),
+      servername: target.protocol === 'https:' ? hostname : undefined,
+      signal: AbortSignal.timeout(timeoutMs),
+    }, (res) => {
+      res.resume();
+      res.on('end', () => resolve({ status: res.statusCode }));
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
 async function deliverOneWebhook(delivery) {
   const hook = await store.getWebhook(delivery.workspace_id, delivery.webhook_id);
   if (!hook || !hook.active) {
@@ -578,8 +617,9 @@ async function deliverOneWebhook(delivery) {
   let error = null;
   // Re-check the target at delivery time (DNS may have changed) and never
   // follow redirects, so an attacker cannot bounce to a private address.
+  let pinnedTarget;
   try {
-    await assertWebhookTargetAllowed(hook.url, { allowLoopback: DEV_INSECURE });
+    pinnedTarget = await assertWebhookTargetAllowed(hook.url, { allowLoopback: DEV_INSECURE });
   } catch (err) {
     await store.updateWebhookDelivery(delivery.id, {
       status: 'failed',
@@ -591,9 +631,7 @@ async function deliverOneWebhook(delivery) {
     return;
   }
   try {
-    const res = await fetch(hook.url, {
-      method: 'POST',
-      redirect: 'manual',
+    const res = await postWebhookPinned(hook.url, {
       headers: {
         'content-type': 'application/json',
         [WEBHOOK_SIGNATURE_HEADER]: signature,
@@ -602,7 +640,8 @@ async function deliverOneWebhook(delivery) {
         [WEBHOOK_TIMESTAMP_HEADER]: String(timestamp),
       },
       body,
-      signal: AbortSignal.timeout(WEBHOOK_TIMEOUT_MS),
+      address: pinnedTarget.address,
+      timeoutMs: WEBHOOK_TIMEOUT_MS,
     });
     status = res.status;
     if (status >= 300 && status < 400) {
@@ -651,7 +690,11 @@ async function deliverDueWebhooks() {
   if (webhookWorkerBusy) return;
   webhookWorkerBusy = true;
   try {
-    const due = await store.listDueWebhookDeliveries({ now: nowIso(), limit: 200 });
+    const due = await store.listDueWebhookDeliveries({
+      now: nowIso(),
+      limit: WEBHOOK_FETCH_LIMIT,
+      perWorkspaceLimit: WEBHOOK_MAX_PER_WORKSPACE_PER_TICK,
+    });
     if (due.length === 0) return;
     const byWorkspace = new Map();
     for (const delivery of due) {
@@ -692,6 +735,47 @@ async function deliverDueWebhooks() {
 
 const webhookTimer = setInterval(() => { deliverDueWebhooks().catch(() => {}); }, WEBHOOK_INTERVAL_MS);
 webhookTimer.unref?.();
+
+// Drift/stale scanning is a write operation, so it runs on a schedule rather
+// than inside read-only status requests. Webhook events raised by the scan are
+// emitted here.
+let driftScanBusy = false;
+async function runScheduledDrift() {
+  if (driftScanBusy) return;
+  if (typeof store.listWorkspaceIds !== 'function') return;
+  driftScanBusy = true;
+  try {
+    const ids = await store.listWorkspaceIds();
+    for (const workspaceId of ids) {
+      try {
+        const wf = store.forWorkspace(workspaceId);
+        const events = await wf.runDriftScan();
+        for (const evt of Array.isArray(events) ? events : []) {
+          await emitWebhookEvent(workspaceId, evt.type, {
+            employee_id: evt.employee_id,
+            ...(evt.data || {}),
+          });
+        }
+      } catch {
+        // One workspace failing must not stop the scan for the rest.
+      }
+    }
+  } finally {
+    driftScanBusy = false;
+  }
+}
+const driftTimer = setInterval(() => { runScheduledDrift().catch(() => {}); }, DRIFT_INTERVAL_MS);
+driftTimer.unref?.();
+
+// Expired fixed-window rate-limit rows are pruned on a schedule (Firestore
+// also has a TTL policy on expiresAt).
+const rateLimitPruneTimer = setInterval(() => {
+  if (typeof store.pruneRateLimits !== 'function') return;
+  Promise.resolve()
+    .then(() => store.pruneRateLimits({ now: nowIso() }))
+    .catch(() => {});
+}, RATE_LIMIT_PRUNE_INTERVAL_MS);
+rateLimitPruneTimer.unref?.();
 
 async function authenticateKeyRequest(req) {
   const ip = clientIp(req, { trustProxy: TRUST_PROXY });
@@ -866,17 +950,10 @@ async function buildKeyedChangeFeed(wf, { cursor = null, limit = 100 } = {}) {
 }
 
 async function buildKeyedSyncStatus(wf, workspaceId) {
-  const status = await wf.getSyncStatus();
-  const events = Array.isArray(status._events) ? status._events : [];
+  // Read path is pure: no drift scan, no writes, no webhook emission. Drift
+  // runs from the scheduled worker (runScheduledDrift) and write paths.
+  const status = await wf.getSyncStatus({ scan: false });
   delete status._events;
-  if (workspaceId && events.length > 0) {
-    for (const evt of events) {
-      await emitWebhookEvent(workspaceId, evt.type, {
-        employee_id: evt.employee_id,
-        ...(evt.data || {}),
-      });
-    }
-  }
   return status;
 }
 
@@ -941,7 +1018,9 @@ async function authenticateMcp(req) {
   if (WORKFORCE_KEY_RE.test(token)) {
     const auth = await authenticateKeyRequest(req);
     if (auth.error) return { ...auth, ip };
-    const keyUserLimit = await mcpUserLimiter.hit(`user:key:${auth.workspace.id}:${auth.key.prefix}`);
+    // Key the MCP budget to the workspace so creating more keys does not
+    // multiply the per-user budget.
+    const keyUserLimit = await mcpUserLimiter.hit(`user:key:${auth.workspace.id}`);
     if (!keyUserLimit.allowed) return { error: 'rate_limited', retryAfter: keyUserLimit.retryAfter, ip };
     return {
       type: 'key',
@@ -1481,6 +1560,15 @@ async function handleOAuthRegister(req, res) {
     expiresAt: new Date((issuedAt + CLIENT_TTL_SECONDS) * 1000).toISOString(),
     now: nowIso(),
   });
+  await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+    actor: 'oauth-client',
+    action: 'oauth.client.register',
+    target: clientId,
+    outcome: 'ok',
+    ip,
+    clientId,
+    clientName,
+  });
   sendOAuthJson(res, 201, oauthClientOut(client), { 'cache-control': 'no-store' });
 }
 
@@ -1583,6 +1671,7 @@ async function handleOAuthAuthorizeGet(req, res, url) {
 
 async function handleOAuthAuthorizePost(req, res) {
   const form = await readFormBody(req);
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
   const secret = consentSecret();
   if (!secret) {
     sendOAuthError(res, 503, 'consent_unavailable', 'Consent signing secret is not configured');
@@ -1614,6 +1703,15 @@ async function handleOAuthAuthorizePost(req, res) {
     return;
   }
   if (form.decision === 'deny') {
+    await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+      actor: 'oauth-consent',
+      action: 'oauth.consent.deny',
+      target: client.client_id,
+      outcome: 'denied',
+      ip,
+      clientId: client.client_id,
+      clientName: client.client_name || null,
+    });
     const target = new URL(p.redirect_uri);
     target.searchParams.set('error', 'access_denied');
     if (p.state) target.searchParams.set('state', p.state);
@@ -1635,6 +1733,15 @@ async function handleOAuthAuthorizePost(req, res) {
   const googleNonce = await newOidcNonce();
   const { codeVerifier, codeChallenge } = await newPkce();
   const now = nowIso();
+  await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+    actor: 'oauth-consent',
+    action: 'oauth.consent.approve',
+    target: client.client_id,
+    outcome: 'approved',
+    ip,
+    clientId: client.client_id,
+    clientName: client.client_name || null,
+  });
   const pending = {
     kind: 'pending',
     client_id: client.client_id,
@@ -1843,6 +1950,15 @@ async function handleOAuthToken(req, res) {
       subject: codeData.subject,
       email: codeData.email,
     });
+    await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+      actor: codeData.email || codeData.subject || null,
+      action: 'oauth.token.issue',
+      target: client.client_id,
+      outcome: 'ok',
+      ip,
+      clientId: client.client_id,
+      clientName: client.client_name || null,
+    });
     sendOAuthJson(res, 200, tokens, { 'cache-control': 'no-store', pragma: 'no-cache' });
     return;
   }
@@ -1908,6 +2024,15 @@ async function handleOAuthToken(req, res) {
       email: tokenData.email,
       sessionId: tokenData.session_id || null,
     });
+    await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+      actor: tokenData.email || tokenData.subject || null,
+      action: 'oauth.token.refresh',
+      target: client.client_id,
+      outcome: 'ok',
+      ip,
+      clientId: client.client_id,
+      clientName: client.client_name || null,
+    });
     sendOAuthJson(res, 200, tokens, { 'cache-control': 'no-store', pragma: 'no-cache' });
     return;
   }
@@ -1942,6 +2067,15 @@ async function handleOAuthRevoke(req, res) {
     if (data.session_id) await store.deleteOauthTokensBySession(data.session_id);
     await store.deleteOauthToken(hash);
   }
+  await writeAudit(OAUTH_AUDIT_WORKSPACE, {
+    actor: data?.email || data?.subject || null,
+    action: 'oauth.token.revoke',
+    target: data?.client_id || null,
+    outcome: data ? 'revoked' : 'unknown',
+    ip,
+    clientId: data?.client_id || null,
+    clientName: null,
+  });
   sendOAuthJson(res, 200, { revoked: Boolean(data) }, { 'cache-control': 'no-store' });
 }
 

@@ -430,11 +430,12 @@ test('query shapes execute and match firestore.indexes.json', async () => {
     'goal_events:COLLECTION:goal_id ASCENDING,created_at DESCENDING',
     'api_keys:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
     'workforce_api_keys:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
+    'workforce_webhook_deliveries:COLLECTION:workspace_id ASCENDING,status ASCENDING',
     'audit_events:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
     'invites:COLLECTION_GROUP:email ASCENDING,status ASCENDING',
   ];
-  assert.equal(indexes.indexes.length, 17);
-  assert.equal(indexes.fieldOverrides.length, 1);
+  assert.equal(indexes.indexes.length, 18);
+  assert.equal(indexes.fieldOverrides.length, 2);
   assert.equal(indexes.fieldOverrides[0].collectionGroup, 'members');
   assert.equal(indexes.fieldOverrides[0].fieldPath, 'user_id');
   assert.equal(indexes.fieldOverrides[0].indexes[0].queryScope, 'COLLECTION_GROUP');
