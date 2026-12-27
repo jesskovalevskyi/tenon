@@ -116,11 +116,14 @@ test('anonymous GET / serves a public landing page with CTA, links, and JSON-LD'
   assert.match(html, /href="\/privacy"/);
   assert.match(html, /href="\/terms"/);
 
-  // No executable inline script; only the required JSON-LD data block.
+  // No executable inline script; only the JSON-LD data block and the
+  // same-origin deferred UI script (for the header Products menu).
   const scripts = [...html.matchAll(/<script\b([^>]*)>/gi)];
-  assert.equal(scripts.length, 1, 'one script tag (JSON-LD)');
+  assert.equal(scripts.length, 2, 'JSON-LD plus the same-origin UI script');
   assert.match(scripts[0][1], /type="application\/ld\+json"/);
-  assert.doesNotMatch(html, /<script(?![^>]*type="application\/ld\+json")/i);
+  assert.match(scripts[1][1], /src="\/assets\/tenon-ui\.js"/);
+  assert.match(scripts[1][1], /\bdefer\b/);
+  assert.doesNotMatch(html, /<script(?![^>]*type="application\/ld\+json")(?![^>]*src="\/assets\/tenon-ui\.js")/i);
 
   const ldMatch = /<script type="application\/ld\+json">([\s\S]*?)<\/script>/.exec(html);
   assert.ok(ldMatch, 'JSON-LD present');

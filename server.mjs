@@ -1427,6 +1427,53 @@ const TENON_UI_JS = `(function () {
     })(copyButtons[j]);
   }
 
+  // Header menus (Products switcher and account More menu): only one open at a
+  // time, outside click/tap closes them, Escape closes and restores focus.
+  var headerMenus = document.querySelectorAll('details.product-menu, details.overflow-menu');
+  function closeHeaderMenu(menu) {
+    if (!menu || !menu.open) return;
+    menu.open = false;
+  }
+  function closeOtherHeaderMenus(except) {
+    for (var h = 0; h < headerMenus.length; h++) {
+      if (headerMenus[h] !== except) closeHeaderMenu(headerMenus[h]);
+    }
+  }
+  for (var hm = 0; hm < headerMenus.length; hm++) {
+    (function (menu) {
+      menu.addEventListener('toggle', function () {
+        if (menu.open) closeOtherHeaderMenus(menu);
+      });
+    })(headerMenus[hm]);
+  }
+  function closeHeaderMenusOutside(target) {
+    for (var h = 0; h < headerMenus.length; h++) {
+      var menu = headerMenus[h];
+      if (menu.open && !(target && menu.contains(target))) closeHeaderMenu(menu);
+    }
+  }
+  document.addEventListener('pointerdown', function (event) {
+    closeHeaderMenusOutside(event.target);
+  });
+  document.addEventListener('click', function (event) {
+    closeHeaderMenusOutside(event.target);
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape' && event.key !== 'Esc') return;
+    var focusTarget = null;
+    for (var h = 0; h < headerMenus.length; h++) {
+      var menu = headerMenus[h];
+      if (menu.open) {
+        if (!focusTarget) focusTarget = menu.querySelector('summary');
+        closeHeaderMenu(menu);
+      }
+    }
+    if (focusTarget) {
+      event.preventDefault();
+      if (typeof focusTarget.focus === 'function') focusTarget.focus();
+    }
+  });
+
   // Attachment upload: client-side checks, previews, alt text, remove.
   var uploads = document.querySelectorAll('[data-att-upload]');
   for (var u = 0; u < uploads.length; u++) {
@@ -4020,6 +4067,7 @@ ${ANALYTICS_BODY_HTML}
   </footer>
 </main>
 ${CONSENT_BANNER_HTML}
+<script src="/assets/tenon-ui.js" defer></script>
 </body>
 </html>`;
 }
@@ -4451,6 +4499,7 @@ ${ANALYTICS_BODY_HTML}
 </main>
 ${CONSENT_BANNER_HTML}
 ${refresh ? REFRESH_SCRIPT : ''}
+<script src="/assets/tenon-ui.js" defer></script>
 </body>
 </html>`;
 }
