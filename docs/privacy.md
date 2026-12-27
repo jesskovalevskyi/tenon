@@ -5,7 +5,8 @@ Effective date: 23 December 2026 · Operator: Viacheslav Kovalevskyi · Contact:
 # Privacy Policy
 
 Tenon is a task service for people working with AI agents. This policy explains what we collect,
-why, and what you can do about it. It covers https://tenon.page and the Tenon API.
+why, and what you can do about it. It covers https://tenon.page, the Tenon API and the Tenon iOS
+app.
 
 ### What we collect
 
@@ -16,6 +17,10 @@ or any other Google data.
 **What you put in Tenon.** The workspaces you belong to, their goals, tasks, sub-tasks, action
 items, answers, heartbeats, comments and event history. API keys are stored as a SHA-256 hash plus
 a short public prefix and label.
+
+**iOS app.** The Tenon iOS app stores the API key in the iOS Keychain
+(AfterFirstUnlockThisDeviceOnly), sends it as a bearer token to the Tenon API, has no analytics or
+telemetry SDK, and reads no advertising or device identifier.
 
 **Invites.** When a workspace owner invites someone, we store the invitee's email address and
 role in the workspace's invite history, and we keep an audit record of the invite.

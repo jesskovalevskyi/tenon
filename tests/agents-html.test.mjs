@@ -115,6 +115,7 @@ test('canonical, og:url, robots, and sitemap follow TENON_PUBLIC_URL', async () 
     'http://tenon.test/agents.md',
     'http://tenon.test/privacy',
     'http://tenon.test/terms',
+    'http://tenon.test/support',
   ]);
   assert.doesNotMatch(sitemap.text, /https:\/\/tenon\.page/);
 });

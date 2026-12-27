@@ -220,10 +220,11 @@ test('robots.txt and sitemap.xml are public with the expected content', async ()
     'http://tenon.test/agents.md',
     'http://tenon.test/privacy',
     'http://tenon.test/terms',
+    'http://tenon.test/support',
   ]);
   const lastmods = [...sitemap.text.matchAll(/<lastmod>([^<]+)<\/lastmod>/g)].map((m) => m[1]);
-  assert.equal(lastmods.length, 6);
-  assert.ok(lastmods.every((d) => d === '2026-12-24'));
+  assert.equal(lastmods.length, 7);
+  assert.ok(lastmods.every((d) => d === '2026-12-27'));
   assert.equal((await req('HEAD', '/sitemap.xml')).status, 200);
   assert.equal((await req('POST', '/sitemap.xml')).status, 405);
 });

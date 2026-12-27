@@ -55,6 +55,7 @@ test('canonical, robots, and sitemap default to https://tenon.page', async () =>
     'https://tenon.page/agents.md',
     'https://tenon.page/privacy',
     'https://tenon.page/terms',
+    'https://tenon.page/support',
   ]);
 });
 
