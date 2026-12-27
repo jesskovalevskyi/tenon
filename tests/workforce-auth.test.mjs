@@ -82,6 +82,18 @@ async function login(email, claims = {}) {
   return { res, cookie };
 }
 
+test('unauthenticated sign-in page includes the product switcher', async () => {
+  const page = await req('GET', '/login');
+  assert.equal(page.status, 200);
+  assert.match(page.text, /Sign in to Tenon Workforce/);
+  assert.match(page.text, /<details class="products-menu">/);
+  assert.match(page.text, /href="https:\/\/tenon\.page"/);
+  assert.match(page.text, /href="https:\/\/context4\.tenon\.page"/);
+  assert.match(page.text, /href="https:\/\/crew\.tenon\.page" aria-current="page">Crew /);
+  assert.match(page.text, /class="products-current">Current</);
+  assert.match(page.text, /\.products-toggle \{[^}]*min-height: 44px/);
+});
+
 test('open signup creates a workspace, org, owner membership and host-only session', async () => {
   const { res, cookie } = await login('jane.doe@example.com', { sub: 'sub_jane', name: 'Jane Doe' });
   assert.equal(res.status, 303, res.text);

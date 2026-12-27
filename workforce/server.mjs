@@ -380,6 +380,7 @@ a { color: #1d4ed8; }
 .site-tabs a { display: inline-block; padding: 7px 10px; border-radius: 8px; border-bottom: 3px solid transparent; color: #475569; font-size: .9rem; font-weight: 600; text-decoration: none; }
 .site-tabs a:hover { color: #0F172A; background: #eef2f7; }
 .site-tabs a[aria-current="page"] { color: #0F172A; background: #fff; border-bottom-color: #F5A524; }
+.auth-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
 .products-menu { position: relative; }
 .products-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 7px 10px; border-radius: 8px; font: inherit; font-size: .9rem; font-weight: 600; color: #475569; cursor: pointer; list-style: none; white-space: nowrap; }
 .products-toggle::-webkit-details-marker { display: none; }
@@ -478,6 +479,17 @@ function brandHtml(base) {
   return `<a class="site-brand" href="${esc(base || '/')}">Tenon <span>Workforce</span></a>`;
 }
 
+function productsMenuHtml() {
+  return `<details class="products-menu">
+    <summary class="products-toggle">Products <span class="products-caret" aria-hidden="true">▾</span></summary>
+    <ul class="products-list" role="list">
+      <li><a href="https://tenon.page">Tenon</a></li>
+      <li><a href="https://context4.tenon.page">Context4</a></li>
+      <li><a href="https://crew.tenon.page" aria-current="page">Crew <span class="products-current">Current</span></a></li>
+    </ul>
+  </details>`;
+}
+
 function navHtml({ base = '', active = '', ctx = {} }) {
   const link = (href, label, id) => `<a href="${esc(href)}"${active === id ? ' aria-current="page"' : ''}>${esc(label)}</a>`;
   const user = ctx.hosted && ctx.user
@@ -485,14 +497,6 @@ function navHtml({ base = '', active = '', ctx = {} }) {
        <form method="post" action="/logout"><input type="hidden" name="_csrf" value="${esc(ctx.csrf || '')}"><button class="link-button" type="submit">Sign out</button></form></div>`
     : '';
   const canWrite = ctx.canWrite !== false;
-  const products = `<details class="products-menu">
-      <summary class="products-toggle">Products <span class="products-caret" aria-hidden="true">▾</span></summary>
-      <ul class="products-list" role="list">
-        <li><a href="https://tenon.page">Tenon</a></li>
-        <li><a href="https://context4.tenon.page">Context4</a></li>
-        <li><a href="https://crew.tenon.page" aria-current="page">Crew <span class="products-current">Current</span></a></li>
-      </ul>
-    </details>`;
   return `<header class="site-header">
     ${brandHtml(base)}
     <nav class="site-tabs" aria-label="Primary">
@@ -500,7 +504,7 @@ function navHtml({ base = '', active = '', ctx = {} }) {
       ${canWrite ? link(`${base}/employees/new`, 'New agent', 'employee-new') : ''}
       ${canWrite ? link(`${base}/positions/new`, 'New position', 'position-new') : ''}
     </nav>
-    ${products}
+    ${productsMenuHtml()}
     ${user}
   </header>`;
 }
@@ -841,7 +845,10 @@ function renderAuthPage({ title, heading, sub, redirectTo = '/', entry = 'login'
 <body>
 <main class="auth-page">
   <div class="card">
-    ${brandHtml('')}
+    <div class="auth-head">
+      ${brandHtml('')}
+      ${productsMenuHtml()}
+    </div>
     <h1 style="margin-top:14px">${esc(heading)}</h1>
     <div class="sub">${esc(sub)}</div>
     ${error ? '<div class="banner err" role="alert">Google sign-in did not complete. Try again.</div>' : ''}
@@ -858,7 +865,7 @@ function renderMessagePage(title, message, { link = '/', linkLabel = 'Back' } = 
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)} — Tenon Workforce</title><style>${PAGE_CSS}</style></head>
 <body><main class="auth-page"><div class="card">
-${brandHtml('')}<h1 style="margin-top:14px">${esc(title)}</h1><div class="sub">${esc(message)}</div>
+<div class="auth-head">${brandHtml('')}${productsMenuHtml()}</div><h1 style="margin-top:14px">${esc(title)}</h1><div class="sub">${esc(message)}</div>
 <a class="primary" href="${esc(link)}">${esc(linkLabel)}</a>
 </div></main></body></html>`;
 }
@@ -868,7 +875,7 @@ function renderChooserPage(auth, memberships) {
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Choose a workspace — Tenon Workforce</title><style>${PAGE_CSS}</style></head>
 <body><main class="auth-page"><div class="card">
-${brandHtml('')}<h1 style="margin-top:14px">Choose a workspace</h1>
+<div class="auth-head">${brandHtml('')}${productsMenuHtml()}</div><h1 style="margin-top:14px">Choose a workspace</h1>
 <div class="sub">Signed in as ${esc(auth.user.email || auth.user.id)}</div>
 <ul style="list-style:none;padding:0">${rows}</ul>
 <form method="post" action="/logout"><input type="hidden" name="_csrf" value="${esc(auth.session.csrf_token)}"><button class="link-button" type="submit">Sign out</button></form>
