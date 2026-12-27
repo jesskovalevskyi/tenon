@@ -42,6 +42,14 @@ import {
   orgOut,
 } from '../lib/workforce-core.mjs';
 import { verifyWorkforceServiceToken } from '../lib/workforce-sso.mjs';
+import {
+  buildPublicOrg,
+  redactRecord,
+  assertPublicPayloadClean,
+  validatePublicSlug,
+  publicOrgUrl,
+  processPublicMcp,
+} from '../lib/workforce-public.mjs';
 import { createSqliteWorkforceStore } from '../lib/workforce-store-sqlite.mjs';
 import { createFirestoreWorkforceStore } from '../lib/workforce-store-firestore.mjs';
 
@@ -156,6 +164,16 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
+function sendPublicJson(res, status, payload, { cacheControl = 'no-store' } = {}) {
+  const body = JSON.stringify(payload, null, 2);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': cacheControl,
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(body);
+}
+
 function sendHtml(res, status, html) {
   res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
@@ -196,6 +214,24 @@ function readBody(req) {
         reject(new HttpError(400, 'Invalid JSON body'));
       }
     });
+    req.on('error', reject);
+  });
+}
+
+function readRawBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 2_000_000) {
+        reject(new HttpError(413, 'Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
   });
 }
@@ -952,6 +988,104 @@ function handleHealth(wf, { hosted = false } = {}) {
   })();
 }
 
+async function buildPublicEnvelope(workspaceId, slug) {
+  const wf = store.forWorkspace(workspaceId);
+  const [org, teams, positions, employees, edges] = await Promise.all([
+    wf.getOrg(), wf.listTeams(), wf.listPositions(), wf.listEmployees(), wf.listReportingEdges(),
+  ]);
+  const envelope = redactRecord(buildPublicOrg({ slug, org, teams, positions, employees, edges }));
+  assertPublicPayloadClean(envelope);
+  return envelope;
+}
+
+function publicEnvelopeError(err, { publish = false } = {}) {
+  if (err && err.code === 'public_denylist_hit') {
+    return new HttpError(
+      publish ? 400 : 500,
+      'Public org failed the safety check',
+      { hits: err.hits },
+      'public_denylist_hit'
+    );
+  }
+  return err;
+}
+
+async function listPublicOrgSummaries() {
+  const rows = await store.listPublicOrgs();
+  const orgs = rows.map((r) => ({ slug: r.slug, name: r.name, updated_at: r.updated_at ?? r.published_at ?? null }));
+  return { orgs, count: orgs.length };
+}
+
+async function handlePublic(req, res, url, seg, method) {
+  res.setHeader('access-control-allow-origin', '*');
+  res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS');
+  res.setHeader('access-control-allow-headers', 'content-type, accept, mcp-protocol-version');
+  if (method === 'OPTIONS') {
+    res.writeHead(204, { 'access-control-max-age': '600', 'content-length': 0 });
+    res.end();
+    return;
+  }
+
+  if (seg[1] === 'orgs') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    if (seg.length === 2) {
+      const payload = await listPublicOrgSummaries();
+      sendPublicJson(res, 200, payload, { cacheControl: 'public, max-age=60' });
+      return;
+    }
+    if (seg.length === 3) {
+      const row = await store.getPublicOrgBySlug(seg[2]);
+      if (!row || row.published !== true) throw new HttpError(404, 'Public org not found');
+      let envelope;
+      try {
+        envelope = await buildPublicEnvelope(row.workspace_id, row.slug);
+      } catch (err) {
+        throw publicEnvelopeError(err);
+      }
+      sendPublicJson(res, 200, envelope, { cacheControl: 'public, max-age=60' });
+      return;
+    }
+    throw new HttpError(404, 'Not found');
+  }
+
+  if (seg[1] === 'mcp') {
+    if (seg.length !== 2) throw new HttpError(404, 'Not found');
+    if (method === 'GET' || method === 'HEAD') {
+      throw new HttpError(405, 'Method not allowed; POST JSON-RPC to /public/mcp');
+    }
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const raw = await readRawBody(req);
+    let message;
+    try {
+      message = raw.trim() ? JSON.parse(raw) : null;
+    } catch {
+      sendPublicJson(res, 200, { jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
+      return;
+    }
+    const response = await processPublicMcp(message, {
+      listPublicOrgs: listPublicOrgSummaries,
+      getPublicOrg: async (slug) => {
+        const row = await store.getPublicOrgBySlug(slug);
+        if (!row || row.published !== true) return null;
+        try {
+          return await buildPublicEnvelope(row.workspace_id, row.slug);
+        } catch (err) {
+          throw publicEnvelopeError(err);
+        }
+      },
+    });
+    if (response === null) {
+      res.writeHead(202, { 'cache-control': 'no-store', 'content-length': 0 });
+      res.end();
+      return;
+    }
+    sendPublicJson(res, 200, response, { cacheControl: 'no-store' });
+    return;
+  }
+
+  throw new HttpError(404, 'Not found');
+}
+
 async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = null, member = null, hosted = false }) {
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     checkSameOrigin(req);
@@ -990,6 +1124,48 @@ async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = 
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
     sendJson(res, 200, await wf.getChart());
     return;
+  }
+
+  if (seg.length === 3 && seg[1] === 'org' && seg[2] === 'publication') {
+    const requirePublisher = () => {
+      if (hosted && (!member || !['owner', 'admin'].includes(member.role))) {
+        throw new HttpError(403, 'Only workspace owners or admins can publish', undefined, 'owner_admin_only');
+      }
+    };
+    if (method === 'GET') {
+      const pub = await store.getPublication(workspace.id);
+      sendJson(res, 200, {
+        publication: pub ? { slug: pub.slug, url: publicOrgUrl(pub.slug, PUBLIC_URL) } : null,
+      });
+      return;
+    }
+    if (method === 'POST') {
+      requirePublisher();
+      const body = await readBody(req);
+      const slug = validatePublicSlug(body.slug);
+      let envelope;
+      try {
+        envelope = await buildPublicEnvelope(workspace.id, slug);
+      } catch (err) {
+        throw publicEnvelopeError(err, { publish: true });
+      }
+      const pub = await store.publishPublicOrg({
+        slug,
+        workspaceId: workspace.id,
+        name: envelope.name,
+        actor,
+        now: nowIso(),
+      });
+      sendJson(res, 201, { publication: { slug: pub.slug, url: publicOrgUrl(pub.slug, PUBLIC_URL) } });
+      return;
+    }
+    if (method === 'DELETE') {
+      requirePublisher();
+      await store.unpublishPublicOrg(workspace.id);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
   }
 
   if (seg[1] === 'teams') {
@@ -1766,6 +1942,11 @@ const server = http.createServer(async (req, res) => {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
       res.writeHead(200, { 'content-type': 'image/x-icon', 'cache-control': 'public, max-age=86400', 'content-length': FAVICON_ICO.length });
       res.end(method === 'HEAD' ? undefined : FAVICON_ICO);
+      return;
+    }
+
+    if (seg.length >= 1 && seg[0] === 'public') {
+      await handlePublic(req, res, url, seg, method);
       return;
     }
 

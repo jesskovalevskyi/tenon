@@ -154,3 +154,41 @@ test('Firestore user upsert stores SSO subjects separately and links by email', 
   assert.equal(ssoOnly.sso_sub, 'tenon_usr_only');
   assert.equal((await store.getUserByEmail('only@example.com')).id, ssoOnly.id);
 });
+
+test('Firestore public_orgs: publish, live lookup, slug ownership, replace and unpublish', async () => {
+  const { fake, store } = await setup();
+  await store.createWorkspace({ id: 'ws_second', name: 'Second', slug: 'second', createdBy: 'test' });
+  const now = new Date().toISOString();
+
+  const pub = await store.publishPublicOrg({
+    slug: 'fs-crew', workspaceId: 'wf_default', name: 'Tenon Crew', actor: 'test', now,
+  });
+  assert.equal(pub.slug, 'fs-crew');
+  assert.equal(pub.published, true);
+  assert.equal(fake.__get('public_orgs/fs-crew').workspace_id, 'wf_default');
+  assert.equal(fake.__get('public_orgs/fs-crew').published, true);
+  assert.equal(fake.__get('public_orgs/fs-crew').published_by, 'test');
+
+  assert.equal((await store.getPublication('wf_default')).slug, 'fs-crew');
+  assert.equal((await store.getPublicOrgBySlug('fs-crew')).workspace_id, 'wf_default');
+  assert.equal((await store.getPublicOrgBySlug('missing')), null);
+  assert.equal((await store.listPublicOrgs()).length, 1);
+
+  await assert.rejects(
+    store.publishPublicOrg({ slug: 'fs-crew', workspaceId: 'ws_second', name: 'Other', actor: 'test', now }),
+    (err) => err.status === 409 && err.code === 'slug_taken'
+  );
+
+  const replaced = await store.publishPublicOrg({
+    slug: 'fs-crew-v2', workspaceId: 'wf_default', name: 'Tenon Crew', actor: 'test', now,
+  });
+  assert.equal(replaced.slug, 'fs-crew-v2');
+  assert.equal(await store.getPublicOrgBySlug('fs-crew'), null);
+  assert.equal((await store.getPublication('wf_default')).slug, 'fs-crew-v2');
+  assert.equal((await store.listPublicOrgs()).length, 1);
+
+  await store.unpublishPublicOrg('wf_default');
+  assert.equal(await store.getPublication('wf_default'), null);
+  assert.equal(await store.getPublicOrgBySlug('fs-crew-v2'), null);
+  assert.equal((await store.listPublicOrgs()).length, 0);
+});
