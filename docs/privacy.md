@@ -80,6 +80,8 @@ disclose data otherwise only if the law requires it.
 
 We keep workspace data until you ask us to delete the workspace or account. We will complete a
 deletion request within 30 days, apart from records we must keep for security or legal reasons.
+When we delete your account, we remove your email address from invite history in workspaces that
+are not deleted with your account; the invite record keeps the role, status and dates.
 
 Sign-in sessions expire after 7 days and pending sign-in states after 10 minutes.
 
