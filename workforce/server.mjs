@@ -2195,6 +2195,7 @@ a { color: #1d4ed8; }
 .team-legend .n { color: #6b7280; font-weight: 500; }
 .graph-body { padding: 8px 14px 4px; }
 .graph-scroll { overflow-x: auto; }
+.graph-scroll:focus-visible { outline: 2px solid #0F172A; outline-offset: -2px; border-radius: 8px; }
 .graph-mobile { display: none; }
 .graph-note { margin: 0; padding: 6px 14px 12px; color: #6b7280; font-size: .8rem; }
 .graph-empty { text-align: center; padding: 28px 20px; }
@@ -2229,6 +2230,7 @@ a { color: #1d4ed8; }
 @media (max-width: 960px) {
   .graph-desktop { display: none; }
   .graph-mobile { display: block; }
+  .graph-scroll-note { display: none; }
 }
 @media (max-width: 640px) {
   .graph-head { padding: 10px 12px; }
@@ -2583,11 +2585,21 @@ function orgGraphNodeMeta(node, teamNameById) {
   return { teamName, reports, ariaLabel, tooltip: titleParts.join(' · ') };
 }
 
+function orgGraphStatePillWidthDesktop(state) {
+  if (!state || state === 'active') return 0;
+  return Math.min(60, Math.max(22, Math.round(state.length * 3.8 + 8)));
+}
+
+function orgGraphStatePillWidthMobile(state) {
+  if (!state || state === 'active') return 0;
+  return Math.min(64, Math.max(24, Math.round(state.length * 4 + 10)));
+}
+
 function orgGraphStatePillDesktop(node, x, y) {
   const state = String(node.state || '');
   if (!state || state === 'active') return '';
   const [fill, textFill] = orgGraphStateColors(state);
-  const width = Math.min(60, Math.max(22, Math.round(state.length * 3.8 + 8)));
+  const width = orgGraphStatePillWidthDesktop(state);
   const rx = x + 114 - 8 - width;
   const ry = y + 59;
   return `<g class="n-state"><rect x="${rx}" y="${ry}" width="${width}" height="13" rx="6.5" fill="${fill}"/><text x="${rx + width / 2}" y="${ry + 9.3}" text-anchor="middle" font-size="8" font-weight="700" fill="${textFill}">${esc(state)}</text></g>`;
@@ -2597,7 +2609,7 @@ function orgGraphStatePillMobile(node, x, y, cardWidth) {
   const state = String(node.state || '');
   if (!state || state === 'active') return '';
   const [fill, textFill] = orgGraphStateColors(state);
-  const width = Math.min(64, Math.max(24, Math.round(state.length * 4 + 10)));
+  const width = orgGraphStatePillWidthMobile(state);
   const rx = x + cardWidth - 12 - width;
   const ry = y + 49;
   return `<g class="n-state"><rect x="${rx}" y="${ry}" width="${width}" height="14" rx="7" fill="${fill}"/><text x="${rx + width / 2}" y="${ry + 10}" text-anchor="middle" font-size="8.5" font-weight="700" fill="${textFill}">${esc(state)}</text></g>`;
@@ -2614,6 +2626,11 @@ function orgGraphDesktopNode(node, base, teamNameById, teamIndexById) {
   const titleLines = wrapTwoLines(node.title, 16);
   const initials = orgGraphInitials(name, node.emoji);
   const href = `${base}/employees/${encodeURIComponent(node.id)}`;
+  const pillWidth = orgGraphStatePillWidthDesktop(node.state);
+  const teamMax = pillWidth
+    ? Math.max(6, Math.floor((114 - 24 - pillWidth - 4) / 4.6))
+    : 16;
+  const teamDisplay = truncateText(teamName, teamMax);
   const statePill = node.state !== 'active' ? orgGraphStatePillDesktop(node, x, y) : '';
   const countBadge = node.state === 'active' && reports > 0
     ? `<g class="n-count"><circle cx="${x + 11}" cy="${y + 11}" r="7.5" fill="#0F172A"/><text x="${x + 11}" y="${y + 14.2}" text-anchor="middle">${reports}</text></g>`
@@ -2631,7 +2648,7 @@ function orgGraphDesktopNode(node, base, teamNameById, teamIndexById) {
     <text class="n-initials" x="${x + 23}" y="${y + 23.2}" text-anchor="middle">${esc(initials)}</text>
     <text class="n-name" x="${x + 38}" y="${y + 25}" font-size="${nameSize}">${esc(nameDisplay)}</text>
     ${titleLines.map((line, i) => `<text class="n-title" x="${x + 12}" y="${y + 45 + i * 11}">${esc(line)}</text>`).join('')}
-    <text class="n-team" x="${x + 12}" y="${y + 69}">${esc(teamName)}</text>
+    <text class="n-team" x="${x + 12}" y="${y + 69}">${esc(teamDisplay)}</text>
     ${statePill}${countBadge}
   </a>
   ${kids}
@@ -2658,6 +2675,10 @@ function orgGraphMobileNode(node, base, teamNameById, teamIndexById) {
   const titleDisplay = truncateText(node.title, Math.max(12, Math.floor((width - 57) / 5.8)));
   const initials = orgGraphInitials(name, node.emoji);
   const href = `${base}/employees/${encodeURIComponent(node.id)}`;
+  const pillWidth = orgGraphStatePillWidthMobile(node.state);
+  const teamAvail = width - 45 - 12 - pillWidth - (pillWidth ? 4 : 0);
+  const teamMax = Math.min(30, Math.max(6, Math.floor(teamAvail / 5.4)));
+  const teamDisplay = truncateText(teamName, teamMax);
   const statePill = node.state !== 'active' ? orgGraphStatePillMobile(node, x, y, width) : '';
   const reportsText = node.state === 'active' && reports > 0
     ? `<text class="n-count-text" x="${x + width - 12}" y="${y + 60}" text-anchor="end">${reports} report${reports === 1 ? '' : 's'}</text>`
@@ -2675,7 +2696,7 @@ function orgGraphMobileNode(node, base, teamNameById, teamIndexById) {
     <text class="n-initials" x="${x + 25}" y="${y + 25.6}" text-anchor="middle">${esc(initials)}</text>
     <text class="n-name" x="${x + 45}" y="${y + 27}" font-size="14">${esc(nameDisplay)}</text>
     <text class="n-title" x="${x + 45}" y="${y + 45}">${esc(titleDisplay)}</text>
-    <text class="n-team" x="${x + 45}" y="${y + 60}">${esc(teamName)}</text>
+    <text class="n-team" x="${x + 45}" y="${y + 60}">${esc(teamDisplay)}</text>
     ${statePill}${reportsText}
   </a>
   ${kids}
@@ -2725,9 +2746,7 @@ export function renderOrgGraph(chart, { base = '', canWrite = true } = {}) {
     node.mw = Math.max(120, 329 - node.depth * 20);
   });
   const mobileHeight = Math.max(68, nodes.length * 78 - 10);
-  const maxDepth = nodes.reduce((max, node) => Math.max(max, node.depth), 0);
-  const deepestCount = nodes.filter((node) => node.depth === maxDepth).length;
-  const scrollWide = edges.length > 0 && deepestCount > 8;
+  const scrollWide = edges.length > 0 && desktop.width > 1000;
   const orgName = chart?.org?.name || 'Org';
   const svgTitle = `${orgName} reporting lines`;
   const managers = nodes.filter((node) => node.children.length >= 2);
@@ -2752,7 +2771,9 @@ export function renderOrgGraph(chart, { base = '', canWrite = true } = {}) {
   if (agentCount === 1) note = 'Select the agent to open their record.';
   else if (edges.length === 0) note = 'No reporting lines yet. Set a manager on an agent to draw the first line.';
   else note = 'Select an agent to open their record. Hover or tab to a card to trace its reporting lines.';
-  if (scrollWide) note += ' Scroll to see the whole org.';
+  const scrollNote = scrollWide
+    ? ' <span class="graph-scroll-note">Scroll to see the whole org.</span>'
+    : '';
   const edgeList = edges.length
     ? `<ul class="sr-only" aria-label="Reporting lines">${edges.map((edge) => `<li>${esc(edge.employee.display_name)} reports to ${esc(edge.manager.display_name)}.</li>`).join('')}</ul>`
     : '';
@@ -2761,11 +2782,11 @@ export function renderOrgGraph(chart, { base = '', canWrite = true } = {}) {
     <div class="graph-count">${pluralCount(agentCount, 'agent')} <span>· ${pluralCount(teams.length, 'team')} · ${pluralCount(edges.length, 'reporting line')}</span></div>
     ${agentCount > 1 ? orgGraphLegend(teams) : ''}
   </div>
-  <div class="graph-body${scrollWide ? ' graph-scroll' : ''}">
+  <div class="graph-body${scrollWide ? ' graph-scroll' : ''}"${scrollWide ? ' tabindex="0" role="region" aria-label="Org graph — scroll horizontally to see all agents"' : ''}>
     <div class="graph-desktop">${desktopSvg}</div>
     <div class="graph-mobile">${mobileSvg}</div>
   </div>
-  <p class="graph-note">${esc(note)}</p>
+  <p class="graph-note">${esc(note)}${scrollNote}</p>
   ${edgeList}
 </section>`;
 }

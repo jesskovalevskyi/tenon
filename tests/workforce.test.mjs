@@ -571,7 +571,8 @@ test('org page places the graph under Org chart and keeps teams and positions', 
   assert.ok(org.text.indexOf('class="stats"') < org.text.indexOf('class="card graph-card"'));
   assert.ok(org.text.indexOf('class="card graph-card"') < org.text.indexOf('<h2>Teams and positions</h2>'));
   assert.match(org.text, /\.graph-mobile \{ display: none; \}/);
-  assert.match(org.text, /@media \(max-width: 960px\) \{[\s\S]*?\.graph-desktop \{ display: none; \}[\s\S]*?\.graph-mobile \{ display: block; \}/);
+  assert.match(org.text, /\.graph-scroll:focus-visible \{[^}]*outline: 2px solid #0F172A/);
+  assert.match(org.text, /@media \(max-width: 960px\) \{[\s\S]*?\.graph-desktop \{ display: none; \}[\s\S]*?\.graph-mobile \{ display: block; \}[\s\S]*?\.graph-scroll-note \{ display: none; \}/);
 });
 
 test('org graph empty, one-agent and no-edge states use the specified copy', () => {
@@ -668,6 +669,80 @@ test('org graph escapes names and widens the desktop viewBox past eight leaves',
   assert.match(wide, /class="graph-body graph-scroll"/);
   assert.match(wide, /class="org-svg org-svg--desktop org-svg--wide"/);
   assert.match(wide, /viewBox="0 0 1124 220"/);
-  assert.match(wide, /Scroll to see the whole org\./);
+  assert.match(wide, /class="graph-body graph-scroll" tabindex="0" role="region" aria-label="Org graph — scroll horizontally to see all agents"/);
+  assert.match(wide, /<span class="graph-scroll-note">Scroll to see the whole org\.<\/span>/);
   assert.equal((wide.match(/class="edge"/g) || []).length, 18);
+});
+
+test('org graph treats shallow-level overflow as wide and keeps the note mobile-only', () => {
+  const root = { id: 'emp_root', display_name: 'Root', title: 'Lead', state: 'active', team_id: 'team_leadership', direct_reports: [] };
+  const leaves = Array.from({ length: 8 }, (_, i) => ({
+    id: `emp_leaf_${i}`, display_name: `Leaf ${i}`, title: 'Agent', state: 'active',
+    team_id: 'team_leadership', direct_reports: [],
+  }));
+  const manager = {
+    id: 'emp_manager', display_name: 'Manager', title: 'Lead', state: 'active',
+    team_id: 'team_leadership',
+    direct_reports: Array.from({ length: 5 }, (_, i) => ({
+      id: `emp_deep_${i}`, display_name: `Deep ${i}`, title: 'Agent', state: 'active',
+      team_id: 'team_leadership', direct_reports: [],
+    })),
+  };
+  root.direct_reports = [...leaves, manager];
+  const all = [root, ...leaves, manager, ...manager.direct_reports];
+  const html = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: all.length, teams: 1, reporting_edges: 13 },
+    teams: [{ id: 'team_leadership', name: 'Leadership', employees: all }],
+    reporting_tree: [root],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  assert.match(html, /class="org-svg org-svg--desktop org-svg--wide" viewBox="0 0 1124 348"/);
+  assert.match(html, /class="graph-body graph-scroll" tabindex="0" role="region"/);
+  assert.match(html, /<span class="graph-scroll-note">Scroll to see the whole org\.<\/span>/);
+});
+
+test('org graph truncates team labels and keeps the full name in aria/title', () => {
+  const longTeam = 'Customer Experience and Strategic Partnerships Division';
+  const longNode = {
+    id: 'emp_long', display_name: 'Alex', title: 'Agent', state: 'active',
+    team_id: 'team_long', direct_reports: [],
+  };
+  const longHtml = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 1, teams: 1, reporting_edges: 0 },
+    teams: [{ id: 'team_long', name: longTeam, employees: [longNode] }],
+    reporting_tree: [longNode],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  const longDesktop = longHtml.match(/<svg class="org-svg org-svg--desktop[\s\S]*?<\/svg>/)[0];
+  const longMobile = longHtml.match(/<svg class="org-svg org-svg--mobile[\s\S]*?<\/svg>/)[0];
+  const desktopTeam = longDesktop.match(/class="n-team"[^>]*>([^<]*)</)[1];
+  const mobileTeam = longMobile.match(/class="n-team"[^>]*>([^<]*)</)[1];
+  assert.ok(desktopTeam.length <= 16 && desktopTeam.endsWith('…'));
+  assert.ok(mobileTeam.length <= 30 && mobileTeam.endsWith('…'));
+  assert.ok(longDesktop.includes(`aria-label="Alex, Agent, ${longTeam} team, top of the org"`));
+  assert.ok(longDesktop.includes(`<title>Alex — Agent · ${longTeam}</title>`));
+
+  const eng = {
+    id: 'emp_eng', display_name: 'Sam', title: 'Agent', state: 'onboarding',
+    team_id: 'team_eng', direct_reports: [],
+  };
+  const pillHtml = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 1, teams: 1, reporting_edges: 0 },
+    teams: [{ id: 'team_eng', name: 'Engineering', employees: [eng] }],
+    reporting_tree: [eng],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  const pillDesktop = pillHtml.match(/<svg class="org-svg org-svg--desktop[\s\S]*?<\/svg>/)[0];
+  const pillMobile = pillHtml.match(/<svg class="org-svg org-svg--mobile[\s\S]*?<\/svg>/)[0];
+  assert.match(pillDesktop, /class="n-state"/);
+  assert.equal(pillDesktop.match(/class="n-team"[^>]*>([^<]*)</)[1], 'Enginee…');
+  assert.equal(pillMobile.match(/class="n-team"[^>]*>([^<]*)</)[1], 'Engineering');
+  assert.ok(pillDesktop.includes('aria-label="Sam, Agent, Engineering team, top of the org, state onboarding"'));
+  assert.ok(pillDesktop.includes('<title>Sam — Agent · Engineering · onboarding</title>'));
 });
