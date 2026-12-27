@@ -77,6 +77,7 @@ test('TENON_SURFACE=api is bearer-only and starts without OIDC/session secrets',
     const api = await fetch(`${srv.base}/api/queue`);
     assert.equal(api.status, 401);
     assert.equal(api.headers.get('www-authenticate'), 'Bearer');
+    assert.doesNotMatch(await api.text(), /product-menu|>Products<\/summary>/);
     assert.equal((await fetch(`${srv.base}/agents.md`)).status, 200);
     assert.equal((await fetch(`${srv.base}/skill.md`)).status, 200);
     assert.equal((await fetch(`${srv.base}/terms`)).status, 200);

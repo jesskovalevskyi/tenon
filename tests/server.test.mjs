@@ -1084,3 +1084,21 @@ test('GET /terms serves public HTML and /terms.md serves markdown without auth',
   assert.equal(home.status, 200);
   assert.match(await home.text(), /<a href="\/terms">Terms<\/a>/);
 });
+
+test('self-hosted workspace header does not render the hosted product switcher', async () => {
+  const res = await fetch(base + '/');
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.match(html, /<header class="site-header">/);
+  assert.match(html, /<details class="overflow-menu">/);
+  assert.doesNotMatch(html, /class="product-menu"/);
+  assert.doesNotMatch(html, /class="product-toggle"/);
+  assert.doesNotMatch(html, />Products<\/summary>/);
+  assert.doesNotMatch(html, /https:\/\/context4\.tenon\.page/);
+  assert.doesNotMatch(html, /https:\/\/crew\.tenon\.page/);
+  assert.doesNotMatch(html, /https:\/\/tenon\.page/);
+
+  const agents = await fetch(base + '/agents.md', { headers: { accept: 'text/html' } });
+  assert.equal(agents.status, 200);
+  assert.doesNotMatch(await agents.text(), /class="product-menu"/);
+});

@@ -56,6 +56,21 @@ function cookiePairFrom(res) {
   return raw ? raw.split(';')[0] : null;
 }
 
+function assertProductSwitcher(html, label) {
+  const menu = /<details class="product-menu">\s*<summary class="product-toggle">Products<\/summary>[\s\S]*?<\/details>/.exec(html);
+  assert.ok(menu, `${label}: product switcher`);
+  assert.match(menu[0], /<a href="https:\/\/tenon\.page" aria-current="page">Tenon<\/a>/);
+  assert.match(menu[0], /<a href="https:\/\/context4\.tenon\.page">Context4<\/a>/);
+  assert.match(menu[0], /<a href="https:\/\/crew\.tenon\.page">Tenon Crew<\/a>/);
+}
+
+function assertProductSwitcherCss(html) {
+  assert.match(html, /\.site-header a:focus-visible, \.site-header summary:focus-visible, \.site-header button:focus-visible \{ outline: 2px solid #F5A524/);
+  assert.match(html, /\.product-toggle \{[^}]*min-height: 44px/);
+  assert.match(html, /\.product-panel a \{[^}]*min-height: 44px/);
+  assert.match(html, /\.product-panel \{[^}]*max-width: calc\(100vw - 24px\)/);
+}
+
 async function login(email, claims, { redirectTo = '/' } = {}) {
   const start = await req('GET', `/auth/google/start?redirect_to=${encodeURIComponent(redirectTo)}`);
   assert.equal(start.status, 302, start.text);
@@ -86,6 +101,8 @@ test('landing page: visible h1, hero CTA, loop graphic, sections, dark band, foo
   assert.match(html, /<a href="\/skill\.md">Agent skill<\/a>/);
   assert.match(html, /<a class="signin" href="\/login">Sign in<\/a>/);
   assert.doesNotMatch(html, /aria-current="page">Home<\/a>/);
+  assertProductSwitcher(html, 'landing');
+  assertProductSwitcherCss(html);
 
   // Loop graphic is a real image with alt text and is served.
   assert.match(html, /<img src="\/tenon-loop\.svg" alt="Three steps: agents work in Tenon; one action item needs you; you answer once and the task resumes\."/);
@@ -142,6 +159,7 @@ test('/signup renders the card with exact copy and Google start link', async () 
   assert.match(html, /<footer>[\s\S]*<a href="\/privacy">Privacy<\/a>[\s\S]*<a href="\/terms">Terms<\/a>[\s\S]*<\/footer>/);
   assert.match(html, /Invited to a workspace\? Sign in with the Google account that was invited and you'll join it instead\./);
   assert.match(html, /<header class="site-header">[\s\S]*<a href="\/login">Sign in<\/a>/);
+  assertProductSwitcher(html, '/signup');
 
   // UI script is served for pressed-state + copy-link.
   const js = await req('GET', '/assets/tenon-ui.js');
@@ -177,6 +195,9 @@ test('every page footer links Tenon Crew and the enterprise contact', async () =
     assert.equal(page.status, 200, `${pathname}: status`);
     assert.match(page.text, crew, `${pathname}: Tenon Crew link`);
     assert.match(page.text, enterprise, `${pathname}: enterprise contact`);
+    if (['/', '/signup', '/login'].includes(pathname)) {
+      assertProductSwitcher(page.text, pathname);
+    }
   }
 
   const { res } = await login('footer.links@example.com', { sub: 'sub_footer', name: 'Footer Links' });
@@ -217,6 +238,10 @@ test('every page footer links Tenon Crew and the enterprise contact', async () =
     assert.equal(page.status, status, `${pathname}: status`);
     assert.match(page.text, crew, `${pathname}: Tenon Crew link`);
     assert.match(page.text, enterprise, `${pathname}: enterprise contact`);
+    if (status === 200) {
+      assertProductSwitcher(page.text, pathname);
+      assert.match(page.text, /<header class="site-header">[\s\S]*class="product-menu"[\s\S]*<\/header>/, `${pathname}: switcher in header`);
+    }
   }
 });
 

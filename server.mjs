@@ -181,6 +181,9 @@ const PUBLIC_ASSETS = Object.assign(Object.create(null), {
 });
 const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
 const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
+const TENON_URL = 'https://tenon.page';
+const CONTEXT4_URL = 'https://context4.tenon.page';
+const CREW_URL = 'https://crew.tenon.page';
 const TENON_CREW_URL = 'https://tenoncrew.com';
 const ENTERPRISE_EMAIL = 'viacheslav@kovalevskyi.com';
 const SERVICE_FOOTER_LINKS = `<a href="${TENON_CREW_URL}">Built by Tenon Crew</a>
@@ -536,7 +539,8 @@ const PAGE_CSS = `
   .site-tabs a { display: inline-block; padding: 7px 10px; border-radius: 8px; border-bottom: 3px solid transparent; color: #475569; font-size: .92rem; font-weight: 600; text-decoration: none; }
   .site-tabs a:hover { color: #0F172A; background: #eef2f7; }
   .site-tabs a[aria-current="page"] { color: #0F172A; background: #fff; border-bottom-color: #F5A524; }
-  .overflow-menu { position: relative; margin: 0 0 0 auto; }
+  .header-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
+  .overflow-menu { position: relative; margin: 0; }
   .overflow-toggle { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 7px 12px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #0F172A; font-size: .88rem; font-weight: 600; }
   .overflow-toggle::-webkit-details-marker { display: none; }
   .overflow-toggle::after { content: "▾"; font-size: .75rem; color: #475569; }
@@ -544,6 +548,15 @@ const PAGE_CSS = `
   .overflow-panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 100; min-width: 210px; display: flex; flex-direction: column; padding: 6px; background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; box-shadow: 0 10px 28px rgba(15,23,42,.16); }
   .overflow-panel a, .overflow-panel .menu-user, .overflow-panel .menu-workspace { display: block; padding: 8px 10px; border-radius: 8px; color: #0F172A; font-size: .88rem; text-decoration: none; }
   .overflow-panel a:hover { background: #f1f5f9; }
+  .product-menu { position: relative; margin: 0; }
+  .product-toggle { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 7px 12px; min-height: 44px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #0F172A; font-size: .88rem; font-weight: 600; }
+  .product-toggle::-webkit-details-marker { display: none; }
+  .product-toggle::after { content: "▾"; font-size: .75rem; color: #475569; }
+  .product-menu[open] .product-toggle::after { content: "▴"; }
+  .product-panel { position: absolute; right: 0; top: calc(100% + 6px); z-index: 110; min-width: 190px; max-width: calc(100vw - 24px); display: flex; flex-direction: column; padding: 6px; background: #fff; border: 1px solid #e5e7eb; border-radius: 10px; box-shadow: 0 10px 28px rgba(15,23,42,.16); }
+  .product-panel a { display: flex; align-items: center; min-height: 44px; padding: 8px 10px; border-radius: 8px; color: #0F172A; font-size: .88rem; text-decoration: none; }
+  .product-panel a:hover { background: #f1f5f9; }
+  .product-panel a[aria-current="page"] { font-weight: 700; background: #f8fafc; }
   .overflow-panel .menu-workspace { color: #0F172A; font-weight: 700; border-top: 1px solid #e5e7eb; border-radius: 0; margin-top: 4px; padding-top: 8px; word-break: break-word; }
   .overflow-panel .menu-user { color: #6b7280; font-size: .78rem; border-radius: 0; padding-top: 0; padding-bottom: 8px; border-bottom: 1px solid #e5e7eb; margin-bottom: 4px; word-break: break-all; }
   .menu-form { margin: 0; }
@@ -724,7 +737,6 @@ const PAGE_CSS = `
     .site-brand img { width: 140px; }
     .site-tabs { order: 3; width: 100%; flex-wrap: nowrap; overflow-x: auto; padding-bottom: 2px; }
     .site-tabs a { white-space: nowrap; }
-    .overflow-menu { margin-left: auto; }
     .overflow-panel { left: auto; right: 0; }
   }
   .consent-banner .btn { background: #fff; border: 1px solid #D1D5DB; color: #0F172A; font-weight: 600; min-height: 44px; }
@@ -767,7 +779,7 @@ const PAGE_CSS = `
   .landing-page .site-header { border-bottom: 0; margin: 0; padding: 22px 0; display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
   .landing-page .site-brand, .signup-page .site-brand { display: inline-flex; align-items: center; min-height: 44px; }
   .landing-page .site-brand img { width: 160px; height: auto; }
-  .landing-page .site-tabs { margin-left: auto; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .landing-page .site-tabs { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .landing-page .site-tabs a { display: inline-flex; align-items: center; min-height: 44px; padding: 10px 12px; border-radius: 8px; border-bottom: 0; text-decoration: none; font-weight: 600; font-size: .95rem; color: var(--muted); }
   .landing-page .site-tabs a:hover { color: var(--ink); background: #E9EBEF; }
   .landing-page .site-tabs a.signin { color: var(--ink); border: 1px solid #D1D5DB; background: #fff; padding: 10px 16px; }
@@ -827,7 +839,6 @@ const PAGE_CSS = `
   .signup-page a:focus-visible, .signup-page button:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
   .signup-page .site-header { border-bottom: 0; margin: 0; padding: 22px 0; display: flex; align-items: center; gap: 20px; }
   .signup-page .site-brand img { width: 160px; height: auto; }
-  .signup-page .site-tabs { margin-left: auto; }
   .signup-page .site-tabs a { display: inline-flex; align-items: center; min-height: 44px; padding: 10px 14px; border-radius: 8px; border: 1px solid #D1D5DB; background: #fff; color: var(--ink); font-weight: 600; font-size: .95rem; text-decoration: none; }
   .signup-page .site-tabs a:hover { background: #F1F5F9; }
   .signup-page .signup-card { max-width: 460px; margin: 26px auto 48px; background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 30px 30px 26px; box-shadow: 0 1px 2px rgba(15,23,42,.05); }
@@ -1021,7 +1032,19 @@ function hiddenCsrf(ctx) {
   return ctx && ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : '';
 }
 
-function siteHeaderHtml({ tabs, active = '', menu = '' }) {
+function productSwitcherHtml(hosted = false) {
+  if (!hosted) return '';
+  return `<details class="product-menu">
+    <summary class="product-toggle">Products</summary>
+    <div class="product-panel">
+      <a href="${TENON_URL}" aria-current="page">Tenon</a>
+      <a href="${CONTEXT4_URL}">Context4</a>
+      <a href="${CREW_URL}">Tenon Crew</a>
+    </div>
+  </details>`;
+}
+
+function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false }) {
   const tabHtml = tabs.map((tab) => (
     `<a href="${esc(tab.href)}"${tab.id === active ? ' aria-current="page"' : ''}>${esc(tab.label)}</a>`
   )).join('\n    ');
@@ -1033,12 +1056,19 @@ function siteHeaderHtml({ tabs, active = '', menu = '' }) {
     </div>
   </details>`
     : '';
+  const productsHtml = productSwitcherHtml(hosted);
+  const actionsHtml = productsHtml || menuHtml
+    ? `<div class="header-actions">
+    ${productsHtml}
+    ${menuHtml}
+  </div>`
+    : '';
   return `<header class="site-header">
   <a class="site-brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
   <nav class="site-tabs" aria-label="Primary">
     ${tabHtml}
   </nav>
-  ${menuHtml}
+  ${actionsHtml}
 </header>`;
 }
 
@@ -1078,7 +1108,7 @@ function hostedNavHtml(ctx, active = '') {
       ${hiddenCsrf(ctx)}
       <button type="submit" class="menu-button">Sign out</button>
     </form>`;
-  return siteHeaderHtml({ tabs, active, menu });
+  return siteHeaderHtml({ tabs, active, menu, hosted: true });
 }
 
 function actionControls(item, returnPath, ctx = {}) {
@@ -3860,7 +3890,8 @@ function brandHeaderHtml(active = '') {
   });
 }
 
-function landingHeaderHtml() {
+function landingHeaderHtml(hosted = false) {
+  const productsHtml = productSwitcherHtml(hosted);
   return `<header class="site-header">
   <a class="site-brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
   <nav class="site-tabs" aria-label="Primary">
@@ -3868,19 +3899,26 @@ function landingHeaderHtml() {
     <a href="/skill.md">Agent skill</a>
     <a class="signin" href="/login">Sign in</a>
   </nav>
+  ${productsHtml ? `<div class="header-actions">
+    ${productsHtml}
+  </div>` : ''}
 </header>`;
 }
 
-function signupHeaderHtml() {
+function signupHeaderHtml(hosted = false) {
+  const productsHtml = productSwitcherHtml(hosted);
   return `<header class="site-header">
   <a class="site-brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
   <nav class="site-tabs" aria-label="Primary">
     <a href="/login">Sign in</a>
   </nav>
+  ${productsHtml ? `<div class="header-actions">
+    ${productsHtml}
+  </div>` : ''}
 </header>`;
 }
 
-function renderLandingPage() {
+function renderLandingPage(hosted = false) {
   const description = SEO_DESCRIPTIONS.landing;
   const jsonLd = {
     '@context': 'https://schema.org',
@@ -3904,7 +3942,7 @@ ${ANALYTICS_HEAD_HTML}
 <body class="landing-page">
 ${ANALYTICS_BODY_HTML}
 <main class="landing-main">
-  ${landingHeaderHtml()}
+  ${landingHeaderHtml(hosted)}
 
   <div class="hero">
     <div>
@@ -3985,7 +4023,7 @@ ${CONSENT_BANNER_HTML}
 </html>`;
 }
 
-function renderSignupPage(redirectTo = '/', { error = false } = {}) {
+function renderSignupPage(redirectTo = '/', { error = false, hosted = false } = {}) {
   const target = validateRedirectTo(redirectTo);
   const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}&entry=signup`;
   const errorHtml = error
@@ -4003,7 +4041,7 @@ ${ANALYTICS_HEAD_HTML}
 <body class="signup-page">
 ${ANALYTICS_BODY_HTML}
 <main class="signup-main">
-  ${signupHeaderHtml()}
+  ${signupHeaderHtml(hosted)}
   <div class="signup-card">
     <h1>Create your workspace.</h1>
     <p class="sub">Sign in with Google. We'll set up a workspace for you and show you how to connect your agent.</p>
@@ -4041,7 +4079,7 @@ ${CONSENT_BANNER_HTML}
 </html>`;
 }
 
-function renderLoginPage(redirectTo = '/', { error = false } = {}) {
+function renderLoginPage(redirectTo = '/', { error = false, hosted = false } = {}) {
   const target = validateRedirectTo(redirectTo);
   const start = `/auth/google/start?redirect_to=${encodeURIComponent(target)}&entry=login`;
   const errorHtml = error
@@ -4059,7 +4097,7 @@ ${ANALYTICS_HEAD_HTML}
 <body class="signup-page">
 ${ANALYTICS_BODY_HTML}
 <main class="signup-main">
-  ${signupHeaderHtml()}
+  ${signupHeaderHtml(hosted)}
   <div class="signup-card">
     <h1>Sign in to Tenon</h1>
     <p class="sub">Open your workspace and your queue.</p>
@@ -5612,7 +5650,7 @@ async function handleHosted(req, res, url, seg, method) {
       sendRedirect(res, redirectTo, 303);
       return;
     }
-    const html = renderLoginPage(redirectTo, { error: url.searchParams.get('error') === 'google' });
+    const html = renderLoginPage(redirectTo, { error: url.searchParams.get('error') === 'google', hosted: true });
     if (method === 'HEAD') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end();
@@ -5635,7 +5673,7 @@ async function handleHosted(req, res, url, seg, method) {
       }
       return;
     }
-    const html = renderSignupPage(redirectTo, { error: url.searchParams.get('error') === 'google' });
+    const html = renderSignupPage(redirectTo, { error: url.searchParams.get('error') === 'google', hosted: true });
     if (method === 'HEAD') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end();
@@ -5683,7 +5721,7 @@ async function handleHosted(req, res, url, seg, method) {
   if (seg.length === 0) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
     if (!auth) {
-      const html = renderLandingPage();
+      const html = renderLandingPage(true);
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();
