@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { FakeFirestore } from './helpers/fake-firestore.mjs';
 import { createFirestoreWorkforceStore } from '../lib/workforce-store-firestore.mjs';
+import { sha256Hex } from '../lib/core.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, '..');
 
 async function setup() {
   const fake = new FakeFirestore();
@@ -263,4 +270,33 @@ test('Firestore adapter: OAuth collections, webhooks, sync reports and usage', a
   assert.equal(usage.recorded, true);
   assert.equal((await wf.getEmployee(draft.id)).budget_used_usd, 2.5);
   assert.ok(fake.__get('workspaces/wf_default/state/workforce_sync'));
+});
+
+test('Firestore rate limits: expiresAt is a Timestamp, prune removes expired rows, TTL index stays enabled', async () => {
+  const { fake, store } = await setup();
+  const old = '2020-01-01T00:00:00.000Z';
+  const fresh = '2035-01-01T00:00:00.000Z';
+  await store.hitRateLimit({ key: 'old:key', windowMs: 60_000, max: 10, now: old });
+  await store.hitRateLimit({ key: 'fresh:key', windowMs: 60_000, max: 10, now: fresh });
+
+  const oldDoc = fake.__get(`workforce_rate_limits/${sha256Hex('old:key')}`);
+  assert.equal(typeof oldDoc.expiresAt, 'object');
+  assert.equal(typeof oldDoc.expiresAt.toDate, 'function', 'expiresAt must be a native Timestamp, not a string');
+  assert.equal(oldDoc.expiresAt.toDate().toISOString(), '2020-01-01T00:02:00.000Z');
+
+  const removed = await store.pruneRateLimits({ now: new Date().toISOString() });
+  assert.equal(removed, 1);
+  assert.equal(fake.__get(`workforce_rate_limits/${sha256Hex('old:key')}`), undefined);
+  assert.ok(fake.__get(`workforce_rate_limits/${sha256Hex('fresh:key')}`));
+
+  const indexes = JSON.parse(fs.readFileSync(path.join(ROOT, 'firestore.indexes.json'), 'utf8'));
+  const override = indexes.fieldOverrides.find(
+    (o) => o.collectionGroup === 'workforce_rate_limits' && o.fieldPath === 'expiresAt'
+  );
+  assert.ok(override, 'TTL field override must exist');
+  assert.equal(override.ttl, true);
+  assert.ok(
+    override.indexes.some((i) => i.order === 'ASCENDING' && i.queryScope === 'COLLECTION'),
+    'prune query needs the single-field index on expiresAt'
+  );
 });

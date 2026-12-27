@@ -232,6 +232,13 @@ const WEBHOOK_MAX_PENDING_PER_WORKSPACE = 100;
 const WEBHOOK_TIMEOUT_MS = Math.max(250, Number(process.env.WORKFORCE_WEBHOOK_TIMEOUT_MS || 3000));
 const WEBHOOK_WORKER_CONCURRENCY = 4;
 const WEBHOOK_MAX_PER_WORKSPACE_PER_TICK = 10;
+// Upper bound for one worker tick so a single slow/stalled endpoint cannot
+// hold webhookWorkerBusy and starve every tenant's deliveries.
+const WEBHOOK_TICK_TIMEOUT_MS = (() => {
+  const configured = Number(process.env.WORKFORCE_WEBHOOK_TICK_TIMEOUT_MS);
+  const fallback = WEBHOOK_TIMEOUT_MS + 1000;
+  return Math.max(fallback, Number.isFinite(configured) && configured > 0 ? configured : fallback);
+})();
 const DRIFT_INTERVAL_MS = Math.max(1000, Number(process.env.WORKFORCE_DRIFT_INTERVAL_MS || 60_000));
 const RATE_LIMIT_PRUNE_INTERVAL_MS = Math.max(1000, Number(process.env.WORKFORCE_RATE_LIMIT_PRUNE_INTERVAL_MS || 300_000));
 const OAUTH_AUDIT_WORKSPACE = 'oauth';
@@ -574,6 +581,14 @@ function postWebhookPinned(url, { headers, body, address, timeoutMs }) {
     const target = new URL(url);
     const mod = target.protocol === 'https:' ? https : http;
     const hostname = target.hostname.replace(/^\[|\]$/g, '');
+    let settled = false;
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      fn(value);
+    };
     const req = mod.request({
       protocol: target.protocol,
       hostname,
@@ -587,17 +602,28 @@ function postWebhookPinned(url, { headers, body, address, timeoutMs }) {
       },
       lookup: pinnedLookup(address),
       servername: target.protocol === 'https:' ? hostname : undefined,
-      signal: AbortSignal.timeout(timeoutMs),
     }, (res) => {
       res.resume();
-      res.on('end', () => resolve({ status: res.statusCode }));
+      res.on('end', () => finish(resolve, { status: res.statusCode }));
+      res.on('error', (err) => finish(reject, err));
+      res.on('aborted', () => finish(reject, new Error('webhook_response_aborted')));
+      res.on('close', () => {
+        if (!res.complete) finish(reject, new Error('webhook_response_incomplete'));
+      });
     });
-    req.on('error', reject);
+    timer = setTimeout(() => {
+      const err = new Error('webhook_timeout');
+      err.code = 'ETIMEDOUT';
+      finish(reject, err);
+      req.destroy(err);
+    }, timeoutMs);
+    timer.unref?.();
+    req.on('error', (err) => finish(reject, err));
     req.end(body);
   });
 }
 
-async function deliverOneWebhook(delivery) {
+async function deliverOneWebhook(delivery, { timeoutMs = WEBHOOK_TIMEOUT_MS } = {}) {
   const hook = await store.getWebhook(delivery.workspace_id, delivery.webhook_id);
   if (!hook || !hook.active) {
     await store.updateWebhookDelivery(delivery.id, { status: 'dropped', last_error: 'webhook_inactive' });
@@ -641,7 +667,7 @@ async function deliverOneWebhook(delivery) {
       },
       body,
       address: pinnedTarget.address,
-      timeoutMs: WEBHOOK_TIMEOUT_MS,
+      timeoutMs,
     });
     status = res.status;
     if (status >= 300 && status < 400) {
@@ -690,6 +716,7 @@ async function deliverDueWebhooks() {
   if (webhookWorkerBusy) return;
   webhookWorkerBusy = true;
   try {
+    const deadline = Date.now() + WEBHOOK_TICK_TIMEOUT_MS;
     const due = await store.listDueWebhookDeliveries({
       now: nowIso(),
       limit: WEBHOOK_FETCH_LIMIT,
@@ -717,17 +744,33 @@ async function deliverDueWebhooks() {
     let next = 0;
     const workers = Array.from({ length: Math.min(WEBHOOK_WORKER_CONCURRENCY, selected.length) }, async () => {
       for (;;) {
+        if (Date.now() >= deadline) return;
         const i = next;
         next += 1;
         if (i >= selected.length) return;
         try {
-          await deliverOneWebhook(selected[i]);
+          const remaining = Math.max(1, deadline - Date.now());
+          await deliverOneWebhook(selected[i], {
+            timeoutMs: Math.min(WEBHOOK_TIMEOUT_MS, remaining),
+          });
         } catch {
           // Keep the worker alive; a later tick retries the row.
         }
       }
     });
-    await Promise.all(workers);
+    let tickTimer = null;
+    const tickTimeout = new Promise((resolve) => {
+      tickTimer = setTimeout(() => {
+        console.error('[workforce] webhook tick exceeded its time budget');
+        resolve();
+      }, WEBHOOK_TICK_TIMEOUT_MS + 1000);
+      tickTimer.unref?.();
+    });
+    try {
+      await Promise.race([Promise.all(workers), tickTimeout]);
+    } finally {
+      clearTimeout(tickTimer);
+    }
   } finally {
     webhookWorkerBusy = false;
   }
@@ -773,7 +816,9 @@ const rateLimitPruneTimer = setInterval(() => {
   if (typeof store.pruneRateLimits !== 'function') return;
   Promise.resolve()
     .then(() => store.pruneRateLimits({ now: nowIso() }))
-    .catch(() => {});
+    .catch((err) => {
+      console.error('[workforce] rate-limit prune failed:', err && err.message ? err.message : String(err));
+    });
 }, RATE_LIMIT_PRUNE_INTERVAL_MS);
 rateLimitPruneTimer.unref?.();
 

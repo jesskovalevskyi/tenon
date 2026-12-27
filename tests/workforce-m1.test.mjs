@@ -678,6 +678,86 @@ test('webhooks reject private/internal targets and never follow redirects', asyn
   await new Promise((resolve) => receiver.close(resolve));
 });
 
+test('webhook delivery recovers from a mid-response socket reset and does not wedge the worker', async () => {
+  let resets = 0;
+  const resetting = http.createServer((request, response) => {
+    request.resume();
+    request.on('end', () => {
+      resets += 1;
+      response.writeHead(200, { 'content-type': 'text/plain', 'content-length': '100' });
+      response.write('partial');
+      setTimeout(() => request.socket.destroy(), 20);
+    });
+  });
+  resetting.listen(0, '127.0.0.1');
+  await once(resetting, 'listening');
+  const resetPort = resetting.address().port;
+
+  const healthyHits = [];
+  const healthy = http.createServer((request, response) => {
+    request.resume();
+    request.on('end', () => {
+      healthyHits.push(request.headers['x-tenon-event']);
+      response.writeHead(204);
+      response.end();
+    });
+  });
+  healthy.listen(0, '127.0.0.1');
+  await once(healthy, 'listening');
+  const healthyPort = healthy.address().port;
+
+  const resetHook = await api(owner2, 'POST', '/api/webhooks', {
+    url: `http://127.0.0.1:${resetPort}/reset`,
+    events: ['employee.hire_requested'],
+  });
+  assert.equal(resetHook.status, 201, resetHook.text);
+  const healthyHook = await api(owner2, 'POST', '/api/webhooks', {
+    url: `http://127.0.0.1:${healthyPort}/ok`,
+    events: ['employee.paused'],
+  });
+  assert.equal(healthyHook.status, 201, healthyHook.text);
+
+  const draft = await createDraft('Reset Agent', 'reset-agent', owner2);
+  const hired = await api(owner2, 'POST', `/api/employees/${draft.id}/hire`);
+  assert.equal(hired.status, 200, hired.text);
+
+  // The reset must fail the attempt promptly instead of hanging the worker.
+  let resetDelivery = null;
+  const deadline = Date.now() + 4000;
+  while (Date.now() < deadline) {
+    const detail = await api(owner2, 'GET', `/api/webhooks/${resetHook.json.webhook.id}`);
+    resetDelivery = detail.json.deliveries?.find((d) => d.event_type === 'employee.hire_requested');
+    if (resetDelivery && ['retry', 'failed'].includes(resetDelivery.status)) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(resetDelivery, 'reset delivery should be recorded');
+  assert.ok(resets >= 1, 'receiver should have been hit');
+  assert.ok(['retry', 'failed'].includes(resetDelivery.status), JSON.stringify(resetDelivery));
+  assert.ok(resetDelivery.attempts >= 1);
+  assert.match(String(resetDelivery.last_error), /aborted|incomplete|hang up|ECONNRESET|reset/i);
+
+  // Another webhook still delivers after the reset, so the worker is not wedged.
+  const before = healthyHits.length;
+  await req('POST', '/api/sync/report', {
+    headers: { authorization: `Bearer ${SYNC_KEY}` },
+    body: { report_id: 'rep_reset_activate', employees: [{ agent_handle: 'reset-agent', reported_state: 'active' }] },
+  });
+  const paused = await api(owner2, 'POST', `/api/employees/${draft.id}/pause`);
+  assert.equal(paused.status, 200, paused.text);
+  const healthyDeadline = Date.now() + 4000;
+  while (healthyHits.length <= before && Date.now() < healthyDeadline) {
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  assert.ok(healthyHits.length > before, 'healthy webhook must still be delivered');
+
+  await api(owner2, 'DELETE', `/api/webhooks/${resetHook.json.webhook.id}`);
+  await api(owner2, 'DELETE', `/api/webhooks/${healthyHook.json.webhook.id}`);
+  resetting.closeAllConnections?.();
+  await new Promise((resolve) => resetting.close(resolve));
+  healthy.closeAllConnections?.();
+  await new Promise((resolve) => healthy.close(resolve));
+});
+
 test('webhook creation is capped per workspace', async () => {
   const ids = [];
   for (let i = 0; i < 10; i += 1) {
