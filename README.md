@@ -242,6 +242,30 @@ node --test
 
 Coverage includes kind validation/derivation, option normalization, answer validation by kind, the task transition transaction and events, done-evidence enforcement, one-open-item/deferred/409 and dedupe/blocking_event_id/cross-task-key behavior, stale threshold default and override, UI form POSTs/redirects/flashes, return-path allowlisting, same-origin checks, defer/drop, coherent goal counts (8+1+1=10, deferred excluded from `closed_items`, 25 closed items capped at 20), the progress line and Closed group labels, start-signal defaults/rejection, `last_checked_at`/`Working now` freshness, per-task state lines, `next_steps` validation/derivation/freshness, legacy migration/backfill (including `last_checked_at`), and an AGENTS.md quickstart smoke test.
 
+## Run Crew locally
+
+Crew (Tenon Workforce) is the org chart sub-service. One Docker step, no config:
+
+```bash
+git clone https://github.com/jesskovalevskyi/tenon.git && cd tenon
+docker compose up -d --build workforce
+docker compose exec workforce node scripts/seed-workforce.mjs --db /data/workforce.sqlite --reset
+```
+
+Open `http://127.0.0.1:18800/` (health: `http://127.0.0.1:18800/health`).
+
+```bash
+docker compose logs -f workforce
+docker compose down        # add -v to also remove the workforce-data volume
+```
+
+**Local-only:** the container runs with auth off (`WORKFORCE_AUTH=off`,
+`WORKFORCE_DEV_INSECURE=1`, `WORKFORCE_LOCAL_CONTAINER=1`) and is published on loopback
+only (`127.0.0.1:18800`). Do not expose it to a network or the internet; use hosted auth
+(`WORKFORCE_AUTH=google`) for anything shared.
+
+See [docs/workforce.md](./docs/workforce.md) for the full reference.
+
 ## Hosted auth (Phase 1)
 
 Set `TENON_AUTH=google` for Google OIDC login. Required env vars:
@@ -366,6 +390,7 @@ The current M0 service is a skeleton. M1 enforces the full rules; M2 wires the h
 - [AGENTS.md](./AGENTS.md) — agent onboarding (API working loop + quickstart, local and hosted)
 - [docs/agents.md](./docs/agents.md) — hosted agent onboarding, served publicly at `/agents.md` (`https://tenon.page/agents.md`)
 - [docs/security.md](./docs/security.md) — security hardening, audit events, secret rotation runbook, supply-chain notes
+- [docs/workforce.md](./docs/workforce.md) — Crew (Workforce) org chart reference; see [Run Crew locally](#run-crew-locally) for the one-command Docker path
 - [GitHub issues](https://github.com/jesskovalevskyi/tenon/issues) — feedback and bug reports
 
 Self-hosted default runs `TENON_AUTH=off` (single-user, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds Google OIDC auth (open signup with a personal workspace), sessions/CSRF, invites, and workspace-scoped API keys on SQLite or Firestore.

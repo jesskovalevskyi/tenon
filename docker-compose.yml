@@ -24,5 +24,32 @@ services:
       interval: 60s
       timeout: 5s
       retries: 3
+  # Crew (Workforce) — local-only org chart. Auth is off; published on loopback
+  # only. Do not expose this service to a network or the internet.
+  workforce:
+    build:
+      context: .
+      dockerfile: Dockerfile.workforce
+    restart: unless-stopped
+    environment:
+      WORKFORCE_AUTH: "off"
+      WORKFORCE_DEV_INSECURE: "1"
+      WORKFORCE_LOCAL_CONTAINER: "1"
+      HOST: "0.0.0.0"
+      PORT: "18800"
+      WORKFORCE_DB: /data/workforce.sqlite
+    volumes:
+      - workforce-data:/data
+    ports:
+      - "127.0.0.1:18800:18800"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:18800/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
 volumes:
   tenon-data:
+  workforce-data:

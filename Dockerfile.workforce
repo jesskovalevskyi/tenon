@@ -14,6 +14,9 @@ COPY workforce ./workforce
 COPY lib ./lib
 COPY assets ./assets
 COPY skills/crew ./skills/crew
+COPY scripts ./scripts
+
+RUN mkdir -p /data && chown -R node:node /data
 
 USER node
 

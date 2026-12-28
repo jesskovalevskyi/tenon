@@ -7,6 +7,8 @@
 //      WORKFORCE_FIRESTORE_PROJECT, WORKFORCE_FIRESTORE_DATABASE (default (default)),
 //      WORKFORCE_DEFAULT_WORKSPACE (default wf_default),
 //      WORKFORCE_AUTH=off|google (default off; off requires WORKFORCE_DEV_INSECURE=1),
+//      WORKFORCE_LOCAL_CONTAINER=1 (local Docker opt-in; allows auth-off with
+//      NODE_ENV=production only when K_SERVICE and WORKFORCE_SURFACE are absent),
 //      WORKFORCE_GOOGLE_CLIENT_ID, WORKFORCE_GOOGLE_CLIENT_SECRET,
 //      WORKFORCE_SESSION_SECRET, WORKFORCE_PUBLIC_URL, WORKFORCE_ALLOWED_EMAILS,
 //      WORKFORCE_OIDC_ISSUER (default https://accounts.google.com),
@@ -134,10 +136,17 @@ if (!['all', 'api', 'ui'].includes(SURFACE)) {
   throw new Error(`WORKFORCE_SURFACE must be all, api, or ui (got ${SURFACE})`);
 }
 
+const LOCAL_CONTAINER = process.env.WORKFORCE_LOCAL_CONTAINER === '1';
 const HOSTED_INDICATORS = [];
 if (process.env.K_SERVICE !== undefined) HOSTED_INDICATORS.push('K_SERVICE');
 if (process.env.WORKFORCE_SURFACE !== undefined) HOSTED_INDICATORS.push('WORKFORCE_SURFACE');
-if (String(process.env.NODE_ENV || '').toLowerCase() === 'production') HOSTED_INDICATORS.push('NODE_ENV=production');
+// The local container image sets NODE_ENV=production, so an explicit opt-in may
+// exclude it — but only when no other hosted indicator is present. Cloud Run
+// (K_SERVICE) and an explicit WORKFORCE_SURFACE still refuse auth-off.
+if (String(process.env.NODE_ENV || '').toLowerCase() === 'production'
+  && !(LOCAL_CONTAINER && HOSTED_INDICATORS.length === 0)) {
+  HOSTED_INDICATORS.push('NODE_ENV=production');
+}
 const DEV_INSECURE = process.env.WORKFORCE_DEV_INSECURE === '1';
 function isLoopbackHost(host) {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
