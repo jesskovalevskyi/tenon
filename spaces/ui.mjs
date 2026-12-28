@@ -14,6 +14,9 @@
 // `{workspace}` / `{workspaces}` wrappers and only read fields named in the outline.
 // M0.2 adds `/w/:slug/crew/copy` (renderCrewCopyPage / renderCrewCopyResult):
 // `workspace` is the source workspace; the picker selects the target workspace.
+// M0.5 adds `/w/:slug/crew/move` (renderCrewMovePage / renderCrewMoveResult):
+// same picker, a preview with the "N tasks stay in A" warning and quiesce
+// blockers, a typed source-slug confirm, and a result page.
 
 import crypto from 'node:crypto';
 import { esc, WORKSPACE_NAME_MAX, WORKSPACE_SLUG_MAX, WORKSPACE_SLUG_RE } from '../lib/core.mjs';
@@ -114,6 +117,7 @@ export const SPACES_CSS = `
   .banner { padding: 10px 12px; border-radius: 10px; margin: 10px 0; font-size: .9rem; }
   .banner.err { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; font-weight: 600; }
   .banner.ok { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; font-weight: 600; }
+  .banner.warn { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; font-weight: 600; }
   form.form { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 14px; max-width: 720px; }
   .field { margin-bottom: 14px; }
   .field label { display: block; font-weight: 700; font-size: .85rem; margin-bottom: 4px; color: #0F172A; }
@@ -154,6 +158,14 @@ export const SPACES_CSS = `
   .copy-confirm { min-width: 0; }
   .copy-target-name, .copy-count-label { overflow-wrap: anywhere; }
   .field .optional { font-weight: 400; color: #6b7280; }
+  .move-stayed p { margin: 6px 0 0; font-weight: 400; }
+  .move-stayed-list { display: flex; flex-wrap: wrap; gap: 4px 12px; list-style: none; padding: 0; margin: 8px 0 0; font-weight: 400; }
+  .move-stayed-list li { min-width: 0; overflow-wrap: anywhere; }
+  .move-blockers { list-style: none; padding: 0; margin: 8px 0 0; }
+  .move-blocker { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; padding: 8px 0; border-top: 1px solid #f3f4f6; overflow-wrap: anywhere; }
+  .move-blocker:first-child { border-top: 0; padding-top: 0; }
+  .move-blocker-name { font-weight: 700; color: #0F172A; }
+  .move-confirm-field label code { font-size: .82rem; }
   @media (max-width: 640px) {
     body { padding: 10px; }
     .site-header { gap: 8px; }
@@ -169,11 +181,13 @@ export const SPACES_CSS = `
     .copy-counts { grid-template-columns: minmax(0, 1fr); }
     .copy-actions { flex-direction: column; align-items: stretch; }
     .copy-actions .btn { width: 100%; }
+    .move-blocker { flex-direction: column; align-items: flex-start; }
   }
   @media (max-width: 360px) {
     body { padding: 8px; }
     .copy-panel, .copy-count { padding: 10px; }
     .copy-count-num { font-size: 1.25rem; }
+    .move-stayed-list { flex-direction: column; }
   }
 `;
 
@@ -1006,7 +1020,7 @@ function workspaceScopedPath(workspace, suffix, ctx) {
   return localHref(key ? `/w/${encodeURIComponent(String(key))}${suffix}` : suffix, ctx);
 }
 
-function copyCountsHtml(counts, { result = false } = {}) {
+function copyCountsHtml(counts, { result = false, mode = 'copy' } = {}) {
   const c = counts || {};
   const edgeDetail = c.edges_active !== null || c.edges_ended !== null
     ? [
@@ -1014,9 +1028,11 @@ function copyCountsHtml(counts, { result = false } = {}) {
       c.edges_ended !== null ? `${c.edges_ended} ended` : '',
     ].filter(Boolean).join(' · ')
     : '';
-  const employeeDetail = result
-    ? (c.draft !== null && c.draft !== undefined ? `${c.draft} drafts` : 'all drafts')
-    : 'all land as drafts';
+  const employeeDetail = mode === 'move'
+    ? 'IDs preserved'
+    : (result
+      ? (c.draft !== null && c.draft !== undefined ? `${c.draft} drafts` : 'all drafts')
+      : 'all land as drafts');
   const items = [
     { key: 'employees', num: c.employees, label: 'employees', detail: employeeDetail },
     { key: 'teams', num: c.teams, label: 'teams', detail: '' },
@@ -1030,14 +1046,17 @@ function copyCountsHtml(counts, { result = false } = {}) {
         <span class="copy-count-label">${esc(item.label)}</span>
         ${item.detail ? `<span class="copy-count-detail">${esc(item.detail)}</span>` : ''}
       </li>`).join('');
-  return `<ul class="copy-counts" aria-label="${result ? 'Copied counts' : 'Preview counts'}">${rows}</ul>`;
+  const countsLabel = result
+    ? (mode === 'move' ? 'Moved counts' : 'Copied counts')
+    : 'Preview counts';
+  return `<ul class="copy-counts" aria-label="${countsLabel}">${rows}</ul>`;
 }
 
-function copyTargetPickerHtml({ source, targets, selected, errorCode, ctx }) {
+function copyTargetPickerHtml({ source, targets, selected, errorCode, ctx, verb = 'copy' }) {
   if (!targets.length) {
     return `<div class="empty">
       <p class="empty-title">No other workspaces</p>
-      <p>You need a second workspace to copy this crew into. Create one first, then come back.</p>
+      <p>You need a second workspace to ${esc(verb)} this crew into. Create one first, then come back.</p>
       <p><a class="btn" href="${esc(localHref('/new', ctx))}">Create workspace</a></p>
     </div>`;
   }
@@ -1069,8 +1088,10 @@ function copyTargetPickerHtml({ source, targets, selected, errorCode, ctx }) {
   }).join('');
   const allDisabled = targets.every((ws) => targetHasOrg(ws) || Boolean(ws.archived_at));
   const note = allDisabled
-    ? `<p class="form-note">All your other workspaces already have a crew or are archived. <a href="${esc(localHref('/new', ctx))}">Create a new workspace</a> to copy this crew into.</p>`
-    : `<p class="form-note">Only workspaces without a Workforce crew can receive a copy.</p>`;
+    ? `<p class="form-note">All your other workspaces already have a crew or are archived. <a href="${esc(localHref('/new', ctx))}">Create a new workspace</a> to ${esc(verb)} this crew into.</p>`
+    : (verb === 'copy'
+      ? `<p class="form-note">Only workspaces without a Workforce crew can receive a copy.</p>`
+      : `<p class="form-note">Only workspaces without a Workforce crew can receive the crew.</p>`);
   return `<fieldset class="copy-targets" aria-describedby="copy-target-note">
     <legend>Target workspace</legend>
     ${items}
@@ -1269,6 +1290,404 @@ export function renderCrewCopyPage({
   ${copyWarningsHtml()}
   ${previewObj ? copyConfirmHtml({ preview: previewObj, workspace: source, workspaces: targets, values: valuesObj, errorCode: code, ctx: c }) : ''}`;
   return shell({ title: 'Copy crew', ctx: c, workspace: source, body, flash });
+}
+
+// --- M0.5 crew move ---------------------------------------------------------
+
+function crewMoveErrorMessage(error, errorCode, status) {
+  const obj = error && typeof error === 'object' ? error : {};
+  const code = String(errorCode || obj.code || obj.errorCode || '').toLowerCase();
+  const explicit = typeof error === 'string'
+    ? error.trim()
+    : String(obj.message || obj.error || '').trim();
+  let message = '';
+  switch (code) {
+    case 'target_has_org':
+      message = 'That workspace already has a crew. Pick a different target.';
+      break;
+    case 'quiesce_violation':
+      message = 'This crew is still running. Quiesce onboarding, active and terminating employees before moving.';
+      break;
+    case 'workspace_archived':
+      message = 'Archived workspaces can\'t move or receive a crew.';
+      break;
+    case 'source_no_org':
+      message = 'That workspace has no Workforce crew to move.';
+      break;
+    case 'forbidden':
+      message = 'Only workspace owners or admins can move a crew.';
+      break;
+    case 'not_found':
+      message = 'That workspace isn\'t available. Pick another target.';
+      break;
+    case 'same_workspace':
+      message = 'Source and target workspaces must differ.';
+      break;
+    case 'workspace_mismatch':
+      message = 'The selected target didn\'t match the request. Try again.';
+      break;
+    case 'confirm_slug_mismatch':
+    case 'invalid_confirm_slug':
+    case 'slug_mismatch':
+      message = 'Type the source workspace slug exactly to confirm the move.';
+      break;
+    case 'confirm_slug_required':
+      message = 'Type the source workspace slug to confirm the move.';
+      break;
+    case 'idempotency_conflict':
+      message = 'That move request conflicts with an earlier one. Reload and try again.';
+      break;
+    case 'invalid_request':
+      message = explicit || 'Choose a target workspace and type the source slug to confirm.';
+      break;
+    case 'workforce_unavailable':
+      message = 'Workforce is unavailable right now. Try again.';
+      break;
+    case 'csrf':
+      message = 'Your session expired. Reload the page and try again.';
+      break;
+    default:
+      break;
+  }
+  if (!message) {
+    if (explicit) message = explicit;
+    else if (status === 403) message = 'Only workspace owners or admins can move a crew.';
+    else if (status === 404) message = 'That workspace isn\'t available. Pick another target.';
+    else if (status === 409) message = 'That move can\'t run right now. Check the target and try again.';
+    else if (status === 400) message = 'Check the selected target and typed slug, then try again.';
+    else if (status >= 500) message = 'Workforce is unavailable right now. Try again.';
+  }
+  return message;
+}
+
+function normalizeMoveBlockers(input) {
+  if (!Array.isArray(input)) return [];
+  return input.map((blocker, index) => {
+    if (typeof blocker === 'string') {
+      return { employee_id: '', name: blocker, status: '' };
+    }
+    if (!blocker || typeof blocker !== 'object') return null;
+    const employeeId = String(blocker.employee_id || blocker.id || blocker.employeeId || '');
+    const name = String(blocker.name || blocker.display_name || blocker.employee_name || employeeId || `Employee ${index + 1}`);
+    const status = String(blocker.status || blocker.state || blocker.desired_state || '');
+    return { employee_id: employeeId, name, status };
+  }).filter(Boolean);
+}
+
+function moveBlockersFrom({ preview = null, blockers = null, error = null, details = null } = {}) {
+  const candidates = [
+    blockers,
+    preview && preview.blockers,
+    details && details.blockers,
+    error && error.details && error.details.blockers,
+    error && error.blockers,
+  ];
+  for (const candidate of candidates) {
+    if (Array.isArray(candidate)) return normalizeMoveBlockers(candidate);
+  }
+  return [];
+}
+
+function moveStayedFrom(input) {
+  const root = input && typeof input === 'object' ? input : {};
+  const stayed = root.stayed && typeof root.stayed === 'object' ? root.stayed : {};
+  return {
+    tasks: pickCount(stayed.tasks, root.tasks_stayed),
+    goals: pickCount(stayed.goals),
+    action_items: pickCount(stayed.action_items, stayed.actionItems),
+    context_refs: pickCount(stayed.context_refs, stayed.contextRefs),
+    shared_agents: pickCount(stayed.shared_agents, stayed.sharedAgents),
+    dangling_task_refs: pickCount(root.dangling_task_refs, root.danglingTaskRefs, stayed.dangling_task_refs),
+  };
+}
+
+function moveBlockersHtml(blockers) {
+  if (!Array.isArray(blockers) || !blockers.length) return '';
+  const items = blockers.map((blocker) => {
+    const id = blocker.employee_id ? `<code class="ws-slug">${esc(blocker.employee_id)}</code>` : '';
+    const status = blocker.status
+      ? `<span class="badge status-${esc(safeToken(blocker.status, 'unknown'))}">${esc(blocker.status)}</span>`
+      : '';
+    return `<li class="move-blocker"${blocker.employee_id ? ` data-employee-id="${esc(blocker.employee_id)}"` : ''}>
+        <strong class="move-blocker-name">${esc(blocker.name)}</strong>
+        ${id}
+        ${status}
+      </li>`;
+  }).join('');
+  const count = blockers.length;
+  return `<section class="copy-panel move-blockers-panel" aria-labelledby="move-blockers-title">
+    <h2 id="move-blockers-title">Crew is still running</h2>
+    <p class="sub">${esc(String(count))} ${count === 1 ? 'employee is' : 'employees are'} onboarding, active or terminating. Quiesce the crew before moving it.</p>
+    <ul class="move-blockers" aria-label="Blocking employees">${items}</ul>
+  </section>`;
+}
+
+function moveStayedHtml({ stayed = null, sourceName = 'the source workspace' } = {}) {
+  const s = stayed || moveStayedFrom(null);
+  const tasks = s.tasks;
+  const dangling = s.dangling_task_refs;
+  const taskLine = `${tasks} ${tasks === 1 ? 'task stays' : 'tasks stay'} in ${sourceName}`;
+  const danglingLine = dangling > 0
+    ? `${dangling} ${dangling === 1 ? 'task stays' : 'tasks stay'} in ${sourceName} with references to moved agents; those references will become dangling.`
+    : `No tasks in ${sourceName} reference moved agents.`;
+  return `<div class="banner warn move-stayed" role="status" id="move-stayed-warning" data-tasks-stayed="${esc(String(tasks))}" data-dangling-task-refs="${esc(String(dangling))}">
+    <strong>${esc(taskLine)}</strong>
+    <p>Moving the crew does not move tasks, goals or action items. They remain in ${esc(sourceName)}.</p>
+    <ul class="move-stayed-list">
+      <li data-stayed="goals"><strong>Goals</strong>: ${esc(String(s.goals))}</li>
+      <li data-stayed="action_items"><strong>Action items</strong>: ${esc(String(s.action_items))}</li>
+      <li data-stayed="context_refs"><strong>Context refs</strong>: ${esc(String(s.context_refs))}</li>
+      <li data-stayed="shared_agents"><strong>Shared agents</strong>: ${esc(String(s.shared_agents))}</li>
+    </ul>
+    <p class="form-note move-dangling-warning">${esc(danglingLine)}</p>
+  </div>`;
+}
+
+function movePreviewHtml({ preview, workspace, workspaces, values, errorCode }) {
+  const counts = copyCountsFrom(preview);
+  const stayed = moveStayedFrom(preview);
+  const target = resolvePreviewTarget(preview, workspaces, values);
+  const targetName = target ? workspaceName(target, 'the selected workspace') : 'the selected workspace';
+  const targetSlug = target && target.slug ? String(target.slug) : '';
+  const occupied = previewIsOccupied(preview, errorCode, target);
+  const sourceName = workspaceName(workspace, 'the source workspace');
+  return `<section class="copy-panel" aria-labelledby="move-preview-title">
+    <h2 id="move-preview-title">Preview: move to ${esc(targetName)}</h2>
+    <p class="sub">${targetSlug ? `Target: <code class="ws-slug">${esc(targetSlug)}</code>. ` : ''}Nothing has been moved yet.</p>
+    ${copyCountsHtml(counts, { mode: 'move' })}
+    ${moveStayedHtml({ stayed, sourceName })}
+    ${occupied ? '<div class="banner err" role="alert">That workspace already has a crew. Pick a different target.</div>' : ''}
+  </section>`;
+}
+
+function moveIncludesHtml(targetName = 'the target workspace') {
+  return `<section class="copy-panel" aria-labelledby="move-includes-title">
+    <h2 id="move-includes-title">What gets moved</h2>
+    <ul class="copy-includes">
+      <li><strong>Org, teams and positions</strong> — same IDs; workspace_id is rewritten to ${esc(targetName)}.</li>
+      <li><strong>Employees</strong> — prompts and spec fields preserved; agent handles preserved; sync becomes pending.</li>
+      <li><strong>Reporting edges</strong> — all edges, active and ended, with dates.</li>
+      <li><strong>Reviews, contracts and events</strong> — history moves with the crew.</li>
+    </ul>
+  </section>`;
+}
+
+function moveStaysHtml({ sourceName = 'the source workspace', stayed = null } = {}) {
+  const s = stayed;
+  const items = [
+    {
+      key: 'tasks',
+      label: 'Tasks',
+      detail: s
+        ? `${s.tasks} tasks, ${s.goals} goals and ${s.action_items} action items stay in ${sourceName}; references to moved agents become dangling`
+        : `goals, tasks and action items stay in ${sourceName}; references to moved agents become dangling`,
+    },
+    { key: 'context_refs', label: 'Context packs', detail: `pointers stay in ${sourceName}; packs are user-scoped` },
+    {
+      key: 'shared_agents',
+      label: 'Shared agents',
+      detail: s
+        ? `${s.shared_agents} shared ${s.shared_agents === 1 ? 'agent stays' : 'agents stay'} owned by ${sourceName}`
+        : `shared agents stay owned by ${sourceName}`,
+    },
+    { key: 'keys', label: 'API keys', detail: 'each workspace keeps its own keys' },
+    { key: 'members', label: 'Members and invites', detail: 'membership and invites stay per workspace' },
+    { key: 'audit', label: 'Audit', detail: `history stays in ${sourceName}; the move is recorded in both workspaces` },
+    { key: 'public_slug', label: 'Public org slug', detail: `stays in ${sourceName}; re-publish in the target` },
+  ];
+  const rows = items.map((item) => `<li data-stays="${esc(item.key)}"><strong>${esc(item.label)}</strong> — ${esc(item.detail)}</li>`).join('');
+  return `<section class="copy-panel" aria-labelledby="move-stays-title">
+    <h2 id="move-stays-title">What stays in ${esc(sourceName)}</h2>
+    <p class="sub">Moving takes the crew out of ${esc(sourceName)}. These stay behind.</p>
+    <ul class="copy-what-stays">${rows}</ul>
+  </section>`;
+}
+
+function moveWarningsHtml({ sourceName = 'the source workspace', targetName = 'the target workspace' } = {}) {
+  return `<section class="copy-panel copy-warnings-panel" aria-labelledby="move-warnings-title">
+    <h2 id="move-warnings-title">Before you move</h2>
+    <ul class="copy-warnings">
+      <li>The crew leaves ${esc(sourceName)}. This is a move, not a copy.</li>
+      <li>Tasks, goals and action items stay in ${esc(sourceName)} and are not moved.</li>
+      <li>The crew must be quiesced: no employee may be onboarding, active or terminating.</li>
+      <li>You must be an owner or admin in both workspaces; neither workspace may be archived.</li>
+      <li>Employees keep their agent handles, but sync becomes pending until ${esc(targetName)} has its own workspace key.</li>
+    </ul>
+  </section>`;
+}
+
+function moveConfirmHtml({ preview, workspace, workspaces, values, errorCode, blockers, ctx }) {
+  if (!preview || typeof preview !== 'object') return '';
+  const code = String(errorCode || '').toLowerCase();
+  if (code === 'quiesce_violation') return '';
+  if (Array.isArray(blockers) && blockers.length) return '';
+  const target = resolvePreviewTarget(preview, workspaces, values);
+  if (previewIsOccupied(preview, errorCode, target)) return '';
+  const targetId = target && (target.id || target.workspace_id)
+    ? String(target.id || target.workspace_id)
+    : String(preview.to_workspace_id || (values && values.target_workspace_id) || '');
+  if (!targetId) return '';
+  const targetName = target ? workspaceName(target, 'the target workspace') : 'the target workspace';
+  const source = workspace && typeof workspace === 'object' ? workspace : {};
+  const sourceName = workspaceName(source, 'the source workspace');
+  const sourceSlug = String(source.slug || '');
+  const action = workspaceScopedPath(source, '/crew/move', ctx);
+  const value = String((values && values.confirm_slug) || '');
+  const slugError = ['confirm_slug_mismatch', 'invalid_confirm_slug', 'slug_mismatch'].includes(code);
+  const describedBy = `move-confirm-slug-hint${slugError ? ' move-confirm-slug-error' : ''}`;
+  return `<form method="post" action="${esc(action)}" class="copy-confirm" id="crew-move-confirm-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="target_workspace_id" value="${esc(targetId)}">
+    ${source.id ? `<input type="hidden" name="from_workspace_id" value="${esc(String(source.id))}">` : ''}
+    <input type="hidden" name="dry_run" value="0">
+    <input type="hidden" name="action" value="move">
+    <div class="field move-confirm-field">
+      <label for="move-confirm-slug">Type the source workspace slug <code class="ws-slug">${esc(sourceSlug)}</code> to confirm</label>
+      <input id="move-confirm-slug" name="confirm_slug" type="text" value="${esc(value)}" required autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" aria-describedby="${esc(describedBy)}"${slugError ? ' aria-invalid="true"' : ''}>
+      <p class="hint" id="move-confirm-slug-hint">This moves the crew out of ${esc(sourceName)}. Type <code class="ws-slug">${esc(sourceSlug)}</code> exactly.</p>
+      ${slugError ? '<p class="field-error" id="move-confirm-slug-error" role="alert">Type the source workspace slug exactly to confirm the move.</p>' : ''}
+    </div>
+    <div class="copy-actions">
+      <button type="submit" class="btn primary">Move crew to ${esc(targetName)}</button>
+      <a class="btn" href="${esc(action)}">Change target</a>
+    </div>
+  </form>`;
+}
+
+export function renderCrewMoveResult({
+  ctx = {},
+  workspace = {},
+  result = null,
+  target = null,
+  workspaces = [],
+  error = null,
+  errorCode = null,
+  status = null,
+  blockers = null,
+  details = null,
+  csrf = null,
+  flash = '',
+} = {}) {
+  const c = withCsrf(ctx, csrf);
+  const source = workspace && typeof workspace === 'object' ? workspace : {};
+  const sourceName = workspaceName(source, 'the source workspace');
+  const sourcePath = workspaceScopedPath(source, '/crew/move', c);
+  const backHref = workspaceScopedPath(source, '/settings', c);
+  const res = result && typeof result === 'object' ? result : {};
+  const targetInfo = resolveResultTarget({ workspace: source, workspaces, result: res, target });
+  const targetKey = targetInfo && (targetInfo.slug || targetInfo.id || targetInfo.workspace_id);
+  const targetHref = targetKey ? localHref(`/w/${encodeURIComponent(String(targetKey))}`, c) : localHref('/', c);
+  const targetName = targetInfo ? workspaceName(targetInfo, 'the target workspace') : 'the target workspace';
+  const counts = copyCountsFrom(res);
+  const stayed = moveStayedFrom(res);
+  const hasResult = Boolean(result && typeof result === 'object' && Object.keys(result).length > 0);
+  const message = crewMoveErrorMessage(error, errorCode, status);
+  const blockerList = moveBlockersFrom({ preview: res, blockers, error, details });
+  const errorHtml = message ? `<div class="banner err" role="alert">${esc(message)}</div>` : '';
+  const blockersHtml = blockerList.length ? moveBlockersHtml(blockerList) : '';
+  const sourceKey = source.slug || source.id || source.workspace_id;
+  const sourceHref = sourceKey ? localHref(`/w/${encodeURIComponent(String(sourceKey))}`, c) : localHref('/', c);
+  const resultHtml = hasResult ? `
+    <div class="banner ok" role="status">Crew moved to ${esc(targetName)}.${res.replayed ? ' This move was already completed; showing the existing result.' : ''}</div>
+    <section class="copy-panel" aria-labelledby="move-result-title">
+      <h2 id="move-result-title">What was moved</h2>
+      ${copyCountsHtml(counts, { result: true, mode: 'move' })}
+      <p class="form-note">All ${esc(String(counts.employees))} employees are now in ${esc(targetName)} with their IDs preserved. They keep their agent handles; sync is pending until ${esc(targetName)} has its own workspace key.</p>
+      ${res.transfer_id ? `<p class="form-note">Transfer ID: <code>${esc(String(res.transfer_id))}</code></p>` : ''}
+    </section>
+    ${moveStaysHtml({ sourceName, stayed })}
+    <div class="copy-actions">
+      <a class="btn primary" href="${esc(targetHref)}">Open ${esc(targetName)}</a>
+      <a class="btn" href="${esc(sourceHref)}">Open ${esc(sourceName)}</a>
+      <a class="btn" href="${esc(sourcePath)}">Move another crew</a>
+      <a class="btn" href="${esc(localHref('/', c))}">Your workspaces</a>
+    </div>` : '';
+  const body = `<a class="back" href="${esc(backHref)}">← ${esc(sourceName)}</a>
+  <div class="page-head">
+    <div>
+      <h1>${hasResult ? 'Crew moved' : 'Move crew'}</h1>
+      <div class="sub">${hasResult
+    ? `The crew from ${esc(sourceName)} is now in ${esc(targetName)}. Tasks and other data stayed in ${esc(sourceName)}.`
+    : `Move the Workforce crew from ${esc(sourceName)} into another workspace.`}</div>
+    </div>
+  </div>
+  ${errorHtml}
+  ${blockersHtml}
+  ${resultHtml}
+  ${hasResult ? '' : `<p><a class="btn" href="${esc(sourcePath)}">Back to move crew</a></p>`}`;
+  return shell({ title: hasResult ? 'Crew moved' : 'Move crew', ctx: c, workspace: source, body, flash });
+}
+
+export function renderCrewMovePage({
+  ctx = {},
+  workspace = {},
+  workspaces = [],
+  preview = null,
+  result = null,
+  values = {},
+  error = null,
+  errorCode = null,
+  status = null,
+  blockers = null,
+  details = null,
+  csrf = null,
+  flash = '',
+} = {}) {
+  const c = withCsrf(ctx, csrf);
+  if (result) {
+    return renderCrewMoveResult({
+      ctx: c,
+      workspace,
+      result,
+      workspaces,
+      error,
+      errorCode,
+      status,
+      blockers,
+      details,
+      flash,
+    });
+  }
+  const source = workspace && typeof workspace === 'object' ? workspace : {};
+  const sourceName = workspaceName(source, 'this workspace');
+  const sourcePath = workspaceScopedPath(source, '/crew/move', c);
+  const backHref = workspaceScopedPath(source, '/settings', c);
+  const previewObj = unwrapPreview(preview);
+  const valuesObj = values && typeof values === 'object' ? values : {};
+  const selected = selectedTargetRef({ values: valuesObj, preview: previewObj });
+  const code = errorCode || (error && typeof error === 'object' ? error.code : null);
+  const message = crewMoveErrorMessage(error, code, status);
+  const errorHtml = message ? `<div class="banner err" role="alert">${esc(message)}</div>` : '';
+  const blockerList = moveBlockersFrom({ preview: previewObj, blockers, error, details });
+  const blockersHtml = blockerList.length ? moveBlockersHtml(blockerList) : '';
+  const targets = copyTargetCandidates(source, workspaces);
+  const hasEnabledTarget = targets.some((ws) => !targetHasOrg(ws) && !ws.archived_at);
+  const previewTarget = previewObj ? resolvePreviewTarget(previewObj, targets, valuesObj) : null;
+  const targetName = previewTarget ? workspaceName(previewTarget, 'the target workspace') : 'the target workspace';
+  const body = `<a class="back" href="${esc(backHref)}">← ${esc(sourceName)}</a>
+  <div class="page-head">
+    <div>
+      <h1>Move crew</h1>
+      <div class="sub">Move the Workforce crew from ${esc(sourceName)} into another workspace. Tasks and other data stay in ${esc(sourceName)}.</div>
+    </div>
+  </div>
+  ${errorHtml}
+  ${blockersHtml}
+  <form method="post" action="${esc(sourcePath)}" class="form" id="crew-move-form">
+    ${hiddenCsrf(c)}
+    ${copyTargetPickerHtml({ source, targets, selected, errorCode: code, ctx: c, verb: 'move' })}
+    <div class="copy-actions">
+      <button type="submit" name="dry_run" value="1" class="btn primary"${hasEnabledTarget ? '' : ' disabled'}>Preview move</button>
+      <a class="btn" href="${esc(backHref)}">Cancel</a>
+    </div>
+    <p class="form-note">Preview is free: it reads the source crew and shows what moves and what stays without changing anything.</p>
+  </form>
+  ${previewObj ? movePreviewHtml({ preview: previewObj, workspace: source, workspaces: targets, values: valuesObj, errorCode: code }) : ''}
+  ${moveIncludesHtml(targetName)}
+  ${moveStaysHtml({ sourceName, stayed: previewObj ? moveStayedFrom(previewObj) : null })}
+  ${moveWarningsHtml({ sourceName, targetName })}
+  ${previewObj ? moveConfirmHtml({ preview: previewObj, workspace: source, workspaces: targets, values: valuesObj, errorCode: code, blockers: blockerList, ctx: c }) : ''}`;
+  return shell({ title: 'Move crew', ctx: c, workspace: source, body, flash });
 }
 
 // --- Slug suggestion / login ------------------------------------------------
