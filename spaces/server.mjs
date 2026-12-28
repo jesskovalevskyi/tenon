@@ -762,6 +762,7 @@ async function callWorkforceTransfer({
   fromWorkspaceId,
   toWorkspaceId,
   payload,
+  mode = 'copy',
   idempotencyKey = null,
   requestId = null,
 }) {
@@ -773,7 +774,7 @@ async function callWorkforceTransfer({
     actor_email: actorEmail,
     from_workspace_id: fromWorkspaceId,
     to_workspace_id: toWorkspaceId,
-    mode: 'copy',
+    mode,
   }, WORKFORCE_SERVICE_KEY);
   const headers = {
     authorization: `Bearer ${token}`,
@@ -932,6 +933,116 @@ async function handleApi(req, res, url, seg, method) {
     });
     sendJson(res, result.dry_run ? 200 : (result.replayed ? 200 : 201), {
       ...result,
+      workspace: workspaceOut(workspace, memberB.role),
+      from_workspace: workspaceOut(fromWs, memberA.role),
+    });
+    return;
+  }
+
+  if (seg.length === 5 && seg[1] === 'workspaces' && seg[3] === 'crews' && seg[4] === 'move') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    requireJsonContentType(req);
+    const body = await readJsonBody(req);
+
+    const workspace = await store.resolveWorkspace(seg[2]);
+    if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    const memberB = await loadMembership(workspace.id, auth.user.id);
+    if (!memberB) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdminRole(memberB.role)) {
+      throw new HttpError(403, 'Only workspace owners or admins can move a crew', undefined, 'forbidden');
+    }
+    for (const field of ['to_workspace_id', 'workspace_id', 'target_workspace_id']) {
+      if (body[field] !== undefined && String(body[field]).trim() !== workspace.id) {
+        throw new HttpError(400, `${field} does not match the path workspace`, undefined, 'workspace_mismatch');
+      }
+    }
+    if (body.to_workspace_slug !== undefined && String(body.to_workspace_slug).trim() !== workspace.slug) {
+      throw new HttpError(400, 'to_workspace_slug does not match the path workspace', undefined, 'workspace_mismatch');
+    }
+    if (isArchivedWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+    }
+
+    const fromRef = typeof body.from_workspace_id === 'string' ? body.from_workspace_id.trim() : '';
+    if (!fromRef) {
+      throw new HttpError(400, 'from_workspace_id is required', undefined, 'invalid_request');
+    }
+    const fromWs = await store.resolveWorkspace(fromRef);
+    if (!fromWs) throw new HttpError(404, 'Source workspace not found', undefined, 'not_found');
+    if (fromWs.id === workspace.id) {
+      throw new HttpError(400, 'Source and target workspaces must differ', undefined, 'same_workspace');
+    }
+    const memberA = await loadMembership(fromWs.id, auth.user.id);
+    if (!memberA) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdminRole(memberA.role)) {
+      throw new HttpError(403, 'Only workspace owners or admins can move a crew', undefined, 'forbidden');
+    }
+    if (isArchivedWorkspace(fromWs)) {
+      throw new HttpError(409, 'Source workspace is archived', undefined, 'workspace_archived');
+    }
+
+    const dryRun = body.dry_run === true;
+    if (!dryRun) {
+      const raw = body.confirm_slug ?? body.confirm;
+      if (typeof raw !== 'string' || !raw.trim()) {
+        throw new HttpError(400, 'Type the source workspace slug to confirm', undefined, 'confirm_slug_required');
+      }
+      if (raw.trim().toLowerCase() !== fromWs.slug) {
+        throw new HttpError(400, 'Typed slug does not match the source workspace', undefined, 'slug_mismatch');
+      }
+    }
+
+    const headerKey = typeof req.headers['idempotency-key'] === 'string'
+      ? req.headers['idempotency-key'].trim()
+      : '';
+    const bodyKey = typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : '';
+    if (headerKey && bodyKey && headerKey !== bodyKey) {
+      throw new HttpError(400, 'Idempotency-Key header and body idempotency_key differ', undefined, 'idempotency_conflict');
+    }
+    const idempotencyKey = headerKey || bodyKey || (dryRun ? null : newId('idem'));
+    const payload = {
+      from_workspace_id: fromWs.id,
+      to_workspace_id: workspace.id,
+      mode: 'move',
+      dry_run: dryRun,
+    };
+    const result = await callWorkforceTransfer({
+      actorUserId: auth.user.id,
+      actorEmail: auth.user.email,
+      fromWorkspaceId: fromWs.id,
+      toWorkspaceId: workspace.id,
+      mode: 'move',
+      payload,
+      idempotencyKey,
+      requestId: meta.requestId,
+    });
+
+    const moveCounts = (counts = {}) => ({
+      employees: counts.employees ?? 0,
+      teams: counts.teams ?? 0,
+      positions: counts.positions ?? 0,
+      edges: counts.reporting_edges ?? counts.edges ?? 0,
+    });
+    if (dryRun) {
+      sendJson(res, 200, {
+        dry_run: true,
+        mode: 'move',
+        from_workspace_id: result.from_workspace_id ?? fromWs.id,
+        to_workspace_id: result.to_workspace_id ?? workspace.id,
+        name: result.name ?? null,
+        counts: moveCounts(result.counts),
+        stayed: result.stayed ?? {
+          tasks: 0, goals: 0, action_items: 0, context_refs: 0, shared_agents: 0,
+        },
+        dangling_task_refs: result.dangling_task_refs ?? 0,
+        blockers: Array.isArray(result.blockers) ? result.blockers : [],
+        target: result.target ?? { has_org: false },
+      });
+      return;
+    }
+    sendJson(res, result.replayed ? 200 : 201, {
+      ...result,
+      counts: moveCounts(result.counts),
       workspace: workspaceOut(workspace, memberB.role),
       from_workspace: workspaceOut(fromWs, memberA.role),
     });
