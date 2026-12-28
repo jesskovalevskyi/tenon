@@ -63,6 +63,7 @@ import {
   newOidcState,
   newOidcNonce,
 } from './lib/oidc.mjs';
+import { signSpacesServiceToken, safeSpacesReturnPath } from './lib/spaces-sso.mjs';
 import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
   SERVICE_VERSION,
@@ -186,6 +187,16 @@ const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
 const TENON_URL = 'https://tenon.page';
 const CONTEXT4_URL = 'https://context4.tenon.page';
 const CREW_URL = 'https://crew.tenon.page';
+const SPACES_URL = (process.env.SPACES_PUBLIC_URL || 'https://spaces.tenon.page').replace(/\/+$/, '');
+const SPACES_SSO_KEY = process.env.SPACES_SSO_KEY || null;
+// Cutover flag for the members/invites pages (Spaces M0.3). Off keeps tenon.page's
+// legacy pages and writes; on redirects GET/HEAD to Spaces and freezes the tenon
+// write paths with 409 so Spaces is the single writer.
+const SPACES_MEMBERS_MODE = String(process.env.TENON_SPACES_MEMBERS || 'off').toLowerCase();
+if (!['on', 'off'].includes(SPACES_MEMBERS_MODE)) {
+  throw new Error(`TENON_SPACES_MEMBERS must be on or off (got ${SPACES_MEMBERS_MODE})`);
+}
+const SPACES_MEMBERS_ON = SPACES_MEMBERS_MODE === 'on';
 const TENON_CREW_URL = 'https://tenoncrew.com';
 const ENTERPRISE_EMAIL = 'viacheslav@kovalevskyi.com';
 const SERVICE_FOOTER_LINKS = `<a href="${TENON_CREW_URL}">Built by Tenon Crew</a>
@@ -4916,6 +4927,75 @@ async function renderInvitesPage(workspace, ctx) {
   `, ctx, { active: 'settings' });
 }
 
+// Short-lived handoff to spaces.tenon.page: only a Tenon session can mint an
+// sp1 token (aud=spaces, sub/email/name only). Spaces resolves memberships from
+// the shared workspace tree; no workspace or role claims travel in the token.
+async function handleSpacesAuth(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  rateLimitLogin(req);
+  const auth = await loadSessionAuth(req);
+  const redirectTo = safeSpacesReturnPath(url.searchParams.get('redirect_to'), '/');
+  if (!auth) {
+    const back = `/auth/spaces${redirectTo !== '/' ? `?redirect_to=${encodeURIComponent(redirectTo)}` : ''}`;
+    sendRedirect(res, `/login?redirect_to=${encodeURIComponent(back)}`, 303);
+    return;
+  }
+  if (!SPACES_SSO_KEY) {
+    sendHtml(res, 503, renderMessagePage('Spaces sign-in unavailable', 'Spaces SSO is not configured on this server.'));
+    return;
+  }
+  const token = signSpacesServiceToken({
+    sub: auth.user.google_sub || auth.user.id,
+    email: auth.user.email,
+    name: auth.user.name ?? null,
+  }, SPACES_SSO_KEY);
+  // SEC-05: the handoff is a POST form, not a GET redirect, so a crafted
+  // /auth/sso?token=... link cannot log a victim into the attacker's account.
+  // The form auto-submits; the button is the no-JS fallback.
+  const target = new URL('/auth/sso', SPACES_URL).toString();
+  const spacesOrigin = new URL(SPACES_URL).origin;
+  const script = "document.getElementById('spaces-sso-form').submit();";
+  const scriptHash = crypto.createHash('sha256').update(script, 'utf8').digest('base64');
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Continue to Spaces — Tenon</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main>
+  ${brandHeaderHtml()}
+  <h1>Continue to Spaces</h1>
+  <div class="card">
+    <p>Signing you in to Tenon Spaces…</p>
+    <form id="spaces-sso-form" method="post" action="${esc(target)}">
+      <input type="hidden" name="token" value="${esc(token)}">
+      <input type="hidden" name="redirect_to" value="${esc(redirectTo)}">
+      <button type="submit" class="btn primary">Continue to Spaces</button>
+    </form>
+    <noscript><p>JavaScript is off. Use the button above to continue.</p></noscript>
+  </div>
+</main>
+<script>${script}</script>
+</body>
+</html>`;
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('referrer-policy', 'no-referrer');
+  res.setHeader('content-security-policy', [
+    "default-src 'self'",
+    `script-src 'sha256-${scriptHash}'`,
+    "style-src 'unsafe-inline'",
+    "img-src 'self' data:",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    `form-action ${spacesOrigin}`,
+  ].join('; '));
+  sendHtml(res, 200, html);
+}
+
 async function handleGoogleStart(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
   rateLimitLogin(req);
@@ -4958,9 +5038,33 @@ async function handleGoogleStart(req, res, url) {
 
 // Claim every pending invite for an email. Used by the OIDC callback and by the
 // hosted root/chooser page so an already-signed-in invitee joins without re-login.
-async function claimPendingInvitesForEmail(req, { userId, email, now = nowIso() }) {
+async function claimPendingInvitesForEmail(req, { userId, email, sub = null, name = null, now = nowIso() }) {
   const normalized = String(email || '').trim().toLowerCase();
   if (!normalized) return;
+  if (SPACES_MEMBERS_ON) {
+    // Spaces owns invites and members; tenon.page proves the verified Google
+    // identity with a short-lived single-use sp1 token and makes no local write.
+    if (!SPACES_SSO_KEY) {
+      console.warn('[auth] TENON_SPACES_MEMBERS=on but SPACES_SSO_KEY is not set; skipping invite claim');
+      return;
+    }
+    if (!sub) return;
+    try {
+      const token = signSpacesServiceToken({ sub, email: normalized, name }, SPACES_SSO_KEY);
+      const response = await fetch(`${SPACES_URL}/api/invite-claims`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) {
+        console.warn(`[auth] Spaces invite claim returned ${response.status}`);
+      }
+    } catch (err) {
+      console.warn('[auth] Spaces invite claim failed:', err && err.message ? err.message : String(err));
+    }
+    return;
+  }
   const pending = await store.listPendingInvitesByEmail(normalized, { now });
   for (const inv of pending) {
     try {
@@ -5058,7 +5162,9 @@ async function handleGoogleCallback(req, res, url) {
     name: claims.name ?? null,
     now,
   });
-  await claimPendingInvitesForEmail(req, { userId: user.id, email, now });
+  await claimPendingInvitesForEmail(req, {
+    userId: user.id, email, sub: String(claims.sub), name: claims.name ?? null, now,
+  });
   const memberships = await store.listUserWorkspaces(user.id);
   let redirectTo = validateRedirectTo(stateRow.redirect_to || '/');
   if (memberships.length === 0) {
@@ -5392,6 +5498,38 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     member,
   };
   const ws = store.forWorkspace(workspace.id);
+
+  // Spaces owns workspace members and invites (outline §7). With the cutover flag
+  // on, the old tenon pages redirect to Spaces and the tenon write paths are frozen
+  // with 409 — no dual write. The legacy code below stays for rollback until M0.6.
+  if (SPACES_MEMBERS_ON && seg[2] === 'settings' && seg[3] === 'members') {
+    const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/members`;
+    if (method === 'GET' || method === 'HEAD') {
+      sendRedirect(res, target, 303);
+      return;
+    }
+    res.setHeader('location', target);
+    sendHtml(res, 409, renderMessagePage(
+      'Members moved to Spaces',
+      'Workspace members and invites are managed in Spaces now.',
+      { link: target, linkLabel: 'Open members in Spaces' },
+    ));
+    return;
+  }
+  if (SPACES_MEMBERS_ON && seg[2] === 'invites') {
+    const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/members`;
+    if (method === 'GET' || method === 'HEAD') {
+      sendRedirect(res, target, 303);
+      return;
+    }
+    res.setHeader('location', target);
+    sendHtml(res, 409, renderMessagePage(
+      'Invites moved to Spaces',
+      'Workspace members and invites are managed in Spaces now.',
+      { link: target, linkLabel: 'Open members in Spaces' },
+    ));
+    return;
+  }
 
   // /w/:slug/ and /w/:slug
   if (seg.length === 2) {
@@ -5971,6 +6109,10 @@ async function handleHosted(req, res, url, seg, method) {
     await handleGoogleStart(req, res, url);
     return;
   }
+  if (seg.length === 2 && seg[0] === 'auth' && seg[1] === 'spaces') {
+    await handleSpacesAuth(req, res, url);
+    return;
+  }
   if (seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'callback' && seg.length === 3) {
     await handleGoogleCallback(req, res, url);
     return;
@@ -6025,7 +6167,13 @@ async function handleHosted(req, res, url, seg, method) {
     // Only the root/chooser page checks for new invites: the Firestore lookup is a
     // collection-group query, too costly for every workspace request.
     if (method === 'GET') {
-      await claimPendingInvitesForEmail(req, { userId: auth.user.id, email: auth.user.email, now: nowIso() });
+      await claimPendingInvitesForEmail(req, {
+        userId: auth.user.id,
+        email: auth.user.email,
+        sub: auth.user.google_sub || null,
+        name: auth.user.name ?? null,
+        now: nowIso(),
+      });
     }
     const memberships = await store.listUserWorkspaces(auth.user.id);
     if (memberships.length === 0) {
