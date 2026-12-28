@@ -193,6 +193,35 @@ test('seeded org renders in the UI (chart, team roster, employee page, forms)', 
   assert.equal(missing.status, 404);
 });
 
+test('org page nav links to the agent skill and shows the Connect an agent callout', async () => {
+  const org = await getPage('/');
+  assert.equal(org.status, 200);
+
+  const header = (org.text.match(/<header class="site-header">[\s\S]*?<\/header>/) || [''])[0];
+  const nav = (header.match(/<nav class="site-tabs" aria-label="Primary">[\s\S]*?<\/nav>/) || [''])[0];
+  assert.ok(nav, 'org page should render the site-tabs nav');
+  assert.match(nav, /<a href="\/skill\.md">Connect an agent<\/a>/);
+  // Local mode hides Keys (no key-management role), but Connect an agent is always shown.
+  assert.ok(!nav.includes('href="/keys"'), 'local nav should not show Keys');
+  assert.ok(nav.indexOf('Connect an agent') > nav.indexOf('Org chart'));
+
+  const callout = (org.text.match(/<section class="onboarding-callout"[\s\S]*?<\/section>/) || [''])[0];
+  assert.ok(callout, 'org page should render the onboarding callout');
+  assert.match(callout, /aria-labelledby="connect-agent-heading"/);
+  assert.match(callout, /<h2 id="connect-agent-heading">Connect an agent<\/h2>/);
+  const list = (callout.match(/<ol>[\s\S]*?<\/ol>/) || [''])[0];
+  assert.equal((list.match(/<li>/g) || []).length, 3);
+  assert.equal((list.match(/<a href="\/skill\.md">/g) || []).length, 2);
+  assert.match(list, /<a href="\/keys">Create a workspace key<\/a>/);
+  assert.match(list, /owner or admin only/i);
+  assert.match(list, /https:\/\/crew\.tenon\.page\/mcp/);
+  assert.ok(org.text.indexOf('class="sub"') < org.text.indexOf('class="onboarding-callout"'));
+  assert.ok(org.text.indexOf('class="onboarding-callout"') < org.text.indexOf('class="stats"'));
+
+  assert.match(org.text, /<footer>[\s\S]*?<a href="\/skill\.md">Agent skill<\/a>[\s\S]*?<\/footer>/);
+  assert.match(org.text, /@media \(max-width: 767px\) \{[\s\S]*?\.site-tabs a \{[^}]*min-height: 44px;[^}]*\}/);
+});
+
 test('create position and draft agent through the API, validation, and team lifecycle', async () => {
   const pos = await api('POST', '/api/positions', {
     team_id: 'team_delivery',

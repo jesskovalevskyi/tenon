@@ -2154,6 +2154,11 @@ a { color: #1d4ed8; }
 .site-tabs a { display: inline-block; padding: 7px 10px; border-radius: 8px; border-bottom: 3px solid transparent; color: #475569; font-size: .9rem; font-weight: 600; text-decoration: none; }
 .site-tabs a:hover { color: #0F172A; background: #eef2f7; }
 .site-tabs a[aria-current="page"] { color: #0F172A; background: #fff; border-bottom-color: #F5A524; }
+.onboarding-callout { background: #f8fafc; border: 1px solid #dbe3ee; border-radius: 12px; padding: 12px 14px; margin: 0 0 14px; overflow-wrap: anywhere; }
+.onboarding-callout h2 { margin: 0 0 6px; }
+.onboarding-callout ol { margin: 0; padding-left: 20px; }
+.onboarding-callout li { margin: 4px 0; }
+.onboarding-callout code { overflow-wrap: anywhere; }
 .auth-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
 .products-menu { position: relative; }
 .products-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 7px 10px; border-radius: 8px; font: inherit; font-size: .9rem; font-weight: 600; color: #475569; cursor: pointer; list-style: none; white-space: nowrap; }
@@ -2285,6 +2290,8 @@ footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #e5e7eb; col
 @media (max-width: 640px) { body { padding: 10px; } .site-user { margin-left: 0; width: 100%; } }
 @media (max-width: 767px) {
   .products-list { position: fixed; left: 16px; right: auto; top: auto; margin-top: 6px; min-width: 0; width: min(12rem, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
+  .site-tabs a { display: inline-flex; align-items: center; min-height: 44px; padding: 8px 10px; }
+  .onboarding-callout { padding: 10px 12px; }
 }
 `;
 
@@ -2355,6 +2362,7 @@ function navHtml({ base = '', active = '', ctx = {} }) {
       ${canWrite ? link(`${base}/employees/new`, 'New agent', 'employee-new') : ''}
       ${canWrite ? link(`${base}/positions/new`, 'New position', 'position-new') : ''}
       ${canManageKeys ? link(`${base}/keys`, 'Keys', 'keys') : ''}
+      ${link('/skill.md', 'Connect an agent', 'skill')}
     </nav>
     ${productsMenuHtml()}
     ${user}
@@ -2874,10 +2882,20 @@ async function renderOrgPage(wf, workspace, ctx, url) {
     ? `<h2>Unassigned</h2><ul>${chart.unassigned_employees.map((e) => `<li><a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(e.id)}">${esc(e.display_name)}</a> <span class="meta">${esc(e.title || '')}</span></li>`).join('')}</ul>`
     : '';
 
+  const callout = `<section class="onboarding-callout" aria-labelledby="connect-agent-heading">
+    <h2 id="connect-agent-heading">Connect an agent</h2>
+    <ol>
+      <li><a href="/skill.md">Read the agent skill</a> — how an agent works with Crew.</li>
+      <li><a href="${esc(ctx.base || '')}/keys">Create a workspace key</a> — owner or admin only.</li>
+      <li><a href="/skill.md">Add the MCP config</a> — point your agent at <code>https://crew.tenon.page/mcp</code>.</li>
+    </ol>
+  </section>`;
+
   const body = `
   <h1>${esc(chart.org ? chart.org.name : workspace.name)}</h1>
   <div class="sub">Org chart and agent registry. Metadata only: Workforce does not run agents or hold keys.</div>
   ${alerts}
+  ${callout}
   ${stats}
   <h2 id="org-chart-heading">Org chart</h2>
   ${renderOrgGraph(chart, { base: ctx.base || '', canWrite: ctx.canWrite !== false })}
