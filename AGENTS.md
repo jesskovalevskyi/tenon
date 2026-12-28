@@ -13,7 +13,7 @@ Tenon serves MCP over **Streamable HTTP** at `POST /mcp` (`https://api.tenon.pag
 
 - **Auth:** same workspace bearer key as the REST API (`Authorization: Bearer tnn_...`). Hosted requests without a valid key return `401` with `WWW-Authenticate: Bearer`. Every tool is scoped to the key's workspace; ids from another workspace return `404` (`isError: true` on the tool result). Local `TENON_AUTH=off` needs no key, like the REST API.
 - **Writes** are attributed to `key:<prefix>`; a body `actor` does not override it. Rate limits match REST.
-- **Tools** map 1:1 onto the REST handlers: `list_goals`, `get_goal`, `list_tasks`, `get_task`, `create_task`, `patch_task`, `transition_task`, `list_queue`, `create_action_item` (provide `task_id`, or the Misc `goal_id` for the one-call flow), `answer_action_item`, `defer_action_item`, `drop_action_item`, `post_heartbeat`, `list_events`.
+- **Tools** map 1:1 onto the REST handlers: `list_goals`, `get_goal`, `create_goal`, `patch_goal`, `list_tasks`, `get_task`, `create_task` (accepts `priority`), `patch_task` (accepts `priority`), `transition_task`, `list_queue`, `create_action_item` (provide `task_id`, or the Misc `goal_id` for the one-call flow), `answer_action_item`, `defer_action_item`, `drop_action_item`, `post_heartbeat`, `list_events`.
 - A successful `tools/call` returns the payload as JSON in `content[0].text` and `structuredContent`. Tool errors return `isError: true` with `HTTP <status>: <message>` and `structuredContent: {error, status, details?, code?}`.
 
 Example client config:
@@ -34,9 +34,11 @@ The REST API below remains supported for heartbeat cron jobs and existing agents
 
 ## The model
 
-- **Goal** — a long-running outcome (`title`, `outcome`, `status_note`, `next_steps` (optional, max 240 chars), `context_ref` (optional Context4 pointer `<login>/<context_id>`, max 200 chars), `state` `active|paused|done|dropped`, `owner_agent`, `target_date`).
-- **Task** — an outcome you own (`title`, `outcome`, `acceptance`, `state`, `project`, `goal_id`, `owner_agent`, `next_check_at`, `needs_by`, `last_checked_at`, `condition`, `timeout_at`, `links`, `action_item_id`).
+- **Goal** — a long-running outcome (`title`, `outcome`, `status_note`, `next_steps` (optional, max 240 chars), `context_ref` (optional Context4 pointer `<login>/<context_id>`, max 200 chars), `state` `active|paused|done|dropped`, `owner_agent`, `target_date`, `priority` `high|medium|low`, default `medium`).
+- **Task** — an outcome you own (`title`, `outcome`, `acceptance`, `state`, `project`, `goal_id`, `owner_agent`, `priority` `high|medium|low`, default `medium`, `next_check_at`, `needs_by`, `last_checked_at`, `condition`, `timeout_at`, `links`, `action_item_id`).
 - **Action item** — the one thing blocking a task on the human (`headline`, `question`, `context`, `kind` `decision|action|info`, `options` up to 4, `recommendation`, `needs_by`, `if_missed`, `links`, `status` `open|deferred|answered|dropped`, `answer`, `answer_option`, `answer_note`, `answered_at`, `answered_by`, `deferred_until`, `drop_reason`).
+
+Goals and tasks carry `priority` (`high`, `medium`, `low`; default `medium`; existing rows without it read as `medium`). Goal lists sort Misc last, then priority (`high`→`medium`→`low`), `target_date` (missing last), then `created_at`. Task lists sort priority, then `needs_by` (missing last), then `created_at`. The action-item queue is unchanged: overdue first, then `needs_by`.
 
 A task is in exactly one state:
 
@@ -66,11 +68,14 @@ Read active goals, your open tasks, then the queue. A task is due when `next_che
 curl -s -X POST $TENON/api/tasks -H 'content-type: application/json' -d '{
   "title":"Draft the onboarding doc","goal_id":"goal_xxxxxxxxxxxx",
   "acceptance":"Doc landed and verified against the live API","owner_agent":"my-agent",
+  "priority":"high",
   "state":"scheduled","next_check_at":"2026-12-22T09:00:00Z",
   "needs_by":"2026-12-23T17:00:00Z"}'
 ```
 
-**3. Advance a task.** Do the work, then update fields with `PATCH /api/tasks/:id` (`next_check_at`, `last_checked_at`, `condition`, `timeout_at`, `links`, `acceptance`, `title`, `outcome`, `project`, `goal_id`, `owner_agent`, `needs_by`) and move state with `POST /api/tasks/:id/transition`:
+`priority` is optional on create and defaults to `medium`. Valid values are `high`, `medium`, `low`; any other value (including `null`) is a `400`.
+
+**3. Advance a task.** Do the work, then update fields with `PATCH /api/tasks/:id` (`next_check_at`, `last_checked_at`, `condition`, `timeout_at`, `links`, `acceptance`, `title`, `outcome`, `project`, `goal_id`, `owner_agent`, `needs_by`, `priority`) and move state with `POST /api/tasks/:id/transition`:
 ```bash
 curl -s -X PATCH $TENON/api/tasks/tsk_xxxxxxxxxxxx -H 'content-type: application/json' \
   -d '{"next_check_at":"2026-12-23T09:00:00Z","links":["https://example.com/artifact"],"actor":"my-agent"}'
@@ -146,18 +151,18 @@ curl -s -X POST $TENON/api/heartbeat -H 'content-type: application/json' -d '{
 | GET | `/goals/:id` | — | Goal detail page (HTML; In progress rows with controls, Closed groups, tasks) |
 | GET | `/health` | — | Liveness, last heartbeat, stale flag, counts |
 | POST | `/mcp` | MCP JSON-RPC 2.0 (Streamable HTTP, stateless) | MCP response; hosted bearer key required; `GET /mcp` is `405` |
-| GET | `/api/goals` | — | `{goals, count}`; each goal has `counts` and open `blocked` items |
-| POST | `/api/goals` | `title`*, `outcome`*, `status_note`, `next_steps`, `context_ref`, `state`, `owner_agent`, `target_date` | 201 `{goal}` |
+| GET | `/api/goals` | — | `{goals, count}`; each goal has `counts` and open `blocked` items; sorted Misc last, then priority (`high`→`medium`→`low`), `target_date` (missing last), `created_at` |
+| POST | `/api/goals` | `title`*, `outcome`*, `status_note`, `next_steps`, `context_ref`, `state`, `owner_agent`, `target_date`, `priority` (default `medium`) | 201 `{goal}` |
 | GET | `/api/goals/:id` | — | `{goal, counts, blocked, tasks, action_items, history}` |
-| PATCH | `/api/goals/:id` | Any of `title`, `outcome`, `status_note`, `next_steps`, `context_ref`, `owner_agent`, `target_date`, `state` | `{goal}` |
-| GET | `/api/tasks` | `?state=&project=&goal_id=&q=` | `{tasks, count}` |
-| POST | `/api/tasks` | `title`*, `outcome`, `acceptance`, `state` (default `scheduled`), `project`, `goal_id`, `owner_agent`, `next_check_at` (defaults to now when `scheduled`), `condition`, `timeout_at`, `needs_by`, `links`, `created_by` | 201 `{task}` |
+| PATCH | `/api/goals/:id` | Any of `title`, `outcome`, `status_note`, `next_steps`, `context_ref`, `owner_agent`, `target_date`, `state`, `priority` | `{goal}` |
+| GET | `/api/tasks` | `?state=&project=&goal_id=&q=` | `{tasks, count}`; sorted priority (`high`→`medium`→`low`), `needs_by` (missing last), `created_at` |
+| POST | `/api/tasks` | `title`*, `outcome`, `acceptance`, `state` (default `scheduled`), `project`, `goal_id`, `owner_agent`, `priority` (default `medium`), `next_check_at` (defaults to now when `scheduled`), `condition`, `timeout_at`, `needs_by`, `links`, `created_by` | 201 `{task}` |
 | GET | `/api/tasks/:id` | — | `{task, action_items, history}` |
-| PATCH | `/api/tasks/:id` | `title`, `outcome`, `acceptance`, `project`, `goal_id`, `owner_agent`, `next_check_at` (cannot be cleared while `scheduled`), `last_checked_at`, `condition`, `timeout_at`, `needs_by`, `links`, `actor` (do not set `action_item_id`) | `{task}` |
+| PATCH | `/api/tasks/:id` | `title`, `outcome`, `acceptance`, `project`, `goal_id`, `owner_agent`, `priority`, `next_check_at` (cannot be cleared while `scheduled`), `last_checked_at`, `condition`, `timeout_at`, `needs_by`, `links`, `actor` (do not set `action_item_id`) | `{task}` |
 | POST | `/api/tasks/:id/transition` | `state`* (or `to`), `reason`, `evidence`, `actor` | `{task}`; 409 illegal transition; 400 missing/empty evidence for `done`; 409 `blocked_on_owner` without an open action item |
 | GET | `/api/tasks/:id/action-items` | — | `{action_items, count}` |
 | POST | `/api/tasks/:id/action-items` | `headline`*, `question`*, `kind`, `context`, `options`, `recommendation`, `needs_by`, `if_missed`, `amount`, `links`, `dedupe_key`, `blocking_event_id`, `source`, `actor` | 201 `{action_item, task}`; 200 `{action_item, deduped:true}` on repeat; 409 if one is open |
-| GET | `/api/queue` | `?project=&filter=all\|today\|overdue` | `{items, count, heartbeat}`; open items only, overdue first then `needs_by` |
+| GET | `/api/queue` | `?project=&filter=all\|today\|overdue` | `{items, count, heartbeat}`; open items only, overdue first then `needs_by` (queue order is unchanged by priority) |
 | POST | `/api/action-items/:id/answer` | By kind: `decision` -> `option` (key or legacy label) or free-text `answer`; `action` -> `answer` is `done` when omitted, or a reply text (<= 4000 chars) asking the agent to do something first (a present answer that is blank after trim is 400), optional `note`; `info` -> `answer`* (non-empty, <= 4000 chars). Optional `actor`/`answered_by` | `{action_item, task}`; 400 invalid/empty/unknown option, 409 already answered/dropped |
 | POST | `/api/action-items/:id/defer` | `until`* (ISO time) | `{action_item}`; 409 already answered/dropped |
 | POST | `/api/action-items/:id/drop` | `reason`* | `{action_item, task}`; 409 already answered/dropped |

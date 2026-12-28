@@ -69,6 +69,7 @@ import {
   STATES,
   GOAL_STATES,
   ACTION_ITEM_KINDS,
+  DEFAULT_PRIORITY,
   TRANSITIONS,
   TERMINAL_STATES,
   IN_PROGRESS_STATE_SET,
@@ -91,6 +92,7 @@ import {
   optionalArray,
   optionalNumber,
   optionalDate,
+  optionalPriority,
   optionalParentId,
   nonNegativeInt,
   goalOut,
@@ -2985,12 +2987,13 @@ async function handleCreateGoal(ws, body) {
   }
   const ownerAgent = optionalString(body, 'owner_agent', 300);
   const targetDate = optionalDate(body, 'target_date');
+  const priority = optionalPriority(body) ?? DEFAULT_PRIORITY;
   const id = newId('goal');
   const now = nowIso();
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
   const row = await ws.createGoal({
     id, title, outcome, status_note: statusNote, next_steps: nextSteps, context_ref: contextRef, state,
-    owner_agent: ownerAgent, target_date: targetDate, actor, now,
+    owner_agent: ownerAgent, target_date: targetDate, priority, actor, now,
   });
   return { goal: await goalWithRollup(ws, row) };
 }
@@ -3026,6 +3029,7 @@ async function handlePatchGoal(ws, id, body) {
   if (body.context_ref !== undefined) set.context_ref = optionalContextRef(body, 'context_ref');
   if (body.owner_agent !== undefined) set.owner_agent = optionalString(body, 'owner_agent', 300);
   if (body.target_date !== undefined) set.target_date = optionalDate(body, 'target_date');
+  if (body.priority !== undefined) set.priority = optionalPriority(body);
   if (body.state !== undefined) {
     if (!GOAL_STATES.includes(body.state)) {
       throw new HttpError(400, `state must be one of: ${GOAL_STATES.join(', ')}`);
@@ -3085,6 +3089,7 @@ async function handleCreateTask(ws, body) {
   const condition = body.condition === undefined ? null : jsonText(body.condition);
   const links = optionalArray(body, 'links');
   const createdBy = optionalString(body, 'created_by') || 'api';
+  const priority = optionalPriority(body) ?? DEFAULT_PRIORITY;
   const row = await ws.createTask({
     id,
     fields: {
@@ -3098,6 +3103,7 @@ async function handleCreateTask(ws, body) {
       goal_id_provided: body.goal_id !== undefined,
       project_provided: body.project !== undefined,
       owner_agent: optionalString(body, 'owner_agent'),
+      priority,
       next_check_at: nextCheckAt,
       condition,
       timeout_at: toIso(body.timeout_at, 'timeout_at'),
@@ -3156,6 +3162,7 @@ async function handlePatchTask(ws, id, body) {
     add('parent_id', optionalParentId(body));
   }
   if (body.owner_agent !== undefined) add('owner_agent', optionalString(body, 'owner_agent'));
+  if (body.priority !== undefined) add('priority', optionalPriority(body));
   if (body.next_check_at !== undefined) {
     const nextCheckAt = toIso(body.next_check_at, 'next_check_at');
     if (row.state === 'scheduled' && !nextCheckAt) {
@@ -5928,6 +5935,11 @@ function mcpToolHandlers(ws, actorOverride) {
   return {
     list_goals: (args) => handleListGoals(ws, mcpQueryUrl({ system: args.system })),
     get_goal: (args) => handleGetGoal(ws, args.id),
+    create_goal: (args) => handleCreateGoal(ws, mcpApiBody(args, actorOverride)),
+    patch_goal: (args) => {
+      const { id, ...rest } = args;
+      return handlePatchGoal(ws, id, mcpApiBody(rest, actorOverride));
+    },
     list_tasks: (args) => handleListTasks(ws, mcpQueryUrl({
       state: args.state,
       project: args.project,
