@@ -60,8 +60,11 @@ Date: 2026-12-22. Source review: `security/reviews/tenon-hosted-pentest-2026-12-
 ## Supply chain (T14)
 
 - `Dockerfile` pins `node:24-alpine@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f`.
-- The runtime image copies only `server.mjs`, `lib/`, and `docs/` — `scripts/` is not in
-  the production image (and is excluded from the build context).
+- The Tenon runtime image copies only `server.mjs`, `lib/`, `docs/`, `assets/`, and
+  `skills/`; it does not copy `scripts/`. `Dockerfile.workforce` (the local Crew image)
+  copies only `scripts/seed-workforce.mjs` so the seed command works inside the container.
+  `scripts/` stays in the Docker build context (it is not excluded by `.dockerignore`)
+  because that file is needed; no other script is copied into either image.
 - `npm ci --omit=dev --ignore-scripts` installs from the lockfile without lifecycle scripts.
 - **Vulnerability scan evidence (2026-12-22):** `npm audit --omit=dev` reported 0 known
   vulnerabilities for `openid-client@6.9.1` and `@google-cloud/firestore@9.4.1` (also

@@ -27,19 +27,53 @@ delegation plus workspace keys).
 
 ## Run locally
 
-Node 24. Auth-off SQLite mode needs no npm dependencies.
+Two paths: Docker (one command) or Node 24 directly. Auth-off SQLite mode needs no npm
+dependencies.
+
+### Docker (one command)
 
 ```bash
-WORKFORCE_DEV_INSECURE=1 WORKFORCE_DB=./workforce.sqlite PORT=18800 \
+git clone https://github.com/jesskovalevskyi/tenon.git && cd tenon
+docker compose up -d --build workforce
+docker compose exec workforce node scripts/seed-workforce.mjs --db /data/workforce.sqlite --reset
+```
+
+Open `http://127.0.0.1:18880/` (health: `http://127.0.0.1:18880/health`). The compose
+host port is 18880, mapped to container port 18800.
+
+```bash
+docker compose logs -f workforce
+docker compose down        # add -v to also remove the workforce-data volume
+```
+
+The `workforce` compose service builds `Dockerfile.workforce` (which keeps
+`NODE_ENV=production`) and runs with exactly:
+
+- `WORKFORCE_AUTH=off`, `WORKFORCE_DEV_INSECURE=1`, `WORKFORCE_LOCAL_CONTAINER=1`
+- `HOST=0.0.0.0`, `PORT=18800`, `WORKFORCE_DB=/data/workforce.sqlite`
+- volume `workforce-data:/data`, published on `127.0.0.1:18880:18800` only (host 18880
+  -> container 18800)
+
+**Local-only:** auth is off and the port is published on loopback only. Do not expose this
+service to a network or the internet; use `WORKFORCE_AUTH=google` for anything shared.
+
+### Node
+
+```bash
+WORKFORCE_DEV_INSECURE=1 WORKFORCE_DB=./workforce.sqlite PORT=18880 \
   node workforce/server.mjs
 
-# In another shell: seed the 6-agent fixture, then open http://127.0.0.1:18800/
+# In another shell: seed the 6-agent fixture, then open http://127.0.0.1:18880/
 node scripts/seed-workforce.mjs --db ./workforce.sqlite --reset
 ```
 
 `WORKFORCE_AUTH=off` is local development only. It refuses to start when hosted indicators
 (`K_SERVICE`, `WORKFORCE_SURFACE`, `NODE_ENV=production`) are present, and requires
-`WORKFORCE_DEV_INSECURE=1`. Firestore auth-off is loopback-only.
+`WORKFORCE_DEV_INSECURE=1`. The one exception is `WORKFORCE_LOCAL_CONTAINER=1` (set by the
+local compose service, where the image keeps `NODE_ENV=production`): it excludes
+`NODE_ENV=production` from the hosted indicators only when `K_SERVICE` and
+`WORKFORCE_SURFACE` are absent. Cloud Run (`K_SERVICE`) and an explicit `WORKFORCE_SURFACE`
+still refuse auth-off even with the opt-in. Firestore auth-off is loopback-only.
 
 ### Environment
 
@@ -53,6 +87,8 @@ node scripts/seed-workforce.mjs --db ./workforce.sqlite --reset
 | `WORKFORCE_FIRESTORE_DATABASE` | `(default)` | Named Firestore database. |
 | `WORKFORCE_DEFAULT_WORKSPACE` | `wf_default` | Auth-off workspace id. |
 | `WORKFORCE_AUTH` | `off` | `off` or `google`. |
+| `WORKFORCE_DEV_INSECURE` | — | `1` required for `WORKFORCE_AUTH=off`. |
+| `WORKFORCE_LOCAL_CONTAINER` | — | `1` allows auth-off with `NODE_ENV=production` in the local container; only when `K_SERVICE` and `WORKFORCE_SURFACE` are absent. |
 | `WORKFORCE_SURFACE` | `all` | `all`, `api`, or `ui`. |
 | `WORKFORCE_GOOGLE_CLIENT_ID` / `WORKFORCE_GOOGLE_CLIENT_SECRET` | — | Google OIDC client (hosted UI). |
 | `WORKFORCE_SESSION_SECRET` | — | Signs the host-only session cookie. |

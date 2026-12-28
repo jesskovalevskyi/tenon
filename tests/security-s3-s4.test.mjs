@@ -184,8 +184,15 @@ test('Dockerfile pins base digest, drops scripts, installs without lifecycle scr
   assert.doesNotMatch(dockerfile, /COPY\s+scripts/);
   assert.match(dockerfile, /npm ci --omit=dev --ignore-scripts/);
   const dockerignore = fs.readFileSync(path.join(ROOT, '.dockerignore'), 'utf8');
-  assert.match(dockerignore, /^scripts$/m);
+  // scripts/ is excluded from the main image by omission from its Dockerfile, not by
+  // .dockerignore: Dockerfile.workforce copies only the seed script for local seeding.
+  assert.doesNotMatch(dockerignore, /^scripts\/?$/m);
+  const workforceDockerfile = fs.readFileSync(path.join(ROOT, 'Dockerfile.workforce'), 'utf8');
+  assert.match(workforceDockerfile, /^COPY\s+scripts\/seed-workforce\.mjs\s+\.\/scripts\/seed-workforce\.mjs\s*$/m);
+  assert.doesNotMatch(workforceDockerfile, /^COPY\s+scripts\s+\.\/scripts\s*$/m);
   const securityDoc = fs.readFileSync(path.join(ROOT, 'docs/security.md'), 'utf8');
+  assert.doesNotMatch(securityDoc, /excluded from the build context/i);
+  assert.match(securityDoc, /scripts\/seed-workforce\.mjs/);
   assert.match(securityDoc, /npm audit --omit=dev/);
   assert.match(securityDoc, /0 known/);
   assert.match(securityDoc, /tenon-session-secret/);

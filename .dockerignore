@@ -18,4 +18,3 @@ backups/
 *.log
 migration/
 nas-export*
-scripts
