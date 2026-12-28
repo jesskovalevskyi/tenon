@@ -58,6 +58,7 @@ import {
   renderWorkspacesPage,
   renderCreateWorkspacePage,
   renderSettingsPage,
+  renderMembersPage,
   renderMessagePage,
 } from '../spaces/ui.mjs';
 import { createSqliteSpacesStore } from '../lib/spaces-store-sqlite.mjs';
@@ -1355,6 +1356,239 @@ async function handleSettings(req, res, url, seg, auth) {
   sendRedirect(res, `/w/${encodeURIComponent(updated.workspace.slug)}/settings?flash=renamed`, 303);
 }
 
+async function membersPageData(workspace, member) {
+  const now = nowIso();
+  const rows = await store.listMembers(workspace.id);
+  const rank = { owner: 0, admin: 1, member: 2 };
+  const members = rows
+    .map((row) => memberOut(row, { email: row.email ?? null, name: row.name ?? null }))
+    .sort((a, b) => {
+      const ra = a.role === null ? 9 : rank[a.role];
+      const rb = b.role === null ? 9 : rank[b.role];
+      if (ra !== rb) return ra - rb;
+      return String(a.email || a.user_id).localeCompare(String(b.email || b.user_id));
+    });
+  let invites = [];
+  if (isAdminRole(member.role)) {
+    const inviteRows = await store.listInvites(workspace.id, { now });
+    invites = inviteRows.map((row) => inviteOut(row, { now }));
+  }
+  return { members, invites };
+}
+
+async function renderMembersHtml({
+  auth,
+  workspace,
+  member,
+  flash = '',
+  values = null,
+  error = null,
+  errorCode = null,
+  status = null,
+  fieldErrors = {},
+}) {
+  const data = await membersPageData(workspace, member);
+  const inviteLink = `${PUBLIC_URL}/login?redirect_to=${encodeURIComponent(`/w/${workspace.slug}/members`)}`;
+  return renderMembersPage({
+    ctx: pageCtx(auth),
+    workspace: { ...workspace, role: member.role },
+    viewerRole: member.role,
+    members: data.members,
+    invites: data.invites,
+    inviteLink,
+    values,
+    error,
+    errorCode,
+    status,
+    fieldErrors,
+    flash,
+  });
+}
+
+async function handleMembers(req, res, url, seg, auth) {
+  if (!auth) {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+    sendHtml(res, 401, messagePage({
+      title: 'Session expired',
+      message: 'Sign in again to manage workspace members.',
+      link: '/login',
+      linkLabel: 'Sign in',
+    }));
+    return;
+  }
+  const workspace = await store.resolveWorkspace(seg[1]);
+  if (!workspace) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That workspace does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (!member) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That page does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  if ((req.method === 'GET' || req.method === 'HEAD') && workspace.slug !== seg[1]) {
+    sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/members${url.search || ''}`, 303);
+    return;
+  }
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    const html = await renderMembersHtml({ auth, workspace, member, flash: flashFrom(url) });
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+    sendHtml(res, 200, html);
+    return;
+  }
+  if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  checkSameOrigin(req);
+  const form = await readFormBody(req);
+  if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  if (!isAdminRole(member.role)) {
+    sendHtml(res, 403, messagePage({
+      title: 'Forbidden',
+      message: 'Only workspace owners or admins can manage members and invites.',
+      ctx: pageCtx(auth),
+      link: `/w/${encodeURIComponent(workspace.slug)}/members`,
+      linkLabel: 'Back to members',
+    }));
+    return;
+  }
+  if (isArchivedWorkspace(workspace)) {
+    const html = await renderMembersHtml({
+      auth,
+      workspace,
+      member,
+      error: 'This workspace is archived. Restore it before making changes.',
+      errorCode: 'workspace_archived',
+      status: 409,
+    });
+    sendHtml(res, 409, html);
+    return;
+  }
+  const meta = requestMeta(req, res);
+  const actor = auth.user.email || auth.user.id;
+  const slug = workspace.slug;
+  const inviteValues = { email: String(form.email ?? ''), role: String(form.role ?? 'member') };
+  const renderError = async (err, { values = null } = {}) => {
+    if (!(err instanceof HttpError)) return false;
+    if (err.status === 404) {
+      sendHtml(res, 404, messagePage({
+        title: 'Not found',
+        message: 'That member or invite does not exist.',
+        ctx: pageCtx(auth),
+        link: `/w/${encodeURIComponent(slug)}/members`,
+        linkLabel: 'Back to members',
+      }));
+      return true;
+    }
+    if ([400, 403, 409, 429].includes(err.status)) {
+      const html = await renderMembersHtml({
+        auth,
+        workspace,
+        member,
+        values,
+        error: err.message,
+        errorCode: err.code || null,
+        status: err.status,
+      });
+      sendHtml(res, err.status, html);
+      return true;
+    }
+    return false;
+  };
+  try {
+    if (seg.length === 4 && seg[2] === 'members' && seg[3] === 'invites') {
+      const norm = normalizeInviteCreate(inviteValues);
+      if (!canGrantRole(member.role, norm.role)) {
+        throw new HttpError(403, 'Only workspace owners can grant the owner role', undefined, 'forbidden');
+      }
+      const inviteLimit = await store.hitRateLimit({
+        key: `invite-create:user:${auth.user.id}`,
+        windowMs: 60_000,
+        max: 20,
+        now: nowIso(),
+      });
+      if (!inviteLimit.allowed) {
+        res.setHeader('retry-after', String(inviteLimit.retryAfter));
+        throw new HttpError(429, 'Too many invites created', { retry_after: inviteLimit.retryAfter }, 'rate_limited');
+      }
+      await store.createInvite({
+        workspaceId: workspace.id,
+        id: newId('inv'),
+        email: norm.email,
+        role: norm.role,
+        invitedBy: actor,
+        now: nowIso(),
+        actor,
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+      });
+      sendRedirect(res, `/w/${encodeURIComponent(slug)}/members?flash=invite_created`, 303);
+      return;
+    }
+    if (seg.length === 6 && seg[2] === 'members' && seg[3] === 'invites' && seg[5] === 'revoke') {
+      await store.revokeInvite(workspace.id, seg[4], {
+        now: nowIso(),
+        actor,
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+      });
+      sendRedirect(res, `/w/${encodeURIComponent(slug)}/members?flash=invite_revoked`, 303);
+      return;
+    }
+    if (seg.length === 5 && seg[2] === 'members' && seg[4] === 'role') {
+      const norm = normalizeMemberRoleUpdate({ role: form.role });
+      if (norm.role === 'owner' && !canGrantRole(member.role, 'owner')) {
+        throw new HttpError(403, 'Only workspace owners can grant the owner role', undefined, 'forbidden');
+      }
+      await store.setMemberRole(workspace.id, seg[3], {
+        role: norm.role,
+        actorUserId: auth.user.id,
+        actor,
+        now: nowIso(),
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+      });
+      sendRedirect(res, `/w/${encodeURIComponent(slug)}/members?flash=role_updated`, 303);
+      return;
+    }
+    if (seg.length === 5 && seg[2] === 'members' && seg[4] === 'remove') {
+      await store.removeMember(workspace.id, seg[3], {
+        actorUserId: auth.user.id,
+        actor,
+        now: nowIso(),
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+      });
+      sendRedirect(res, `/w/${encodeURIComponent(slug)}/members?flash=member_removed`, 303);
+      return;
+    }
+    throw new HttpError(404, 'Not found');
+  } catch (err) {
+    const isInviteCreate = seg.length === 4 && seg[2] === 'members' && seg[3] === 'invites';
+    if (await renderError(err, { values: isInviteCreate ? inviteValues : null })) return;
+    throw err;
+  }
+}
+
 // --- Static assets ----------------------------------------------------------
 
 const ASSETS = {
@@ -1459,6 +1693,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (seg.length === 3 && seg[0] === 'w' && seg[2] === 'settings') {
       await handleSettings(req, res, url, seg, auth);
+      return;
+    }
+    if (seg.length >= 3 && seg[0] === 'w' && seg[2] === 'members') {
+      await handleMembers(req, res, url, seg, auth);
       return;
     }
     if (seg.length === 2 && seg[0] === 'w') {
