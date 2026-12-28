@@ -114,9 +114,9 @@ test('served /skill.md walks through key creation with exact URL and fields, no 
   ]) {
     assert.ok(res.text.includes(needle), `skill.md must include ${needle}`);
   }
+  assert.ok(!res.text.includes('<slug>'), 'served skill must not contain a <slug> placeholder');
   const section1 = res.text.split(/^## 1\. /m)[1]?.split(/^## 2\. /m)[0] ?? '';
   assert.ok(section1.length > 0, 'section 1 must be present');
-  assert.ok(!section1.includes('<slug>'), 'section 1 must not contain a <slug> placeholder');
 });
 
 test('login page, workspace footer and Keys page link to /skill.md', async () => {

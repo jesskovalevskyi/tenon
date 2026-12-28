@@ -90,7 +90,7 @@ Employee fields in the snapshot: `id`, `display_name`, `title`, `role_key`, `age
 
 | Status | Meaning | What to do |
 | --- | --- | --- |
-| `401` | Missing, malformed, unknown or revoked key | Ask owner/admin for a new key at `/w/<slug>/keys`; update config; revoke the old one. |
+| `401` | Missing, malformed, unknown or revoked key | Ask owner/admin for a new key at `https://crew.tenon.page/w/workforce/keys`; update config; revoke the old one. |
 | `403` + JSON-RPC `-32003` `insufficient_scope` | Key lacks the scope for this tool | Use a key with `workforce:read` (or the scope named in `WWW-Authenticate`). |
 | `404` + JSON-RPC `-32004` `Not found` | A `workspace_id` argument does not match the key's workspace | Omit `workspace_id`; the key selects the workspace. |
 | `405` | `GET /mcp` | Use `POST /mcp`. |
