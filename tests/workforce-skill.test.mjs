@@ -99,6 +99,26 @@ test('unauthenticated GET/HEAD /skill.md serves the Crew skill as public markdow
   assert.equal(post.status, 405);
 });
 
+test('served /skill.md walks through key creation with exact URL and fields, no slug placeholder', async () => {
+  const res = await req('GET', '/skill.md');
+  assert.equal(res.status, 200);
+  for (const needle of [
+    'https://crew.tenon.page/w/workforce/keys',
+    'Tenon Crew',
+    'Label',
+    'slava-work-agent',
+    'workforce:read',
+    'workforce:sync',
+    'Generate key',
+    'tnn_<8>_<32>',
+  ]) {
+    assert.ok(res.text.includes(needle), `skill.md must include ${needle}`);
+  }
+  const section1 = res.text.split(/^## 1\. /m)[1]?.split(/^## 2\. /m)[0] ?? '';
+  assert.ok(section1.length > 0, 'section 1 must be present');
+  assert.ok(!section1.includes('<slug>'), 'section 1 must not contain a <slug> placeholder');
+});
+
 test('login page, workspace footer and Keys page link to /skill.md', async () => {
   const login = await req('GET', '/login');
   assert.equal(login.status, 200, login.text);

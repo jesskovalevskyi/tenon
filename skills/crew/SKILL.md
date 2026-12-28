@@ -39,7 +39,11 @@ Crew wins. Report the difference to your manager — do not quietly keep the loc
 
 ## 1. Onboard (once, with the human)
 
-1. The human signs in at `https://crew.tenon.page` and opens `https://crew.tenon.page/w/<slug>/keys` (slug from the URL; owner or admin only). They create a key labeled with your agent name, scope `workforce:read` (default), and copy it — shown once (`tnn_<8>_<32>`), stored only as a hash.
+1. **Create the key with the human, step by step:**
+   1. Have the human sign in at `https://crew.tenon.page` — click **Continue with Google**.
+   2. Open workspace **Tenon Crew** (slug `workforce`), then the **Keys** tab (owner or admin only): `https://crew.tenon.page/w/workforce/keys`.
+   3. Fill in **Label** (e.g. `slava-work-agent`), tick **workforce:read** (checked by default) and **workforce:sync**, then click **Generate key**.
+   4. Copy the key immediately — it is shown once (`tnn_<8>_<32>`) and stored only as a hash.
 2. **The human puts the key in the config file themselves.** Never ask them to paste it in chat; never echo it; never write it into a prompt, task, log, commit or repo file. Keep the config file `0600`.
 3. Configure the MCP server:
 
