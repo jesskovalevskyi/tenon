@@ -38,10 +38,12 @@ import {
   SPACES_SERVICE,
   SPACES_VERSION,
   canGrantRole,
+  buildServiceCards,
   isAdminRole,
   isArchivedWorkspace,
   inviteOut,
   memberOut,
+  normalizeArchiveConfirm,
   normalizeInviteCreate,
   normalizeMemberRoleUpdate,
   normalizeMembershipRole,
@@ -78,6 +80,7 @@ const DB_PATH = process.env.SPACES_DB || '/data/spaces.sqlite';
 const PUBLIC_URL = (process.env.SPACES_PUBLIC_URL || `http://127.0.0.1:${PORT}`).replace(/\/+$/, '');
 const TENON_URL = (process.env.SPACES_TENON_URL || 'https://tenon.page').replace(/\/+$/, '');
 const WORKFORCE_URL = (process.env.SPACES_WORKFORCE_URL || 'https://crew.tenon.page').replace(/\/+$/, '');
+const CONTEXT4_URL = (process.env.SPACES_CONTEXT4_URL || 'https://context4.tenon.page').replace(/\/+$/, '');
 const WORKFORCE_SERVICE_KEY = process.env.SPACES_WORKFORCE_SERVICE_KEY || null;
 const SESSION_COOKIE = process.env.SPACES_SESSION_COOKIE || '__Host-spaces_session';
 const OIDC_COOKIE = '__Host-spaces_oidc';
@@ -374,8 +377,8 @@ async function loadMembership(workspaceId, userId) {
   return { ...member, role };
 }
 
-async function listMembershipsForUser(userId) {
-  const memberships = await store.listUserWorkspaces(userId);
+async function listMembershipsForUser(userId, options = {}) {
+  const memberships = await store.listUserWorkspaces(userId, options);
   const out = [];
   for (const m of memberships) {
     const role = normalizeMembershipRole(m.role);
@@ -430,6 +433,10 @@ function flashFrom(url) {
   const value = url.searchParams.get('flash');
   if (value && Object.prototype.hasOwnProperty.call(FLASH_MESSAGES, value)) return value;
   return '';
+}
+
+function isTruthyQuery(value) {
+  return ['1', 'true', 'yes'].includes(String(value || '').trim().toLowerCase());
 }
 
 function messagePage({ title, message, link = '/', linkLabel = 'Your workspaces', ctx = {} }) {
@@ -915,6 +922,88 @@ async function handleApi(req, res, url, seg, method) {
     return;
   }
 
+  // POST /api/workspaces/:id/archive and /restore — owner/admin. Archive needs the
+  // typed workspace slug and revokes pending invites in the same transaction;
+  // restore clears archived_at (revoked invites stay revoked). Reads remain
+  // allowed while archived; every other mutation returns 409 workspace_archived.
+  if (seg.length === 4 && seg[1] === 'workspaces'
+      && (seg[3] === 'archive' || seg[3] === 'restore')) {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const workspace = await store.resolveWorkspace(seg[2]);
+    if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    const member = await loadMembership(workspace.id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdminRole(member.role)) {
+      throw new HttpError(
+        403,
+        'Only workspace owners or admins can archive or restore a workspace',
+        undefined,
+        'forbidden',
+      );
+    }
+    if (seg[3] === 'archive') {
+      if (isArchivedWorkspace(workspace)) {
+        throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+      }
+      requireJsonContentType(req);
+      const body = await readJsonBody(req);
+      rejectWorkspaceMismatch(body, workspace);
+      normalizeArchiveConfirm(body, workspace);
+      const result = await store.archiveWorkspace(workspace.id, {
+        actor,
+        now: nowIso(),
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+      });
+      sendJson(res, 200, {
+        workspace: workspaceOut(result.workspace, member.role),
+        invites_revoked: result.invites_revoked,
+        changed: true,
+      });
+      return;
+    }
+    if (String(req.headers['content-type'] || '').toLowerCase().includes('application/json')) {
+      const body = await readJsonBody(req);
+      rejectWorkspaceMismatch(body, workspace);
+    }
+    const result = await store.restoreWorkspace(workspace.id, {
+      actor,
+      now: nowIso(),
+      ip: meta.ip,
+      requestId: meta.requestId,
+      auditId: newId('aud'),
+    });
+    sendJson(res, 200, {
+      workspace: workspaceOut(result.workspace, member.role),
+      changed: Boolean(result.changed),
+    });
+    return;
+  }
+
+  // GET /api/workspaces/:id/services — service-usage registry. Member-readable,
+  // counts only (no names/emails/rows), 404 for a non-member or another workspace.
+  if (seg.length === 4 && seg[1] === 'workspaces' && seg[3] === 'services') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const workspace = await store.resolveWorkspace(seg[2]);
+    if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    const member = await loadMembership(workspace.id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    const usage = await store.getServiceUsage(workspace.id);
+    const services = buildServiceCards({
+      workspace,
+      usage,
+      urls: { tenon: TENON_URL, workforce: WORKFORCE_URL, context4: CONTEXT4_URL },
+    });
+    sendJson(res, 200, {
+      workspace_id: workspace.id,
+      workspace_slug: workspace.slug,
+      generated_at: nowIso(),
+      services,
+    });
+    return;
+  }
+
   // GET /api/workspaces/:id/members — any member (legacy manager/viewer read as
   // member; unknown roles never reach here because loadMembership returns null).
   if (seg.length === 4 && seg[1] === 'workspaces' && seg[3] === 'members') {
@@ -1099,7 +1188,8 @@ async function handleApi(req, res, url, seg, method) {
 
   if (seg.length === 2 && seg[1] === 'workspaces') {
     if (method === 'GET' || method === 'HEAD') {
-      const memberships = await listMembershipsForUser(auth.user.id);
+      const includeArchived = isTruthyQuery(url.searchParams.get('include_archived'));
+      const memberships = await listMembershipsForUser(auth.user.id, { includeArchived });
       sendJson(res, 200, { workspaces: memberships.map(workspaceListItemOut) });
       return;
     }
@@ -1171,7 +1261,8 @@ async function handleHome(req, res, url, auth) {
     sendRedirect(res, '/login', 303);
     return;
   }
-  const memberships = await listMembershipsForUser(auth.user.id);
+  const includeArchived = isTruthyQuery(url.searchParams.get('include_archived'));
+  const memberships = await listMembershipsForUser(auth.user.id, { includeArchived });
   const workspaces = memberships.map(workspaceListItemOut);
   const html = renderWorkspacesPage({
     ctx: pageCtx(auth),
