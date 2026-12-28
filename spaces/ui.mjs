@@ -17,6 +17,7 @@
 
 import crypto from 'node:crypto';
 import { esc, WORKSPACE_NAME_MAX, WORKSPACE_SLUG_MAX, WORKSPACE_SLUG_RE } from '../lib/core.mjs';
+import { canGrantRole, isAdminRole } from '../lib/spaces-core.mjs';
 
 export const TENON_LOGIN_URL = 'https://tenon.page/login';
 
@@ -42,6 +43,10 @@ export const FLASH_MESSAGES = {
   renamed: 'Workspace updated.',
   saved: 'Saved.',
   signed_out: 'Signed out.',
+  invite_created: 'Invite created. Copy the link and send it to the invited person.',
+  invite_revoked: 'Invite revoked.',
+  role_updated: 'Member role updated.',
+  member_removed: 'Member removed.',
 };
 
 const FAVICON_LINKS = `<link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -89,7 +94,7 @@ export const SPACES_CSS = `
   .btn.primary { background: #0F172A; border-color: #0F172A; color: #fff; }
   .btn.primary:hover { background: #1e293b; }
   .btn:disabled { opacity: .55; cursor: default; }
-  .btn:focus-visible, a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
+  .btn:focus-visible, a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
   .card { background: #fff; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 1px 2px rgba(0,0,0,.06); border: 1px solid #e5e7eb; min-width: 0; overflow-wrap: anywhere; }
   .ws-list { list-style: none; padding: 0; margin: 12px 0 0; }
   .ws-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 16px; }
@@ -118,12 +123,28 @@ export const SPACES_CSS = `
   .field { margin-bottom: 14px; }
   .field label { display: block; font-weight: 700; font-size: .85rem; margin-bottom: 4px; color: #0F172A; }
   .field input[type="text"] { width: 100%; min-height: 44px; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; font: inherit; background: #fff; color: #1f2937; }
-  .field input[type="text"][aria-invalid="true"] { border-color: #b91c1c; box-shadow: 0 0 0 1px #b91c1c; }
+  .field input[type="email"], .field select { width: 100%; min-height: 44px; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; font: inherit; background: #fff; color: #1f2937; }
+  .field input[type="text"][aria-invalid="true"], .field input[type="email"][aria-invalid="true"], .field select[aria-invalid="true"] { border-color: #b91c1c; box-shadow: 0 0 0 1px #b91c1c; }
   .field .hint { color: #6b7280; font-size: .78rem; margin: 4px 0 0; }
   .field .field-error { color: #b91c1c; font-size: .82rem; font-weight: 600; margin: 4px 0 0; }
   .field .field-error[hidden] { display: none; }
   .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 4px; }
   .form-note { color: #6b7280; font-size: .82rem; margin: 10px 0 0; }
+  .section-note { color: #6b7280; font-size: .85rem; margin: 4px 0 10px; }
+  .btn.danger { color: #991b1b; border-color: #fecaca; }
+  .btn.danger:hover { background: #fef2f2; }
+  .member-list, .invite-list { list-style: none; padding: 0; margin: 12px 0 0; }
+  .member-row, .invite-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 16px; }
+  .member-email, .invite-email { font-weight: 700; color: #0F172A; overflow-wrap: anywhere; }
+  .member-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; min-width: 0; }
+  .member-actions form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin: 0; min-width: 0; }
+  .member-actions .field { margin-bottom: 0; min-width: 150px; }
+  .member-actions .banner { flex: 1 1 100%; margin: 0; }
+  .member-legacy { color: #92400e; font-size: .78rem; margin-top: 4px; }
+  .badge-legacy { background: #fef3c7; color: #92400e; border: 1px dashed #f59e0b; }
+  .invite-link-card { margin-top: 10px; }
+  .invite-link-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+  .invite-link { flex: 1 1 220px; min-width: 0; min-height: 44px; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; font: inherit; font-size: .85rem; background: #f9fafb; color: #1f2937; }
   .back { display: inline-flex; align-items: center; min-height: 44px; margin-bottom: 4px; font-size: .86rem; text-decoration: none; }
   .back:hover { text-decoration: underline; }
   .message-card { max-width: 560px; }
@@ -164,6 +185,12 @@ export const SPACES_CSS = `
     .page-head { align-items: flex-start; }
     .page-head .btn { width: 100%; }
     .ws-row { flex-direction: column; }
+    .member-row, .invite-row { flex-direction: column; align-items: stretch; }
+    .member-actions, .member-actions form { width: 100%; }
+    .member-actions .field { flex: 1 1 100%; width: 100%; }
+    .member-actions .btn { width: 100%; }
+    .invite-link-row { flex-direction: column; align-items: stretch; }
+    .invite-link-row .btn, .invite-link { width: 100%; }
     .service-badges { width: 100%; }
     .copy-target { padding: 10px; }
     .copy-counts { grid-template-columns: minmax(0, 1fr); }
@@ -174,6 +201,15 @@ export const SPACES_CSS = `
     body { padding: 8px; }
     .copy-panel, .copy-count { padding: 10px; }
     .copy-count-num { font-size: 1.25rem; }
+  }
+  @media (max-width: 360px) {
+    body { padding: 8px; }
+    .member-row, .invite-row { flex-direction: column; align-items: stretch; }
+    .member-actions, .member-actions form { width: 100%; }
+    .member-actions .field { flex: 1 1 100%; width: 100%; }
+    .member-actions .btn { width: 100%; }
+    .invite-link-row { flex-direction: column; align-items: stretch; }
+    .invite-link-row .btn, .invite-link { width: 100%; }
   }
 `;
 
@@ -212,11 +248,15 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
   function clearErrors(form) {
     fieldError(form, 'name', '');
     fieldError(form, 'slug', '');
+    fieldError(form, 'email', '');
+    fieldError(form, 'role', '');
     bannerError(form, '');
   }
   function validate(form) {
     var nameInput = form.querySelector('[name="name"]');
     var slugInput = form.querySelector('[name="slug"]');
+    var emailInput = form.querySelector('[name="email"]');
+    var roleInput = form.querySelector('[name="role"]');
     var ok = true;
     var first = null;
     if (nameInput) {
@@ -229,6 +269,15 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
       if (!slug) { fieldError(form, 'slug', 'Enter a workspace slug.'); ok = false; first = first || slugInput; }
       else if (slug.length > 63) { fieldError(form, 'slug', 'Slug must be 63 characters or fewer.'); ok = false; first = first || slugInput; }
       else if (!SLUG_RE.test(slug)) { fieldError(form, 'slug', 'Use lowercase letters, digits and hyphens; start with a letter or digit.'); ok = false; first = first || slugInput; }
+    }
+    if (emailInput) {
+      var email = String(emailInput.value || '').trim();
+      if (!email) { fieldError(form, 'email', 'Enter an email address.'); ok = false; first = first || emailInput; }
+      else if (!/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email)) { fieldError(form, 'email', 'Enter a valid email address.'); ok = false; first = first || emailInput; }
+    }
+    if (roleInput && roleInput.tagName === 'SELECT') {
+      var role = String(roleInput.value || '').trim();
+      if (!role) { fieldError(form, 'role', 'Choose a role.'); ok = false; first = first || roleInput; }
     }
     if (first) first.focus();
     return ok;
@@ -278,17 +327,29 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
           }
           return res.json().catch(function () { return null; }).then(function (data) {
             if (res.ok) {
-              var ws = data && data.workspace ? data.workspace : (data || {});
-              var slug = ws.slug || payload.slug || '';
-              var kind = form.getAttribute('data-success-kind') || 'settings';
               var flash = form.getAttribute('data-success-flash') || 'saved';
-              var target = kind === 'settings' ? '/w/' + encodeURIComponent(slug) + '/settings' : '/';
-              window.location.assign(target + '?flash=' + encodeURIComponent(flash));
+              var target = form.getAttribute('data-success-url');
+              if (!target) {
+                var ws = data && data.workspace ? data.workspace : (data || {});
+                var slug = ws.slug || payload.slug || '';
+                var kind = form.getAttribute('data-success-kind') || 'settings';
+                target = kind === 'settings' ? '/w/' + encodeURIComponent(slug) + '/settings' : '/';
+              }
+              window.location.assign(target + (target.indexOf('?') === -1 ? '?' : '&') + 'flash=' + encodeURIComponent(flash));
               return;
             }
             if (res.status === 401) { window.location.assign('/login'); return; }
             var message = (data && (data.error || data.message)) || 'Something went wrong. Try again.';
-            if (res.status === 409 || (data && data.code === 'slug_taken')) {
+            if (data && data.code === 'invite_exists') {
+              fieldError(form, 'email', message || 'There is already a pending invite for that email.');
+              bannerError(form, message);
+            } else if (data && data.code === 'invalid_email') {
+              fieldError(form, 'email', message);
+              bannerError(form, message);
+            } else if (data && data.code === 'invalid_role') {
+              fieldError(form, 'role', message);
+              bannerError(form, message);
+            } else if (res.status === 409 || (data && data.code === 'slug_taken')) {
               fieldError(form, 'slug', 'That slug is already taken. Choose another.');
               bannerError(form, message || 'That slug is already taken.');
             } else if (res.status === 400) {
@@ -308,6 +369,30 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
         });
       });
     })(forms[j]);
+  }
+  var copyButtons = document.querySelectorAll('[data-copy-link]');
+  for (var c = 0; c < copyButtons.length; c += 1) {
+    (function (button) {
+      button.addEventListener('click', function () {
+        var value = button.getAttribute('data-copy-link') || '';
+        var status = button.parentNode ? button.parentNode.querySelector('[data-copy-status]') : null;
+        function done() {
+          if (status) {
+            status.textContent = 'Copied';
+            setTimeout(function () { status.textContent = ''; }, 2000);
+          }
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(value).then(done, function () {});
+        } else {
+          var input = button.parentNode ? button.parentNode.querySelector('input') : null;
+          if (input) {
+            input.select();
+            try { document.execCommand('copy'); done(); } catch (e) { /* ignore */ }
+          }
+        }
+      });
+    })(copyButtons[c]);
   }
   var menus = document.querySelectorAll('details.product-menu');
   document.addEventListener('pointerdown', function (event) {
@@ -374,6 +459,11 @@ function siteHeaderHtml({ ctx = {}, active = '', workspace = null } = {}) {
       href: localHref(`/w/${encodeURIComponent(workspace.slug)}/settings`, ctx),
       label: 'Settings',
     });
+    tabs.push({
+      id: 'members',
+      href: localHref(`/w/${encodeURIComponent(workspace.slug)}/members`, ctx),
+      label: 'Members',
+    });
   }
   const tabHtml = tabs.map((tab) => (
     `<a href="${esc(tab.href)}"${tab.id === active ? ' aria-current="page"' : ''}>${esc(tab.label)}</a>`
@@ -420,9 +510,16 @@ function errorBanner(error, errorCode, status) {
   if (typeof error === 'string') message = error;
   else if (error && typeof error === 'object') message = error.message || error.error || '';
   if (!message) {
-    if (errorCode === 'slug_taken' || status === 409) message = 'That slug is already taken. Choose another.';
+    if (errorCode === 'slug_taken') message = 'That slug is already taken. Choose another.';
     else if (errorCode === 'invalid_slug' || errorCode === 'bad_slug') message = 'Workspace slug must use lowercase letters, digits and hyphens.';
     else if (errorCode === 'invalid_name' || errorCode === 'bad_name') message = 'Enter a workspace name (100 characters or fewer).';
+    else if (errorCode === 'last_owner') message = 'A workspace must keep at least one owner.';
+    else if (errorCode === 'invite_exists') message = 'There is already a pending invite for that email.';
+    else if (errorCode === 'invalid_email') message = 'Enter a valid email address.';
+    else if (errorCode === 'invalid_role') message = 'Choose owner, admin or member.';
+    else if (errorCode === 'workspace_archived') message = 'This workspace is archived. Restore it before making changes.';
+    else if (errorCode === 'forbidden') message = 'You do not have permission to do that.';
+    else if (status === 409) message = 'That slug is already taken. Choose another.';
     else if (status === 400) message = 'Check the highlighted fields and try again.';
     else if (status === 403) message = 'You do not have permission to do that.';
   }
@@ -728,6 +825,216 @@ export function renderSettingsPage({
     </div>
   </form>`;
   return shell({ title: 'Workspace settings', ctx, active: 'settings', workspace, body, flash });
+}
+
+function formatUtc(iso) {
+  const raw = String(iso || '');
+  if (!raw) return '';
+  const ms = Date.parse(raw);
+  if (Number.isNaN(ms)) return raw;
+  const d = new Date(ms);
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
+function roleBadgeHtml(role) {
+  const label = role ? String(role) : 'no access';
+  return `<span class="badge role-${esc(safeToken(role || 'unknown'))}">${esc(label)}</span>`;
+}
+
+function inviteLinkFor({ ctx, workspace, inviteLink }) {
+  if (typeof inviteLink === 'string' && inviteLink) return inviteLink;
+  const base = typeof ctx.publicUrl === 'string' ? ctx.publicUrl.replace(/\/+$/, '') : '';
+  if (base && workspace && workspace.slug) {
+    return `${base}/login?redirect_to=${encodeURIComponent(`/w/${workspace.slug}/members`)}`;
+  }
+  return TENON_LOGIN_URL;
+}
+
+export function renderMembersPage({
+  ctx = {},
+  workspace = {},
+  viewerRole = null,
+  members,
+  invites,
+  inviteLink = '',
+  values = null,
+  error = null,
+  errorCode = null,
+  status = null,
+  fieldErrors = {},
+  flash = '',
+} = {}) {
+  const list = asList(members, 'members');
+  const pending = asList(invites, 'invites');
+  const slug = String(workspace.slug || '');
+  const workspaceId = String(workspace.id || '');
+  const role = viewerRole || workspace.role || null;
+  const admin = isAdminRole(role);
+  const apiPrefix = typeof ctx.apiBase === 'string' ? ctx.apiBase.replace(/\/+$/, '') : '';
+  const wsApi = workspaceId ? `${apiPrefix}/api/workspaces/${encodeURIComponent(workspaceId)}` : '';
+  const membersHref = localHref(`/w/${encodeURIComponent(slug)}/members`, ctx);
+  const errorMessage = typeof error === 'string'
+    ? error
+    : (error && typeof error === 'object' ? (error.message || error.error || '') : '');
+  const emailError = fieldErrors.email
+    || (errorCode === 'invalid_email' ? (errorMessage || 'Enter a valid email address.') : '');
+  const roleError = fieldErrors.role
+    || (errorCode === 'invalid_role' ? (errorMessage || 'Choose owner, admin or member.') : '');
+  const v = {
+    email: values && values.email != null ? String(values.email) : '',
+    role: values && values.role != null ? String(values.role).toLowerCase() : 'member',
+  };
+
+  const rows = list.map((m, index) => {
+    const memberRole = m.role ? String(m.role) : null;
+    const rawRole = m.raw_role != null ? String(m.raw_role) : null;
+    const legacy = Boolean(m.legacy_role) && rawRole !== null && rawRole !== memberRole;
+    const email = m.email || m.user_id || 'Unknown user';
+    const name = m.name && m.name !== email ? `<span class="member-name">${esc(m.name)}</span>` : '';
+    const legacyBadge = legacy ? `<span class="badge badge-legacy">stored as ${esc(rawRole)}</span>` : '';
+    const legacyNote = legacy
+      ? `<div class="member-legacy">Stored role “${esc(rawRole)}” is ${
+        memberRole ? `treated as ${esc(memberRole)}` : 'not a valid Spaces role; no access is granted'
+      }.</div>`
+      : '';
+    const canManage = admin && (memberRole !== 'owner' || role === 'owner');
+    let controls = '';
+    if (canManage) {
+      const options = [];
+      if (!memberRole) options.push('<option value="" selected disabled>Select role</option>');
+      for (const optionRole of ['owner', 'admin', 'member']) {
+        if (optionRole === 'owner' && !canGrantRole(role, 'owner')) continue;
+        const label = optionRole.charAt(0).toUpperCase() + optionRole.slice(1);
+        options.push(`<option value="${optionRole}"${memberRole === optionRole ? ' selected' : ''}>${label}</option>`);
+      }
+      const uid = encodeURIComponent(String(m.user_id || ''));
+      const roleAction = localHref(`/w/${encodeURIComponent(slug)}/members/${uid}/role`, ctx);
+      const removeAction = localHref(`/w/${encodeURIComponent(slug)}/members/${uid}/remove`, ctx);
+      const memberApi = wsApi ? `${wsApi}/members/${uid}` : '';
+      controls = `<div class="member-actions">
+        <form method="post" action="${esc(roleAction)}" class="member-role-form" data-api="${esc(memberApi)}" data-api-method="PATCH" data-success-url="${esc(membersHref)}" data-success-flash="role_updated" novalidate>
+          ${hiddenCsrf(ctx)}
+          <div class="banner err" data-form-error role="alert" hidden></div>
+          <div class="field">
+            <label class="sr-only" for="member-role-${index}">Role for ${esc(email)}</label>
+            <select id="member-role-${index}" name="role" data-role-select>${options.join('')}</select>
+          </div>
+          <button type="submit" class="btn">Update role</button>
+        </form>
+        <form method="post" action="${esc(removeAction)}" class="member-remove-form" data-api="${esc(memberApi)}" data-api-method="DELETE" data-success-url="${esc(membersHref)}" data-success-flash="member_removed" novalidate>
+          ${hiddenCsrf(ctx)}
+          <div class="banner err" data-form-error role="alert" hidden></div>
+          <button type="submit" class="btn danger" data-remove-member aria-label="Remove ${esc(email)}">Remove</button>
+        </form>
+      </div>`;
+    }
+    return `<li class="card member-row">
+      <div class="ws-main">
+        <div class="ws-head">
+          <span class="member-email">${esc(email)}</span>
+          ${roleBadgeHtml(memberRole)}
+          ${legacyBadge}
+        </div>
+        <div class="ws-meta">
+          ${name}
+          <span class="member-id">${esc(m.user_id || '')}</span>
+        </div>
+        ${legacyNote}
+      </div>
+      ${controls}
+    </li>`;
+  }).join('');
+
+  const inviteRows = pending.map((inv) => {
+    const inviteId = encodeURIComponent(String(inv.id || ''));
+    const expires = inv.expires_at
+      ? `<span class="invite-expiry">Expires <time datetime="${esc(inv.expires_at)}">${esc(formatUtc(inv.expires_at))}</time></span>`
+      : '';
+    const invitedBy = inv.invited_by ? `<span>Invited by ${esc(inv.invited_by)}</span>` : '';
+    const revokeAction = localHref(`/w/${encodeURIComponent(slug)}/members/invites/${inviteId}/revoke`, ctx);
+    const inviteApi = wsApi ? `${wsApi}/invites/${inviteId}` : '';
+    return `<li class="card invite-row">
+      <div class="ws-main">
+        <div class="ws-head">
+          <span class="invite-email">${esc(inv.email || '')}</span>
+          ${roleBadgeHtml(inv.role || null)}
+        </div>
+        <div class="ws-meta">
+          ${expires}
+          ${invitedBy}
+        </div>
+      </div>
+      <form method="post" action="${esc(revokeAction)}" class="member-revoke-form" data-api="${esc(inviteApi)}" data-api-method="DELETE" data-success-url="${esc(membersHref)}" data-success-flash="invite_revoked" novalidate>
+        ${hiddenCsrf(ctx)}
+        <div class="banner err" data-form-error role="alert" hidden></div>
+        <button type="submit" class="btn danger" data-revoke-invite aria-label="Revoke invite for ${esc(inv.email || '')}">Revoke invite</button>
+      </form>
+    </li>`;
+  }).join('');
+
+  const inviteRoleOptions = ['member', 'admin']
+    .concat(canGrantRole(role, 'owner') ? ['owner'] : [])
+    .map((optionRole) => {
+      const label = optionRole.charAt(0).toUpperCase() + optionRole.slice(1);
+      return `<option value="${optionRole}"${v.role === optionRole ? ' selected' : ''}>${label}</option>`;
+    }).join('');
+  const inviteAction = localHref(`/w/${encodeURIComponent(slug)}/members/invites`, ctx);
+  const inviteApi = wsApi ? `${wsApi}/invites` : '';
+  const link = inviteLinkFor({ ctx, workspace, inviteLink });
+  const inviteSection = admin
+    ? `<section class="invite-section" aria-labelledby="invite-heading">
+  <h2 id="invite-heading">Invite a member</h2>
+  <p class="section-note">Invites expire after 14 days. The invited person must sign in with this exact Google email.</p>
+  <form method="post" action="${esc(inviteAction)}" class="form invite-form" id="invite-form" data-api="${esc(inviteApi)}" data-api-method="POST" data-success-url="${esc(membersHref)}" data-success-flash="invite_created" novalidate>
+    ${hiddenCsrf(ctx)}
+    <div class="banner err" data-form-error role="alert" hidden></div>
+    <div class="field">
+      <label for="invite-email">Email</label>
+      <input id="invite-email" name="email" type="email" value="${esc(v.email)}" required maxlength="320" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="invite-email-hint invite-email-error"${emailError ? ' aria-invalid="true"' : ''}>
+      <p class="hint" id="invite-email-hint">The invite matches this email exactly; Gmail dots and plus aliases are not folded.</p>
+      <p class="field-error" id="invite-email-error" data-error-for="email"${emailError ? ' role="alert"' : ' hidden'}>${esc(emailError)}</p>
+    </div>
+    <div class="field">
+      <label for="invite-role">Role</label>
+      <select id="invite-role" name="role" aria-describedby="invite-role-hint invite-role-error"${roleError ? ' aria-invalid="true"' : ''}>${inviteRoleOptions}</select>
+      <p class="hint" id="invite-role-hint">Admins can manage members and invites. Only owners can grant the owner role.</p>
+      <p class="field-error" id="invite-role-error" data-error-for="role"${roleError ? ' role="alert"' : ' hidden'}>${esc(roleError)}</p>
+    </div>
+    <div class="form-actions">
+      <button type="submit" class="btn primary">Create invite</button>
+    </div>
+  </form>
+  <div class="card invite-link-card">
+    <p class="form-note">No email is sent. Copy this link and send it to the invited person.</p>
+    <div class="invite-link-row">
+      <label class="sr-only" for="invite-link">Invite link</label>
+      <input id="invite-link" class="invite-link" type="text" readonly value="${esc(link)}">
+      <button class="btn" type="button" data-copy-link="${esc(link)}">Copy invite link</button>
+      <span class="sr-only" aria-live="polite" data-copy-status></span>
+    </div>
+  </div>
+  <h2 id="pending-invites-heading">Pending invites (${pending.length})</h2>
+  ${pending.length
+    ? `<ul class="invite-list" aria-labelledby="pending-invites-heading">${inviteRows}</ul>`
+    : '<div class="empty"><p>No pending invites.</p></div>'}
+</section>`
+    : '<p class="section-note">Only workspace owners and admins can invite people or change roles.</p>';
+
+  const body = `<a class="back" href="${esc(localHref(`/w/${encodeURIComponent(slug)}/settings`, ctx))}">← Workspace settings</a>
+  <div class="page-head">
+    <div>
+      <h1>Members</h1>
+      <div class="sub">${esc(workspace.name || slug)} · ${esc(slug)} ${roleBadgeHtml(role)}</div>
+    </div>
+  </div>
+  ${errorBanner(error, errorCode, status)}
+  <h2 id="members-heading">Members (${list.length})</h2>
+  ${list.length
+    ? `<ul class="member-list" aria-labelledby="members-heading">${rows}</ul>`
+    : '<div class="empty"><p>No members yet.</p></div>'}
+  ${inviteSection}`;
+  return shell({ title: 'Members', ctx, active: 'members', workspace, body, flash });
 }
 
 export function renderMessagePage({
