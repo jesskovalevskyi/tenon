@@ -83,10 +83,10 @@ test('workspaces page: name, slug, role, service badges placeholder and create b
   assert.match(html, /Signed in as kit@example\.com/);
   assert.match(html, /href="\/new"[^>]*>Create workspace<\/a>/);
   assert.match(html, /<ul class="ws-list">/);
-  assert.match(html, /href="\/w\/alpha\/settings">Alpha Workspace<\/a>/);
+  assert.match(html, /href="\/w\/alpha">Alpha Workspace<\/a>/);
   assert.match(html, /<code class="ws-slug">alpha<\/code>/);
   assert.match(html, /class="badge role-owner">owner<\/span>/);
-  assert.match(html, /href="\/w\/beta\/settings">Beta Workspace<\/a>/);
+  assert.match(html, /href="\/w\/beta">Beta Workspace<\/a>/);
   assert.match(html, /class="badge role-member">member<\/span>/);
   // Placeholder badges when service usage is not wired yet.
   assert.match(html, /class="service-badge is-placeholder"/);
@@ -101,7 +101,7 @@ test('workspaces page: accepts the {workspaces} API wrapper', () => {
     ctx,
     workspaces: { workspaces: [{ id: 'ws_one', name: 'One', slug: 'one', role: 'admin' }] },
   });
-  assert.match(html, /href="\/w\/one\/settings">One<\/a>/);
+  assert.match(html, /href="\/w\/one">One<\/a>/);
   assert.match(html, /class="badge role-admin">admin<\/span>/);
 });
 
