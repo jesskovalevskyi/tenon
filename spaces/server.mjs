@@ -63,6 +63,10 @@ import {
   renderCreateWorkspacePage,
   renderSettingsPage,
   renderMembersPage,
+  renderCrewCopyPage,
+  renderCrewCopyResult,
+  renderCrewMovePage,
+  renderCrewMoveResult,
   renderMessagePage,
 } from '../spaces/ui.mjs';
 import { createSqliteSpacesStore } from '../lib/spaces-store-sqlite.mjs';
@@ -1816,6 +1820,223 @@ async function renderMembersHtml({
   });
 }
 
+// --- Crew copy / move HTML pages (M0.2 / M0.5) ------------------------------
+
+async function crewPageWorkspaces(auth) {
+  const memberships = await listMembershipsForUser(auth.user.id, { includeArchived: true });
+  return memberships.map(workspaceListItemOut);
+}
+
+async function handleCrewTransferPage(req, res, url, seg, auth) {
+  const mode = seg[3] === 'move' ? 'move' : 'copy';
+  const verb = mode === 'move' ? 'move' : 'copy';
+  if (!auth) {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+    sendHtml(res, 401, messagePage({
+      title: 'Session expired',
+      message: `Sign in again to ${verb} a crew.`,
+      link: '/login',
+      linkLabel: 'Sign in',
+    }));
+    return;
+  }
+  if (!['GET', 'HEAD', 'POST'].includes(req.method || 'GET')) {
+    throw new HttpError(405, 'Method not allowed');
+  }
+  const workspace = await store.resolveWorkspace(seg[1]);
+  if (!workspace) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That workspace does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (!member) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That page does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const source = { ...workspace, role: member.role };
+  if ((req.method === 'GET' || req.method === 'HEAD') && workspace.slug !== seg[1]) {
+    sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/crew/${mode}${url.search || ''}`, 303);
+    return;
+  }
+  const ctx = pageCtx(auth);
+  const workspaces = await crewPageWorkspaces(auth);
+  const renderPage = (opts = {}) => {
+    const args = {
+      ctx,
+      workspace: source,
+      workspaces,
+      flash: flashFrom(url),
+      ...opts,
+    };
+    return mode === 'move' ? renderCrewMovePage(args) : renderCrewCopyPage(args);
+  };
+  if (!isAdminRole(member.role)) {
+    sendHtml(res, 403, messagePage({
+      title: 'Forbidden',
+      message: `Only workspace owners or admins can ${verb} a crew.`,
+      ctx,
+      link: `/w/${encodeURIComponent(workspace.slug)}`,
+      linkLabel: 'Back to workspace',
+    }));
+    return;
+  }
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    if (isArchivedWorkspace(workspace)) {
+      const html = renderPage({
+        error: `Archived workspaces can't ${verb} or receive a crew.`,
+        errorCode: 'workspace_archived',
+        status: 409,
+      });
+      sendHtml(res, 409, html);
+      return;
+    }
+    const html = renderPage();
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+    sendHtml(res, 200, html);
+    return;
+  }
+
+  // POST — CSRF, archived guard, then preview (dry_run=1) or real transfer.
+  checkSameOrigin(req);
+  const form = await readFormBody(req);
+  const values = {
+    target_workspace_id: String(form.target_workspace_id ?? '').trim(),
+    name: String(form.name ?? ''),
+    confirm_slug: String(form.confirm_slug ?? ''),
+  };
+  if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+    const html = renderPage({
+      values,
+      error: 'Invalid CSRF token',
+      errorCode: 'csrf',
+      status: 403,
+    });
+    sendHtml(res, 403, html);
+    return;
+  }
+  if (isArchivedWorkspace(workspace)) {
+    const html = renderPage({
+      values,
+      error: `Archived workspaces can't ${verb} or receive a crew.`,
+      errorCode: 'workspace_archived',
+      status: 409,
+    });
+    sendHtml(res, 409, html);
+    return;
+  }
+  const meta = requestMeta(req, res);
+  try {
+    const targetRef = values.target_workspace_id;
+    if (!targetRef) {
+      throw new HttpError(400, 'Choose a target workspace', undefined, 'invalid_request');
+    }
+    const target = await store.resolveWorkspace(targetRef);
+    if (!target) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    if (target.id === workspace.id) {
+      throw new HttpError(400, 'Source and target workspaces must differ', undefined, 'same_workspace');
+    }
+    const targetMember = await loadMembership(target.id, auth.user.id);
+    if (!targetMember) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdminRole(targetMember.role)) {
+      throw new HttpError(
+        403,
+        `Only workspace owners or admins can ${verb} a crew`,
+        undefined,
+        'forbidden',
+      );
+    }
+    if (isArchivedWorkspace(target)) {
+      throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+    }
+    const dryRun = form.dry_run === '1' || form.dry_run === 'true';
+    if (mode === 'move' && !dryRun) {
+      const raw = values.confirm_slug;
+      if (!raw.trim()) {
+        throw new HttpError(400, 'Type the source workspace slug to confirm', undefined, 'confirm_slug_required');
+      }
+      if (raw.trim().toLowerCase() !== workspace.slug) {
+        throw new HttpError(400, 'Typed slug does not match the source workspace', undefined, 'slug_mismatch');
+      }
+    }
+    const payload = {
+      from_workspace_id: workspace.id,
+      to_workspace_id: target.id,
+      mode,
+      dry_run: dryRun,
+    };
+    if (mode === 'copy' && values.name.trim()) payload.name = values.name.trim();
+    const result = await callWorkforceTransfer({
+      actorUserId: auth.user.id,
+      actorEmail: auth.user.email,
+      fromWorkspaceId: workspace.id,
+      toWorkspaceId: target.id,
+      mode,
+      payload,
+      idempotencyKey: dryRun ? null : newId('idem'),
+      requestId: meta.requestId,
+    });
+    if (dryRun) {
+      sendHtml(res, 200, renderPage({ preview: result, values }));
+      return;
+    }
+    const targetWithRole = { ...target, role: targetMember.role };
+    const enriched = {
+      ...result,
+      workspace: workspaceOut(target, targetMember.role),
+      from_workspace: workspaceOut(workspace, member.role),
+    };
+    const html = mode === 'move'
+      ? renderCrewMoveResult({
+          ctx,
+          workspace: source,
+          result: enriched,
+          target: targetWithRole,
+          workspaces,
+          flash: flashFrom(url),
+        })
+      : renderCrewCopyResult({
+          ctx,
+          workspace: source,
+          result: enriched,
+          target: targetWithRole,
+          workspaces,
+          flash: flashFrom(url),
+        });
+    sendHtml(res, 200, html);
+  } catch (err) {
+    if (err instanceof HttpError && [400, 403, 404, 409, 429, 502, 503].includes(err.status)) {
+      const extra = mode === 'move'
+        ? { details: err.details, blockers: err.details && err.details.blockers }
+        : {};
+      const html = renderPage({
+        values,
+        error: err.message,
+        errorCode: err.code || null,
+        status: err.status,
+        ...extra,
+      });
+      sendHtml(res, err.status, html);
+      return;
+    }
+    throw err;
+  }
+}
+
 async function handleMembers(req, res, url, seg, auth) {
   if (!auth) {
     if (req.method === 'GET' || req.method === 'HEAD') {
@@ -2100,6 +2321,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (seg.length === 1 && seg[0] === 'new') {
       await handleNew(req, res, url, auth);
+      return;
+    }
+    if (seg.length === 4 && seg[0] === 'w' && seg[2] === 'crew'
+        && (seg[3] === 'copy' || seg[3] === 'move')) {
+      await handleCrewTransferPage(req, res, url, seg, auth);
       return;
     }
     if (seg.length === 3 && seg[0] === 'w' && seg[2] === 'settings') {
