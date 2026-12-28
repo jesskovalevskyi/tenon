@@ -37,8 +37,13 @@ import { HttpError, nowIso, newId } from '../lib/core.mjs';
 import {
   SPACES_SERVICE,
   SPACES_VERSION,
+  canGrantRole,
   isAdminRole,
   isArchivedWorkspace,
+  inviteOut,
+  memberOut,
+  normalizeInviteCreate,
+  normalizeMemberRoleUpdate,
   normalizeMembershipRole,
   normalizeWorkspaceCreate,
   normalizeWorkspaceRename,
@@ -379,6 +384,47 @@ async function listMembershipsForUser(userId) {
   return out;
 }
 
+// Claim every pending invite whose exact normalized email matches the verified
+// Google email. Claim runs per invite in its own transaction (lock check, replay,
+// revoke and expiry inside it). One bad/raced invite must not block the others.
+async function claimPendingInvitesForEmail({
+  userId, email, now: at = nowIso(), ip = null, requestId = null,
+}) {
+  const normalized = String(email || '').trim().toLowerCase();
+  if (!normalized) return [];
+  const pending = await store.listPendingInvitesByEmail(normalized, { now: at });
+  const claimed = [];
+  for (const inv of pending) {
+    try {
+      const result = await store.claimInvite(inv.workspace_id, inv.id, {
+        userId, email: normalized, now: at, ip, requestId,
+      });
+      claimed.push({
+        workspace_id: inv.workspace_id,
+        invite_id: inv.id,
+        role: result.role,
+        member_created: result.member_created,
+      });
+    } catch (err) {
+      if (err instanceof HttpError && [403, 404, 409].includes(err.status)) continue;
+      throw err;
+    }
+  }
+  return claimed;
+}
+
+// Cipher F3: a workspace identifier in the body must never override the path.
+function rejectWorkspaceMismatch(body, workspace) {
+  for (const field of ['workspace_id', 'workspaceId']) {
+    if (body[field] !== undefined && String(body[field]).trim() !== workspace.id) {
+      throw new HttpError(400, `${field} does not match the path workspace`, undefined, 'workspace_mismatch');
+    }
+  }
+  if (body.workspace_slug !== undefined && String(body.workspace_slug).trim() !== workspace.slug) {
+    throw new HttpError(400, 'workspace_slug does not match the path workspace', undefined, 'workspace_mismatch');
+  }
+}
+
 function flashFrom(url) {
   const value = url.searchParams.get('flash');
   if (value && Object.prototype.hasOwnProperty.call(FLASH_MESSAGES, value)) return value;
@@ -481,6 +527,11 @@ async function handleSso(req, res, url) {
       return;
     }
     throw err;
+  }
+  try {
+    await claimPendingInvitesForEmail({ userId: user.id, email: user.email });
+  } catch (err) {
+    console.error('[spaces auth] invite claim failed:', err && err.message ? err.message : String(err));
   }
   const sessionId = await createSessionForUser(user.id);
   appendSetCookie(res, sessionCookieHeader(sessionId));
@@ -598,6 +649,11 @@ async function handleGoogleCallback(req, res, url) {
     name: claims.name ?? null,
     now,
   });
+  try {
+    await claimPendingInvitesForEmail({ userId: user.id, email: user.email, now });
+  } catch (err) {
+    console.error('[spaces auth] invite claim failed:', err && err.message ? err.message : String(err));
+  }
   const sessionId = await createSessionForUser(user.id);
   appendSetCookie(res, sessionCookieHeader(sessionId));
   const target = safeSpacesReturnPath(stateRow.redirect_to, '/');
@@ -620,6 +676,55 @@ async function handleLogout(req, res) {
   await store.revokeSession(auth.idHash, { now: nowIso() });
   res.setHeader('Set-Cookie', clearSessionCookieHeader());
   sendRedirect(res, '/login', 303);
+}
+
+// Service-to-service invite claim used by tenon.page's login callback. The caller
+// proves a verified Google identity with a short-lived single-use sp1 token; the
+// email is taken from the token only, never from the body (Cipher F6).
+async function handleInviteClaims(req, res) {
+  if ((req.method || 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const limit = await store.hitRateLimit({
+    key: `claim:ip:${ip}`,
+    windowMs: 60_000,
+    max: 60,
+    now: nowIso(),
+  });
+  if (!limit.allowed) {
+    res.setHeader('retry-after', String(limit.retryAfter));
+    throw new HttpError(429, 'Too many invite claim attempts', { retry_after: limit.retryAfter }, 'rate_limited');
+  }
+  const header = String(req.headers.authorization || '');
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const verified = verifySpacesServiceToken(token, SSO_KEY);
+  if (!verified.ok) {
+    const status = verified.error === 'sso_not_configured' ? 503 : 401;
+    sendJson(res, status, { error: 'service_auth_failed', reason: verified.error });
+    return;
+  }
+  const claims = verified.claims;
+  const now = nowIso();
+  const jtiExpiresAt = new Date((claims.exp + 60) * 1000).toISOString();
+  const fresh = await store.consumeSsoJti(claims.jti, { expiresAt: jtiExpiresAt, now });
+  if (!fresh) {
+    sendJson(res, 401, { error: 'token_replayed' });
+    return;
+  }
+  const meta = requestMeta(req, res);
+  const user = await store.upsertUser({
+    googleSub: claims.sub,
+    email: claims.email,
+    name: claims.name ?? null,
+    now,
+  });
+  const claimed = await claimPendingInvitesForEmail({
+    userId: user.id,
+    email: user.email,
+    now,
+    ip,
+    requestId: meta.requestId,
+  });
+  sendJson(res, 200, { user_id: user.id, email: user.email, claimed });
 }
 
 // --- API handlers -----------------------------------------------------------
@@ -805,6 +910,188 @@ async function handleApi(req, res, url, seg, method) {
       ...result,
       workspace: workspaceOut(workspace, memberB.role),
       from_workspace: workspaceOut(fromWs, memberA.role),
+    });
+    return;
+  }
+
+  // GET /api/workspaces/:id/members — any member (legacy manager/viewer read as
+  // member; unknown roles never reach here because loadMembership returns null).
+  if (seg.length === 4 && seg[1] === 'workspaces' && seg[3] === 'members') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const workspace = await store.resolveWorkspace(seg[2]);
+    if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    const member = await loadMembership(workspace.id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    const rows = await store.listMembers(workspace.id);
+    const rank = { owner: 0, admin: 1, member: 2 };
+    const members = rows
+      .map((row) => memberOut(row, { email: row.email ?? null, name: row.name ?? null }))
+      .sort((a, b) => {
+        const ra = a.role === null ? 9 : rank[a.role];
+        const rb = b.role === null ? 9 : rank[b.role];
+        if (ra !== rb) return ra - rb;
+        return String(a.email || a.user_id).localeCompare(String(b.email || b.user_id));
+      });
+    sendJson(res, 200, { workspace_id: workspace.id, role: member.role, members });
+    return;
+  }
+
+  // PATCH / DELETE /api/workspaces/:id/members/:uid — owner/admin only; the
+  // last-owner and owner-grant checks run inside the store transaction.
+  if (seg.length === 5 && seg[1] === 'workspaces' && seg[3] === 'members') {
+    if (method !== 'PATCH' && method !== 'DELETE') throw new HttpError(405, 'Method not allowed');
+    const workspace = await store.resolveWorkspace(seg[2]);
+    if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    const member = await loadMembership(workspace.id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdminRole(member.role)) {
+      throw new HttpError(403, 'Only workspace owners or admins can manage members', undefined, 'forbidden');
+    }
+    if (isArchivedWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+    }
+    const targetUserId = seg[4];
+    if (method === 'PATCH') {
+      requireJsonContentType(req);
+      const body = await readJsonBody(req);
+      rejectWorkspaceMismatch(body, workspace);
+      const norm = normalizeMemberRoleUpdate(body);
+      if (norm.role === 'owner' && !canGrantRole(member.role, 'owner')) {
+        throw new HttpError(403, 'Only workspace owners can grant the owner role', undefined, 'forbidden');
+      }
+      const result = await store.setMemberRole(workspace.id, targetUserId, {
+        role: norm.role,
+        actorUserId: auth.user.id,
+        actor,
+        now: nowIso(),
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+      });
+      const user = await store.getUser(targetUserId);
+      sendJson(res, 200, {
+        member: memberOut(result.member, user),
+        changed: result.changed,
+      });
+      return;
+    }
+    const result = await store.removeMember(workspace.id, targetUserId, {
+      actorUserId: auth.user.id,
+      actor,
+      now: nowIso(),
+      ip: meta.ip,
+      requestId: meta.requestId,
+      auditId: newId('aud'),
+    });
+    sendJson(res, 200, {
+      removed: true,
+      user_id: targetUserId,
+      sessions_revoked: result.sessions_revoked ?? 0,
+    });
+    return;
+  }
+
+  // GET / POST /api/workspaces/:id/invites — owner/admin only (emails are PII).
+  if (seg.length === 4 && seg[1] === 'workspaces' && seg[3] === 'invites') {
+    const workspace = await store.resolveWorkspace(seg[2]);
+    if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    const member = await loadMembership(workspace.id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdminRole(member.role)) {
+      throw new HttpError(403, 'Only workspace owners or admins can manage invites', undefined, 'forbidden');
+    }
+    if (method === 'GET' || method === 'HEAD') {
+      const now = nowIso();
+      const rows = await store.listInvites(workspace.id, { now });
+      sendJson(res, 200, { invites: rows.map((row) => inviteOut(row, { now })) });
+      return;
+    }
+    if (method === 'POST') {
+      if (isArchivedWorkspace(workspace)) {
+        throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+      }
+      requireJsonContentType(req);
+      const body = await readJsonBody(req);
+      rejectWorkspaceMismatch(body, workspace);
+      const norm = normalizeInviteCreate(body);
+      if (!canGrantRole(member.role, norm.role)) {
+        throw new HttpError(403, 'Only workspace owners can grant the owner role', undefined, 'forbidden');
+      }
+      const inviteLimit = await store.hitRateLimit({
+        key: `invite-create:user:${auth.user.id}`,
+        windowMs: 60_000,
+        max: 20,
+        now: nowIso(),
+      });
+      if (!inviteLimit.allowed) {
+        res.setHeader('retry-after', String(inviteLimit.retryAfter));
+        throw new HttpError(429, 'Too many invites created', { retry_after: inviteLimit.retryAfter }, 'rate_limited');
+      }
+      const result = await store.createInvite({
+        workspaceId: workspace.id,
+        id: newId('inv'),
+        email: norm.email,
+        role: norm.role,
+        invitedBy: auth.user.email || auth.user.id,
+        now: nowIso(),
+        actor,
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+      });
+      sendJson(res, 201, { invite: inviteOut(result.invite) });
+      return;
+    }
+    // Convenience alias for DELETE /api/workspaces/:id/invites with {invite_id}
+    // (the canonical form is DELETE .../invites/:inviteId below).
+    if (method === 'DELETE') {
+      if (isArchivedWorkspace(workspace)) {
+        throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+      }
+      requireJsonContentType(req);
+      const body = await readJsonBody(req);
+      rejectWorkspaceMismatch(body, workspace);
+      const inviteId = typeof body.invite_id === 'string' ? body.invite_id.trim() : '';
+      if (!inviteId) throw new HttpError(400, 'invite_id is required', undefined, 'invalid_request');
+      const result = await store.revokeInvite(workspace.id, inviteId, {
+        now: nowIso(),
+        actor,
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+      });
+      sendJson(res, 200, {
+        invite: inviteOut(result.invite),
+        already_revoked: Boolean(result.already_revoked),
+      });
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+
+  // DELETE /api/workspaces/:id/invites/:inviteId — scoped to :id; 404 cross-workspace.
+  if (seg.length === 5 && seg[1] === 'workspaces' && seg[3] === 'invites') {
+    if (method !== 'DELETE') throw new HttpError(405, 'Method not allowed');
+    const workspace = await store.resolveWorkspace(seg[2]);
+    if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    const member = await loadMembership(workspace.id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdminRole(member.role)) {
+      throw new HttpError(403, 'Only workspace owners or admins can manage invites', undefined, 'forbidden');
+    }
+    if (isArchivedWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+    }
+    const result = await store.revokeInvite(workspace.id, seg[4], {
+      now: nowIso(),
+      actor,
+      ip: meta.ip,
+      requestId: meta.requestId,
+      auditId: newId('aud'),
+    });
+    sendJson(res, 200, {
+      invite: inviteOut(result.invite),
+      already_revoked: Boolean(result.already_revoked),
     });
     return;
   }
@@ -1149,6 +1436,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (seg.length === 1 && seg[0] === 'logout') {
       await handleLogout(req, res);
+      return;
+    }
+    if (seg.length === 2 && seg[0] === 'api' && seg[1] === 'invite-claims') {
+      await handleInviteClaims(req, res);
       return;
     }
     if (seg[0] === 'api') {
