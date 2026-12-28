@@ -12,6 +12,8 @@
 //   PATCH /api/workspaces/:id     -> rename ({name, slug})
 // Response bodies are not fixed yet; renderers accept either a bare object/array or
 // `{workspace}` / `{workspaces}` wrappers and only read fields named in the outline.
+// M0.2 adds `/w/:slug/crew/copy` (renderCrewCopyPage / renderCrewCopyResult):
+// `workspace` is the source workspace; the picker selects the target workspace.
 
 import crypto from 'node:crypto';
 import { esc, WORKSPACE_NAME_MAX, WORKSPACE_SLUG_MAX, WORKSPACE_SLUG_RE } from '../lib/core.mjs';
@@ -128,6 +130,30 @@ export const SPACES_CSS = `
   footer { margin: 26px 0 8px; padding-top: 10px; border-top: 1px solid #e5e7eb; color: #6b7280; font-size: .8rem; display: flex; flex-wrap: wrap; gap: 4px 12px; }
   footer a { color: #4b5563; display: inline-flex; align-items: center; min-height: 44px; }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+  .badge-occupied { background: #fef3c7; color: #92400e; }
+  .copy-targets { border: 0; padding: 0; margin: 0 0 14px; min-width: 0; }
+  .copy-targets legend { display: block; font-weight: 700; font-size: .85rem; margin-bottom: 6px; padding: 0; color: #0F172A; }
+  .copy-target { display: flex; align-items: flex-start; gap: 10px; min-height: 44px; margin-bottom: 8px; padding: 10px 12px; border: 1px solid #d1d5db; border-radius: 10px; background: #fff; cursor: pointer; min-width: 0; overflow-wrap: anywhere; }
+  .copy-target input[type="radio"] { flex: 0 0 auto; width: 20px; height: 20px; margin: 2px 0 0; accent-color: #0F172A; }
+  .copy-target-body { display: flex; flex-direction: column; gap: 3px; flex: 1 1 auto; min-width: 0; }
+  .copy-target-name { font-weight: 700; color: #0F172A; overflow-wrap: anywhere; }
+  .copy-target-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; color: #6b7280; font-size: .82rem; min-width: 0; }
+  .copy-target.is-disabled { background: #f8fafc; color: #6b7280; cursor: not-allowed; }
+  .copy-target.is-disabled .copy-target-name { color: #6b7280; }
+  .copy-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(140px, 100%), 1fr)); gap: 8px; list-style: none; padding: 0; margin: 10px 0; }
+  .copy-count { min-width: 0; padding: 10px 12px; border: 1px solid #e5e7eb; border-radius: 10px; background: #fff; overflow-wrap: anywhere; }
+  .copy-count-num { display: block; font-size: 1.4rem; font-weight: 800; line-height: 1.1; color: #0F172A; }
+  .copy-count-label { display: block; font-size: .82rem; color: #4b5563; }
+  .copy-count-detail { display: block; margin-top: 2px; font-size: .75rem; color: #6b7280; }
+  .copy-panel { min-width: 0; margin: 14px 0; padding: 14px; border: 1px solid #e5e7eb; border-radius: 12px; background: #fff; overflow-wrap: anywhere; }
+  .copy-panel h2 { margin: 0 0 6px; }
+  .copy-panel .sub { margin-bottom: 8px; }
+  .copy-includes, .copy-what-stays, .copy-warnings { margin: 8px 0 0; padding-left: 20px; }
+  .copy-includes li, .copy-what-stays li, .copy-warnings li { margin-bottom: 5px; }
+  .copy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; }
+  .copy-confirm { min-width: 0; }
+  .copy-target-name, .copy-count-label { overflow-wrap: anywhere; }
+  .field .optional { font-weight: 400; color: #6b7280; }
   @media (max-width: 640px) {
     body { padding: 10px; }
     .site-header { gap: 8px; }
@@ -139,6 +165,15 @@ export const SPACES_CSS = `
     .page-head .btn { width: 100%; }
     .ws-row { flex-direction: column; }
     .service-badges { width: 100%; }
+    .copy-target { padding: 10px; }
+    .copy-counts { grid-template-columns: minmax(0, 1fr); }
+    .copy-actions { flex-direction: column; align-items: stretch; }
+    .copy-actions .btn { width: 100%; }
+  }
+  @media (max-width: 360px) {
+    body { padding: 8px; }
+    .copy-panel, .copy-count { padding: 10px; }
+    .copy-count-num { font-size: 1.25rem; }
   }
 `;
 
@@ -710,6 +745,530 @@ export function renderMessagePage({
     <p><a class="btn" href="${esc(href)}">${esc(linkLabel)}</a></p>
   </div>`;
   return shell({ title, ctx, body, flash });
+}
+
+// --- Crew copy (M0.2) -------------------------------------------------------
+
+const COPY_STAYS = [
+  { label: 'Tasks', detail: 'goals, tasks and action items stay in the source workspace' },
+  { label: 'Context packs', detail: 'pointers are not copied as grants' },
+  { label: 'API keys', detail: 'each workspace keeps its own keys' },
+  { label: 'Members', detail: 'membership and invites stay per workspace' },
+  { label: 'Reviews', detail: 'performance reviews are not copied' },
+  { label: 'Contracts', detail: 'contracts are not copied' },
+];
+
+function withCsrf(ctx, csrf) {
+  const base = ctx && typeof ctx === 'object' ? { ...ctx } : {};
+  const token = csrf || base.csrf;
+  if (token) base.csrf = token;
+  return base;
+}
+
+function safeDomId(value, fallback = 'target') {
+  const token = String(value || '').replace(/[^a-zA-Z0-9_-]/g, '-').replace(/^-+|-+$/g, '');
+  return token || fallback;
+}
+
+function workspaceKey(ws) {
+  if (!ws || typeof ws !== 'object') return '';
+  return String(ws.id || ws.workspace_id || ws.slug || '');
+}
+
+function workspaceName(ws, fallback = 'Untitled workspace') {
+  if (!ws || typeof ws !== 'object') return fallback;
+  return String(ws.name || ws.slug || ws.id || fallback);
+}
+
+function sameWorkspace(a, b) {
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const aid = a.id || a.workspace_id;
+  const bid = b.id || b.workspace_id;
+  if (aid && bid) return String(aid) === String(bid);
+  return Boolean(a.slug && b.slug && String(a.slug) === String(b.slug));
+}
+
+function targetMatches(ws, ref) {
+  if (!ws || !ref) return false;
+  if (typeof ref === 'object') return sameWorkspace(ws, ref);
+  const token = String(ref).trim();
+  if (!token) return false;
+  return String(ws.id || ws.workspace_id || '') === token || String(ws.slug || '') === token;
+}
+
+function targetHasOrg(ws) {
+  if (!ws || typeof ws !== 'object') return false;
+  if (ws.has_org === true || ws.hasOrg === true || ws.has_workforce_org === true || ws.hasWorkforceOrg === true) return true;
+  if (ws.workforce_has_org === true || ws.workforceHasOrg === true) return true;
+  if (ws.org === true) return true;
+  if (ws.org && typeof ws.org === 'object') {
+    if (ws.org.exists === false || ws.org.has_org === false) return false;
+    return true;
+  }
+  if (ws.workforce && typeof ws.workforce === 'object') {
+    if (ws.workforce.has_org === true || ws.workforce.org === true) return true;
+    if (ws.workforce.org && typeof ws.workforce.org === 'object') return true;
+  }
+  return false;
+}
+
+function copyTargetCandidates(workspace, workspaces) {
+  return asList(workspaces, 'workspaces').filter((ws) => ws && typeof ws === 'object' && !sameWorkspace(ws, workspace));
+}
+
+function countValue(value) {
+  if (value === null || value === undefined || value === '' || typeof value === 'object') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : null;
+}
+
+function pickCount(...values) {
+  for (const value of values) {
+    const n = countValue(value);
+    if (n !== null) return n;
+  }
+  return 0;
+}
+
+function pickCountOrNull(...values) {
+  for (const value of values) {
+    const n = countValue(value);
+    if (n !== null) return n;
+  }
+  return null;
+}
+
+function copyCountsFrom(input) {
+  const root = input && typeof input === 'object' ? input : {};
+  const counts = root.counts && typeof root.counts === 'object' ? root.counts : {};
+  const source = root.source && typeof root.source === 'object' ? root.source : {};
+  const summary = root.summary && typeof root.summary === 'object' && root.summary.counts && typeof root.summary.counts === 'object'
+    ? root.summary.counts
+    : {};
+  const employeesObj = root.employees && typeof root.employees === 'object' ? root.employees : {};
+  const employees = pickCount(counts.employees, source.employees, root.employees, employeesObj.total, summary.employees);
+  const teams = pickCount(counts.teams, source.teams, root.teams, summary.teams);
+  const positions = pickCount(counts.positions, source.positions, root.positions, summary.positions);
+  const edges = pickCount(
+    counts.reporting_edges,
+    counts.edges,
+    source.reporting_edges,
+    source.edges,
+    root.reporting_edges,
+    root.edges,
+    summary.reporting_edges,
+  );
+  const edgesActive = pickCountOrNull(counts.edges_active, source.edges_active, root.edges_active, summary.edges_active);
+  const edgesEnded = pickCountOrNull(counts.edges_ended, source.edges_ended, root.edges_ended, summary.edges_ended);
+  const draft = pickCountOrNull(counts.draft_employees, employeesObj.draft, summary.draft_employees, source.draft_employees);
+  const org = pickCount(counts.org, source.org, root.org, 1);
+  return {
+    org,
+    employees,
+    teams,
+    positions,
+    edges,
+    edges_active: edgesActive,
+    edges_ended: edgesEnded,
+    draft,
+  };
+}
+
+function unwrapPreview(preview) {
+  if (preview && typeof preview === 'object' && preview.preview && typeof preview.preview === 'object'
+    && !preview.counts && !preview.dry_run && !preview.to_workspace_id) {
+    return preview.preview;
+  }
+  return preview && typeof preview === 'object' ? preview : null;
+}
+
+function selectedTargetRef({ values = {}, preview = null } = {}) {
+  const v = values && typeof values === 'object' ? values : {};
+  const p = preview && typeof preview === 'object' ? preview : null;
+  const pTarget = p && p.target && typeof p.target === 'object' ? p.target : null;
+  const refs = [
+    v.target_workspace_id,
+    v.target,
+    v.to_workspace_id,
+    p && p.to_workspace_id,
+    p && p.target_workspace_id,
+    p && p.target_id,
+    pTarget && (pTarget.id || pTarget.workspace_id || pTarget.slug),
+    p && p.to_workspace_slug,
+  ];
+  for (const ref of refs) {
+    if (ref !== undefined && ref !== null && String(ref).trim()) return String(ref).trim();
+  }
+  return '';
+}
+
+function resolvePreviewTarget(preview, workspaces, values) {
+  const ref = selectedTargetRef({ values, preview });
+  const list = asList(workspaces, 'workspaces');
+  if (ref) {
+    const found = list.find((ws) => targetMatches(ws, ref));
+    if (found) return found;
+  }
+  const raw = preview && preview.target && typeof preview.target === 'object' ? preview.target : null;
+  if (raw && (raw.id || raw.workspace_id || raw.slug || raw.name)) return raw;
+  if (preview && preview.to_workspace && typeof preview.to_workspace === 'object') return preview.to_workspace;
+  return ref ? { id: ref } : null;
+}
+
+function resolveResultTarget({ workspace, workspaces, result, target }) {
+  if (target && typeof target === 'object') return target;
+  if (typeof target === 'string' && target.trim()) {
+    const ref = target.trim();
+    const found = asList(workspaces, 'workspaces').find((ws) => targetMatches(ws, ref));
+    return found || { id: ref, slug: ref };
+  }
+  const res = result && typeof result === 'object' ? result : {};
+  const direct = res.workspace || res.target_workspace || res.to_workspace || res.target;
+  if (direct && typeof direct === 'object') {
+    const ref = direct.id || direct.workspace_id;
+    if (ref && !direct.slug) {
+      const found = asList(workspaces, 'workspaces').find((ws) => targetMatches(ws, ref));
+      if (found) return { ...found, ...direct };
+    }
+    return direct;
+  }
+  const ref = (typeof direct === 'string' && direct.trim())
+    || (res.to_workspace_id && String(res.to_workspace_id))
+    || (res.target_workspace_id && String(res.target_workspace_id))
+    || (res.to_workspace_slug && String(res.to_workspace_slug));
+  if (!ref) return null;
+  const found = asList(workspaces, 'workspaces').find((ws) => targetMatches(ws, ref));
+  if (found) return found;
+  const slug = res.to_workspace_slug ? String(res.to_workspace_slug) : '';
+  return { id: String(ref), ...(slug ? { slug } : {}) };
+}
+
+function previewIsOccupied(preview, errorCode, target) {
+  if (String(errorCode || '').toLowerCase() === 'target_has_org') return true;
+  if (target && targetHasOrg(target)) return true;
+  if (!preview || typeof preview !== 'object') return false;
+  if (preview.target_has_org === true || preview.has_org === true) return true;
+  if (preview.target && typeof preview.target === 'object' && preview.target.has_org === true) return true;
+  return false;
+}
+
+function crewCopyErrorMessage(error, errorCode, status) {
+  const obj = error && typeof error === 'object' ? error : {};
+  const code = String(errorCode || obj.code || obj.errorCode || '').toLowerCase();
+  const explicit = typeof error === 'string'
+    ? error.trim()
+    : String(obj.message || obj.error || '').trim();
+  let message = '';
+  switch (code) {
+    case 'target_has_org':
+      message = 'That workspace already has a crew. Pick a different target.';
+      break;
+    case 'workspace_archived':
+      message = 'Archived workspaces can\'t copy or receive a crew.';
+      break;
+    case 'forbidden':
+      message = 'Only workspace owners or admins can copy a crew.';
+      break;
+    case 'not_found':
+      message = 'That workspace isn\'t available. Pick another target.';
+      break;
+    case 'same_workspace':
+      message = 'Source and target workspaces must differ.';
+      break;
+    case 'workspace_mismatch':
+      message = 'The selected target didn\'t match the request. Try again.';
+      break;
+    case 'invalid_request':
+      message = explicit || 'Choose a target workspace and try again.';
+      break;
+    case 'workforce_unavailable':
+      message = 'Workforce is unavailable right now. Try again.';
+      break;
+    case 'csrf':
+      message = 'Your session expired. Reload the page and try again.';
+      break;
+    default:
+      break;
+  }
+  if (!message) {
+    if (explicit) message = explicit;
+    else if (status === 403) message = 'Only workspace owners or admins can copy a crew.';
+    else if (status === 404) message = 'That workspace isn\'t available. Pick another target.';
+    else if (status === 409) message = 'That copy can\'t run right now. Check the target and try again.';
+    else if (status === 400) message = 'Check the selected target and try again.';
+    else if (status >= 500) message = 'Workforce is unavailable right now. Try again.';
+  }
+  return message;
+}
+
+function workspaceScopedPath(workspace, suffix, ctx) {
+  const key = workspace && (workspace.slug || workspace.id || workspace.workspace_id);
+  return localHref(key ? `/w/${encodeURIComponent(String(key))}${suffix}` : suffix, ctx);
+}
+
+function copyCountsHtml(counts, { result = false } = {}) {
+  const c = counts || {};
+  const edgeDetail = c.edges_active !== null || c.edges_ended !== null
+    ? [
+      c.edges_active !== null ? `${c.edges_active} active` : '',
+      c.edges_ended !== null ? `${c.edges_ended} ended` : '',
+    ].filter(Boolean).join(' · ')
+    : '';
+  const employeeDetail = result
+    ? (c.draft !== null && c.draft !== undefined ? `${c.draft} drafts` : 'all drafts')
+    : 'all land as drafts';
+  const items = [
+    { key: 'employees', num: c.employees, label: 'employees', detail: employeeDetail },
+    { key: 'teams', num: c.teams, label: 'teams', detail: '' },
+    { key: 'edges', num: c.edges, label: 'reporting edges', detail: edgeDetail },
+  ];
+  if (c.positions) {
+    items.push({ key: 'positions', num: c.positions, label: 'positions', detail: '' });
+  }
+  const rows = items.map((item) => `<li class="copy-count" data-count="${esc(item.key)}" aria-label="${esc(`${item.num} ${item.label}`)}">
+        <strong class="copy-count-num">${esc(String(item.num))}</strong>
+        <span class="copy-count-label">${esc(item.label)}</span>
+        ${item.detail ? `<span class="copy-count-detail">${esc(item.detail)}</span>` : ''}
+      </li>`).join('');
+  return `<ul class="copy-counts" aria-label="${result ? 'Copied counts' : 'Preview counts'}">${rows}</ul>`;
+}
+
+function copyTargetPickerHtml({ source, targets, selected, errorCode, ctx }) {
+  if (!targets.length) {
+    return `<div class="empty">
+      <p class="empty-title">No other workspaces</p>
+      <p>You need a second workspace to copy this crew into. Create one first, then come back.</p>
+      <p><a class="btn" href="${esc(localHref('/new', ctx))}">Create workspace</a></p>
+    </div>`;
+  }
+  const errorTargetOrg = String(errorCode || '').toLowerCase() === 'target_has_org';
+  const items = targets.map((ws, index) => {
+    const id = workspaceKey(ws) || `target-${index}`;
+    const name = workspaceName(ws);
+    const slug = ws.slug ? String(ws.slug) : '';
+    const occupied = targetHasOrg(ws) || (errorTargetOrg && targetMatches(ws, selected));
+    const archived = Boolean(ws.archived_at);
+    const disabled = occupied || archived;
+    const checked = !disabled && targetMatches(ws, selected);
+    const inputId = `copy-target-${safeDomId(id, `target-${index}`)}`;
+    const reasonId = `${inputId}-reason`;
+    const reason = occupied ? 'Already has a crew' : (archived ? 'Archived' : '');
+    const role = ws.role ? `<span class="badge role-${esc(safeToken(ws.role))}">${esc(String(ws.role))}</span>` : '';
+    return `<label class="copy-target${disabled ? ' is-disabled' : ''}" for="${esc(inputId)}">
+      <input type="radio" id="${esc(inputId)}" name="target_workspace_id" value="${esc(id)}"${checked ? ' checked' : ''}${disabled ? ' disabled' : ''}${disabled ? '' : ' required'}${reason ? ` aria-describedby="${esc(reasonId)}"` : ''}>
+      <span class="copy-target-body">
+        <span class="copy-target-name">${esc(name)}</span>
+        <span class="copy-target-meta">
+          ${slug ? `<code class="ws-slug">${esc(slug)}</code>` : ''}
+          ${role}
+          ${occupied ? `<span class="badge badge-occupied" id="${esc(reasonId)}">Already has a crew</span>` : ''}
+          ${archived ? `<span class="badge badge-archived" id="${esc(reasonId)}">Archived</span>` : ''}
+        </span>
+      </span>
+    </label>`;
+  }).join('');
+  const allDisabled = targets.every((ws) => targetHasOrg(ws) || Boolean(ws.archived_at));
+  const note = allDisabled
+    ? `<p class="form-note">All your other workspaces already have a crew or are archived. <a href="${esc(localHref('/new', ctx))}">Create a new workspace</a> to copy this crew into.</p>`
+    : `<p class="form-note">Only workspaces without a Workforce crew can receive a copy.</p>`;
+  return `<fieldset class="copy-targets" aria-describedby="copy-target-note">
+    <legend>Target workspace</legend>
+    ${items}
+    <p class="sr-only" id="copy-target-note">Choose a workspace without an existing Workforce crew.</p>
+    ${note}
+  </fieldset>`;
+}
+
+function copyNameFieldHtml({ value = '', sourceName = '' } = {}) {
+  const placeholder = `${sourceName || 'Crew'} (copy)`;
+  return `<div class="field">
+      <label for="copy-org-name">New crew name <span class="optional">(optional)</span></label>
+      <input id="copy-org-name" name="name" type="text" value="${esc(String(value || ''))}" maxlength="120" placeholder="${esc(placeholder)}" autocomplete="off">
+      <p class="hint" id="copy-org-name-hint">Leave blank to use “${esc(placeholder)}”.</p>
+    </div>`;
+}
+
+function copyIncludesHtml() {
+  return `<section class="copy-panel" aria-labelledby="copy-includes-title">
+    <h2 id="copy-includes-title">What gets copied</h2>
+    <ul class="copy-includes">
+      <li><strong>Org, teams and positions</strong> — new IDs with provenance back to the source.</li>
+      <li><strong>Employees</strong> — prompts and spec fields copied byte-for-byte; everyone lands as a draft.</li>
+      <li><strong>Reporting edges</strong> — all edges, active and ended, with dates.</li>
+    </ul>
+  </section>`;
+}
+
+function copyStaysHtml(sourceName) {
+  const title = sourceName ? `What stays in ${sourceName}` : 'What stays in the source workspace';
+  const items = COPY_STAYS.map((item) => `<li><strong>${esc(item.label)}</strong> — ${esc(item.detail)}</li>`).join('');
+  return `<section class="copy-panel" aria-labelledby="copy-stays-title">
+    <h2 id="copy-stays-title">${esc(title)}</h2>
+    <p class="sub">Copying doesn't move or change anything in the source workspace.</p>
+    <ul class="copy-what-stays">${items}</ul>
+  </section>`;
+}
+
+function copyWarningsHtml() {
+  return `<section class="copy-panel copy-warnings-panel" aria-labelledby="copy-warnings-title">
+    <h2 id="copy-warnings-title">Before you copy</h2>
+    <ul class="copy-warnings">
+      <li>Copied employees land as <strong>drafts</strong>: no agent handle, no runtime state, and sync pending. Set them up in the target workspace before they can run.</li>
+      <li>Tasks stay in the source workspace and are not linked to the copied crew.</li>
+      <li>The source crew is not changed. This is a copy, not a move.</li>
+    </ul>
+  </section>`;
+}
+
+function copyPreviewCountsHtml({ preview, workspace, workspaces, values, errorCode, ctx }) {
+  const counts = copyCountsFrom(preview);
+  const target = resolvePreviewTarget(preview, workspaces, values);
+  const targetName = target ? workspaceName(target, 'the selected workspace') : 'the selected workspace';
+  const targetSlug = target && target.slug ? String(target.slug) : '';
+  const occupied = previewIsOccupied(preview, errorCode, target);
+  return `<section class="copy-panel" aria-labelledby="copy-preview-title">
+    <h2 id="copy-preview-title">Preview: copy to ${esc(targetName)}</h2>
+    <p class="sub">${targetSlug ? `Target: <code class="ws-slug">${esc(targetSlug)}</code>. ` : ''}Nothing has been copied yet.</p>
+    ${copyCountsHtml(counts)}
+    ${occupied ? '<div class="banner err" role="alert">That workspace already has a crew. Pick a different target.</div>' : ''}
+  </section>`;
+}
+
+function copyConfirmHtml({ preview, workspace, workspaces, values, errorCode, ctx }) {
+  if (!preview || typeof preview !== 'object') return '';
+  const target = resolvePreviewTarget(preview, workspaces, values);
+  if (previewIsOccupied(preview, errorCode, target)) return '';
+  const targetId = target && (target.id || target.workspace_id)
+    ? String(target.id || target.workspace_id)
+    : String(preview.to_workspace_id || (values && values.target_workspace_id) || '');
+  if (!targetId) return '';
+  const targetName = target ? workspaceName(target, 'the target workspace') : 'the target workspace';
+  const nameValue = preview.name != null ? String(preview.name) : String((values && values.name) || '');
+  const action = workspaceScopedPath(workspace, '/crew/copy', ctx);
+  return `<form method="post" action="${esc(action)}" class="copy-confirm" id="crew-copy-confirm-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="target_workspace_id" value="${esc(targetId)}">
+    <input type="hidden" name="name" value="${esc(nameValue)}">
+    <input type="hidden" name="dry_run" value="0">
+    <input type="hidden" name="action" value="copy">
+    <div class="copy-actions">
+      <button type="submit" class="btn primary">Copy crew to ${esc(targetName)}</button>
+      <a class="btn" href="${esc(action)}">Change target</a>
+    </div>
+  </form>`;
+}
+
+export function renderCrewCopyResult({
+  ctx = {},
+  workspace = {},
+  result = null,
+  target = null,
+  workspaces = [],
+  error = null,
+  errorCode = null,
+  status = null,
+  csrf = null,
+  flash = '',
+} = {}) {
+  const c = withCsrf(ctx, csrf);
+  const source = workspace && typeof workspace === 'object' ? workspace : {};
+  const sourceName = workspaceName(source, 'the source workspace');
+  const sourcePath = workspaceScopedPath(source, '/crew/copy', c);
+  const backHref = workspaceScopedPath(source, '/settings', c);
+  const res = result && typeof result === 'object' ? result : {};
+  const targetInfo = resolveResultTarget({ workspace: source, workspaces, result: res, target });
+  const targetKey = targetInfo && (targetInfo.slug || targetInfo.id || targetInfo.workspace_id);
+  const targetHref = targetKey ? localHref(`/w/${encodeURIComponent(String(targetKey))}`, c) : localHref('/', c);
+  const targetName = targetInfo ? workspaceName(targetInfo, 'the new workspace') : 'the new workspace';
+  const counts = copyCountsFrom(res);
+  const hasResult = Boolean(result && typeof result === 'object' && Object.keys(result).length > 0);
+  const message = crewCopyErrorMessage(error, errorCode, status);
+  const errorHtml = message ? `<div class="banner err" role="alert">${esc(message)}</div>` : '';
+  const resultHtml = hasResult ? `
+    <div class="banner ok" role="status">Crew copied to ${esc(targetName)}.${res.replayed ? ' This copy was already completed; showing the existing result.' : ''}</div>
+    <section class="copy-panel" aria-labelledby="copy-result-title">
+      <h2 id="copy-result-title">What was copied</h2>
+      ${copyCountsHtml(counts, { result: true })}
+      <p class="form-note">All ${esc(String(counts.employees))} employees are drafts in ${esc(targetName)}. Set them up there before they can run.</p>
+      ${res.transfer_id ? `<p class="form-note">Transfer ID: <code>${esc(String(res.transfer_id))}</code></p>` : ''}
+    </section>
+    ${copyStaysHtml(sourceName)}
+    <div class="copy-actions">
+      <a class="btn primary" href="${esc(targetHref)}">Open ${esc(targetName)}</a>
+      <a class="btn" href="${esc(sourcePath)}">Copy another crew</a>
+      <a class="btn" href="${esc(localHref('/', c))}">Your workspaces</a>
+    </div>` : '';
+  const body = `<a class="back" href="${esc(backHref)}">← ${esc(sourceName)}</a>
+  <div class="page-head">
+    <div>
+      <h1>${hasResult ? 'Crew copied' : 'Copy crew'}</h1>
+      <div class="sub">${hasResult
+    ? `The crew from ${esc(sourceName)} is now in ${esc(targetName)}.`
+    : `Copy the Workforce crew from ${esc(sourceName)} into another workspace.`}</div>
+    </div>
+  </div>
+  ${errorHtml}
+  ${resultHtml}
+  ${hasResult ? '' : `<p><a class="btn" href="${esc(sourcePath)}">Back to copy crew</a></p>`}`;
+  return shell({ title: hasResult ? 'Crew copied' : 'Copy crew', ctx: c, workspace: source, body, flash });
+}
+
+export function renderCrewCopyPage({
+  ctx = {},
+  workspace = {},
+  workspaces = [],
+  preview = null,
+  result = null,
+  values = {},
+  error = null,
+  errorCode = null,
+  status = null,
+  csrf = null,
+  flash = '',
+} = {}) {
+  const c = withCsrf(ctx, csrf);
+  if (result) {
+    return renderCrewCopyResult({ ctx: c, workspace, result, workspaces, error, errorCode, status, flash });
+  }
+  const source = workspace && typeof workspace === 'object' ? workspace : {};
+  const sourceName = workspaceName(source, 'this workspace');
+  const sourcePath = workspaceScopedPath(source, '/crew/copy', c);
+  const backHref = workspaceScopedPath(source, '/settings', c);
+  const previewObj = unwrapPreview(preview);
+  const valuesObj = values && typeof values === 'object' ? values : {};
+  const selected = selectedTargetRef({ values: valuesObj, preview: previewObj });
+  const nameValue = valuesObj.name != null
+    ? String(valuesObj.name)
+    : (previewObj && previewObj.name != null ? String(previewObj.name) : '');
+  const code = errorCode || (error && typeof error === 'object' ? error.code : null);
+  const message = crewCopyErrorMessage(error, code, status);
+  const errorHtml = message ? `<div class="banner err" role="alert">${esc(message)}</div>` : '';
+  const targets = copyTargetCandidates(source, workspaces);
+  const hasEnabledTarget = targets.some((ws) => !targetHasOrg(ws) && !ws.archived_at);
+  const body = `<a class="back" href="${esc(backHref)}">← ${esc(sourceName)}</a>
+  <div class="page-head">
+    <div>
+      <h1>Copy crew</h1>
+      <div class="sub">Copy the Workforce crew from ${esc(sourceName)} into another workspace. The source stays unchanged.</div>
+    </div>
+  </div>
+  ${errorHtml}
+  <form method="post" action="${esc(sourcePath)}" class="form" id="crew-copy-form">
+    ${hiddenCsrf(c)}
+    ${copyTargetPickerHtml({ source, targets, selected, errorCode: code, ctx: c })}
+    ${copyNameFieldHtml({ value: nameValue, sourceName })}
+    <div class="copy-actions">
+      <button type="submit" name="dry_run" value="1" class="btn primary"${hasEnabledTarget ? '' : ' disabled'}>Preview copy</button>
+      <a class="btn" href="${esc(backHref)}">Cancel</a>
+    </div>
+    <p class="form-note">Preview is free: it reads the source crew and shows counts without changing anything.</p>
+  </form>
+  ${previewObj ? copyPreviewCountsHtml({ preview: previewObj, workspace: source, workspaces: targets, values: valuesObj, errorCode: code, ctx: c }) : ''}
+  ${copyIncludesHtml()}
+  ${copyStaysHtml(sourceName)}
+  ${copyWarningsHtml()}
+  ${previewObj ? copyConfirmHtml({ preview: previewObj, workspace: source, workspaces: targets, values: valuesObj, errorCode: code, ctx: c }) : ''}`;
+  return shell({ title: 'Copy crew', ctx: c, workspace: source, body, flash });
 }
 
 // --- Slug suggestion / login ------------------------------------------------
