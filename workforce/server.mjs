@@ -2192,12 +2192,62 @@ a { color: #1d4ed8; }
 .state-paused { background: #fef3c7; color: #92400e; }
 .state-terminating, .sync-drift, .sync-error { background: #fee2e2; color: #991b1b; }
 .state-terminated, .state-archived, .status-closed { background: #f3f4f6; color: #6b7280; }
-.tree, .tree ul { list-style: none; margin: 0; padding-left: 18px; }
-.tree { padding-left: 0; }
-.tree li { margin: 5px 0; position: relative; }
-.tree ul li::before { content: "↳"; position: absolute; left: -16px; color: #9ca3af; }
-.tree .node-title { font-weight: 600; }
-.tree .node-meta { color: #6b7280; font-size: .78rem; margin-left: 6px; }
+.graph-card { padding: 0; overflow: hidden; }
+.graph-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 12px 14px; border-bottom: 1px solid #e5e7eb; }
+.graph-count { color: #475569; font-size: .86rem; font-weight: 600; }
+.graph-count span { color: #6b7280; font-weight: 500; }
+.team-legend { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.team-legend li { list-style: none; }
+.team-legend a { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; padding: 3px 9px; border: 1px solid #e5e7eb; border-radius: 999px; background: #fff; color: #475569; font-size: .78rem; font-weight: 600; text-decoration: none; white-space: nowrap; }
+.team-legend a:hover { background: #f8fafc; color: #0F172A; border-color: #cbd5e1; }
+.team-legend a:focus-visible { outline: 2px solid #0F172A; outline-offset: 2px; }
+.team-legend .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.team-legend .n { color: #6b7280; font-weight: 500; }
+.graph-body { padding: 8px 14px 4px; }
+.graph-scroll { overflow-x: auto; }
+.graph-scroll:focus-visible { outline: 2px solid #0F172A; outline-offset: -2px; border-radius: 8px; }
+.graph-mobile { display: none; }
+.graph-note { margin: 0; padding: 6px 14px 12px; color: #6b7280; font-size: .8rem; }
+.graph-empty { text-align: center; padding: 28px 20px; }
+.graph-empty h3 { color: #0F172A; font-size: 1rem; margin: 0 0 4px; }
+.graph-empty p { margin: 0 0 12px; }
+.org-svg { display: block; width: 100%; height: auto; overflow: visible; }
+.org-svg--wide { width: auto; max-width: none; }
+.org-svg text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+.org-svg .card { fill: #fff; stroke: #e5e7eb; stroke-width: 1; transition: fill .12s ease, stroke .12s ease; }
+.org-svg .ring { fill: none; stroke: #F5A524; stroke-width: 2.5; opacity: 0; }
+.org-svg .node-link { cursor: pointer; }
+.org-svg .node-link:hover .card { fill: #f8fafc; stroke: #94a3b8; }
+.org-svg .node-link:focus { outline: none; }
+.org-svg .node-link:focus-visible .card { stroke: #0F172A; stroke-width: 2; }
+.org-svg .node-link:focus-visible .ring { opacity: 1; }
+.org-svg .edge { fill: none; stroke: #cbd5e1; stroke-width: 1.5; stroke-linecap: round; transition: stroke .12s ease, stroke-width .12s ease; }
+.org-svg .n-name { fill: #0F172A; font-weight: 600; }
+.org-svg .n-title { fill: #6b7280; font-size: 10.5px; }
+.org-svg .n-team { fill: #6b7280; font-size: 9px; }
+.org-svg .n-initials { fill: #0F172A; font-size: 8.5px; font-weight: 700; }
+.org-svg .n-count text { fill: #fff; font-size: 9px; font-weight: 700; }
+.org-svg .n-count-text { fill: #475569; font-size: 10.5px; font-weight: 600; }
+.org-svg .n-state text { font-size: 8px; font-weight: 700; }
+.org-svg .branch:has(> .node > .node-link:hover) > .edge,
+.org-svg .branch:has(> .node > .node-link:focus-visible) > .edge,
+.org-svg .node:has(> .node-link:hover) > .kids > .branch > .edge,
+.org-svg .node:has(> .node-link:focus-visible) > .kids > .branch > .edge { stroke: #0F172A; stroke-width: 1.75; }
+.org-svg--mobile .n-title { font-size: 11.5px; }
+.org-svg--mobile .n-team { font-size: 10.5px; }
+.org-svg--mobile .n-initials { font-size: 9.5px; }
+.org-svg--mobile .n-state text { font-size: 8.5px; }
+@media (max-width: 960px) {
+  .graph-desktop { display: none; }
+  .graph-mobile { display: block; }
+  .graph-scroll-note { display: none; }
+}
+@media (max-width: 640px) {
+  .graph-head { padding: 10px 12px; }
+  .graph-body { padding: 8px 12px 4px; }
+  .graph-note { padding: 6px 12px 12px; }
+  .team-legend a { min-height: 32px; }
+}
 .table-wrap { overflow-x: auto; background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; }
 table { width: 100%; border-collapse: collapse; font-size: .86rem; }
 th { text-align: left; font-size: .72rem; text-transform: uppercase; letter-spacing: .03em; color: #6b7280; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; white-space: nowrap; }
@@ -2324,29 +2374,436 @@ function positionStatusBadge(status) {
   return `<span class="badge status-${esc(status)}">${esc(status)}</span>`;
 }
 
-function renderTree(nodes, base, teamNameById) {
-  if (!nodes || nodes.length === 0) return '<div class="meta">No reporting lines yet.</div>';
-  const renderNode = (n) => {
-    const team = n.team_id && teamNameById.get(n.team_id) ? ` · ${teamNameById.get(n.team_id)}` : '';
-    const kids = Array.isArray(n.direct_reports) && n.direct_reports.length
-      ? `<ul>${n.direct_reports.map(renderNode).join('')}</ul>`
-      : '';
-    return `<li><a class="node-title" href="${esc(base)}/employees/${encodeURIComponent(n.id)}">${esc(n.display_name)}</a><span class="node-meta">${esc(n.title || '')}${esc(team)} · ${esc(n.state)}</span>${kids}</li>`;
+const ORG_GRAPH_TEAM_COLORS = ['#0F766E', '#F5A524', '#475569', '#2563EB', '#7C3AED', '#BE185D'];
+const ORG_GRAPH_UNASSIGNED_COLOR = '#94A3B8';
+const ORG_GRAPH_STATE_COLORS = {
+  active: ['#DCFCE7', '#166534'],
+  draft: ['#DBEAFE', '#1E40AF'],
+  onboarding: ['#FEF3C7', '#92400E'],
+  paused: ['#FEF3C7', '#92400E'],
+  terminating: ['#FEE2E2', '#991B1B'],
+  terminated: ['#F3F4F6', '#6B7280'],
+  archived: ['#F3F4F6', '#6B7280'],
+};
+
+function pluralCount(n, singular, plural = `${singular}s`) {
+  return `${n} ${n === 1 ? singular : plural}`;
+}
+
+function truncateText(value, max) {
+  const text = String(value ?? '');
+  if (max <= 0) return '';
+  if (text.length <= max) return text;
+  if (max === 1) return '…';
+  return `${text.slice(0, max - 1)}…`;
+}
+
+function wrapTwoLines(value, max) {
+  const words = String(value ?? '').trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  let line1 = '';
+  let idx = 0;
+  while (idx < words.length) {
+    const word = words[idx];
+    const candidate = line1 ? `${line1} ${word}` : word;
+    if (!line1 || candidate.length <= max) {
+      line1 = candidate;
+      idx += 1;
+    } else {
+      break;
+    }
+  }
+  if (idx >= words.length) return [truncateText(line1, max)];
+  const line2 = words.slice(idx).join(' ');
+  return [truncateText(line1, max), truncateText(line2, max)];
+}
+
+function orgGraphInitials(name, emoji) {
+  if (emoji) return String(emoji).slice(0, 2);
+  const chars = Array.from(String(name ?? '').trim());
+  return chars.slice(0, 2).join('').toUpperCase() || '?';
+}
+
+function orgGraphTeamColor(teamId, teamIndexById) {
+  if (!teamId || !teamIndexById.has(teamId)) return ORG_GRAPH_UNASSIGNED_COLOR;
+  return ORG_GRAPH_TEAM_COLORS[teamIndexById.get(teamId) % ORG_GRAPH_TEAM_COLORS.length];
+}
+
+function orgGraphStateColors(state) {
+  return ORG_GRAPH_STATE_COLORS[state] || ['#F3F4F6', '#6B7280'];
+}
+
+function buildOrgGraphTree(roots, teamIndexById) {
+  const seen = new Set();
+  const nodes = [];
+  const build = (raw, depth, parent) => {
+    if (!raw || seen.has(raw.id)) return null;
+    seen.add(raw.id);
+    const node = {
+      raw,
+      id: raw.id,
+      display_name: raw.display_name || raw.name || '',
+      title: raw.title || '',
+      state: raw.state || 'active',
+      team_id: raw.team_id || null,
+      emoji: raw.emoji || null,
+      depth,
+      parent,
+      children: [],
+      subtreeSize: 1,
+      x: 0,
+      y: 0,
+      mx: 0,
+      my: 0,
+      mw: 0,
+    };
+    node.children = (Array.isArray(raw.direct_reports) ? raw.direct_reports : [])
+      .map((child) => build(child, depth + 1, node))
+      .filter(Boolean);
+    return node;
   };
-  return `<ul class="tree">${nodes.map(renderNode).join('')}</ul>`;
+  const rootNodes = (Array.isArray(roots) ? roots : [])
+    .map((r) => build(r, 0, null))
+    .filter(Boolean);
+  const sizeOf = (node) => {
+    let size = 1;
+    for (const child of node.children) size += sizeOf(child);
+    node.subtreeSize = size;
+    return size;
+  };
+  for (const root of rootNodes) sizeOf(root);
+  const sortChildren = (node) => {
+    node.children.sort((a, b) => {
+      const aLeaf = a.children.length === 0;
+      const bLeaf = b.children.length === 0;
+      if (aLeaf !== bLeaf) return aLeaf ? -1 : 1;
+      if (!aLeaf && a.subtreeSize !== b.subtreeSize) return b.subtreeSize - a.subtreeSize;
+      const aTeam = teamIndexById.has(a.team_id) ? teamIndexById.get(a.team_id) : teamIndexById.size;
+      const bTeam = teamIndexById.has(b.team_id) ? teamIndexById.get(b.team_id) : teamIndexById.size;
+      if (aTeam !== bTeam) return aTeam - bTeam;
+      const nameDiff = a.display_name.localeCompare(b.display_name);
+      if (nameDiff) return nameDiff;
+      return String(a.id ?? '').localeCompare(String(b.id ?? ''));
+    });
+    for (const child of node.children) sortChildren(child);
+  };
+  for (const root of rootNodes) sortChildren(root);
+  const collect = (node) => {
+    nodes.push(node);
+    for (const child of node.children) collect(child);
+  };
+  for (const root of rootNodes) collect(root);
+  return { roots: rootNodes, nodes };
+}
+
+function orgGraphEdges(roots) {
+  const edges = [];
+  const queue = [...roots];
+  while (queue.length) {
+    const node = queue.shift();
+    for (const child of node.children) {
+      edges.push({ manager: node, employee: child });
+      queue.push(child);
+    }
+  }
+  return edges;
+}
+
+function layoutOrgGraphDesktop(nodes, edges) {
+  const NODE_W = 114;
+  const NODE_H = 76;
+  const GAP = 12;
+  const LAYER_H = 128;
+  const PAD = 8;
+  const maxDepth = nodes.reduce((max, n) => Math.max(max, n.depth), 0);
+  if (nodes.length === 1) {
+    nodes[0].x = Math.round((1000 - NODE_W) / 2);
+    nodes[0].y = PAD;
+    return { width: 1000, height: PAD * 2 + NODE_H };
+  }
+  if (edges.length === 0) {
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      node.x = 2 + (i % 4) * 126;
+      node.y = PAD + Math.floor(i / 4) * (NODE_H + GAP);
+    }
+    const rows = Math.ceil(nodes.length / 4);
+    return { width: 1000, height: PAD + rows * (NODE_H + GAP) - GAP + PAD };
+  }
+  const deepestNodes = nodes.filter((n) => n.depth === maxDepth);
+  const baseWidth = Math.max(1000, 2 + deepestNodes.length * 126 - 12);
+  for (let i = 0; i < deepestNodes.length; i += 1) {
+    const node = deepestNodes[i];
+    node.x = 2 + i * 126;
+    node.y = PAD + node.depth * LAYER_H;
+  }
+  const byDepth = new Map();
+  for (const node of nodes) {
+    if (node.depth === maxDepth) continue;
+    if (!byDepth.has(node.depth)) byDepth.set(node.depth, []);
+    byDepth.get(node.depth).push(node);
+  }
+  for (let depth = maxDepth - 1; depth >= 0; depth -= 1) {
+    const level = byDepth.get(depth) || [];
+    for (const node of level) {
+      node.y = PAD + depth * LAYER_H;
+      if (node.children.length) {
+        const minX = Math.min(...node.children.map((c) => c.x));
+        const maxX = Math.max(...node.children.map((c) => c.x + NODE_W));
+        node.x = Math.max(0, Math.min(baseWidth - NODE_W, (minX + maxX) / 2 - NODE_W / 2));
+      } else {
+        node.x = 2;
+      }
+    }
+    const order = level.slice().sort((a, b) => a.x - b.x || nodes.indexOf(a) - nodes.indexOf(b));
+    let prev = null;
+    for (const node of order) {
+      let x = Math.round(node.x);
+      if (prev) x = Math.max(x, prev.x + NODE_W + GAP);
+      node.x = x;
+      prev = node;
+    }
+  }
+  let maxRight = 0;
+  for (const node of nodes) {
+    node.y = PAD + node.depth * LAYER_H;
+    maxRight = Math.max(maxRight, node.x + NODE_W);
+  }
+  return {
+    width: Math.max(baseWidth, maxRight),
+    height: PAD * 2 + maxDepth * LAYER_H + NODE_H,
+  };
+}
+
+function orgGraphNodeMeta(node, teamNameById) {
+  const teamName = node.team_id && teamNameById.has(node.team_id)
+    ? teamNameById.get(node.team_id)
+    : 'No team';
+  const reports = node.children.length;
+  const parts = [
+    node.display_name,
+    node.title || '',
+    teamName === 'No team' ? 'No team' : `${teamName} team`,
+  ];
+  if (!node.parent) parts.push('top of the org');
+  else parts.push(`reports to ${node.parent.display_name}`);
+  if (reports > 0) parts.push(`${reports} direct report${reports === 1 ? '' : 's'}`);
+  if (node.state !== 'active') parts.push(`state ${node.state}`);
+  const ariaLabel = parts.filter(Boolean).join(', ');
+  const titleParts = [`${node.display_name}${node.title ? ` — ${node.title}` : ''}`, teamName];
+  if (reports > 0) titleParts.push(`${reports} report${reports === 1 ? '' : 's'}`);
+  if (node.state !== 'active') titleParts.push(node.state);
+  return { teamName, reports, ariaLabel, tooltip: titleParts.join(' · ') };
+}
+
+function orgGraphStatePillWidthDesktop(state) {
+  if (!state || state === 'active') return 0;
+  return Math.min(60, Math.max(22, Math.round(state.length * 3.8 + 8)));
+}
+
+function orgGraphStatePillWidthMobile(state) {
+  if (!state || state === 'active') return 0;
+  return Math.min(64, Math.max(24, Math.round(state.length * 4 + 10)));
+}
+
+function orgGraphStatePillDesktop(node, x, y) {
+  const state = String(node.state || '');
+  if (!state || state === 'active') return '';
+  const [fill, textFill] = orgGraphStateColors(state);
+  const width = orgGraphStatePillWidthDesktop(state);
+  const rx = x + 114 - 8 - width;
+  const ry = y + 59;
+  return `<g class="n-state"><rect x="${rx}" y="${ry}" width="${width}" height="13" rx="6.5" fill="${fill}"/><text x="${rx + width / 2}" y="${ry + 9.3}" text-anchor="middle" font-size="8" font-weight="700" fill="${textFill}">${esc(state)}</text></g>`;
+}
+
+function orgGraphStatePillMobile(node, x, y, cardWidth) {
+  const state = String(node.state || '');
+  if (!state || state === 'active') return '';
+  const [fill, textFill] = orgGraphStateColors(state);
+  const width = orgGraphStatePillWidthMobile(state);
+  const rx = x + cardWidth - 12 - width;
+  const ry = y + 49;
+  return `<g class="n-state"><rect x="${rx}" y="${ry}" width="${width}" height="14" rx="7" fill="${fill}"/><text x="${rx + width / 2}" y="${ry + 10}" text-anchor="middle" font-size="8.5" font-weight="700" fill="${textFill}">${esc(state)}</text></g>`;
+}
+
+function orgGraphDesktopNode(node, base, teamNameById, teamIndexById) {
+  const { teamName, reports, ariaLabel, tooltip } = orgGraphNodeMeta(node, teamNameById);
+  const x = node.x;
+  const y = node.y;
+  const color = orgGraphTeamColor(node.team_id, teamIndexById);
+  const name = node.display_name || '';
+  const nameDisplay = truncateText(name, 12);
+  const nameSize = name.length > 10 ? 10.5 : 12;
+  const titleLines = wrapTwoLines(node.title, 16);
+  const initials = orgGraphInitials(name, node.emoji);
+  const href = `${base}/employees/${encodeURIComponent(node.id)}`;
+  const pillWidth = orgGraphStatePillWidthDesktop(node.state);
+  const teamMax = pillWidth
+    ? Math.max(6, Math.floor((114 - 24 - pillWidth - 4) / 4.6))
+    : 16;
+  const teamDisplay = truncateText(teamName, teamMax);
+  const statePill = node.state !== 'active' ? orgGraphStatePillDesktop(node, x, y) : '';
+  const countBadge = node.state === 'active' && reports > 0
+    ? `<g class="n-count"><circle cx="${x + 11}" cy="${y + 11}" r="7.5" fill="#0F172A"/><text x="${x + 11}" y="${y + 14.2}" text-anchor="middle">${reports}</text></g>`
+    : '';
+  const kids = node.children.length
+    ? `<g class="kids">${node.children.map((child) => orgGraphDesktopBranch(node, child, base, teamNameById, teamIndexById)).join('')}</g>`
+    : '';
+  return `<g class="node" data-id="${esc(node.id)}">
+  <a class="node-link" href="${esc(href)}" aria-label="${esc(ariaLabel)}">
+    <title>${esc(tooltip)}</title>
+    <rect class="ring" x="${x - 4}" y="${y - 4}" width="122" height="84" rx="12"/>
+    <rect class="card" x="${x}" y="${y}" width="114" height="76" rx="8"/>
+    <rect x="${x + 1.5}" y="${y + 12}" width="3" height="52" rx="1.5" fill="${color}"/>
+    <circle cx="${x + 23}" cy="${y + 20}" r="10" fill="${color}" fill-opacity="0.14"/>
+    <text class="n-initials" x="${x + 23}" y="${y + 23.2}" text-anchor="middle">${esc(initials)}</text>
+    <text class="n-name" x="${x + 38}" y="${y + 25}" font-size="${nameSize}">${esc(nameDisplay)}</text>
+    ${titleLines.map((line, i) => `<text class="n-title" x="${x + 12}" y="${y + 45 + i * 11}">${esc(line)}</text>`).join('')}
+    <text class="n-team" x="${x + 12}" y="${y + 69}">${esc(teamDisplay)}</text>
+    ${statePill}${countBadge}
+  </a>
+  ${kids}
+</g>`;
+}
+
+function orgGraphDesktopBranch(parent, child, base, teamNameById, teamIndexById) {
+  const px = parent.x + 57;
+  const py = parent.y + 76;
+  const cx = child.x + 57;
+  const cy = child.y;
+  const d = `M ${px} ${py} C ${px} ${py + 26}, ${cx} ${cy - 26}, ${cx} ${cy}`;
+  return `<g class="branch"><path class="edge" d="${d}"/>${orgGraphDesktopNode(child, base, teamNameById, teamIndexById)}</g>`;
+}
+
+function orgGraphMobileNode(node, base, teamNameById, teamIndexById) {
+  const { teamName, reports, ariaLabel, tooltip } = orgGraphNodeMeta(node, teamNameById);
+  const x = node.mx;
+  const y = node.my;
+  const width = node.mw;
+  const color = orgGraphTeamColor(node.team_id, teamIndexById);
+  const name = node.display_name || '';
+  const nameDisplay = truncateText(name, Math.max(12, Math.floor((width - 57) / 8)));
+  const titleDisplay = truncateText(node.title, Math.max(12, Math.floor((width - 57) / 5.8)));
+  const initials = orgGraphInitials(name, node.emoji);
+  const href = `${base}/employees/${encodeURIComponent(node.id)}`;
+  const pillWidth = orgGraphStatePillWidthMobile(node.state);
+  const teamAvail = width - 45 - 12 - pillWidth - (pillWidth ? 4 : 0);
+  const teamMax = Math.min(30, Math.max(6, Math.floor(teamAvail / 5.4)));
+  const teamDisplay = truncateText(teamName, teamMax);
+  const statePill = node.state !== 'active' ? orgGraphStatePillMobile(node, x, y, width) : '';
+  const reportsText = node.state === 'active' && reports > 0
+    ? `<text class="n-count-text" x="${x + width - 12}" y="${y + 60}" text-anchor="end">${reports} report${reports === 1 ? '' : 's'}</text>`
+    : '';
+  const kids = node.children.length
+    ? `<g class="kids">${node.children.map((child, idx) => orgGraphMobileBranch(node, child, idx === node.children.length - 1, base, teamNameById, teamIndexById)).join('')}</g>`
+    : '';
+  return `<g class="node" data-id="${esc(node.id)}">
+  <a class="node-link" href="${esc(href)}" aria-label="${esc(ariaLabel)}">
+    <title>${esc(tooltip)}</title>
+    <rect class="ring" x="${x - 4}" y="${y - 4}" width="${width + 8}" height="76" rx="12"/>
+    <rect class="card" x="${x}" y="${y}" width="${width}" height="68" rx="8"/>
+    <rect x="${x + 1.5}" y="${y + 10}" width="3" height="48" rx="1.5" fill="${color}"/>
+    <circle cx="${x + 25}" cy="${y + 22}" r="11" fill="${color}" fill-opacity="0.14"/>
+    <text class="n-initials" x="${x + 25}" y="${y + 25.6}" text-anchor="middle">${esc(initials)}</text>
+    <text class="n-name" x="${x + 45}" y="${y + 27}" font-size="14">${esc(nameDisplay)}</text>
+    <text class="n-title" x="${x + 45}" y="${y + 45}">${esc(titleDisplay)}</text>
+    <text class="n-team" x="${x + 45}" y="${y + 60}">${esc(teamDisplay)}</text>
+    ${statePill}${reportsText}
+  </a>
+  ${kids}
+</g>`;
+}
+
+function orgGraphMobileBranch(parent, child, isLast, base, teamNameById, teamIndexById) {
+  const spineX = parent.mx + 12;
+  const parentBottom = parent.my + 68;
+  const childCenter = child.my + 34;
+  const childX = child.mx;
+  const d = isLast
+    ? `M ${spineX} ${parentBottom} V ${childCenter - 8} Q ${spineX} ${childCenter} ${childX} ${childCenter}`
+    : `M ${spineX} ${childCenter} H ${childX}`;
+  return `<g class="branch"><path class="edge" d="${d}"/>${orgGraphMobileNode(child, base, teamNameById, teamIndexById)}</g>`;
+}
+
+function orgGraphLegend(teams) {
+  if (!Array.isArray(teams) || teams.length < 2) return '';
+  const items = teams.map((team, index) => {
+    const color = ORG_GRAPH_TEAM_COLORS[index % ORG_GRAPH_TEAM_COLORS.length];
+    const count = Array.isArray(team.employees) ? team.employees.length : 0;
+    return `<li><a href="#team-${esc(team.id)}"><span class="dot" style="background:${color}"></span>${esc(team.name)} <span class="n">${count}</span></a></li>`;
+  }).join('');
+  return `<ul class="team-legend" aria-label="Teams">${items}</ul>`;
+}
+
+export function renderOrgGraph(chart, { base = '', canWrite = true } = {}) {
+  const basePath = base || '';
+  const teams = Array.isArray(chart?.teams) ? chart.teams : [];
+  const teamNameById = new Map(teams.map((team) => [team.id, team.name]));
+  const teamIndexById = new Map(teams.map((team, index) => [team.id, index]));
+  const { roots, nodes } = buildOrgGraphTree(chart?.reporting_tree || [], teamIndexById);
+  const agentCount = Number.isFinite(chart?.counts?.employees) ? chart.counts.employees : nodes.length;
+  if (agentCount === 0 || nodes.length === 0) {
+    return `<div class="empty graph-empty">
+      <h3>No agents yet</h3>
+      <p>Add an agent and set who they report to; the graph draws itself from there.</p>
+      ${canWrite ? `<a class="primary" href="${esc(basePath)}/employees/new">New agent</a>` : ''}
+    </div>`;
+  }
+  const edges = orgGraphEdges(roots);
+  const desktop = layoutOrgGraphDesktop(nodes, edges);
+  nodes.forEach((node, index) => {
+    node.mx = node.depth * 20;
+    node.my = index * 78;
+    node.mw = Math.max(120, 329 - node.depth * 20);
+  });
+  const mobileHeight = Math.max(68, nodes.length * 78 - 10);
+  const scrollWide = edges.length > 0 && desktop.width > 1000;
+  const orgName = chart?.org?.name || 'Org';
+  const svgTitle = `${orgName} reporting lines`;
+  const managers = nodes.filter((node) => node.children.length >= 2);
+  const managerClause = managers.length
+    ? ` ${managers.map((node) => `${node.display_name} has ${node.children.length} direct report${node.children.length === 1 ? '' : 's'}`).join('; ')}.`
+    : '';
+  const descDesktop = `${pluralCount(agentCount, 'agent')} in ${pluralCount(teams.length, 'team')}, ${pluralCount(edges.length, 'reporting line')}.${managerClause} Each agent is a link; Tab moves through them in reporting order.`;
+  const descMobile = `${pluralCount(agentCount, 'agent')} in ${pluralCount(teams.length, 'team')}, ${pluralCount(edges.length, 'reporting line')}, listed top to bottom by reporting depth.`;
+  const desktopNodes = roots.map((root) => orgGraphDesktopNode(root, basePath, teamNameById, teamIndexById)).join('');
+  const mobileNodes = roots.map((root) => orgGraphMobileNode(root, basePath, teamNameById, teamIndexById)).join('');
+  const desktopSvg = `<svg class="org-svg org-svg--desktop${scrollWide ? ' org-svg--wide' : ''}" viewBox="0 0 ${desktop.width} ${desktop.height}" width="${desktop.width}" height="${desktop.height}" role="group" aria-labelledby="org-graph-title" aria-describedby="org-graph-desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="org-graph-title">${esc(svgTitle)}</title>
+  <desc id="org-graph-desc">${esc(descDesktop)}</desc>
+  ${desktopNodes}
+</svg>`;
+  const mobileSvg = `<svg class="org-svg org-svg--mobile" viewBox="0 0 329 ${mobileHeight}" width="329" height="${mobileHeight}" role="group" aria-labelledby="org-graph-title-m" aria-describedby="org-graph-desc-m" xmlns="http://www.w3.org/2000/svg">
+  <title id="org-graph-title-m">${esc(svgTitle)}</title>
+  <desc id="org-graph-desc-m">${esc(descMobile)}</desc>
+  ${mobileNodes}
+</svg>`;
+  let note;
+  if (agentCount === 1) note = 'Select the agent to open their record.';
+  else if (edges.length === 0) note = 'No reporting lines yet. Set a manager on an agent to draw the first line.';
+  else note = 'Select an agent to open their record. Hover or tab to a card to trace its reporting lines.';
+  const scrollNote = scrollWide
+    ? ' <span class="graph-scroll-note">Scroll to see the whole org.</span>'
+    : '';
+  const edgeList = edges.length
+    ? `<ul class="sr-only" aria-label="Reporting lines">${edges.map((edge) => `<li>${esc(edge.employee.display_name)} reports to ${esc(edge.manager.display_name)}.</li>`).join('')}</ul>`
+    : '';
+  return `<section class="card graph-card" aria-labelledby="org-chart-heading">
+  <div class="graph-head">
+    <div class="graph-count">${pluralCount(agentCount, 'agent')} <span>· ${pluralCount(teams.length, 'team')} · ${pluralCount(edges.length, 'reporting line')}</span></div>
+    ${agentCount > 1 ? orgGraphLegend(teams) : ''}
+  </div>
+  <div class="graph-body${scrollWide ? ' graph-scroll' : ''}"${scrollWide ? ' tabindex="0" role="region" aria-label="Org graph — scroll horizontally to see all agents"' : ''}>
+    <div class="graph-desktop">${desktopSvg}</div>
+    <div class="graph-mobile">${mobileSvg}</div>
+  </div>
+  <p class="graph-note">${esc(note)}${scrollNote}</p>
+  ${edgeList}
+</section>`;
 }
 
 async function renderOrgPage(wf, workspace, ctx, url) {
   const [chart, summary] = await Promise.all([wf.getChart(), wf.getSummary()]);
-  const teamNameById = new Map(chart.teams.map((t) => [t.id, t.name]));
-  const employeeNameById = new Map();
-  for (const team of chart.teams) for (const e of team.employees) employeeNameById.set(e.id, e.display_name);
-  for (const e of chart.unassigned_employees) employeeNameById.set(e.id, e.display_name);
-  const edgeDescriptions = chart.reporting_edges.map((edge) => {
-    const employee = employeeNameById.get(edge.employee_id) || edge.employee_id;
-    const manager = employeeNameById.get(edge.manager_employee_id) || edge.manager_employee_id;
-    return `${employee} → ${manager}`;
-  });
   const alerts = summary.alerts && summary.alerts.length
     ? `<ul class="alert-list">${summary.alerts.map((a) => `<li>${esc(a.message)}</li>`).join('')}</ul>`
     : '';
@@ -2395,13 +2852,10 @@ async function renderOrgPage(wf, workspace, ctx, url) {
   <div class="sub">Org chart and agent registry. Metadata only: Workforce does not run agents or hold keys.</div>
   ${alerts}
   ${stats}
-  <h2>Org chart</h2>
+  <h2 id="org-chart-heading">Org chart</h2>
+  ${renderOrgGraph(chart, { base: ctx.base || '', canWrite: ctx.canWrite !== false })}
+  <h2>Teams and positions</h2>
   ${teamBands}
-  <h2>Reporting lines</h2>
-  <div class="card">
-    ${renderTree(chart.reporting_tree, ctx.base || '', teamNameById)}
-    <div class="meta" style="margin-top:8px">${chart.counts.reporting_edges} reporting edge${chart.counts.reporting_edges === 1 ? '' : 's'} stored${edgeDescriptions.length ? ` (${esc(edgeDescriptions.join(', '))})` : ''}. Seat hierarchy fills in the rest.</div>
-  </div>
   <div class="meta" style="margin-top:12px">Work data unavailable: the task service is not connected in M0.</div>
   ${unassigned}`;
   return renderShell({ title: 'Org chart', ctx, active: 'org', body, url });

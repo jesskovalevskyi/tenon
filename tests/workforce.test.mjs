@@ -16,7 +16,7 @@ delete process.env.NODE_ENV;
 delete process.env.K_SERVICE;
 delete process.env.WORKFORCE_SURFACE;
 
-const { server, store } = await import('../workforce/server.mjs');
+const { server, store, renderOrgGraph } = await import('../workforce/server.mjs');
 if (!server.listening) await once(server, 'listening');
 const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -504,4 +504,256 @@ test('GET /skill.md is public in local mode', async () => {
   const text = await res.text();
   assert.match(text, /^---\nname: crew\n/);
   assert.match(text, /source of truth/);
+});
+
+function crewChartFixture() {
+  const teamDefs = [
+    ['team_engineering', 'Engineering'],
+    ['team_leadership', 'Leadership'],
+    ['team_operations', 'Operations'],
+    ['team_product', 'Product'],
+    ['team_quality', 'Quality'],
+    ['team_research', 'Research'],
+  ];
+  const emp = (id, display_name, title, team_id, state = 'active') => ({
+    id, display_name, title, team_id, state, direct_reports: [],
+  });
+  const jess = emp('emp_jess', 'Jessica', 'Chief of Staff', 'team_leadership');
+  const marlow = emp('emp_legal', 'Marlow', 'Legal Reviewer', 'team_operations');
+  const tally = emp('emp_cpa', 'Tally', 'CPA Analyst', 'team_operations');
+  const quinn = emp('emp_people', 'Quinn', 'Engineering Manager', 'team_engineering');
+  const suds = emp('emp_pm', 'Suds', 'Product Manager', 'team_product');
+  const researcher = emp('emp_researcher', 'Researcher', 'Researcher', 'team_research');
+  const bob = emp('emp_developer', 'Bob', 'Staff TL / Backend Developer', 'team_engineering');
+  const cipher = emp('emp_security', 'Cipher', 'Security Engineer', 'team_engineering');
+  const kit = emp('emp_frontend', 'Kit', 'Frontend Developer', 'team_engineering');
+  const nimbus = emp('emp_cloud', 'Nimbus', 'Cloud Architect', 'team_engineering');
+  const otto = emp('emp_devops', 'Otto', 'DevOps / Release Engineer', 'team_engineering');
+  const vera = emp('emp_qa', 'Vera', 'QA Engineer', 'team_quality');
+  const mira = emp('emp_designer', 'Mira', 'UI/UX Designer', 'team_product');
+  const writer = emp('emp_writer', 'Writer', 'Writer', 'team_research');
+  quinn.direct_reports = [bob, cipher, kit, nimbus, otto, vera];
+  suds.direct_reports = [mira];
+  researcher.direct_reports = [writer];
+  jess.direct_reports = [marlow, tally, quinn, suds, researcher];
+  const employees = [jess, marlow, tally, quinn, suds, researcher, bob, cipher, kit, nimbus, otto, vera, mira, writer];
+  return {
+    org: { name: 'Tenon Crew' },
+    counts: { teams: 6, positions: 14, employees: 14, reporting_edges: 13 },
+    teams: teamDefs.map(([id, name]) => ({
+      id,
+      name,
+      employees: employees.filter((e) => e.team_id === id),
+    })),
+    reporting_tree: [jess],
+    reporting_edges: [],
+    unassigned_employees: [],
+  };
+}
+
+test('org graph renders the 14-agent crew in both layouts with legend and edges', () => {
+  const html = renderOrgGraph(crewChartFixture(), { base: '/w/tenon-crew' });
+  const svgs = html.match(/<svg[\s\S]*?<\/svg>/g) || [];
+  assert.equal(svgs.length, 2);
+  for (const svg of svgs) {
+    assert.equal((svg.match(/class="node-link"/g) || []).length, 14);
+    assert.equal((svg.match(/class="edge"/g) || []).length, 13);
+  }
+  assert.equal((html.match(/href="#team-/g) || []).length, 6);
+  assert.ok(!html.includes('<script'), 'graph must not contain a script element');
+  assert.match(html, /class="graph-desktop"/);
+  assert.match(html, /class="graph-mobile"/);
+  assert.match(html, /class="graph-count">14 agents <span>· 6 teams · 13 reporting lines<\/span>/);
+  assert.match(html, /aria-label="Quinn, Engineering Manager, Engineering team, reports to Jessica, 6 direct reports"/);
+  assert.match(html, /aria-label="Bob, Staff TL \/ Backend Developer, Engineering team, reports to Quinn"/);
+  assert.match(html, /<ul class="sr-only" aria-label="Reporting lines">/);
+  assert.equal((html.match(/reports to [^.<]+\./g) || []).length, 13);
+  assert.match(html, /Select an agent to open their record\. Hover or tab to a card to trace its reporting lines\./);
+});
+
+test('org page places the graph under Org chart and keeps teams and positions', async () => {
+  const org = await getPage('/');
+  assert.equal(org.status, 200);
+  assert.ok(org.text.includes('id="org-chart-heading">Org chart</h2>'));
+  assert.ok(org.text.includes('class="card graph-card"'));
+  assert.ok(org.text.includes('<h2>Teams and positions</h2>'));
+  assert.ok(!org.text.includes('reporting edge'));
+  assert.ok(!org.text.includes('class="tree"'));
+  assert.ok(org.text.indexOf('class="stats"') < org.text.indexOf('class="card graph-card"'));
+  assert.ok(org.text.indexOf('class="card graph-card"') < org.text.indexOf('<h2>Teams and positions</h2>'));
+  assert.match(org.text, /\.graph-mobile \{ display: none; \}/);
+  assert.match(org.text, /\.graph-scroll:focus-visible \{[^}]*outline: 2px solid #0F172A/);
+  assert.match(org.text, /@media \(max-width: 960px\) \{[\s\S]*?\.graph-desktop \{ display: none; \}[\s\S]*?\.graph-mobile \{ display: block; \}[\s\S]*?\.graph-scroll-note \{ display: none; \}/);
+});
+
+test('org graph empty, one-agent and no-edge states use the specified copy', () => {
+  const empty = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 0, teams: 0, reporting_edges: 0 },
+    teams: [],
+    reporting_tree: [],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '', canWrite: true });
+  assert.match(empty, /No agents yet/);
+  assert.match(empty, /Add an agent and set who they report to; the graph draws itself from there\./);
+  assert.match(empty, /href="\/employees\/new">New agent<\/a>/);
+  assert.ok(!empty.includes('<svg'));
+  const emptyReadOnly = renderOrgGraph({
+    counts: { employees: 0 },
+    teams: [],
+    reporting_tree: [],
+  }, { base: '', canWrite: false });
+  assert.ok(!emptyReadOnly.includes('New agent'));
+
+  const solo = {
+    id: 'emp_solo', display_name: 'Solo', title: 'Chief of Staff', state: 'active',
+    team_id: 'team_leadership', direct_reports: [],
+  };
+  const one = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 1, teams: 1, reporting_edges: 0 },
+    teams: [{ id: 'team_leadership', name: 'Leadership', employees: [solo] }],
+    reporting_tree: [solo],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  assert.match(one, /1 agent <span>· 1 team · 0 reporting lines<\/span>/);
+  assert.match(one, /Select the agent to open their record\./);
+  assert.match(one, /class="card" x="443" y="8" width="114"/);
+  assert.ok(!one.includes('team-legend'));
+  assert.equal((one.match(/class="node-link"/g) || []).length, 2);
+  assert.equal((one.match(/class="edge"/g) || []).length, 0);
+
+  const roots = ['Ada', 'Grace', 'Linus'].map((name, i) => ({
+    id: `emp_${i}`, display_name: name, title: 'Agent', state: 'active',
+    team_id: i % 2 ? 'team_research' : 'team_leadership', direct_reports: [],
+  }));
+  const noEdges = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 3, teams: 2, reporting_edges: 0 },
+    teams: [
+      { id: 'team_leadership', name: 'Leadership', employees: [roots[0], roots[2]] },
+      { id: 'team_research', name: 'Research', employees: [roots[1]] },
+    ],
+    reporting_tree: roots,
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  assert.match(noEdges, /No reporting lines yet\. Set a manager on an agent to draw the first line\./);
+  assert.equal((noEdges.match(/class="node-link"/g) || []).length, 6);
+  assert.equal((noEdges.match(/class="edge"/g) || []).length, 0);
+  assert.equal((noEdges.match(/href="#team-/g) || []).length, 2);
+});
+
+test('org graph escapes names and widens the desktop viewBox past eight leaves', () => {
+  const bad = {
+    id: 'emp_bad', display_name: '<script>alert(1)</script>', title: '<b>Bold</b>',
+    state: 'draft', team_id: 'team_leadership', direct_reports: [],
+  };
+  const escaped = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 1, teams: 1, reporting_edges: 0 },
+    teams: [{ id: 'team_leadership', name: 'Leadership', employees: [bad] }],
+    reporting_tree: [bad],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  assert.ok(!escaped.includes('<script'));
+  assert.ok(escaped.includes('&lt;script&gt;'));
+  assert.ok(escaped.includes('&lt;b&gt;Bold&lt;/b&gt;'));
+  assert.match(escaped, /class="n-state"/);
+
+  const root = { id: 'emp_root', display_name: 'Root', title: 'Lead', state: 'active', team_id: 'team_leadership', direct_reports: [] };
+  root.direct_reports = Array.from({ length: 9 }, (_, i) => ({
+    id: `emp_leaf_${i}`, display_name: `Leaf ${i}`, title: 'Agent', state: 'active',
+    team_id: 'team_leadership', direct_reports: [],
+  }));
+  const wide = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 10, teams: 1, reporting_edges: 9 },
+    teams: [{ id: 'team_leadership', name: 'Leadership', employees: [root, ...root.direct_reports] }],
+    reporting_tree: [root],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  assert.match(wide, /class="graph-body graph-scroll"/);
+  assert.match(wide, /class="org-svg org-svg--desktop org-svg--wide"/);
+  assert.match(wide, /viewBox="0 0 1124 220"/);
+  assert.match(wide, /class="graph-body graph-scroll" tabindex="0" role="region" aria-label="Org graph — scroll horizontally to see all agents"/);
+  assert.match(wide, /<span class="graph-scroll-note">Scroll to see the whole org\.<\/span>/);
+  assert.equal((wide.match(/class="edge"/g) || []).length, 18);
+});
+
+test('org graph treats shallow-level overflow as wide and keeps the note mobile-only', () => {
+  const root = { id: 'emp_root', display_name: 'Root', title: 'Lead', state: 'active', team_id: 'team_leadership', direct_reports: [] };
+  const leaves = Array.from({ length: 8 }, (_, i) => ({
+    id: `emp_leaf_${i}`, display_name: `Leaf ${i}`, title: 'Agent', state: 'active',
+    team_id: 'team_leadership', direct_reports: [],
+  }));
+  const manager = {
+    id: 'emp_manager', display_name: 'Manager', title: 'Lead', state: 'active',
+    team_id: 'team_leadership',
+    direct_reports: Array.from({ length: 5 }, (_, i) => ({
+      id: `emp_deep_${i}`, display_name: `Deep ${i}`, title: 'Agent', state: 'active',
+      team_id: 'team_leadership', direct_reports: [],
+    })),
+  };
+  root.direct_reports = [...leaves, manager];
+  const all = [root, ...leaves, manager, ...manager.direct_reports];
+  const html = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: all.length, teams: 1, reporting_edges: 13 },
+    teams: [{ id: 'team_leadership', name: 'Leadership', employees: all }],
+    reporting_tree: [root],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  assert.match(html, /class="org-svg org-svg--desktop org-svg--wide" viewBox="0 0 1124 348"/);
+  assert.match(html, /class="graph-body graph-scroll" tabindex="0" role="region"/);
+  assert.match(html, /<span class="graph-scroll-note">Scroll to see the whole org\.<\/span>/);
+});
+
+test('org graph truncates team labels and keeps the full name in aria/title', () => {
+  const longTeam = 'Customer Experience and Strategic Partnerships Division';
+  const longNode = {
+    id: 'emp_long', display_name: 'Alex', title: 'Agent', state: 'active',
+    team_id: 'team_long', direct_reports: [],
+  };
+  const longHtml = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 1, teams: 1, reporting_edges: 0 },
+    teams: [{ id: 'team_long', name: longTeam, employees: [longNode] }],
+    reporting_tree: [longNode],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  const longDesktop = longHtml.match(/<svg class="org-svg org-svg--desktop[\s\S]*?<\/svg>/)[0];
+  const longMobile = longHtml.match(/<svg class="org-svg org-svg--mobile[\s\S]*?<\/svg>/)[0];
+  const desktopTeam = longDesktop.match(/class="n-team"[^>]*>([^<]*)</)[1];
+  const mobileTeam = longMobile.match(/class="n-team"[^>]*>([^<]*)</)[1];
+  assert.ok(desktopTeam.length <= 16 && desktopTeam.endsWith('…'));
+  assert.ok(mobileTeam.length <= 30 && mobileTeam.endsWith('…'));
+  assert.ok(longDesktop.includes(`aria-label="Alex, Agent, ${longTeam} team, top of the org"`));
+  assert.ok(longDesktop.includes(`<title>Alex — Agent · ${longTeam}</title>`));
+
+  const eng = {
+    id: 'emp_eng', display_name: 'Sam', title: 'Agent', state: 'onboarding',
+    team_id: 'team_eng', direct_reports: [],
+  };
+  const pillHtml = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 1, teams: 1, reporting_edges: 0 },
+    teams: [{ id: 'team_eng', name: 'Engineering', employees: [eng] }],
+    reporting_tree: [eng],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '' });
+  const pillDesktop = pillHtml.match(/<svg class="org-svg org-svg--desktop[\s\S]*?<\/svg>/)[0];
+  const pillMobile = pillHtml.match(/<svg class="org-svg org-svg--mobile[\s\S]*?<\/svg>/)[0];
+  assert.match(pillDesktop, /class="n-state"/);
+  assert.equal(pillDesktop.match(/class="n-team"[^>]*>([^<]*)</)[1], 'Enginee…');
+  assert.equal(pillMobile.match(/class="n-team"[^>]*>([^<]*)</)[1], 'Engineering');
+  assert.ok(pillDesktop.includes('aria-label="Sam, Agent, Engineering team, top of the org, state onboarding"'));
+  assert.ok(pillDesktop.includes('<title>Sam — Agent · Engineering · onboarding</title>'));
 });
