@@ -6392,13 +6392,6 @@ async function handleHosted(req, res, url, seg, method) {
     return;
   }
 
-  // Spaces service calls (sp2 token only; no session cookie).
-  if (seg.length === 5 && seg[0] === 'api' && seg[1] === 'service' && seg[2] === 'workspaces') {
-    if (seg[4] === 'export') { await handleTenonServiceExport(req, res, method); return; }
-    if (seg[4] === 'purge') { await handleTenonServicePurge(req, res, method); return; }
-    throw new HttpError(404, 'Not found');
-  }
-
   // API is bearer-only; never accept the session cookie here.
   if (seg[0] === 'api') {
     await handleHostedApi(req, res, url, seg, method);
@@ -6965,6 +6958,14 @@ const server = http.createServer(async (req, res) => {
         sendMarkdown(res, 200, SKILL_MD);
       }
       return;
+    }
+
+    // Spaces -> tenon service endpoints. Service-token only (sp2); they work on
+    // every surface (tenon-ui, tenon-api, local) and never accept a session cookie.
+    if (seg.length === 5 && seg[0] === 'api' && seg[1] === 'service' && seg[2] === 'workspaces') {
+      if (seg[4] === 'export') { await handleTenonServiceExport(req, res, method); return; }
+      if (seg[4] === 'purge') { await handleTenonServicePurge(req, res, method); return; }
+      throw new HttpError(404, 'Not found');
     }
 
     if (SURFACE === 'api' && !(
