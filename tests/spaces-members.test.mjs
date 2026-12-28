@@ -458,6 +458,57 @@ test('invite claim on login: matching verified email joins; replay and mismatch 
   assert.equal(afterAudit, beforeAudit);
 });
 
+test('invite for an existing member is rejected with 409 already_member and writes nothing', async () => {
+  const auditCount = async () => (await store.listAuditEvents('ws_m', { limit: 1000 }))
+    .filter((a) => a.action === 'invite.create').length;
+  const before = await auditCount();
+
+  // Workspace owner was created as a member.
+  const ownerDup = await req('POST', '/api/workspaces/ws_m/invites', {
+    cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin.csrf),
+    body: { email: 'OWNER@Example.COM', role: 'admin' },
+  });
+  assert.equal(ownerDup.status, 409, ownerDup.text);
+  assert.equal(ownerDup.json.code, 'already_member');
+  const listedOwner = await req('GET', '/api/workspaces/ws_m/invites', { cookie: ownerLogin.cookie });
+  assert.equal(listedOwner.status, 200, listedOwner.text);
+  assert.ok(!listedOwner.json.invites.some((i) => i.email === 'owner@example.com'));
+  assert.equal(await auditCount(), before);
+
+  // A member who joined via invite claim.
+  const created = await req('POST', '/api/workspaces/ws_m/invites', {
+    cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin.csrf),
+    body: { email: 'claimed-member@example.com', role: 'member' },
+  });
+  assert.equal(created.status, 201, created.text);
+  await ssoLogin('sub_claimed_member', 'claimed-member@example.com', 'Claimed');
+  const claimed = await store.getUserByEmail('claimed-member@example.com');
+  assert.ok(await store.getMembership('ws_m', claimed.id));
+
+  const memberDup = await req('POST', '/api/workspaces/ws_m/invites', {
+    cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin.csrf),
+    body: { email: 'Claimed-Member@Example.COM', role: 'admin' },
+  });
+  assert.equal(memberDup.status, 409, memberDup.text);
+  assert.equal(memberDup.json.code, 'already_member');
+  const listedMember = await req('GET', '/api/workspaces/ws_m/invites', { cookie: ownerLogin.cookie });
+  assert.ok(!listedMember.json.invites.some((i) => i.email === 'claimed-member@example.com'));
+  assert.equal(await auditCount(), before + 1);
+
+  // Non-members still keep the pending-invite behavior.
+  const fresh = await req('POST', '/api/workspaces/ws_m/invites', {
+    cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin.csrf),
+    body: { email: 'not-yet-member@example.com', role: 'member' },
+  });
+  assert.equal(fresh.status, 201, fresh.text);
+  const freshDup = await req('POST', '/api/workspaces/ws_m/invites', {
+    cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin.csrf),
+    body: { email: 'Not-Yet-Member@example.com', role: 'admin' },
+  });
+  assert.equal(freshDup.status, 409, freshDup.text);
+  assert.equal(freshDup.json.code, 'invite_exists');
+});
+
 test('invite revoke: owner/admin only, lock removed, revoked invite cannot claim', async () => {
   const created = await req('POST', '/api/workspaces/ws_m/invites', {
     cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin.csrf),

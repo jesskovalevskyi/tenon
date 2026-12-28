@@ -51,6 +51,71 @@ test('firestore: invite create/list/duplicate/revoke and lock cleanup', async ()
   assert.equal((await store.listInvites('ws_f')).length, 0);
 });
 
+test('firestore: invite for an existing member rejects 409 already_member and writes nothing', async () => {
+  const { fake, store, owner } = await setup();
+  const auditBefore = (await store.listAuditEvents('ws_f', { limit: 1000 }))
+    .filter((a) => a.action === 'invite.create').length;
+
+  await assert.rejects(
+    () => store.createInvite({
+      workspaceId: 'ws_f', id: 'inv_member', email: 'Member@Example.COM', role: 'admin',
+      invitedBy: owner.email, actor: owner.email, auditId: 'aud_member',
+    }),
+    (err) => err.status === 409 && err.code === 'already_member',
+  );
+  assert.equal(fake.__get('workspaces/ws_f/invites/inv_member'), undefined);
+  assert.equal(fake.__get(`workspaces/ws_f/invite_locks/${sha256Hex('member@example.com')}`), undefined);
+  assert.equal(fake.__get('workspaces/ws_f/audit/aud_member'), undefined);
+
+  // Owner is a member from workspace creation.
+  await assert.rejects(
+    () => store.createInvite({
+      workspaceId: 'ws_f', id: 'inv_owner', email: 'OWNER@example.com', role: 'member',
+      invitedBy: owner.email, actor: owner.email, auditId: 'aud_owner',
+    }),
+    (err) => err.status === 409 && err.code === 'already_member',
+  );
+  assert.equal(fake.__get('workspaces/ws_f/invites/inv_owner'), undefined);
+  assert.equal(fake.__get('workspaces/ws_f/audit/aud_owner'), undefined);
+
+  // A member who joined via invite claim is also rejected.
+  const claimer = await store.upsertUser({
+    googleSub: 'fs_claimer', email: 'claimer@example.com', name: 'Claimer',
+  });
+  await store.createInvite({
+    workspaceId: 'ws_f', id: 'inv_claim', email: 'claimer@example.com', role: 'member',
+    invitedBy: owner.email, actor: owner.email,
+  });
+  await store.claimInvite('ws_f', 'inv_claim', { userId: claimer.id, email: 'claimer@example.com' });
+  await assert.rejects(
+    () => store.createInvite({
+      workspaceId: 'ws_f', id: 'inv_claimed', email: 'Claimer@Example.com', role: 'admin',
+      invitedBy: owner.email, actor: owner.email, auditId: 'aud_claimed',
+    }),
+    (err) => err.status === 409 && err.code === 'already_member',
+  );
+  assert.equal(fake.__get('workspaces/ws_f/invites/inv_claimed'), undefined);
+  assert.equal(fake.__get('workspaces/ws_f/audit/aud_claimed'), undefined);
+
+  // Non-member invite still works, and duplicate keeps invite_exists.
+  const created = await store.createInvite({
+    workspaceId: 'ws_f', id: 'inv_new', email: 'New@Example.com', role: 'member',
+    invitedBy: owner.email, actor: owner.email,
+  });
+  assert.equal(created.invite.email, 'new@example.com');
+  await assert.rejects(
+    () => store.createInvite({
+      workspaceId: 'ws_f', id: 'inv_new_dup', email: 'new@example.com', role: 'admin',
+      invitedBy: owner.email, actor: owner.email,
+    }),
+    (err) => err.status === 409 && err.code === 'invite_exists',
+  );
+  const auditAfter = (await store.listAuditEvents('ws_f', { limit: 1000 }))
+    .filter((a) => a.action === 'invite.create').length;
+  // one invite for the claimer + one for the new non-member.
+  assert.equal(auditAfter, auditBefore + 2);
+});
+
 test('firestore: claim matches email, checks lock invite_id, replay rejected, workspace_ids updated', async () => {
   const { fake, store, owner } = await setup();
   const invitee = await store.upsertUser({ googleSub: 'fs_invitee', email: 'invitee@example.com', name: 'Invitee' });
