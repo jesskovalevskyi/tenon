@@ -38,7 +38,8 @@ docker compose up -d --build workforce
 docker compose exec workforce node scripts/seed-workforce.mjs --db /data/workforce.sqlite --reset
 ```
 
-Open `http://127.0.0.1:18800/` (health: `http://127.0.0.1:18800/health`).
+Open `http://127.0.0.1:18880/` (health: `http://127.0.0.1:18880/health`). The compose
+host port is 18880, mapped to container port 18800.
 
 ```bash
 docker compose logs -f workforce
@@ -50,7 +51,8 @@ The `workforce` compose service builds `Dockerfile.workforce` (which keeps
 
 - `WORKFORCE_AUTH=off`, `WORKFORCE_DEV_INSECURE=1`, `WORKFORCE_LOCAL_CONTAINER=1`
 - `HOST=0.0.0.0`, `PORT=18800`, `WORKFORCE_DB=/data/workforce.sqlite`
-- volume `workforce-data:/data`, published on `127.0.0.1:18800:18800` only
+- volume `workforce-data:/data`, published on `127.0.0.1:18880:18800` only (host 18880
+  -> container 18800)
 
 **Local-only:** auth is off and the port is published on loopback only. Do not expose this
 service to a network or the internet; use `WORKFORCE_AUTH=google` for anything shared.
@@ -58,10 +60,10 @@ service to a network or the internet; use `WORKFORCE_AUTH=google` for anything s
 ### Node
 
 ```bash
-WORKFORCE_DEV_INSECURE=1 WORKFORCE_DB=./workforce.sqlite PORT=18800 \
+WORKFORCE_DEV_INSECURE=1 WORKFORCE_DB=./workforce.sqlite PORT=18880 \
   node workforce/server.mjs
 
-# In another shell: seed the 6-agent fixture, then open http://127.0.0.1:18800/
+# In another shell: seed the 6-agent fixture, then open http://127.0.0.1:18880/
 node scripts/seed-workforce.mjs --db ./workforce.sqlite --reset
 ```
 

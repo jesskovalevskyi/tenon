@@ -41,7 +41,7 @@ services:
     volumes:
       - workforce-data:/data
     ports:
-      - "127.0.0.1:18800:18800"
+      - "127.0.0.1:18880:18800"
     security_opt:
       - no-new-privileges:true
     healthcheck:

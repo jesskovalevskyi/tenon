@@ -14,7 +14,7 @@ COPY workforce ./workforce
 COPY lib ./lib
 COPY assets ./assets
 COPY skills/crew ./skills/crew
-COPY scripts ./scripts
+COPY scripts/seed-workforce.mjs ./scripts/seed-workforce.mjs
 
 RUN mkdir -p /data && chown -R node:node /data
 

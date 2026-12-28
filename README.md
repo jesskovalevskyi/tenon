@@ -252,7 +252,8 @@ docker compose up -d --build workforce
 docker compose exec workforce node scripts/seed-workforce.mjs --db /data/workforce.sqlite --reset
 ```
 
-Open `http://127.0.0.1:18800/` (health: `http://127.0.0.1:18800/health`).
+Open `http://127.0.0.1:18880/` (health: `http://127.0.0.1:18880/health`). The compose
+host port is 18880, mapped to container port 18800.
 
 ```bash
 docker compose logs -f workforce
@@ -261,7 +262,7 @@ docker compose down        # add -v to also remove the workforce-data volume
 
 **Local-only:** the container runs with auth off (`WORKFORCE_AUTH=off`,
 `WORKFORCE_DEV_INSECURE=1`, `WORKFORCE_LOCAL_CONTAINER=1`) and is published on loopback
-only (`127.0.0.1:18800`). Do not expose it to a network or the internet; use hosted auth
+only (`127.0.0.1:18880`). Do not expose it to a network or the internet; use hosted auth
 (`WORKFORCE_AUTH=google`) for anything shared.
 
 See [docs/workforce.md](./docs/workforce.md) for the full reference.

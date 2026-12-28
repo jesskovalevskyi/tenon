@@ -139,3 +139,19 @@ test('opt-in does not waive WORKFORCE_DEV_INSECURE=1', () => {
   assert.notEqual(res.status, 0);
   assert.match(res.stderr, /WORKFORCE_DEV_INSECURE=1/, res.stderr);
 });
+
+test('compose publishes host port 18880 to container port 18800 and docs match', () => {
+  const compose = fs.readFileSync(path.join(ROOT, 'docker-compose.yml'), 'utf8');
+  const workforce = compose.slice(compose.indexOf('  workforce:'));
+  assert.match(workforce, /^\s+PORT:\s*"18800"/m);
+  assert.match(workforce, /^\s+-\s*"127\.0\.0\.1:18880:18800"/m);
+  assert.match(workforce, /http:\/\/127\.0\.0\.1:18800\/health/);
+  assert.doesNotMatch(workforce, /127\.0\.0\.1:18800:18800/);
+
+  for (const doc of ['README.md', 'docs/workforce.md']) {
+    const text = fs.readFileSync(path.join(ROOT, doc), 'utf8');
+    assert.match(text, /http:\/\/127\.0\.0\.1:18880\//, doc);
+    assert.match(text, /127\.0\.0\.1:18880/, doc);
+    assert.doesNotMatch(text, /127\.0\.0\.1:18800/, doc);
+  }
+});
