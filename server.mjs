@@ -691,6 +691,17 @@ const PAGE_CSS = `
   .btn.small { padding: 4px 8px; font-size: .8rem; }
   .btn.danger { color: #b91c1c; border-color: #fecaca; }
   .btn:disabled { opacity: .5; cursor: default; }
+  .goals-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-bottom: 4px; }
+  .goals-head h1 { margin: 0; }
+  .goals-head .btn { min-height: 44px; }
+  input[type="date"] { width: 100%; padding: 8px; border: 1px solid #d1d5db; border-radius: 8px; font: inherit; box-sizing: border-box; background: #fff; }
+  .field-error { display: block; margin: 0; color: #b91c1c; font-size: .8rem; font-weight: 600; }
+  .field-hint { display: block; margin: 0; color: #6b7280; font-size: .78rem; font-weight: 400; }
+  .form-error-summary { border: 1px solid #fecaca; background: #fef2f2; color: #991b1b; border-radius: 10px; padding: 10px 12px; }
+  .form-error-summary ul { margin: 4px 0 0; padding-left: 18px; }
+  .form-error-summary a { color: #991b1b; }
+  .form-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .form-actions .btn { min-height: 44px; }
   .goal-filter { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 14px; }
   .goal-chip { display: inline-block; padding: 4px 10px; border: 1px solid #d1d5db; border-radius: 999px; background: #fff; color: #374151; font-size: .82rem; text-decoration: none; }
   .goal-chip:hover { background: #f9fafb; }
@@ -946,7 +957,7 @@ const PAGE_CSS = `
   }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -1035,6 +1046,8 @@ async function flashHtml(ws, url) {
     message = 'Context4 context saved.';
   } else if (code === 'context_removed') {
     message = 'Context4 context removed.';
+  } else if (code === 'goal_created') {
+    message = 'Goal created';
   } else {
     message = 'Could not update that item';
   }
@@ -1811,7 +1824,7 @@ async function renderPage(ws, url, ctx = {}) {
           ${blockedItems}
         </div>`;
       }).join('')
-    : '<div class="empty">No goals yet. Your agent creates them.</div>';
+    : `<div class="empty">No goals yet. Your agent creates them, or <a href="${base}/goals/new">create a new goal</a>.</div>`;
 
   const setupHtml = isFirstRun
     ? firstRunSetupHtml(base, { hosted: Boolean(ctx.hosted), hasKey: keys.length > 0, agentsDocUrl, docOrigin })
@@ -1852,7 +1865,10 @@ ${ANALYTICS_HEAD_HTML}
 ${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx, 'goals')}
-  <h1>Goals</h1>
+  <div class="goals-head">
+    <h1>Goals</h1>
+    <a class="btn primary" href="${base}/goals/new">New goal</a>
+  </div>
   <div class="sub">What your agents are working on. They create the goals; you answer the queue.</div>
   ${banner}
   ${flash}
@@ -2585,6 +2601,135 @@ ${REFRESH_SCRIPT}
 <script src="/assets/tenon-ui.js" defer></script>
 </body>
 </html>`;
+}
+
+function validateNewGoalForm(form = {}) {
+  const str = (v) => (typeof v === 'string' ? v : '');
+  const values = {
+    title: str(form.title),
+    outcome: str(form.outcome),
+    target_date: str(form.target_date),
+    owner_agent: str(form.owner_agent),
+    next_steps: str(form.next_steps),
+  };
+  const errors = {};
+  if (!values.title.trim()) errors.title = 'Title is required';
+  else if (values.title.length > 300) errors.title = 'Title must be 300 characters or fewer';
+  if (!values.outcome.trim()) errors.outcome = 'Outcome is required';
+  else if (values.outcome.length > 4000) errors.outcome = 'Outcome must be 4000 characters or fewer';
+  if (values.target_date && (!/^\d{4}-\d{2}-\d{2}$/.test(values.target_date) || Number.isNaN(Date.parse(values.target_date)))) {
+    errors.target_date = 'Enter a date as YYYY-MM-DD';
+  }
+  if (values.owner_agent.length > 300) errors.owner_agent = 'Owner agent must be 300 characters or fewer';
+  const nextSteps = values.next_steps.replace(/\r\n?/g, '\n').trim();
+  if (nextSteps.length > 240) errors.next_steps = 'Next steps must be 240 characters or fewer';
+  return { values, errors };
+}
+
+async function renderNewGoalPage(ws, url, ctx = {}, opts = {}) {
+  const base = ctx.base || '';
+  const values = opts.values || {};
+  const errors = opts.errors || {};
+  const fieldValue = (name) => esc(values[name] === undefined || values[name] === null ? '' : String(values[name]));
+  const errFor = (name) => errors[name] || null;
+  const invalid = (name) => (errFor(name) ? ' aria-invalid="true"' : '');
+  const describedBy = (name, hintId) => {
+    const ids = [];
+    if (errFor(name)) ids.push(`goal-${name}-error`);
+    if (hintId) ids.push(hintId);
+    return ids.length ? ` aria-describedby="${ids.join(' ')}"` : '';
+  };
+  const errorHtml = (name) => (errFor(name)
+    ? `\n        <span class="field-error" id="goal-${name}-error">${esc(errFor(name))}</span>`
+    : '');
+  const errorKeys = Object.keys(errors).filter((name) => errors[name]);
+  const summaryHtml = errorKeys.length
+    ? `\n  <div class="form-error-summary" role="alert">
+    <strong>Fix ${errorKeys.length === 1 ? 'this field' : 'these fields'} to create the goal:</strong>
+    <ul>${errorKeys.map((name) => {
+      const msg = esc(errors[name]);
+      return name === '_form' ? `<li>${msg}</li>` : `<li><a href="#goal-${esc(name)}">${msg}</a></li>`;
+    }).join('')}</ul>
+  </div>`
+    : '';
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
+<title>New goal — Tenon</title>
+<style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
+</head>
+<body>
+${ANALYTICS_BODY_HTML}
+<main>
+  ${hostedNavHtml(ctx, 'goals')}
+  <a class="back" href="${base}/">← All goals</a>
+  <h1>New goal</h1>
+  <div class="sub">Describe the outcome you want. Your agent picks it up on the next heartbeat.</div>
+  ${summaryHtml}
+  <div class="card">
+    <form method="post" action="${base}/goals/new" class="add-task-form">
+      ${hiddenCsrf(ctx)}
+      <div class="form-grid">
+        <label class="field field-wide">Title
+          <input type="text" id="goal-title" name="title" required maxlength="300" value="${fieldValue('title')}"${invalid('title')}${describedBy('title')}>${errorHtml('title')}
+        </label>
+        <label class="field field-wide">Outcome
+          <textarea id="goal-outcome" name="outcome" required maxlength="4000" rows="4"${invalid('outcome')}${describedBy('outcome')}>${fieldValue('outcome')}</textarea>${errorHtml('outcome')}
+        </label>
+        <label class="field">Target date (optional)
+          <input type="date" id="goal-target_date" name="target_date" value="${fieldValue('target_date')}"${invalid('target_date')}${describedBy('target_date')}>${errorHtml('target_date')}
+        </label>
+        <label class="field">Owner agent (optional)
+          <input type="text" id="goal-owner_agent" name="owner_agent" maxlength="300" placeholder="developer" value="${fieldValue('owner_agent')}"${invalid('owner_agent')}${describedBy('owner_agent')}>${errorHtml('owner_agent')}
+        </label>
+        <label class="field field-wide">Next steps (optional)
+          <textarea id="goal-next_steps" name="next_steps" maxlength="240" rows="2"${invalid('next_steps')}${describedBy('next_steps', 'goal-next_steps-hint')}>${fieldValue('next_steps')}</textarea>
+          <span class="field-hint" id="goal-next_steps-hint">240 characters max</span>${errorHtml('next_steps')}
+        </label>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn primary">Create goal</button>
+        <a class="btn" href="${base}/">Cancel</a>
+      </div>
+    </form>
+  </div>
+  <footer>
+    <a href="${base}/">goals</a>
+    ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
+    <a href="/health">health</a>
+  </footer>
+</main>
+${CONSENT_BANNER_HTML}
+<script src="/assets/tenon-ui.js" defer></script>
+</body>
+</html>`;
+}
+
+async function handleNewGoalForm(res, ws, ctx, url, form, { actor = 'owner' } = {}) {
+  const base = ctx.base || '';
+  const { values, errors } = validateNewGoalForm(form);
+  if (Object.keys(errors).length) {
+    const html = await renderNewGoalPage(ws, url, ctx, { values, errors });
+    sendHtml(res, 400, html);
+    return;
+  }
+  try {
+    const result = await handleCreateGoal(ws, { ...values, actor });
+    sendRedirect(res, `${base}/goals/${encodeURIComponent(result.goal.id)}?flash=goal_created`, 303);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 400) {
+      const html = await renderNewGoalPage(ws, url, ctx, { values, errors: { _form: err.message } });
+      sendHtml(res, 400, html);
+      return;
+    }
+    throw err;
+  }
 }
 
 function renderNotFoundPage(message) {
@@ -5261,6 +5406,28 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
 
+  // /w/:slug/goals/new (must be matched before /w/:slug/goals/:id)
+  if (seg[2] === 'goals' && seg[3] === 'new' && seg.length === 4) {
+    if (method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      await handleNewGoalForm(res, ws, ctx, url, form, { actor });
+      return;
+    }
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const html = await renderNewGoalPage(ws, url, ctx);
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+
   // /w/:slug/goals/:id
   if (seg[2] === 'goals' && seg.length === 4) {
     if (method === 'POST') {
@@ -6436,6 +6603,23 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'goals') {
+      if (seg.length === 2 && seg[1] === 'new') {
+        if (method === 'POST') {
+          checkSameOrigin(req);
+          const form = await readFormBody(req);
+          await handleNewGoalForm(res, ws, {}, url, form, { actor: 'owner' });
+          return;
+        }
+        if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+        const html = await renderNewGoalPage(ws, url, {});
+        if (method === 'HEAD') {
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+          res.end();
+        } else {
+          sendHtml(res, 200, html);
+        }
+        return;
+      }
       if (seg.length === 2 && method === 'POST') {
         checkSameOrigin(req);
         const form = await readFormBody(req);
