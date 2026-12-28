@@ -25,6 +25,7 @@ delete process.env.K_SERVICE;
 // --- tenon.page (auth on so the service routes are mounted; no login needed) ---
 process.env.TENON_STORE = 'sqlite';
 process.env.TENON_AUTH = 'google';
+process.env.TENON_SURFACE = 'ui';
 process.env.TENON_GOOGLE_CLIENT_ID = 'test-client-id';
 process.env.TENON_GOOGLE_CLIENT_SECRET = 'test-client-secret';
 process.env.TENON_SESSION_SECRET = 'test-tenon-m06-session-secret-0123456789abcdef';
