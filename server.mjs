@@ -69,6 +69,8 @@ import {
   STATES,
   GOAL_STATES,
   ACTION_ITEM_KINDS,
+  PRIORITIES,
+  PRIORITY_RANK,
   DEFAULT_PRIORITY,
   TRANSITIONS,
   TERMINAL_STATES,
@@ -93,6 +95,7 @@ import {
   optionalNumber,
   optionalDate,
   optionalPriority,
+  priorityOf,
   optionalParentId,
   nonNegativeInt,
   goalOut,
@@ -441,6 +444,72 @@ function stateBadge(state) {
   return `<span class="badge state-${esc(state)}">${esc(state)}</span>`;
 }
 
+const PRIORITY_LABELS = { high: 'High', medium: 'Medium', low: 'Low' };
+
+function priorityBadge(priority) {
+  const value = priorityOf(priority);
+  return `<span class="badge priority-badge priority-${value}" data-priority="${value}">${PRIORITY_LABELS[value]}</span>`;
+}
+
+function priorityOptionsHtml(selected) {
+  const current = priorityOf(selected);
+  return PRIORITIES.map((p) => (
+    `<option value="${p}"${p === current ? ' selected' : ''}>${PRIORITY_LABELS[p]}</option>`
+  )).join('');
+}
+
+function priorityFormHtml({ kind, id, priority, returnPath, ctx = {}, label = 'Priority' }) {
+  const base = ctx.base || '';
+  const path = kind === 'goal' ? 'goals' : 'tasks';
+  return `<form method="post" action="${base}/ui/${path}/${encodeURIComponent(id)}/priority" class="priority-form inline-form">
+    <input type="hidden" name="return" value="${esc(returnPath)}">
+    ${hiddenCsrf(ctx)}
+    <label class="priority-control"><span class="sr-only">${esc(label)}</span>
+      <select name="priority">${priorityOptionsHtml(priority)}</select>
+    </label>
+    <button type="submit" class="btn small">Save</button>
+  </form>`;
+}
+
+function comparePriorityRank(a, b) {
+  return (PRIORITY_RANK[priorityOf(a.priority)] ?? 1) - (PRIORITY_RANK[priorityOf(b.priority)] ?? 1);
+}
+
+function compareGoalOrder(a, b) {
+  const am = a.is_misc ? 1 : 0;
+  const bm = b.is_misc ? 1 : 0;
+  if (am !== bm) return am - bm;
+  const pr = comparePriorityRank(a, b);
+  if (pr) return pr;
+  const ad = a.target_date || '';
+  const bd = b.target_date || '';
+  if (ad !== bd) {
+    if (!ad) return 1;
+    if (!bd) return -1;
+    return ad < bd ? -1 : 1;
+  }
+  const ac = String(a.created_at || '');
+  const bc = String(b.created_at || '');
+  if (ac !== bc) return ac < bc ? -1 : 1;
+  return String(a.id || '').localeCompare(String(b.id || ''));
+}
+
+function compareTaskOrder(a, b) {
+  const pr = comparePriorityRank(a, b);
+  if (pr) return pr;
+  const ad = a.needs_by || '';
+  const bd = b.needs_by || '';
+  if (ad !== bd) {
+    if (!ad) return 1;
+    if (!bd) return -1;
+    return ad < bd ? -1 : 1;
+  }
+  const ac = String(a.created_at || '');
+  const bc = String(b.created_at || '');
+  if (ac !== bc) return ac < bc ? -1 : 1;
+  return String(a.id || '').localeCompare(String(b.id || ''));
+}
+
 function attachmentUrl(id) {
   return `/attachments/${encodeURIComponent(id)}`;
 }
@@ -642,6 +711,16 @@ const PAGE_CSS = `
   .links { margin-top: 6px; font-size: .82rem; word-break: break-word; overflow-wrap: anywhere; }
   .links a { color: #1d4ed8; }
   .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: .72rem; font-weight: 600; white-space: nowrap; background: #e5e7eb; color: #374151; }
+  .badge.priority-high { background: #fee2e2; color: #991b1b; }
+  .badge.priority-medium { background: #fef3c7; color: #92400e; }
+  .badge.priority-low { background: #e0f2fe; color: #075985; }
+  .priority-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+  .priority-label { font-size: .78rem; font-weight: 700; color: #374151; }
+  .priority-form { display: inline-flex; align-items: center; gap: 4px; margin: 0; }
+  .priority-control { display: inline-flex; align-items: center; margin: 0; }
+  .priority-form select { width: auto; max-width: 100%; padding: 4px 6px; font-size: .8rem; }
+  .priority-form .btn { min-height: 32px; }
+  .goal-card .priority-form { position: relative; z-index: 1; }
   .state-blocked_on_owner { background: #fef3c7; color: #92400e; }
   .state-scheduled { background: #dbeafe; color: #1e40af; }
   .state-waiting_on_condition { background: #ede9fe; color: #5b21b6; }
@@ -760,6 +839,7 @@ const PAGE_CSS = `
   .consent-banner p { margin: 0; flex: 1 1 260px; }
   .consent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   @media (max-width: 520px) {
+    .priority-form select, .priority-form .btn { min-height: 44px; }
     body { padding: 10px; }
     .row { flex-direction: column; gap: 4px; }
     .site-brand img { width: 140px; }
@@ -959,7 +1039,7 @@ const PAGE_CSS = `
   }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'priority_updated']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -1050,6 +1130,8 @@ async function flashHtml(ws, url) {
     message = 'Context4 context removed.';
   } else if (code === 'goal_created') {
     message = 'Goal created';
+  } else if (code === 'priority_updated') {
+    message = 'Priority updated';
   } else {
     message = 'Could not update that item';
   }
@@ -1788,7 +1870,8 @@ async function renderPage(ws, url, ctx = {}) {
   const goalRows = allGoalRows.filter((row) => row.state === 'active');
   const goals = [];
   for (const row of goalRows) goals.push(await goalWithRollup(ws, row));
-  const tasks = await ws.listAllTasksOrdered();
+  goals.sort(compareGoalOrder);
+  const tasks = (await ws.listAllTasksOrdered()).slice().sort(compareTaskOrder);
   const keys = ctx.workspace ? await store.listApiKeys(ctx.workspace.id) : [];
   // Any real goal (including paused/done) means the workspace is past first run.
   // The pre-created Misc goal does not count as the agent having started work.
@@ -1816,9 +1899,11 @@ async function renderPage(ws, url, ctx = {}) {
           <div class="row">
             <a class="goal-title" href="${base}/goals/${encodeURIComponent(g.id)}">${esc(g.title)}</a>
             ${g.is_misc ? '<span class="goal-note">One-off</span>' : ''}
+            ${priorityBadge(g.priority)}
             <span class="badge state-${esc(g.state)}">${esc(g.state)}</span>
           </div>
           <div class="meta">${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}</div>
+          <div class="priority-line">${priorityFormHtml({ kind: 'goal', id: g.id, priority: g.priority, returnPath: `${base}/`, ctx, label: `Priority for ${g.title}` })}</div>
           ${g.context_ref ? `<div class="ctx-line ctx-card-line"><span class="ctx-label">Context4</span><code class="ctx-ref">${esc(g.context_ref)}</code><span class="badge ctx-badge">Not verified</span></div>` : ''}
           ${g.status_note ? `<p class="status-note">${linkify(g.status_note)}</p>` : ''}
           ${nextStepsHtml(g)}
@@ -1842,7 +1927,7 @@ async function renderPage(ws, url, ctx = {}) {
         const nextCheck = task.next_check_at ? `Next check ${esc(fmtTime(task.next_check_at))}` : 'No next check set';
         const deadline = task.needs_by ? ` · needs by ${esc(fmtTime(task.needs_by))}` : '';
         return `<div class="card task-item" id="task-${esc(task.id)}">
-          <div class="row"><span class="title">${esc(task.title)}</span>${stateBadge(task.state)}</div>
+          <div class="row"><span class="title">${esc(task.title)}</span>${priorityBadge(task.priority)}${stateBadge(task.state)}</div>
           <div class="meta">${esc(task.project || 'no project')} · owner: ${esc(task.owner_agent || 'unassigned')} · ${esc(task.id)}</div>
           <div class="meta">${nextCheck}${deadline}</div>
           ${task.acceptance ? `<div class="acceptance">Done means: ${linkify(task.acceptance)}</div>` : ''}
@@ -2232,6 +2317,9 @@ function renderGoalTaskForm(goal, tasks, ctx, values = {}) {
         <label class="field">Needs by
           <input type="text" name="needs_by" placeholder="2026-12-23T17:00:00Z" value="${fieldValue('needs_by')}">
         </label>
+        <label class="field">Priority
+          <select name="priority">${priorityOptionsHtml(values.priority ?? 'medium')}</select>
+        </label>
         <label class="field">Next check at
           <input type="text" name="next_check_at" placeholder="Defaults to now" value="${fieldValue('next_check_at')}">
         </label>
@@ -2335,7 +2423,9 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const returnPath = `${base}/goals/${goal.id}`;
   const taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
   const rollups = subtasksRollupsForTasks(taskRows);
-  const allTasks = taskRows.map((row) => taskOut(row, rollups.get(row.id) || null));
+  const allTasks = taskRows
+    .map((row) => taskOut(row, rollups.get(row.id) || null))
+    .sort(compareTaskOrder);
 
   const taskById = new Map(allTasks.map((t) => [t.id, t]));
   const childrenByParent = new Map();
@@ -2348,6 +2438,8 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
 
   const stateRank = { blocked_on_owner: 0, scheduled: 1, waiting_on_condition: 2 };
   const compareInProgress = (a, b) => {
+    const priorityRank = comparePriorityRank(a, b);
+    if (priorityRank) return priorityRank;
     const rank = stateRank[a.state] - stateRank[b.state];
     if (rank) return rank;
     const an = a.needs_by || '9999';
@@ -2429,9 +2521,10 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       ? `<div class="breadcrumb"><a href="#progress-task-${esc(parentTask.id)}">${esc(parentTask.title)}</a> &gt; <a href="#progress-task-${esc(t.id)}">${esc(t.title)}</a></div>`
       : '';
     return `<div class="card task-item${isChild ? ' task-child' : ''}${kids.length ? ' task-parent' : ''}" id="progress-task-${esc(t.id)}">
-      <div class="row"><span class="title">${esc(t.title)}</span>${stateBadge(t.state)}</div>
+      <div class="row"><span class="title">${esc(t.title)}</span>${priorityBadge(t.priority)}${stateBadge(t.state)}</div>
       ${breadcrumb}
       ${taskMetaLineHtml(t, inlineItem, hb)}
+      <div class="priority-line">${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</div>
       ${t.acceptance ? `<div class="acceptance">Done means: ${linkify(t.acceptance)}</div>` : ''}
       ${renderInlineItem(t, inlineItem)}
       ${hints.join('')}
@@ -2531,13 +2624,14 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const tasksTable = allTasks.length
     ? `<div class="table-wrap goal-task-wrap"><table class="task-table">
         <thead><tr>
-          <th>Task</th><th>State</th><th>Owner</th><th>Needs by</th><th>Next check</th><th>Updated</th>
+          <th>Task</th><th>State</th><th>Priority</th><th>Owner</th><th>Needs by</th><th>Next check</th><th>Updated</th>
         </tr></thead>
         <tbody>${orderedTasks.map(({ task: t, child }) => {
           const terminal = TERMINAL_STATES.has(t.state);
           return `<tr class="task-row ${terminal ? 'muted' : ''}${child ? ' task-child-row' : ''}" id="task-${esc(t.id)}">
             <td class="task-title${child ? ' child' : ''}" data-label="Task">${esc(t.title)}</td>
             <td data-label="State">${stateBadge(t.state)}</td>
+            <td data-label="Priority">${priorityBadge(t.priority)} ${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</td>
             <td data-label="Owner">${esc(t.owner_agent || 'unassigned')}</td>
             <td data-label="Needs by">${esc(fmtTime(t.needs_by))}</td>
             <td data-label="Next check">${esc(fmtTime(t.next_check_at))}</td>
@@ -2570,13 +2664,18 @@ ${ANALYTICS_BODY_HTML}
   ${hostedNavHtml(ctx, 'goals')}
   <a class="back" href="${base}/">← All goals</a>
   <h1>${esc(goal.title)}</h1>
-  <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span></div>
+  <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span> · ${priorityBadge(goal.priority)}</div>
   ${goal.is_misc ? '<div class="misc-note">One-off asks not tied to a goal.</div>' : ''}
   ${flash}
   ${errorBanner}
 
   <div class="card goal-detail">
     <div class="meta">Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}</div>
+    <div class="priority-line">
+      <span class="priority-label">Priority</span>
+      ${priorityBadge(goal.priority)}
+      ${priorityFormHtml({ kind: 'goal', id: goal.id, priority: goal.priority, returnPath, ctx, label: `Priority for ${goal.title}` })}
+    </div>
     ${goal.outcome ? `<p class="outcome">${linkify(goal.outcome)}</p>` : ''}
     ${goal.status_note ? `<p class="status-note">${linkify(goal.status_note)}</p>` : '<p class="meta">No status note yet.</p>'}
     ${nextStepsHtml(goal)}
@@ -5187,6 +5286,7 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
     }
   }
   const needsBy = toIso(form.needs_by, 'needs_by');
+  const priority = form.priority === undefined ? DEFAULT_PRIORITY : optionalPriority(form);
   const now = nowIso();
   const nextCheckAt = toIso(form.next_check_at, 'next_check_at') || now;
   const blocked = parseBlockedSection(form);
@@ -5245,6 +5345,7 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
         goal_id_provided: true,
         project_provided: false,
         owner_agent: ownerAgent,
+        priority,
         next_check_at: nextCheckAt,
         condition: null,
         timeout_at: null,
@@ -5360,6 +5461,35 @@ async function handleGoalContextForm(res, form, row, ws, ctx, url, { actor = 'ow
     }
     throw err;
   }
+}
+
+async function handlePriorityForm(res, form, kind, id, ws, ctx, { actor = 'owner', base = '', hosted = false } = {}) {
+  const fallback = kind === 'goal' ? `${base}/goals/${encodeURIComponent(id)}` : `${base}/`;
+  const returnPath = hosted
+    ? safeHostedReturnPath(form.return, fallback)
+    : safeReturnPath(form.return);
+  const raw = form.priority;
+  if (typeof raw !== 'string' || !PRIORITIES.includes(raw)) {
+    const html = renderMessagePage('Bad request', 'priority must be one of: high, medium, low', {
+      link: returnPath,
+      linkLabel: 'Back',
+    });
+    sendHtml(res, 400, html);
+    return;
+  }
+  try {
+    if (kind === 'goal') await handlePatchGoal(ws, id, { priority: raw, actor });
+    else await handlePatchTask(ws, id, { priority: raw, actor });
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 400 || err.status === 404)) {
+      const title = err.status === 404 ? 'Not found' : 'Bad request';
+      const html = renderMessagePage(title, err.message, { link: returnPath, linkLabel: 'Back' });
+      sendHtml(res, err.status, html);
+      return;
+    }
+    throw err;
+  }
+  uiRedirect(res, returnPath, 'priority_updated');
 }
 
 async function handleHostedUi(req, res, url, seg, method, auth) {
@@ -5554,6 +5684,22 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
     }
     await handleHostedActionForm(req, res, form, seg[5], seg[4], ws, ctx, auth);
+    return;
+  }
+
+  // Priority change: POST /w/:slug/ui/{goals,tasks}/:id/priority
+  if (seg[2] === 'ui' && (seg[3] === 'goals' || seg[3] === 'tasks') && seg.length === 6 && seg[5] === 'priority') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    await handlePriorityForm(res, form, seg[3] === 'goals' ? 'goal' : 'task', seg[4], ws, ctx, {
+      base,
+      actor,
+      hosted: true,
+    });
     return;
   }
 
@@ -6683,6 +6829,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'ui') {
+      if (seg.length === 4 && (seg[1] === 'goals' || seg[1] === 'tasks') && seg[3] === 'priority') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        checkSameOrigin(req);
+        const form = await readFormBody(req);
+        await handlePriorityForm(res, form, seg[1] === 'goals' ? 'goal' : 'task', seg[2], ws, {}, {
+          base: '',
+          actor: 'owner',
+          hosted: false,
+        });
+        return;
+      }
       if (seg.length === 4 && seg[1] === 'tasks' && seg[3] === 'bump') {
         if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
         checkSameOrigin(req);
