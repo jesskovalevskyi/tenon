@@ -39,7 +39,11 @@ Crew wins. Report the difference to your manager — do not quietly keep the loc
 
 ## 1. Onboard (once, with the human)
 
-1. The human signs in at `https://crew.tenon.page` and opens `https://crew.tenon.page/w/<slug>/keys` (slug from the URL; owner or admin only). They create a key labeled with your agent name, scope `workforce:read` (default), and copy it — shown once (`tnn_<8>_<32>`), stored only as a hash.
+1. **Create the key with the human, step by step:**
+   1. Have the human sign in at `https://crew.tenon.page` — click **Continue with Google**.
+   2. Open workspace **Tenon Crew** (slug `workforce`), then the **Keys** tab (owner or admin only): `https://crew.tenon.page/w/workforce/keys`.
+   3. Fill in **Label** (e.g. `slava-work-agent`), tick **workforce:read** (checked by default) and **workforce:sync**, then click **Generate key**.
+   4. Copy the key immediately — it is shown once (`tnn_<8>_<32>`) and stored only as a hash.
 2. **The human puts the key in the config file themselves.** Never ask them to paste it in chat; never echo it; never write it into a prompt, task, log, commit or repo file. Keep the config file `0600`.
 3. Configure the MCP server:
 
@@ -86,7 +90,7 @@ Employee fields in the snapshot: `id`, `display_name`, `title`, `role_key`, `age
 
 | Status | Meaning | What to do |
 | --- | --- | --- |
-| `401` | Missing, malformed, unknown or revoked key | Ask owner/admin for a new key at `/w/<slug>/keys`; update config; revoke the old one. |
+| `401` | Missing, malformed, unknown or revoked key | Ask owner/admin for a new key at `https://crew.tenon.page/w/workforce/keys`; update config; revoke the old one. |
 | `403` + JSON-RPC `-32003` `insufficient_scope` | Key lacks the scope for this tool | Use a key with `workforce:read` (or the scope named in `WWW-Authenticate`). |
 | `404` + JSON-RPC `-32004` `Not found` | A `workspace_id` argument does not match the key's workspace | Omit `workspace_id`; the key selects the workspace. |
 | `405` | `GET /mcp` | Use `POST /mcp`. |
