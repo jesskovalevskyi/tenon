@@ -87,7 +87,7 @@ const ENDED_EDGES = [
   ['edge_e07', 'emp_08', 'emp_02', 'line'],
 ];
 
-export function buildCrewFixturePayload() {
+export function buildCrewFixturePayload({ quiesced = false } = {}) {
   const now = FIXED_NOW;
   const teams = TEAMS.map((t) => ({
     id: t.id,
@@ -118,6 +118,9 @@ export function buildCrewFixturePayload() {
   }));
   const employees = EMPLOYEES.map((e, i) => {
     const terminated = e.state === 'terminated';
+    // A quiesced crew has no onboarding/active/terminating employees: everyone not
+    // terminated is paused. Ids, handles and reporting edges are unchanged.
+    const state = quiesced && !terminated ? 'paused' : e.state;
     return {
       id: e.id,
       display_name: e.name,
@@ -126,9 +129,9 @@ export function buildCrewFixturePayload() {
       team_id: e.team,
       position_id: e.pos,
       agent_handle: e.handle,
-      state: e.state,
-      desired_state: e.state,
-      reported_state: e.state === 'onboarding' ? null : e.state,
+      state,
+      desired_state: state,
+      reported_state: state === 'onboarding' ? null : state,
       sync_state: 'in_sync',
       last_synced_at: now,
       reports_to_employee_id: null,
@@ -196,8 +199,8 @@ export function buildCrewFixturePayload() {
   };
 }
 
-export async function seedCrewFixture(wf) {
-  const payload = buildCrewFixturePayload();
+export async function seedCrewFixture(wf, { quiesced = false } = {}) {
+  const payload = buildCrewFixturePayload({ quiesced });
   await wf.importData(payload, { mode: 'replace' });
   return payload;
 }

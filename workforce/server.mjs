@@ -3977,8 +3977,8 @@ async function handleOrgTransfer(req, res, url, method) {
   if (fromWorkspaceId === toWorkspaceId) {
     throw new HttpError(400, 'Source and target workspaces must differ', undefined, 'same_workspace');
   }
-  if (mode !== 'copy') {
-    throw new HttpError(400, 'Only mode=copy is supported in M0.2', undefined, 'unsupported_mode');
+  if (mode !== 'copy' && mode !== 'move') {
+    throw new HttpError(400, 'Only mode=copy or mode=move is supported', undefined, 'unsupported_mode');
   }
   if (claims.from_workspace_id !== fromWorkspaceId
     || claims.to_workspace_id !== toWorkspaceId
@@ -4004,6 +4004,28 @@ async function handleOrgTransfer(req, res, url, method) {
   const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : null;
   const dryRun = body.dry_run === true;
   if (dryRun) {
+    if (mode === 'move') {
+      const preview = await store.previewCrewMove({
+        fromWorkspaceId: fromWs.id,
+        toWorkspaceId: toWs.id,
+        actor: claims.actor_email,
+        now: nowIso(),
+      });
+      sendJson(res, 200, {
+        dry_run: true,
+        mode: 'move',
+        from_workspace_id: fromWs.id,
+        to_workspace_id: toWs.id,
+        name: preview.plan.org.name,
+        counts: preview.plan.counts,
+        stayed: preview.stayed,
+        dangling_task_refs: preview.dangling_task_refs,
+        blockers: preview.plan.blockers,
+        target: { has_org: false },
+        source: preview.plan.source,
+      });
+      return;
+    }
     const target = await store.readOrgData(toWs.id);
     if (hasOrgData(target)) {
       throw new HttpError(409, 'Target workspace already has a Workforce org', undefined, 'target_has_org');
@@ -4056,6 +4078,22 @@ async function handleOrgTransfer(req, res, url, method) {
     actor_user_id: claims.actor_user_id,
   }));
   const meta = requestMeta(req, res);
+  if (mode === 'move') {
+    const result = await store.moveCrewAtomic({
+      fromWorkspaceId: fromWs.id,
+      toWorkspaceId: toWs.id,
+      actor: claims.actor_email || claims.actor_user_id,
+      actorUserId: claims.actor_user_id,
+      actorEmail: claims.actor_email,
+      idempotencyKeyHash,
+      digest,
+      ip: meta.ip,
+      requestId: meta.requestId,
+      now: nowIso(),
+    });
+    sendJson(res, result.replayed ? 200 : 201, result);
+    return;
+  }
   const result = await store.copyCrewAtomic({
     fromWorkspaceId: fromWs.id,
     toWorkspaceId: toWs.id,
