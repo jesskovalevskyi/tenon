@@ -1738,6 +1738,19 @@ async function handleSettings(req, res, url, seg, auth) {
     return;
   }
   const workspaceWithRole = { ...workspace, role: member.role };
+  if (!isAdminRole(member.role)) {
+    if (req.method === 'HEAD') {
+      res.writeHead(403, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end();
+      return;
+    }
+    sendHtml(res, 403, messagePage({
+      title: 'Forbidden',
+      message: 'Only workspace owners or admins can view workspace settings.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
   if ((req.method === 'GET' || req.method === 'HEAD') && workspace.slug !== seg[1]) {
     const qs = url.search || '';
     sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/settings${qs}`, 303);
@@ -1764,14 +1777,6 @@ async function handleSettings(req, res, url, seg, auth) {
     throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
   }
   await rateLimitWrite(auth, res);
-  if (!isAdminRole(member.role)) {
-    sendHtml(res, 403, messagePage({
-      title: 'Forbidden',
-      message: 'Only workspace owners or admins can change workspace settings.',
-      ctx: pageCtx(auth),
-    }));
-    return;
-  }
   const values = { name: String(form.name ?? ''), slug: String(form.slug ?? '') };
   if (isArchivedWorkspace(workspace)) {
     sendHtml(res, 409, renderSettingsPage({

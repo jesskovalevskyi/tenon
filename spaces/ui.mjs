@@ -1052,7 +1052,7 @@ export function renderSettingsPage({
   </div>
   ${archivedBannerHtml(workspace, { canManage })}
   ${errorBanner(error, errorCode, status)}
-  <form method="post" action="${esc(action)}" class="form" id="workspace-settings-form" data-api="${esc(api)}" data-api-method="PATCH" data-success-kind="settings" data-success-flash="renamed" novalidate>
+  ${canManage ? `<form method="post" action="${esc(action)}" class="form" id="workspace-settings-form" data-api="${esc(api)}" data-api-method="PATCH" data-success-kind="settings" data-success-flash="renamed" novalidate>
     ${hiddenCsrf(ctx)}
     <div class="banner err" data-form-error role="alert" hidden></div>
     ${fieldHtml({
@@ -1081,7 +1081,7 @@ export function renderSettingsPage({
       <button type="submit" class="btn primary">Save changes</button>
       <a class="btn" href="${esc(localHref('/', ctx))}">Cancel</a>
     </div>
-  </form>
+  </form>` : ''}
   ${lifecycleHtml}`;
   return shell({ title: 'Workspace settings', ctx, active: 'settings', workspace, body, flash });
 }

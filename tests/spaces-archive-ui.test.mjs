@@ -181,6 +181,8 @@ test('settings: member sees no archive or restore controls in either state', () 
     assert.doesNotMatch(html, /action="\/w\/alpha\/restore"/);
     assert.doesNotMatch(html, />Archive workspace<\/button>/);
     assert.doesNotMatch(html, />Restore workspace<\/button>/);
+    assert.doesNotMatch(html, /id="workspace-settings-form"/);
+    assert.doesNotMatch(html, />Save changes<\/button>/);
   }
 });
 
@@ -418,13 +420,21 @@ test('overview and services: unauth redirects to login; stranger gets 404', asyn
   }
 });
 
-test('settings: member sees no archive/restore controls; member POST is 403', async () => {
+test('settings: member GET/HEAD is 403 with no rename or lifecycle forms; member POST is 403', async () => {
   const settings = await req('GET', '/w/ui-space/settings', { cookie: memberLogin.cookie });
-  assert.equal(settings.status, 200, settings.text);
+  assert.equal(settings.status, 403, settings.text);
+  assert.match(settings.text, /Only workspace owners or admins can view workspace settings\./);
+  assert.doesNotMatch(settings.text, /id="workspace-settings-form"/);
+  assert.doesNotMatch(settings.text, />Save changes<\/button>/);
   assert.doesNotMatch(settings.text, /id="archive-workspace-form"/);
   assert.doesNotMatch(settings.text, /id="restore-workspace-form"/);
   assert.doesNotMatch(settings.text, /action="\/w\/ui-space\/archive"/);
   assert.doesNotMatch(settings.text, /action="\/w\/ui-space\/restore"/);
+
+  const head = await req('HEAD', '/w/ui-space/settings', { cookie: memberLogin.cookie });
+  assert.equal(head.status, 403);
+  assert.equal(head.text, '');
+  assert.equal(head.headers.get('content-type'), 'text/html; charset=utf-8');
 
   const archive = await postForm('/w/ui-space/archive', {
     cookie: memberLogin.cookie,
@@ -445,6 +455,8 @@ test('settings: member sees no archive/restore controls; member POST is 403', as
 test('settings: owner active sees archive form; wrong/missing typed slug is 400', async () => {
   const settings = await req('GET', '/w/ui-space/settings', { cookie: ownerLogin.cookie });
   assert.equal(settings.status, 200, settings.text);
+  assert.match(settings.text, /id="workspace-settings-form"/);
+  assert.match(settings.text, />Save changes<\/button>/);
   assert.match(settings.text, /id="archive-workspace-form"/);
   assert.match(settings.text, /action="\/w\/ui-space\/archive"/);
   assert.match(settings.text, /name="confirm_slug"/);
@@ -510,9 +522,10 @@ test('admin can archive via HTML form; archived state shows everywhere; owner re
   assert.match(ownerSettings.text, /class="badge badge-archived">Archived<\/span>/);
   assert.match(ownerSettings.text, /class="banner archived" role="status"/);
 
-  // Member still sees no restore control while archived.
+  // Member gets 403 and no restore control while archived.
   const memberSettings = await req('GET', '/w/ui-space/settings', { cookie: memberLogin.cookie });
-  assert.equal(memberSettings.status, 200, memberSettings.text);
+  assert.equal(memberSettings.status, 403, memberSettings.text);
+  assert.doesNotMatch(memberSettings.text, /id="workspace-settings-form"/);
   assert.doesNotMatch(memberSettings.text, /id="restore-workspace-form"/);
   assert.doesNotMatch(memberSettings.text, /action="\/w\/ui-space\/restore"/);
 
