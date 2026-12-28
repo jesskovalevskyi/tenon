@@ -73,7 +73,10 @@ function cookieFrom(res, name) {
 
 async function ssoLogin(sub, email, name = null) {
   const token = signSpacesServiceToken({ sub, email, name }, SSO_KEY);
-  const res = await req('GET', `/auth/sso?token=${encodeURIComponent(token)}`);
+  const res = await req('POST', '/auth/sso', {
+    headers: { origin: 'https://tenon.page', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }).toString(),
+  });
   assert.equal(res.status, 303, res.text);
   const cookie = cookieFrom(res, '__Host-spaces_session');
   assert.ok(cookie, 'SSO must set __Host-spaces_session');
@@ -228,7 +231,10 @@ test('HTTP: /health and unauthenticated API 401', async () => {
 
 test('HTTP: /auth/sso sets no-store/no-referrer, host-only __Host- cookie, and rejects replay', async () => {
   const token = signSpacesServiceToken({ sub: 'gsub_http', email: 'http@example.com', name: 'HTTP' }, SSO_KEY);
-  const first = await req('GET', `/auth/sso?token=${encodeURIComponent(token)}`);
+  const first = await req('POST', '/auth/sso', {
+    headers: { origin: 'https://tenon.page', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }).toString(),
+  });
   assert.equal(first.status, 303, first.text);
   assert.equal(first.headers.get('cache-control'), 'no-store');
   assert.equal(first.headers.get('referrer-policy'), 'no-referrer');
@@ -240,7 +246,10 @@ test('HTTP: /auth/sso sets no-store/no-referrer, host-only __Host- cookie, and r
   assert.match(setCookie, /; Secure/);
   assert.doesNotMatch(setCookie, /Domain=/i);
 
-  const replay = await req('GET', `/auth/sso?token=${encodeURIComponent(token)}`);
+  const replay = await req('POST', '/auth/sso', {
+    headers: { origin: 'https://tenon.page', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }).toString(),
+  });
   assert.equal(replay.status, 401);
   assert.equal(replay.json.reason, 'token_replayed');
   assert.equal(replay.headers.get('referrer-policy'), 'no-referrer');
@@ -369,7 +378,10 @@ test('HTTP: login/sso rate limit returns 429 with Retry-After', async () => {
   // Default login limit is 20/min; send malformed tokens to burn it, then expect 429.
   let last = null;
   for (let i = 0; i < 25; i += 1) {
-    last = await req('GET', `/auth/sso?token=bad-${i}`);
+    last = await req('POST', '/auth/sso', {
+      headers: { origin: 'https://tenon.page', 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: `bad-${i}` }).toString(),
+    });
     if (last.status === 429) break;
   }
   assert.equal(last.status, 429, last.text);

@@ -119,7 +119,10 @@ function cookieFrom(res, name) {
 
 async function ssoLogin(sub, email) {
   const token = signSpacesServiceToken({ sub, email, name: email.split('@')[0] }, SSO_KEY);
-  const res = await req('GET', `/auth/sso?token=${encodeURIComponent(token)}`);
+  const res = await req('POST', '/auth/sso', {
+    headers: { origin: 'https://tenon.page', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }).toString(),
+  });
   assert.equal(res.status, 303, res.text);
   const cookie = cookieFrom(res, '__Host-spaces_session');
   assert.ok(cookie);
@@ -306,8 +309,14 @@ test('Spaces -> real Workforce: injected failure leaves A intact and B empty', a
     before.employees.map((e) => e.id).sort(),
   );
   assert.equal((await wfStore.readOrgData('ws_fail_target')).org, null);
-  assert.equal((await wfStore.listAuditEvents('ws_fail_src')).length, 0);
-  assert.equal((await wfStore.listAuditEvents('ws_fail_target')).length, 0);
+  // SEC-02: the rolled-back move leaves one outcome=error row in both workspaces.
+  const srcAudit = await wfStore.listAuditEvents('ws_fail_src');
+  const tgtAudit = await wfStore.listAuditEvents('ws_fail_target');
+  assert.equal(srcAudit.length, 1);
+  assert.equal(tgtAudit.length, 1);
+  assert.equal(srcAudit[0].action, 'crew.move');
+  assert.equal(srcAudit[0].outcome, 'error');
+  assert.equal(tgtAudit[0].outcome, 'error');
 });
 
 test('Spaces -> real Workforce: non-admin 403 and target_has_org 409', async () => {

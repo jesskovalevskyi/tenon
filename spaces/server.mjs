@@ -357,6 +357,21 @@ async function rateLimitLogin(req) {
   }
 }
 
+// SEC-04 (F2): HTML form mutations must consume the same shared per-user write
+// budget as POST/PATCH/DELETE /api, so two Cloud Run instances share one cap.
+async function rateLimitWrite(auth, res) {
+  const r = await store.hitRateLimit({
+    key: `api-write:user:${auth.user.id}`,
+    windowMs: 60_000,
+    max: API_WRITE_LIMIT_MAX,
+    now: nowIso(),
+  });
+  if (!r.allowed) {
+    res.setHeader('retry-after', String(r.retryAfter));
+    throw new HttpError(429, 'Write rate limit exceeded', { retry_after: r.retryAfter }, 'rate_limited');
+  }
+}
+
 async function getOidcProvider() {
   return createOidcProvider({
     clientId: GOOGLE_CLIENT_ID,
@@ -490,15 +505,35 @@ async function handleLogin(req, res, url) {
   sendRedirect(res, target, 303);
 }
 
+// SEC-05: /auth/sso changes session state, so it accepts POST only, from a form
+// posted by tenon.page. Requiring the Origin header to equal TENON_URL's origin
+// (with no-store/no-referrer) blocks login-CSRF links and cross-site forms.
+function checkSsoOrigin(req) {
+  const origin = req.headers.origin;
+  if (!origin || origin === 'null') {
+    throw new HttpError(403, 'Cross-origin request rejected', undefined, 'cross_origin');
+  }
+  let originOrigin = null;
+  let allowed = null;
+  try { originOrigin = new URL(origin).origin; } catch { originOrigin = null; }
+  try { allowed = new URL(TENON_URL).origin; } catch { allowed = null; }
+  if (!originOrigin || !allowed || originOrigin !== allowed) {
+    throw new HttpError(403, 'Cross-origin request rejected', undefined, 'cross_origin');
+  }
+}
+
 async function handleSso(req, res, url) {
-  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
-  // The token travels in the query string; never cache this response, never
-  // leak it through Referer, and never log the URL (Cipher F1).
+  if ((req.method || 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  // The token travels in the POST body; never cache this response, never leak it
+  // through Referer, and never log the body (Cipher F1, SEC-05).
   res.setHeader('cache-control', 'no-store');
   res.setHeader('pragma', 'no-cache');
   res.setHeader('referrer-policy', 'no-referrer');
+  checkSsoOrigin(req);
   await rateLimitLogin(req);
-  const token = url.searchParams.get('token') || '';
+  const form = await readFormBody(req);
+  const token = typeof form.token === 'string' ? form.token : '';
+  const redirectToInput = typeof form.redirect_to === 'string' ? form.redirect_to : null;
   const verified = verifySpacesServiceToken(token, SSO_KEY);
   if (!verified.ok) {
     const status = verified.error === 'sso_not_configured' ? 503 : 401;
@@ -563,7 +598,7 @@ async function handleSso(req, res, url) {
   }
   const sessionId = await createSessionForUser(user.id);
   appendSetCookie(res, sessionCookieHeader(sessionId));
-  const target = safeSpacesReturnPath(url.searchParams.get('redirect_to'), '/');
+  const target = safeSpacesReturnPath(redirectToInput, '/');
   sendRedirect(res, target, 303);
 }
 
@@ -1203,6 +1238,11 @@ async function handleApi(req, res, url, seg, method) {
       removed: true,
       user_id: targetUserId,
       sessions_revoked: result.sessions_revoked ?? 0,
+      spaces_sessions_revoked: result.spaces_sessions_revoked ?? 0,
+      tenon_sessions_revoked: result.tenon_sessions_revoked ?? 0,
+      workforce_sessions_revoked: result.workforce_sessions_revoked ?? 0,
+      api_keys_revoked: result.api_keys_revoked ?? 0,
+      workforce_api_keys_revoked: result.workforce_api_keys_revoked ?? 0,
     });
     return;
   }
@@ -1433,6 +1473,7 @@ async function handleNew(req, res, url, auth) {
   if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
     throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
   }
+  await rateLimitWrite(auth, res);
   const values = { name: String(form.name ?? ''), slug: String(form.slug ?? '') };
   const meta = requestMeta(req, res);
   let created;
@@ -1611,6 +1652,7 @@ async function handleWorkspaceLifecycle(req, res, url, seg, auth) {
   if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
     throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
   }
+  await rateLimitWrite(auth, res);
   const meta = requestMeta(req, res);
   if (action === 'archive') {
     if (isArchivedWorkspace(workspace)) {
@@ -1721,6 +1763,7 @@ async function handleSettings(req, res, url, seg, auth) {
   if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
     throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
   }
+  await rateLimitWrite(auth, res);
   if (!isAdminRole(member.role)) {
     sendHtml(res, 403, messagePage({
       title: 'Forbidden',
@@ -1929,6 +1972,7 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
     sendHtml(res, 403, html);
     return;
   }
+  await rateLimitWrite(auth, res);
   if (isArchivedWorkspace(workspace)) {
     const html = renderPage({
       values,
@@ -2089,6 +2133,7 @@ async function handleMembers(req, res, url, seg, auth) {
   if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
     throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
   }
+  await rateLimitWrite(auth, res);
   if (!isAdminRole(member.role)) {
     sendHtml(res, 403, messagePage({
       title: 'Forbidden',

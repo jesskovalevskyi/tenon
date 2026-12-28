@@ -165,7 +165,10 @@ function cookieFrom(res, name) {
 
 async function ssoLogin(sub, email) {
   const token = signSpacesServiceToken({ sub, email, name: email.split('@')[0] }, SSO_KEY);
-  const res = await req('GET', `/auth/sso?token=${encodeURIComponent(token)}`);
+  const res = await req('POST', '/auth/sso', {
+    headers: { origin: 'https://tenon.page', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }).toString(),
+  });
   assert.equal(res.status, 303, res.text);
   const cookie = cookieFrom(res, '__Host-spaces_session');
   assert.ok(cookie, 'SSO must set __Host-spaces_session');

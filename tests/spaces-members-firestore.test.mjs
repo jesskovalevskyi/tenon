@@ -161,3 +161,44 @@ test('firestore: remove member clears workspace_ids, revokes sessions and audits
     .map(([, v]) => v);
   assert.ok(audit.some((row) => row.action === 'member.remove' && row.target === member.id));
 });
+
+test('firestore: member removal revokes tenon/Workforce sessions and workspace keys in the transaction (SEC-03)', async () => {
+  const { fake, store, owner, member } = await setup();
+  const at = new Date().toISOString();
+  fake.__set('sessions/tenon_sess_1', {
+    user_id: member.id, csrf_token: 'c', created_at: at, expires_at: at, revoked_at: null,
+  });
+  fake.__set('wf_sessions/wf_sess_1', {
+    user_id: member.id, csrf_token: 'c', created_at: at, expires_at: at, revoked_at: null,
+  });
+  fake.__set('api_keys/key_1', {
+    workspace_id: 'ws_f', key_hash: 'h', prefix: 'p', created_by: member.id, created_at: at, revoked_at: null,
+  });
+  fake.__set('api_keys/key_2', {
+    workspace_id: 'ws_f', key_hash: 'h', prefix: 'p', created_by: owner.id, created_at: at, revoked_at: null,
+  });
+  fake.__set('api_keys/key_3', {
+    workspace_id: 'ws_other', key_hash: 'h', prefix: 'p', created_by: member.id, created_at: at, revoked_at: null,
+  });
+  fake.__set('workforce_api_keys/wfkey_1', {
+    workspace_id: 'ws_f', key_hash: 'h', prefix: 'p', created_by: member.email, created_at: at, revoked_at: null,
+  });
+
+  const removed = await store.removeMember('ws_f', member.id, { actorUserId: owner.id, actor: owner.email });
+  assert.equal(removed.tenon_sessions_revoked, 1);
+  assert.equal(removed.workforce_sessions_revoked, 1);
+  assert.equal(removed.api_keys_revoked, 1);
+  assert.equal(removed.workforce_api_keys_revoked, 1);
+  assert.ok(fake.__get('sessions/tenon_sess_1').revoked_at);
+  assert.ok(fake.__get('wf_sessions/wf_sess_1').revoked_at);
+  assert.ok(fake.__get('api_keys/key_1').revoked_at);
+  assert.ok(fake.__get('workforce_api_keys/wfkey_1').revoked_at);
+  assert.equal(fake.__get('api_keys/key_2').revoked_at, null);
+  assert.equal(fake.__get('api_keys/key_3').revoked_at, null);
+  const audit = Object.entries(fake.__dump())
+    .filter(([k]) => k.startsWith('workspaces/ws_f/audit/'))
+    .map(([, v]) => v)
+    .find((row) => row.action === 'member.remove' && row.target === member.id);
+  assert.equal(audit.metadata.tenon_sessions_revoked, 1);
+  assert.equal(audit.metadata.api_keys_revoked, 1);
+});

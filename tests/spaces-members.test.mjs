@@ -72,7 +72,10 @@ function cookieFrom(res, name) {
 
 async function ssoLogin(sub, email, name = null) {
   const token = signSpacesServiceToken({ sub, email, name }, SSO_KEY);
-  const res = await req('GET', `/auth/sso?token=${encodeURIComponent(token)}`);
+  const res = await req('POST', '/auth/sso', {
+    headers: { origin: 'https://tenon.page', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }).toString(),
+  });
   assert.equal(res.status, 303, res.text);
   const cookie = cookieFrom(res, '__Host-spaces_session');
   assert.ok(cookie, 'SSO must set __Host-spaces_session');
@@ -674,4 +677,76 @@ test('audit rows: invite.create/revoke, member.add/role/remove', async () => {
   assert.ok(removeRow.target);
   const addRow = events.find((e) => e.action === 'member.add');
   assert.equal(addRow.metadata.via, 'invite');
+});
+
+test('member removal revokes tenon/Workforce sessions and workspace API keys in the same transaction (SEC-03)', async () => {
+  const target = await ensureUser('sub_offboard', 'offboard@example.com', 'Offboard');
+  await store.addMember('ws_m', target.id, 'member');
+  const targetLogin = await ssoLogin('sub_offboard', 'offboard@example.com', 'Offboard');
+
+  const db = new DatabaseSync(DB_PATH);
+  db.exec(`
+CREATE TABLE IF NOT EXISTS sessions (
+  id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, csrf_token TEXT NOT NULL,
+  created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT, last_seen_at TEXT
+);
+CREATE TABLE IF NOT EXISTS wf_sessions (
+  id_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, csrf_token TEXT NOT NULL,
+  created_at TEXT NOT NULL, expires_at TEXT NOT NULL, revoked_at TEXT, last_seen_at TEXT
+);
+CREATE TABLE IF NOT EXISTS api_keys (
+  id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, key_hash TEXT NOT NULL, prefix TEXT NOT NULL,
+  label TEXT, created_by TEXT, created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT
+);
+CREATE TABLE IF NOT EXISTS workforce_api_keys (
+  id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, key_hash TEXT NOT NULL, prefix TEXT NOT NULL,
+  label TEXT, scopes TEXT NOT NULL DEFAULT '["workforce:read"]', created_by TEXT,
+  created_at TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT
+);
+`);
+  const at = new Date().toISOString();
+  db.prepare('INSERT OR REPLACE INTO sessions VALUES (?,?,?,?,?,?,?)')
+    .run('tenon_sess_off', target.id, 'csrf', at, at, null, null);
+  db.prepare('INSERT OR REPLACE INTO wf_sessions VALUES (?,?,?,?,?,?,?)')
+    .run('wf_sess_off', target.id, 'csrf', at, at, null, null);
+  db.prepare('INSERT OR REPLACE INTO api_keys VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('key_off', 'ws_m', 'hash1', 'tk_off', 'target key', target.id, at, null, null);
+  db.prepare('INSERT OR REPLACE INTO api_keys VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('key_other_user', 'ws_m', 'hash2', 'tk_other', 'owner key', owner.id, at, null, null);
+  db.prepare('INSERT OR REPLACE INTO api_keys VALUES (?,?,?,?,?,?,?,?,?)')
+    .run('key_other_ws', 'ws_other', 'hash3', 'tk_ws', 'other ws', target.id, at, null, null);
+  db.prepare('INSERT OR REPLACE INTO workforce_api_keys VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run('wfkey_off', 'ws_m', 'hash4', 'wk_off', 'target wf key', '["workforce:read"]', target.id, at, null, null);
+  db.close();
+
+  const del = await req('DELETE', `/api/workspaces/ws_m/members/${target.id}`, {
+    cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin.csrf),
+  });
+  assert.equal(del.status, 200, del.text);
+  assert.equal(del.json.removed, true);
+  assert.equal(del.json.tenon_sessions_revoked, 1);
+  assert.equal(del.json.workforce_sessions_revoked, 1);
+  assert.equal(del.json.api_keys_revoked, 1);
+  assert.equal(del.json.workforce_api_keys_revoked, 1);
+  assert.ok(del.json.spaces_sessions_revoked >= 1);
+  assert.ok(targetLogin.cookie);
+
+  const check = new DatabaseSync(DB_PATH);
+  const row = (sql, ...args) => check.prepare(sql).get(...args);
+  assert.ok(row('SELECT revoked_at FROM sessions WHERE id_hash = ?', 'tenon_sess_off').revoked_at);
+  assert.ok(row('SELECT revoked_at FROM wf_sessions WHERE id_hash = ?', 'wf_sess_off').revoked_at);
+  assert.ok(row('SELECT revoked_at FROM api_keys WHERE id = ?', 'key_off').revoked_at);
+  assert.ok(row('SELECT revoked_at FROM workforce_api_keys WHERE id = ?', 'wfkey_off').revoked_at);
+  // Keys created by another user or in another workspace are untouched.
+  assert.equal(row('SELECT revoked_at FROM api_keys WHERE id = ?', 'key_other_user').revoked_at, null);
+  assert.equal(row('SELECT revoked_at FROM api_keys WHERE id = ?', 'key_other_ws').revoked_at, null);
+  const audit = row(
+    "SELECT metadata FROM audit WHERE workspace_id = 'ws_m' AND action = 'member.remove' AND target = ? ORDER BY created_at DESC LIMIT 1",
+    target.id,
+  );
+  const meta = JSON.parse(audit.metadata);
+  assert.equal(meta.tenon_sessions_revoked, 1);
+  assert.equal(meta.workforce_api_keys_revoked, 1);
+  assert.equal(meta.api_keys_revoked, 1);
+  check.close();
 });

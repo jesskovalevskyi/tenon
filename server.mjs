@@ -4804,13 +4804,51 @@ async function handleSpacesAuth(req, res, url) {
     email: auth.user.email,
     name: auth.user.name ?? null,
   }, SPACES_SSO_KEY);
-  const target = new URL('/auth/sso', SPACES_URL);
-  target.searchParams.set('token', token);
-  if (redirectTo !== '/') target.searchParams.set('redirect_to', redirectTo);
-  // The token is in the query string: no caching, no Referer leak, no log of it.
+  // SEC-05: the handoff is a POST form, not a GET redirect, so a crafted
+  // /auth/sso?token=... link cannot log a victim into the attacker's account.
+  // The form auto-submits; the button is the no-JS fallback.
+  const target = new URL('/auth/sso', SPACES_URL).toString();
+  const spacesOrigin = new URL(SPACES_URL).origin;
+  const script = "document.getElementById('spaces-sso-form').submit();";
+  const scriptHash = crypto.createHash('sha256').update(script, 'utf8').digest('base64');
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Continue to Spaces — Tenon</title>
+<style>${PAGE_CSS}</style>
+</head>
+<body>
+<main>
+  ${brandHeaderHtml()}
+  <h1>Continue to Spaces</h1>
+  <div class="card">
+    <p>Signing you in to Tenon Spaces…</p>
+    <form id="spaces-sso-form" method="post" action="${esc(target)}">
+      <input type="hidden" name="token" value="${esc(token)}">
+      <input type="hidden" name="redirect_to" value="${esc(redirectTo)}">
+      <button type="submit" class="btn primary">Continue to Spaces</button>
+    </form>
+    <noscript><p>JavaScript is off. Use the button above to continue.</p></noscript>
+  </div>
+</main>
+<script>${script}</script>
+</body>
+</html>`;
   res.setHeader('cache-control', 'no-store');
   res.setHeader('referrer-policy', 'no-referrer');
-  sendRedirect(res, target.toString(), 303);
+  res.setHeader('content-security-policy', [
+    "default-src 'self'",
+    `script-src 'sha256-${scriptHash}'`,
+    "style-src 'unsafe-inline'",
+    "img-src 'self' data:",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    `form-action ${spacesOrigin}`,
+  ].join('; '));
+  sendHtml(res, 200, html);
 }
 
 async function handleGoogleStart(req, res, url) {
