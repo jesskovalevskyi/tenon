@@ -221,7 +221,7 @@ without a second re-auth; a new purge attempt after the workspace is gone return
 Session required; no session → `303 /login`. Starts the Google OIDC flow with `max_age=0` and a
 state flag `reauth: true` bound to the current session id hash. On callback the server verifies the
 same user, sets `spaces_sessions.reauth_at = now` (server clock), consumes the single-use state, and
-redirects back to the validated Spaces return path (`/w/:slug/settings` by default). It does not
+redirects back to the validated Spaces return path (`/` by default; the UI supplies `/w/:slug/settings`). It does not
 create a new session or rotate the CSRF token. Old sessions are not retroactively re-authed.
 
 `GET /auth/google/start?reauth=1&redirect_to=...` is an internal alias used by the login page; the

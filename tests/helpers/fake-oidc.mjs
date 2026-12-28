@@ -12,10 +12,11 @@ export function createFakeOidc() {
   const callbackUrls = [];
 
   const provider = {
-    buildAuthorizationUrl({ redirectUri, state, nonce, codeChallenge }) {
+    buildAuthorizationUrl({ redirectUri, state, nonce, codeChallenge, maxAge = null }) {
       startCount += 1;
       states.set(state, { nonce, codeChallenge, redirectUri });
       const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+      if (maxAge !== null && maxAge !== undefined) url.searchParams.set('max_age', String(maxAge));
       url.searchParams.set('state', state);
       url.searchParams.set('nonce', nonce);
       url.searchParams.set('code_challenge', codeChallenge);

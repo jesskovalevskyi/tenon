@@ -41,6 +41,11 @@ import {
   buildServiceCards,
   isAdminRole,
   isArchivedWorkspace,
+  isPurgingWorkspace,
+  isProtectedWorkspace,
+  isOwnerRole,
+  normalizeDeleteNow,
+  normalizePurgeConfirm,
   inviteOut,
   memberOut,
   normalizeArchiveConfirm,
@@ -52,8 +57,15 @@ import {
   workspaceOut,
   workspaceListItemOut,
 } from '../lib/spaces-core.mjs';
-import { verifySpacesServiceToken, safeSpacesReturnPath } from '../lib/spaces-sso.mjs';
-import { signSpacesToWorkforceToken } from '../lib/workforce-sso.mjs';
+import {
+  verifySpacesServiceToken,
+  safeSpacesReturnPath,
+  signSpacesToTenonToken,
+} from '../lib/spaces-sso.mjs';
+import {
+  signSpacesToWorkforceToken,
+  signSpacesToWorkforceOpToken,
+} from '../lib/workforce-sso.mjs';
 import {
   FLASH_MESSAGES,
   SPACES_UI_SCRIPT_SHA256,
@@ -129,6 +141,7 @@ await store.init();
 const LOGIN_LIMIT_MAX = Number(process.env.SPACES_LOGIN_LIMIT || 20);
 const API_LIMIT_MAX = Number(process.env.SPACES_API_LIMIT || 600);
 const API_WRITE_LIMIT_MAX = Number(process.env.SPACES_WRITE_LIMIT || 60);
+const EXPORT_LIMIT_MAX = Number(process.env.SPACES_EXPORT_LIMIT || 10);
 
 // --- Small HTTP helpers -----------------------------------------------------
 
@@ -605,6 +618,16 @@ async function handleSso(req, res, url) {
 async function handleGoogleStart(req, res, url) {
   if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
   await rateLimitLogin(req);
+  const reauth = url.pathname.endsWith('/auth/reauth')
+    || isTruthyQuery(url.searchParams.get('reauth'));
+  let auth = null;
+  if (reauth) {
+    auth = await loadSessionAuth(req);
+    if (!auth) {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+  }
   try { await store.pruneOidcStates({ now: nowIso() }); } catch { /* best effort */ }
   const provider = await getOidcProvider();
   const state = await newOidcState();
@@ -612,7 +635,7 @@ async function handleGoogleStart(req, res, url) {
   const { codeVerifier, codeChallenge } = await newPkce();
   const redirectTo = safeSpacesReturnPath(
     url.searchParams.get('redirect_to') || url.searchParams.get('next'),
-    '/',
+    reauth ? '/' : '/',
   );
   const now = nowIso();
   const expiresAt = new Date(Date.now() + OIDC_STATE_TTL_MS).toISOString();
@@ -625,10 +648,14 @@ async function handleGoogleStart(req, res, url) {
     bindingHash: crypto.createHash('sha256').update(binding).digest('hex'),
     createdAt: now,
     expiresAt,
+    reauth,
+    sessionHash: auth ? auth.idHash : null,
   });
   res.setHeader('Set-Cookie', oidcCookieHeader(binding));
   const redirectUri = `${PUBLIC_URL}/auth/google/callback`;
-  const authUrl = await provider.buildAuthorizationUrl({ redirectUri, state, nonce, codeChallenge });
+  const authUrl = await provider.buildAuthorizationUrl({
+    redirectUri, state, nonce, codeChallenge, maxAge: reauth ? '0' : null,
+  });
   sendRedirect(res, authUrl, 302);
 }
 
@@ -712,6 +739,34 @@ async function handleGoogleCallback(req, res, url) {
     name: claims.name ?? null,
     now,
   });
+  if (stateRow.reauth) {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const raw = cookies[SESSION_COOKIE];
+    const sessionId = raw ? verifySessionCookieValue(raw, SESSION_SECRET) : null;
+    const idHash = sessionId ? hashSessionId(sessionId) : null;
+    if (!idHash || !stateRow.session_hash || !safeEqual(idHash, String(stateRow.session_hash))) {
+      sendHtml(res, 403, messagePage({
+        title: 'Re-authentication failed',
+        message: 'This re-authentication is not bound to your current session. Sign in again.',
+        link: '/login',
+        linkLabel: 'Sign in',
+      }));
+      return;
+    }
+    const session = await store.getSession(idHash);
+    if (!session || session.revoked_at || session.user_id !== user.id) {
+      sendHtml(res, 403, messagePage({
+        title: 'Re-authentication failed',
+        message: 'This re-authentication is not bound to your account. Sign in again.',
+        link: '/login',
+        linkLabel: 'Sign in',
+      }));
+      return;
+    }
+    await store.markSessionReauth(idHash, { now });
+    sendRedirect(res, safeSpacesReturnPath(stateRow.redirect_to, '/'), 303);
+    return;
+  }
   try {
     await claimPendingInvitesForEmail({ userId: user.id, email: user.email, now });
   } catch (err) {
@@ -854,6 +909,443 @@ async function callWorkforceTransfer({
   return data;
 }
 
+// --- M0.6: service calls for export/purge ----------------------------------
+
+async function callTenonService({
+  op, workspaceId, actorUserId, actorEmail, purgeId = null, method = 'GET', body = null, requestId = null,
+}) {
+  if (!SSO_KEY) {
+    throw new HttpError(503, 'Tenon service is not configured', undefined, 'tenon_unavailable');
+  }
+  const claims = {
+    op,
+    actor_user_id: actorUserId,
+    actor_email: actorEmail,
+    workspace_id: workspaceId,
+  };
+  if (purgeId) claims.purge_id = purgeId;
+  const token = signSpacesToTenonToken(claims, SSO_KEY);
+  const headers = { authorization: `Bearer ${token}` };
+  if (body !== null) headers['content-type'] = 'application/json';
+  if (requestId) headers['x-request-id'] = requestId;
+  let response;
+  try {
+    response = await fetch(`${TENON_URL}/api/service/workspaces/${encodeURIComponent(workspaceId)}/${op}`, {
+      method,
+      headers,
+      body: body === null ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    throw new HttpError(502, 'Tenon service is unavailable', undefined, 'tenon_unavailable');
+  }
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!response.ok) {
+    const status = response.status >= 400 && response.status < 600 ? response.status : 502;
+    throw new HttpError(
+      status,
+      (data && data.error) || `Tenon service failed (${response.status})`,
+      data && data.details,
+      data && data.code,
+    );
+  }
+  if (!data || typeof data !== 'object') {
+    throw new HttpError(502, 'Tenon service returned an invalid response', undefined, 'tenon_unavailable');
+  }
+  return data;
+}
+
+async function callWorkforceService({
+  op, workspaceId, actorUserId, actorEmail, purgeId = null, method = 'GET', body = null, requestId = null,
+}) {
+  if (!WORKFORCE_SERVICE_KEY) {
+    throw new HttpError(503, 'Workforce service is not configured', undefined, 'workforce_unavailable');
+  }
+  const claims = {
+    op,
+    actor_user_id: actorUserId,
+    actor_email: actorEmail,
+    workspace_id: workspaceId,
+  };
+  if (purgeId) claims.purge_id = purgeId;
+  const token = signSpacesToWorkforceOpToken(claims, WORKFORCE_SERVICE_KEY);
+  const headers = { authorization: `Bearer ${token}` };
+  if (body !== null) headers['content-type'] = 'application/json';
+  if (requestId) headers['x-request-id'] = requestId;
+  if (purgeId) headers['idempotency-key'] = purgeId;
+  let response;
+  try {
+    response = await fetch(`${WORKFORCE_URL}/api/org/${op}`, {
+      method,
+      headers,
+      body: body === null ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    throw new HttpError(502, 'Workforce service is unavailable', undefined, 'workforce_unavailable');
+  }
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!response.ok) {
+    const status = response.status >= 400 && response.status < 600 ? response.status : 502;
+    throw new HttpError(
+      status,
+      (data && data.error) || `Workforce service failed (${response.status})`,
+      data && data.details,
+      data && data.code,
+    );
+  }
+  if (!data || typeof data !== 'object') {
+    throw new HttpError(502, 'Workforce service returned an invalid response', undefined, 'workforce_unavailable');
+  }
+  return data;
+}
+
+function taskCountsFromExport(tasks = {}) {
+  return {
+    goals: Array.isArray(tasks.goals) ? tasks.goals.length : 0,
+    tasks: Array.isArray(tasks.tasks) ? tasks.tasks.length : 0,
+    action_items: Array.isArray(tasks.action_items) ? tasks.action_items.length : 0,
+    task_events: Array.isArray(tasks.task_events) ? tasks.task_events.length : 0,
+    goal_events: Array.isArray(tasks.goal_events) ? tasks.goal_events.length : 0,
+    heartbeats: Array.isArray(tasks.heartbeats) ? tasks.heartbeats.length : 0,
+  };
+}
+
+function workforceCountsFromExport(wf = {}) {
+  return {
+    employees: Array.isArray(wf.employees) ? wf.employees.length : 0,
+    teams: Array.isArray(wf.teams) ? wf.teams.length : 0,
+    positions: Array.isArray(wf.positions) ? wf.positions.length : 0,
+    reporting_edges: Array.isArray(wf.reporting_edges) ? wf.reporting_edges.length : 0,
+    contracts: Array.isArray(wf.contracts) ? wf.contracts.length : 0,
+    employee_events: Array.isArray(wf.employee_events) ? wf.employee_events.length : 0,
+    sync_changes: Array.isArray(wf.sync_changes) ? wf.sync_changes.length : 0,
+  };
+}
+
+function context4PointersFromExports(tasks = {}, wf = {}) {
+  const pointers = [];
+  for (const goal of Array.isArray(tasks.goals) ? tasks.goals : []) {
+    if (typeof goal.context_ref === 'string' && goal.context_ref.trim()) {
+      pointers.push({ source: 'goal', id: goal.id, context_ref: goal.context_ref });
+    }
+  }
+  for (const employee of Array.isArray(wf.employees) ? wf.employees : []) {
+    if (typeof employee.context_ref === 'string' && employee.context_ref.trim()) {
+      pointers.push({ source: 'employee', id: employee.id, context_ref: employee.context_ref });
+    }
+  }
+  return pointers;
+}
+
+async function handleWorkspaceExport(req, res, url, seg, auth, meta, method) {
+  const workspace = await store.resolveWorkspace(seg[2]);
+  if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+  if (!isAdminRole(member.role)) {
+    throw new HttpError(403, 'Only workspace owners or admins can export', undefined, 'forbidden');
+  }
+  const limit = await store.hitRateLimit({
+    key: `export:user:${auth.user.id}`,
+    windowMs: 60_000,
+    max: EXPORT_LIMIT_MAX,
+    now: nowIso(),
+  });
+  if (!limit.allowed) {
+    res.setHeader('retry-after', String(limit.retryAfter));
+    throw new HttpError(429, 'Too many exports', { retry_after: limit.retryAfter }, 'rate_limited');
+  }
+
+  const actorUserId = auth.user.id;
+  const actor = auth.user.email || auth.user.id;
+  const [tasks, workforce] = await Promise.all([
+    callTenonService({
+      op: 'export', workspaceId: workspace.id, actorUserId, actorEmail: actor, method: 'GET',
+      requestId: meta.requestId,
+    }),
+    callWorkforceService({
+      op: 'export', workspaceId: workspace.id, actorUserId, actorEmail: actor, method: 'GET',
+      requestId: meta.requestId,
+    }),
+  ]);
+
+  const services = await loadServiceCardsForWorkspace(workspace);
+  const pointers = context4PointersFromExports(tasks, workforce);
+  const counts = {
+    tasks: taskCountsFromExport(tasks),
+    workforce: workforceCountsFromExport(workforce),
+    context4_pointers: pointers.length,
+  };
+  const exportId = newId('exp');
+  const exportedAt = nowIso();
+  const baseBundle = {
+    version: SPACES_VERSION,
+    workspace: workspaceOut(workspace, member.role),
+    tasks,
+    workforce,
+    service_manifest: { generated_at: exportedAt, services },
+    context4: { exported: false, pointers },
+    counts,
+  };
+  const contentHash = crypto.createHash('sha256').update(JSON.stringify(baseBundle)).digest('hex');
+  const bundle = {
+    export_id: exportId,
+    exported_at: exportedAt,
+    ...baseBundle,
+    content_hash: contentHash,
+  };
+
+  await store.createExportRecord(workspace.id, {
+    id: exportId,
+    actorUserId,
+    actor,
+    contentHash,
+    counts,
+    now: exportedAt,
+  });
+  await store.appendAuditEvent({
+    id: newId('aud'),
+    workspaceId: workspace.id,
+    actor,
+    action: 'workspace.export',
+    target: workspace.id,
+    ip: meta.ip,
+    requestId: meta.requestId,
+    metadata: { export_id: exportId, content_hash: contentHash, counts },
+    now: exportedAt,
+  });
+
+  const body = JSON.stringify(bundle);
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    pragma: 'no-cache',
+    'x-content-type-options': 'nosniff',
+    'content-disposition': `attachment; filename="spaces-export-${workspace.slug}.json"`,
+    'content-length': Buffer.byteLength(body),
+  });
+  res.end(method === 'HEAD' ? undefined : body);
+}
+
+async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
+  const workspace = await store.resolveWorkspace(seg[2]);
+  if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+  if (!isOwnerRole(member.role)) {
+    throw new HttpError(403, 'Only workspace owners can purge a workspace', undefined, 'forbidden');
+  }
+  if (isProtectedWorkspace(workspace)) {
+    throw new HttpError(409, 'This workspace is protected from purge', undefined, 'protected_workspace');
+  }
+
+  let body = {};
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  if (contentType.includes('application/json')) {
+    body = await readJsonBody(req);
+  }
+  rejectWorkspaceMismatch(body, workspace);
+
+  const confirmRaw = url.searchParams.get('confirm') ?? body.confirm_slug ?? body.confirm;
+  normalizePurgeConfirm({ confirm_slug: confirmRaw }, workspace);
+
+  const headerKey = typeof req.headers['idempotency-key'] === 'string'
+    ? req.headers['idempotency-key'].trim()
+    : '';
+  const bodyKey = typeof body.purge_id === 'string' ? body.purge_id.trim() : '';
+  if (headerKey && bodyKey && headerKey !== bodyKey) {
+    throw new HttpError(400, 'Idempotency-Key header and body purge_id differ', undefined, 'idempotency_conflict');
+  }
+  const requestedPurgeId = bodyKey || headerKey || null;
+
+  const now = nowIso();
+  const actorUserId = auth.user.id;
+  const actor = auth.user.email || auth.user.id;
+  const retrying = isPurgingWorkspace(workspace);
+
+  let purgeId = workspace.purge_id || null;
+  let tombstone = await store.getWorkspaceTombstone(workspace.id);
+  let counts = tombstone && tombstone.counts ? tombstone.counts : null;
+
+  if (retrying) {
+    if (requestedPurgeId && purgeId && requestedPurgeId !== purgeId) {
+      throw new HttpError(409, 'A different purge is already in progress', {
+        purge_id: purgeId,
+      }, 'purge_in_progress');
+    }
+    purgeId = purgeId || requestedPurgeId || newId('purge');
+  } else {
+    // Re-auth (F4): fresh Google login (max_age=0) within 5 minutes, server-recorded
+    // on this session, not already consumed by a purge.
+    const reauthAt = auth.session.reauth_at ? Date.parse(auth.session.reauth_at) : 0;
+    const reauthUsed = Boolean(auth.session.reauth_used_at);
+    if (!reauthAt || reauthUsed || (Date.now() - reauthAt) > 5 * 60 * 1000) {
+      throw new HttpError(403, 'Re-authenticate with Google before purging', undefined, 'reauth_required');
+    }
+    // Server-side export record (F9): a checkbox is not evidence.
+    const exportRecord = await store.getLatestExportRecord(workspace.id, {
+      actorUserId, now,
+    });
+    if (!exportRecord) {
+      throw new HttpError(409, 'Export this workspace within the last 24 hours before purging', undefined, 'export_required');
+    }
+    const deleteNow = normalizeDeleteNow(body.delete_now ?? url.searchParams.get('delete_now'));
+    if (!workspace.archived_at && !deleteNow) {
+      throw new HttpError(
+        409,
+        'Archive the workspace first, or pass delete_now=true to purge it now',
+        undefined,
+        'workspace_not_archived',
+      );
+    }
+    purgeId = requestedPurgeId || newId('purge');
+    counts = exportRecord.counts || counts;
+    await store.consumeSessionReauth(auth.idHash, { now });
+  }
+
+  const snapshotCounts = counts || {
+    tasks: { goals: 0, tasks: 0, action_items: 0, task_events: 0, goal_events: 0, heartbeats: 0 },
+    workforce: { employees: 0, teams: 0, positions: 0, reporting_edges: 0, contracts: 0, employee_events: 0, sync_changes: 0 },
+    context4_pointers: 0,
+  };
+  const baseTombstone = {
+    action: 'workspace.delete',
+    purge_id: purgeId,
+    actor,
+    actor_user_id: actorUserId,
+    workspace_slug: workspace.slug,
+    workspace_name: workspace.name,
+    counts: snapshotCounts,
+    started_at: (tombstone && tombstone.started_at) || now,
+    updated_at: now,
+  };
+  if (!retrying) {
+    await store.writeWorkspaceTombstone(workspace.id, {
+      ...baseTombstone,
+      status: 'purging',
+      steps: {},
+    });
+    await store.markWorkspacePurging(workspace.id, { purgeId, actor, now });
+  }
+
+  const steps = (tombstone && tombstone.steps) ? { ...tombstone.steps } : {};
+  let workforceResult;
+  let tenonResult;
+  try {
+    workforceResult = await callWorkforceService({
+      op: 'purge',
+      workspaceId: workspace.id,
+      actorUserId,
+      actorEmail: actor,
+      purgeId,
+      method: 'POST',
+      body: { purge_id: purgeId },
+      requestId: meta.requestId,
+    });
+    steps.workforce = {
+      ok: true,
+      already_gone: Boolean(workforceResult.already_gone),
+      remaining: workforceResult.remaining ?? 0,
+    };
+    tenonResult = await callTenonService({
+      op: 'purge',
+      workspaceId: workspace.id,
+      actorUserId,
+      actorEmail: actor,
+      purgeId,
+      method: 'POST',
+      body: { purge_id: purgeId },
+      requestId: meta.requestId,
+    });
+    steps.tenon = {
+      ok: true,
+      already_gone: Boolean(tenonResult.already_gone),
+      remaining: tenonResult.remaining ?? 0,
+    };
+  } catch (err) {
+    const failedStep = steps.workforce && steps.workforce.ok ? 'tenon' : 'workforce';
+    await store.writeWorkspaceTombstone(workspace.id, {
+      ...baseTombstone,
+      status: 'failed',
+      failed_step: failedStep,
+      error: { code: err && err.code ? err.code : 'purge_failed', message: err && err.message ? err.message : 'Purge failed' },
+      steps,
+      updated_at: nowIso(),
+    });
+    throw new HttpError(
+      err instanceof HttpError ? err.status : 502,
+      err instanceof HttpError ? err.message : 'Workspace purge failed',
+      { purge_id: purgeId, workspace_id: workspace.id, failed_step: failedStep, retryable: true, tombstone_status: 'failed' },
+      'purge_incomplete',
+    );
+  }
+
+  const registry = await store.completePurge(workspace.id, { now: nowIso() });
+  const deletedTasks = tenonResult.deleted || {};
+  const deletedWorkforce = workforceResult.deleted || {};
+  const finalCounts = {
+    tasks: {
+      goals: deletedTasks.goals ?? 0,
+      tasks: deletedTasks.tasks ?? 0,
+      action_items: deletedTasks.action_items ?? 0,
+      task_events: deletedTasks.task_events ?? 0,
+      goal_events: deletedTasks.goal_events ?? 0,
+      heartbeats: deletedTasks.heartbeats ?? 0,
+      attachments: deletedTasks.attachments ?? 0,
+      api_keys: deletedTasks.api_keys ?? 0,
+    },
+    workforce: {
+      employees: deletedWorkforce.employees ?? 0,
+      teams: deletedWorkforce.teams ?? 0,
+      positions: deletedWorkforce.positions ?? 0,
+      reporting_edges: deletedWorkforce.reporting_edges ?? 0,
+      contracts: deletedWorkforce.contracts ?? 0,
+      employee_events: deletedWorkforce.employee_events ?? 0,
+      sync_changes: deletedWorkforce.sync_changes ?? 0,
+      usage: deletedWorkforce.usage ?? 0,
+      sync_reports: deletedWorkforce.sync_reports ?? 0,
+      api_keys: deletedWorkforce.api_keys ?? 0,
+      org: deletedWorkforce.org ?? 0,
+      public_orgs: deletedWorkforce.public_orgs ?? 0,
+      oauth_tokens: deletedWorkforce.oauth_tokens ?? 0,
+    },
+    shared_agents_unlisted: workforceResult.shared_agents_unlisted ?? 0,
+    members: registry.deleted.members ?? 0,
+    invites: registry.deleted.invites ?? 0,
+    invite_locks: registry.deleted.invite_locks ?? 0,
+    slugs: registry.deleted.slugs ?? 0,
+    users_updated: registry.deleted.users_updated ?? 0,
+    audit_rows: registry.deleted.audit_rows ?? 0,
+    exports: registry.deleted.exports ?? 0,
+  };
+  const purgedAt = nowIso();
+  steps.registry = { ok: true };
+  await store.writeWorkspaceTombstone(workspace.id, {
+    ...baseTombstone,
+    status: 'deleted',
+    counts: finalCounts,
+    steps,
+    deleted_at: purgedAt,
+    updated_at: purgedAt,
+  });
+  sendJson(res, 200, {
+    ok: true,
+    purged: true,
+    workspace_id: workspace.id,
+    workspace_slug: workspace.slug,
+    purge_id: purgeId,
+    purged_at: purgedAt,
+    counts: finalCounts,
+    steps,
+    audit: { workspace_id: workspace.id, status: 'deleted' },
+  });
+}
+
 async function handleApi(req, res, url, seg, method) {
   const auth = await loadSessionAuth(req);
   if (!auth) {
@@ -890,6 +1382,17 @@ async function handleApi(req, res, url, seg, method) {
   const meta = requestMeta(req, res);
   const actor = auth.user.email || auth.user.id;
 
+  // A workspace in the purging state rejects every mutation except the purge
+  // retry itself (DELETE /api/workspaces/:id).
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)
+      && seg[1] === 'workspaces' && seg[2]
+      && !(method === 'DELETE' && seg.length === 3)) {
+    const target = await store.resolveWorkspace(seg[2]);
+    if (target && isPurgingWorkspace(target)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
+  }
+
   if (seg.length === 2 && seg[1] === 'session') {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
     sendJson(res, 200, {
@@ -897,6 +1400,17 @@ async function handleApi(req, res, url, seg, method) {
       user: { id: auth.user.id, email: auth.user.email, name: auth.user.name || null },
       csrf_token: auth.session.csrf_token,
     });
+    return;
+  }
+
+  // M0.6: export bundle (owner/admin) and hard purge (owner only).
+  if (seg.length === 4 && seg[1] === 'workspaces' && seg[3] === 'export') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    await handleWorkspaceExport(req, res, url, seg, auth, meta, method);
+    return;
+  }
+  if (seg.length === 3 && seg[1] === 'workspaces' && method === 'DELETE') {
+    await handleWorkspacePurge(req, res, url, seg, auth, meta);
     return;
   }
 
@@ -922,6 +1436,9 @@ async function handleApi(req, res, url, seg, method) {
     if (body.to_workspace_slug !== undefined && String(body.to_workspace_slug).trim() !== workspace.slug) {
       throw new HttpError(400, 'to_workspace_slug does not match the path workspace', undefined, 'workspace_mismatch');
     }
+    if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
     if (isArchivedWorkspace(workspace)) {
       throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
     }
@@ -940,8 +1457,14 @@ async function handleApi(req, res, url, seg, method) {
     if (!isAdminRole(memberA.role)) {
       throw new HttpError(403, 'Only workspace owners or admins can copy a crew', undefined, 'forbidden');
     }
+    if (isPurgingWorkspace(fromWs)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
     if (isArchivedWorkspace(fromWs)) {
       throw new HttpError(409, 'Source workspace is archived', undefined, 'workspace_archived');
+    }
+    if (isPurgingWorkspace(fromWs)) {
+      throw new HttpError(409, 'Source workspace is being purged', undefined, 'workspace_purging');
     }
 
     const dryRun = body.dry_run === true;
@@ -998,6 +1521,9 @@ async function handleApi(req, res, url, seg, method) {
     if (body.to_workspace_slug !== undefined && String(body.to_workspace_slug).trim() !== workspace.slug) {
       throw new HttpError(400, 'to_workspace_slug does not match the path workspace', undefined, 'workspace_mismatch');
     }
+    if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
     if (isArchivedWorkspace(workspace)) {
       throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
     }
@@ -1016,8 +1542,14 @@ async function handleApi(req, res, url, seg, method) {
     if (!isAdminRole(memberA.role)) {
       throw new HttpError(403, 'Only workspace owners or admins can move a crew', undefined, 'forbidden');
     }
+    if (isPurgingWorkspace(fromWs)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
     if (isArchivedWorkspace(fromWs)) {
       throw new HttpError(409, 'Source workspace is archived', undefined, 'workspace_archived');
+    }
+    if (isPurgingWorkspace(fromWs)) {
+      throw new HttpError(409, 'Source workspace is being purged', undefined, 'workspace_purging');
     }
 
     const dryRun = body.dry_run === true;
@@ -1108,7 +1640,10 @@ async function handleApi(req, res, url, seg, method) {
       );
     }
     if (seg[3] === 'archive') {
-      if (isArchivedWorkspace(workspace)) {
+      if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
+    if (isArchivedWorkspace(workspace)) {
         throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
       }
       requireJsonContentType(req);
@@ -1198,6 +1733,9 @@ async function handleApi(req, res, url, seg, method) {
     if (!isAdminRole(member.role)) {
       throw new HttpError(403, 'Only workspace owners or admins can manage members', undefined, 'forbidden');
     }
+    if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
     if (isArchivedWorkspace(workspace)) {
       throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
     }
@@ -1263,7 +1801,10 @@ async function handleApi(req, res, url, seg, method) {
       return;
     }
     if (method === 'POST') {
-      if (isArchivedWorkspace(workspace)) {
+      if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
+    if (isArchivedWorkspace(workspace)) {
         throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
       }
       requireJsonContentType(req);
@@ -1301,7 +1842,10 @@ async function handleApi(req, res, url, seg, method) {
     // Convenience alias for DELETE /api/workspaces/:id/invites with {invite_id}
     // (the canonical form is DELETE .../invites/:inviteId below).
     if (method === 'DELETE') {
-      if (isArchivedWorkspace(workspace)) {
+      if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
+    if (isArchivedWorkspace(workspace)) {
         throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
       }
       requireJsonContentType(req);
@@ -1334,6 +1878,9 @@ async function handleApi(req, res, url, seg, method) {
     if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
     if (!isAdminRole(member.role)) {
       throw new HttpError(403, 'Only workspace owners or admins can manage invites', undefined, 'forbidden');
+    }
+    if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
     }
     if (isArchivedWorkspace(workspace)) {
       throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
@@ -1394,7 +1941,10 @@ async function handleApi(req, res, url, seg, method) {
       if (!isAdminRole(member.role)) {
         throw new HttpError(403, 'Only workspace owners or admins can change workspace settings', undefined, 'forbidden');
       }
-      if (isArchivedWorkspace(workspace)) {
+      if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
+    if (isArchivedWorkspace(workspace)) {
         throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
       }
       requireJsonContentType(req);
@@ -1655,6 +2205,9 @@ async function handleWorkspaceLifecycle(req, res, url, seg, auth) {
   await rateLimitWrite(auth, res);
   const meta = requestMeta(req, res);
   if (action === 'archive') {
+    if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
     if (isArchivedWorkspace(workspace)) {
       sendHtml(res, 409, renderSettingsPage({
         ctx: pageCtx(auth),
@@ -1773,7 +2326,10 @@ async function handleSettings(req, res, url, seg, auth) {
     return;
   }
   const values = { name: String(form.name ?? ''), slug: String(form.slug ?? '') };
-  if (isArchivedWorkspace(workspace)) {
+  if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
+    if (isArchivedWorkspace(workspace)) {
     sendHtml(res, 409, renderSettingsPage({
       ctx: pageCtx(auth),
       workspace: workspaceWithRole,
@@ -1935,6 +2491,9 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
     return;
   }
   if (req.method === 'GET' || req.method === 'HEAD') {
+    if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
     if (isArchivedWorkspace(workspace)) {
       const html = renderPage({
         error: `Archived workspaces can't ${verb} or receive a crew.`,
@@ -1973,7 +2532,10 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
     return;
   }
   await rateLimitWrite(auth, res);
-  if (isArchivedWorkspace(workspace)) {
+  if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
+    if (isArchivedWorkspace(workspace)) {
     const html = renderPage({
       values,
       error: `Archived workspaces can't ${verb} or receive a crew.`,
@@ -2003,6 +2565,9 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
         undefined,
         'forbidden',
       );
+    }
+    if (isPurgingWorkspace(target)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
     }
     if (isArchivedWorkspace(target)) {
       throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
@@ -2144,7 +2709,10 @@ async function handleMembers(req, res, url, seg, auth) {
     }));
     return;
   }
-  if (isArchivedWorkspace(workspace)) {
+  if (isPurgingWorkspace(workspace)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
+    if (isArchivedWorkspace(workspace)) {
     const html = await renderMembersHtml({
       auth,
       workspace,
@@ -2335,6 +2903,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (seg.length === 2 && seg[0] === 'auth' && seg[1] === 'sso') {
       await handleSso(req, res, url);
+      return;
+    }
+    if (seg.length === 2 && seg[0] === 'auth' && seg[1] === 'reauth') {
+      await handleGoogleStart(req, res, url);
       return;
     }
     if (seg.length === 3 && seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'start') {
