@@ -1170,7 +1170,7 @@ async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
 
   let purgeId = workspace.purge_id || null;
   let tombstone = await store.getWorkspaceTombstone(workspace.id);
-  let counts = tombstone && tombstone.counts ? tombstone.counts : null;
+  let counts = retrying && tombstone && tombstone.counts ? tombstone.counts : null;
 
   if (retrying) {
     if (requestedPurgeId && purgeId && requestedPurgeId !== purgeId) {
@@ -1221,7 +1221,7 @@ async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
     workspace_slug: workspace.slug,
     workspace_name: workspace.name,
     counts: snapshotCounts,
-    started_at: (tombstone && tombstone.started_at) || now,
+    started_at: (retrying && tombstone && tombstone.started_at) || now,
     updated_at: now,
   };
   if (!retrying) {
@@ -1233,7 +1233,7 @@ async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
     await store.markWorkspacePurging(workspace.id, { purgeId, actor, now });
   }
 
-  const steps = (tombstone && tombstone.steps) ? { ...tombstone.steps } : {};
+  const steps = (retrying && tombstone && tombstone.steps) ? { ...tombstone.steps } : {};
   let workforceResult;
   let tenonResult;
   try {
