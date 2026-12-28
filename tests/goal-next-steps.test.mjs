@@ -422,7 +422,7 @@ test('goal page: In progress ordering, inline action, collapsed Closed and All t
   assert.doesNotMatch(html, /<details class="all-tasks" open/);
   const allTasksHtml = html.slice(allTasksStart);
   assert.match(allTasksHtml, /<table class="task-table">/);
-  assert.match(allTasksHtml, /<th>Task<\/th><th>State<\/th><th>Owner<\/th><th>Needs by<\/th><th>Next check<\/th><th>Updated<\/th>/);
+  assert.match(allTasksHtml, /<th>Task<\/th><th>State<\/th><th>Priority<\/th><th>Owner<\/th><th>Needs by<\/th><th>Next check<\/th><th>Updated<\/th>/);
   for (const t of [blocked, scheduled, waiting, done]) {
     assert.match(allTasksHtml, new RegExp(t.title));
   }
