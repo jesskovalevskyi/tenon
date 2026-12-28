@@ -254,7 +254,9 @@ test('keys page: nav link, generate form, show-once box, metadata-only reload, r
     assert.equal(denied.status, 403, denied.text);
     assert.ok(denied.text.includes('Only workspace owners or admins can manage keys.'));
     const orgPage = await req('GET', '/w/workforce/', { cookie: who.cookie });
-    assert.ok(!orgPage.text.includes('href="/w/workforce/keys"'));
+    const orgNav = (orgPage.text.match(/<nav class="site-tabs"[\s\S]*?<\/nav>/) || [''])[0];
+    assert.ok(!orgNav.includes('href="/w/workforce/keys"'));
+    assert.ok(orgPage.text.includes('href="/w/workforce/keys"'), 'callout still points read-only members to Keys');
   }
 
   // Missing CSRF form post is rejected.
