@@ -63,7 +63,7 @@ import {
   newOidcState,
   newOidcNonce,
 } from './lib/oidc.mjs';
-import { signSpacesServiceToken, safeSpacesReturnPath } from './lib/spaces-sso.mjs';
+import { signSpacesServiceToken, safeSpacesReturnPath, verifySpacesToTenonToken } from './lib/spaces-sso.mjs';
 import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
   SERVICE_VERSION,
@@ -5274,6 +5274,20 @@ async function handleGoogleCallback(req, res, url) {
   const memberships = await store.listUserWorkspaces(user.id);
   let redirectTo = validateRedirectTo(stateRow.redirect_to || '/');
   if (memberships.length === 0) {
+    if (SPACES_MEMBERS_ON) {
+      // Q6: Spaces owns workspace creation. tenon.page no longer creates a
+      // personal workspace on signup; send the new user to Spaces.
+      const sessionId = await createSessionForUser(user.id);
+      appendSetCookie(res, sessionCookieHeader(sessionId, SESSION_SECRET));
+      await auditEvent(req, {
+        actor: email,
+        action: 'auth.login',
+        target: user.id,
+        metadata: { via: 'google', redirect: 'spaces_new' },
+      });
+      sendRedirect(res, '/auth/spaces?redirect_to=%2Fnew', 303);
+      return;
+    }
     // Open signup: a Google account with no memberships gets a personal workspace.
     const workspace = await createPersonalWorkspace(user, email, claims);
     await auditEvent(req, {
@@ -5664,6 +5678,20 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       'Invites moved to Spaces',
       'Workspace members and invites are managed in Spaces now.',
       { link: target, linkLabel: 'Open members in Spaces' },
+    ));
+    return;
+  }
+  if (SPACES_MEMBERS_ON && seg.length === 3 && seg[2] === 'settings') {
+    const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/settings`;
+    if (method === 'GET' || method === 'HEAD') {
+      sendRedirect(res, target, 303);
+      return;
+    }
+    res.setHeader('location', target);
+    sendHtml(res, 409, renderMessagePage(
+      'Workspace settings moved to Spaces',
+      'Workspace settings, archive and delete are managed in Spaces now.',
+      { link: target, linkLabel: 'Open settings in Spaces' },
     ));
     return;
   }
@@ -6210,6 +6238,93 @@ async function handleHostedMcp(req, res, method) {
   await handleMcp(req, res, method, { ws, actorOverride, key });
 }
 
+// --- Spaces -> tenon.page service endpoints (M0.6, service token only) -----
+//
+// Spaces calls these with a sp2 token signed by SPACES_SSO_KEY. The actor is
+// re-checked against the shared members collection: owner for purge, owner/admin
+// for export. `keepRegistry` leaves workspaces/slugs/members/invites/users to
+// Spaces (the single writer) so the purge ordering stays in one place.
+async function authorizeTenonServiceOp(req, res, op) {
+  const headerToken = parseBearerToken(req)
+    || (typeof req.headers['x-spaces-service-token'] === 'string'
+      ? req.headers['x-spaces-service-token'].trim()
+      : null);
+  const verified = verifySpacesToTenonToken(headerToken, SPACES_SSO_KEY);
+  if (!verified.ok) {
+    res.setHeader('www-authenticate', 'Bearer');
+    throw new HttpError(401, 'Unauthorized service token', { reason: verified.error }, 'service_auth_failed');
+  }
+  const claims = verified.claims;
+  if (claims.op !== op) {
+    throw new HttpError(400, 'Service token does not match this operation', undefined, 'token_mismatch');
+  }
+  const workspace = await store.resolveWorkspace(claims.workspace_id);
+  if (!workspace) return { claims, workspace: null, member: null };
+  const member = await store.getMembership(workspace.id, claims.actor_user_id);
+  if (!member) {
+    if (op === 'purge') return { claims, workspace, member: null };
+    throw new HttpError(404, 'Not found', undefined, 'not_found');
+  }
+  if (op === 'purge') {
+    if (member.role !== 'owner') {
+      throw new HttpError(403, 'Only workspace owners can purge', undefined, 'forbidden');
+    }
+  } else if (!['owner', 'admin'].includes(member.role)) {
+    throw new HttpError(403, 'Only workspace owners or admins can export', undefined, 'forbidden');
+  }
+  return { claims, workspace, member };
+}
+
+async function handleTenonServiceExport(req, res, method) {
+  if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  const { workspace } = await authorizeTenonServiceOp(req, res, 'export');
+  if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+  const ws = store.forWorkspace(workspace.id);
+  sendJson(res, 200, await handleExport(ws, workspace));
+}
+
+async function handleTenonServicePurge(req, res, method) {
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const { claims, workspace } = await authorizeTenonServiceOp(req, res, 'purge');
+  requireJsonContentType(req);
+  const body = await readBody(req);
+  const headerKey = typeof req.headers['idempotency-key'] === 'string'
+    ? req.headers['idempotency-key'].trim()
+    : '';
+  const bodyKey = typeof body.purge_id === 'string' ? body.purge_id.trim() : '';
+  if (headerKey && bodyKey && headerKey !== bodyKey) {
+    throw new HttpError(400, 'Idempotency-Key header and body purge_id differ', undefined, 'idempotency_conflict');
+  }
+  const purgeId = bodyKey || headerKey;
+  if (!purgeId) throw new HttpError(400, 'purge_id is required', undefined, 'purge_id_required');
+  if (purgeId.length > 200) throw new HttpError(400, 'purge_id is too long', undefined, 'invalid_request');
+  if (!workspace) {
+    return sendJson(res, 200, {
+      ok: true,
+      workspace_id: claims.workspace_id,
+      purge_id: purgeId,
+      already_gone: true,
+      remaining: 0,
+      deleted: {},
+      audit_event_id: null,
+    });
+  }
+  const result = await store.deleteWorkspace(workspace.id, {
+    actor: claims.actor_email || claims.actor_user_id,
+    requestId: (req.headers['x-request-id'] && String(req.headers['x-request-id'])) || null,
+    keepRegistry: true,
+  });
+  sendJson(res, 200, {
+    ok: true,
+    workspace_id: workspace.id,
+    purge_id: purgeId,
+    already_gone: false,
+    remaining: 0,
+    deleted: result.deleted,
+    audit_event_id: result.audit_event_id ?? null,
+  });
+}
+
 async function handleHosted(req, res, url, seg, method) {
   // Public routes.
   if (seg.length === 1 && seg[0] === 'health') {
@@ -6244,6 +6359,8 @@ async function handleHosted(req, res, url, seg, method) {
       const memberships = await store.listUserWorkspaces(auth.user.id);
       if (memberships.length === 1) {
         sendRedirect(res, `/w/${encodeURIComponent(memberships[0].workspace.slug)}/`, 303);
+      } else if (memberships.length === 0 && SPACES_MEMBERS_ON) {
+        sendRedirect(res, '/auth/spaces?redirect_to=%2Fnew', 303);
       } else {
         sendRedirect(res, redirectTo, 303);
       }
@@ -6273,6 +6390,13 @@ async function handleHosted(req, res, url, seg, method) {
   if (seg.length === 1 && seg[0] === 'logout') {
     await handleLogout(req, res);
     return;
+  }
+
+  // Spaces service calls (sp2 token only; no session cookie).
+  if (seg.length === 5 && seg[0] === 'api' && seg[1] === 'service' && seg[2] === 'workspaces') {
+    if (seg[4] === 'export') { await handleTenonServiceExport(req, res, method); return; }
+    if (seg[4] === 'purge') { await handleTenonServicePurge(req, res, method); return; }
+    throw new HttpError(404, 'Not found');
   }
 
   // API is bearer-only; never accept the session cookie here.
@@ -6330,6 +6454,10 @@ async function handleHosted(req, res, url, seg, method) {
     }
     const memberships = await store.listUserWorkspaces(auth.user.id);
     if (memberships.length === 0) {
+      if (SPACES_MEMBERS_ON) {
+        sendRedirect(res, '/auth/spaces?redirect_to=%2Fnew', 303);
+        return;
+      }
       sendHtml(res, 403, renderNotInvitedPage());
       return;
     }

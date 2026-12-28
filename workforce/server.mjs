@@ -51,6 +51,7 @@ import {
 import {
   verifyWorkforceServiceToken,
   verifySpacesToWorkforceToken,
+  verifySpacesToWorkforceOpToken,
 } from '../lib/workforce-sso.mjs';
 import { hasOrgData, planCrewCopy } from '../lib/workforce-transfer.mjs';
 import {
@@ -4665,6 +4666,84 @@ async function handleOrgTransfer(req, res, url, method) {
   sendJson(res, result.replayed ? 200 : 201, result);
 }
 
+// --- Spaces -> Workforce export/purge (M0.6, service token only) ------------
+//
+// GET /api/org/export and POST /api/org/purge use the svc2 token (op=export|purge)
+// signed by the same Spaces<->Workforce key. The actor is re-checked against the
+// shared members collection: owner for purge, owner/admin for export.
+async function authorizeWorkforceServiceOp(req, res, op) {
+  const headerToken = parseBearerToken(req)
+    || (typeof req.headers['x-workforce-service-token'] === 'string'
+      ? req.headers['x-workforce-service-token'].trim()
+      : null);
+  const verified = verifySpacesToWorkforceOpToken(headerToken, SPACES_SERVICE_KEY);
+  if (!verified.ok) {
+    res.setHeader('www-authenticate', 'Bearer');
+    throw new HttpError(401, 'Unauthorized service token', { reason: verified.error }, 'service_auth_failed');
+  }
+  const claims = verified.claims;
+  if (claims.op !== op) {
+    throw new HttpError(400, 'Service token does not match this operation', undefined, 'token_mismatch');
+  }
+  const ws = await store.resolveWorkspace(claims.workspace_id);
+  if (!ws) {
+    return { claims, ws: null, member: null };
+  }
+  const member = await store.getMembership(ws.id, claims.actor_user_id);
+  if (!member) {
+    // On a retry after the registry was removed there is nothing left to purge.
+    if (op === 'purge') return { claims, ws, member: null };
+    throw new HttpError(404, 'Not found', undefined, 'not_found');
+  }
+  if (op === 'purge') {
+    if (String(member.role || '').toLowerCase() !== 'owner') {
+      throw new HttpError(403, 'Only workspace owners can purge', undefined, 'forbidden');
+    }
+  } else if (!['owner', 'admin'].includes(String(member.role || '').toLowerCase())) {
+    throw new HttpError(403, 'Only workspace owners or admins can export', undefined, 'forbidden');
+  }
+  return { claims, ws, member };
+}
+
+async function handleOrgServiceExport(req, res, method) {
+  if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  const { claims, ws } = await authorizeWorkforceServiceOp(req, res, 'export');
+  if (!ws) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+  const wf = store.forWorkspace(ws.id);
+  sendJson(res, 200, await wf.exportData(ws));
+}
+
+async function handleOrgServicePurge(req, res, method) {
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const { claims, ws } = await authorizeWorkforceServiceOp(req, res, 'purge');
+  requireJsonContentType(req);
+  const body = await readBody(req);
+  const headerKey = typeof req.headers['idempotency-key'] === 'string'
+    ? req.headers['idempotency-key'].trim()
+    : '';
+  const bodyKey = typeof body.purge_id === 'string' ? body.purge_id.trim() : '';
+  if (headerKey && bodyKey && headerKey !== bodyKey) {
+    throw new HttpError(400, 'Idempotency-Key header and body purge_id differ', undefined, 'idempotency_conflict');
+  }
+  const purgeId = bodyKey || headerKey;
+  if (!purgeId) {
+    throw new HttpError(400, 'purge_id is required', undefined, 'purge_id_required');
+  }
+  if (purgeId.length > 200) {
+    throw new HttpError(400, 'purge_id is too long', undefined, 'invalid_request');
+  }
+  const meta = requestMeta(req, res);
+  const result = await store.purgeWorkspace(claims.workspace_id, {
+    purgeId,
+    actor: claims.actor_email || claims.actor_user_id,
+    actorEmail: claims.actor_email,
+    requestId: meta.requestId,
+    now: nowIso(),
+    dryRun: body.dry_run === true,
+  });
+  sendJson(res, 200, result);
+}
+
 async function handleHosted(req, res, url, seg, method) {
   if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'workforce-menu.js' && method === 'GET') {
     sendProductsMenuScript(res);
@@ -4920,6 +4999,14 @@ const server = http.createServer(async (req, res) => {
 
     if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'org' && seg[2] === 'transfer') {
       await handleOrgTransfer(req, res, url, method);
+      return;
+    }
+    if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'org' && seg[2] === 'export') {
+      await handleOrgServiceExport(req, res, method);
+      return;
+    }
+    if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'org' && seg[2] === 'purge') {
+      await handleOrgServicePurge(req, res, method);
       return;
     }
 
