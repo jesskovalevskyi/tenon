@@ -223,7 +223,7 @@ test('settings page: duplicate slug 409 and bad slug 400 states preserve submitt
 
   const bad = renderSettingsPage({
     ctx,
-    workspace: { id: 'ws_alpha', name: 'Alpha', slug: 'alpha' },
+    workspace: { id: 'ws_alpha', name: 'Alpha', slug: 'alpha', role: 'owner' },
     values: { name: 'Alpha', slug: 'BAD' },
     error: 'invalid slug',
     errorCode: 'invalid_slug',
@@ -234,7 +234,7 @@ test('settings page: duplicate slug 409 and bad slug 400 states preserve submitt
 });
 
 test('settings page: no data-api when workspace id is absent (native form fallback)', () => {
-  const html = renderSettingsPage({ ctx, workspace: { name: 'Alpha', slug: 'alpha' } });
+  const html = renderSettingsPage({ ctx, workspace: { name: 'Alpha', slug: 'alpha', role: 'owner' } });
   assert.match(html, /data-api="" data-api-method="PATCH"/);
 });
 
