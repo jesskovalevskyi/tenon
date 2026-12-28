@@ -92,6 +92,17 @@ test('unauthenticated sign-in page includes the product switcher', async () => {
   assert.match(page.text, /href="https:\/\/crew\.tenon\.page" aria-current="page">Crew /);
   assert.match(page.text, /class="products-current">Current</);
   assert.match(page.text, /\.products-toggle \{[^}]*min-height: 44px/);
+  assert.match(page.text, /\.products-list \{ position: absolute; right: 0; top: calc\(100% \+ 6px\);[^}]*min-width: 12rem; max-width: calc\(100vw - 32px\)/);
+  assert.match(page.text, /@media \(max-width: 767px\) \{\s*\.products-list \{ position: fixed; left: 16px; right: auto; top: auto; margin-top: 6px; min-width: 0; width: min\(12rem, calc\(100vw - 32px\)\); max-width: calc\(100vw - 32px\); \}/);
+  assert.match(page.text, /<script src="\/assets\/workforce-menu\.js" defer><\/script>/);
+  assert.match(page.headers.get('content-security-policy'), /script-src 'self'/);
+
+  const menuJs = await req('GET', '/assets/workforce-menu.js');
+  assert.equal(menuJs.status, 200);
+  assert.match(menuJs.headers.get('content-type'), /application\/javascript/);
+  assert.match(menuJs.text, /details\.products-menu/);
+  assert.match(menuJs.text, /addEventListener\('pointerdown'/);
+  assert.match(menuJs.text, /addEventListener\('click'/);
 });
 
 test('open signup creates a workspace, org, owner membership and host-only session', async () => {

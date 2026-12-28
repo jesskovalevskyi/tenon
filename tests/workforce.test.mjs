@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workforce-m0-'));
 process.env.WORKFORCE_DB = path.join(tmpDir, 'workforce.sqlite');
@@ -115,6 +116,33 @@ test('seeded 6-agent org renders from the API', async () => {
   assert.equal(summary.json.pending_changes, 0);
 });
 
+test('products menu script closes the open menu on outside pointerdown and click', async () => {
+  const res = await fetch(base + '/assets/workforce-menu.js');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /application\/javascript/);
+  const js = await res.text();
+  assert.match(js, /details\.products-menu/);
+  assert.match(js, /addEventListener\('pointerdown'/);
+  assert.match(js, /addEventListener\('click'/);
+  assert.match(js, /menu\.contains\(target\)/);
+
+  const listeners = {};
+  const menu = { open: true, contains(target) { return target === 'inside'; } };
+  const document = {
+    querySelectorAll(sel) { return sel === 'details.products-menu' ? [menu] : []; },
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+  };
+  vm.runInNewContext(js, { document });
+  for (const type of ['pointerdown', 'click']) {
+    assert.ok(listeners[type] && listeners[type].length, `${type} listener registered`);
+    menu.open = true;
+    listeners[type][0]({ target: 'inside' });
+    assert.equal(menu.open, true, `inside ${type} keeps menu open`);
+    listeners[type][0]({ target: 'outside' });
+    assert.equal(menu.open, false, `outside ${type} closes menu`);
+  }
+});
+
 test('seeded org renders in the UI (chart, team roster, employee page, forms)', async () => {
   const org = await getPage('/');
   assert.equal(org.status, 200);
@@ -132,6 +160,9 @@ test('seeded org renders in the UI (chart, team roster, employee page, forms)', 
   assert.match(org.text, /\.products-toggle \{[^}]*min-height: 44px/);
   assert.match(org.text, /\.products-menu a \{[^}]*min-height: 44px/);
   assert.match(org.text, /\.products-toggle:focus-visible \{ outline: 2px solid/);
+  assert.match(org.text, /\.products-list \{ position: absolute; right: 0; top: calc\(100% \+ 6px\);[^}]*min-width: 12rem; max-width: calc\(100vw - 32px\)/);
+  assert.match(org.text, /@media \(max-width: 767px\) \{\s*\.products-list \{ position: fixed; left: 16px; right: auto; top: auto; margin-top: 6px; min-width: 0; width: min\(12rem, calc\(100vw - 32px\)\); max-width: calc\(100vw - 32px\); \}/);
+  assert.match(org.text, /<script src="\/assets\/workforce-menu\.js" defer><\/script>/);
 
   const team = await getPage('/teams/team_research');
   assert.equal(team.status, 200);

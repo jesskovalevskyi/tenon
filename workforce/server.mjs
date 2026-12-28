@@ -249,6 +249,7 @@ let lastOidcPruneMs = 0;
 
 const CONTENT_SECURITY_POLICY = [
   "default-src 'none'",
+  "script-src 'self'",
   "style-src 'unsafe-inline'",
   "img-src 'self' data:",
   "form-action 'self'",
@@ -2282,7 +2283,32 @@ footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #e5e7eb; col
 .auth-page .primary { width: 100%; text-align: center; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
 @media (max-width: 640px) { body { padding: 10px; } .site-user { margin-left: 0; width: 100%; } }
+@media (max-width: 767px) {
+  .products-list { position: fixed; left: 16px; right: auto; top: auto; margin-top: 6px; min-width: 0; width: min(12rem, calc(100vw - 32px)); max-width: calc(100vw - 32px); }
+}
 `;
+
+const PRODUCTS_MENU_JS = `(function () {
+  var menus = document.querySelectorAll('details.products-menu');
+  if (!menus.length) return;
+  function closeOutside(target) {
+    for (var i = 0; i < menus.length; i++) {
+      var menu = menus[i];
+      if (menu.open && !(target && menu.contains(target))) menu.open = false;
+    }
+  }
+  document.addEventListener('pointerdown', function (event) { closeOutside(event.target); });
+  document.addEventListener('click', function (event) { closeOutside(event.target); });
+})();`;
+
+function sendProductsMenuScript(res) {
+  res.writeHead(200, {
+    'content-type': 'application/javascript; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(PRODUCTS_MENU_JS),
+  });
+  res.end(PRODUCTS_MENU_JS);
+}
 
 const FLASH_MESSAGES = {
   position_created: 'Position created.',
@@ -2310,7 +2336,8 @@ function productsMenuHtml() {
       <li><a href="https://context4.tenon.page">Context4</a></li>
       <li><a href="https://crew.tenon.page" aria-current="page">Crew <span class="products-current">Current</span></a></li>
     </ul>
-  </details>`;
+  </details>
+  <script src="/assets/workforce-menu.js" defer></script>`;
 }
 
 function navHtml({ base = '', active = '', ctx = {} }) {
@@ -3845,6 +3872,10 @@ async function resolveLocalWorkspace(req) {
 }
 
 async function handleLocal(req, res, url, seg, method) {
+  if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'workforce-menu.js' && method === 'GET') {
+    sendProductsMenuScript(res);
+    return;
+  }
   const workspace = await resolveLocalWorkspace(req);
   const wf = store.forWorkspace(workspace.id);
   const ctx = { hosted: false, base: '', workspace, actor: 'local' };
@@ -4408,6 +4439,10 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
 }
 
 async function handleHosted(req, res, url, seg, method) {
+  if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'workforce-menu.js' && method === 'GET') {
+    sendProductsMenuScript(res);
+    return;
+  }
   if (seg.length === 1 && seg[0] === 'health') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
     sendJson(res, 200, { ok: true, service: WORKFORCE_SERVICE, version: WORKFORCE_VERSION, store: store.kind });
