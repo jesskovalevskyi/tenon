@@ -58,6 +58,8 @@ import {
   FLASH_MESSAGES,
   SPACES_UI_SCRIPT_SHA256,
   renderWorkspacesPage,
+  renderWorkspaceOverviewPage,
+  renderServicesPage,
   renderCreateWorkspacePage,
   renderSettingsPage,
   renderMessagePage,
@@ -440,6 +442,20 @@ function isTruthyQuery(value) {
 
 function messagePage({ title, message, link = '/', linkLabel = 'Your workspaces', ctx = {} }) {
   return renderMessagePage({ ctx, title, message, link, linkLabel });
+}
+
+async function loadServiceCardsForWorkspace(workspace) {
+  const usage = await store.getServiceUsage(workspace.id);
+  return buildServiceCards({
+    workspace,
+    usage,
+    urls: { tenon: TENON_URL, workforce: WORKFORCE_URL, context4: CONTEXT4_URL },
+  });
+}
+
+async function countWorkspaceMembers(workspaceId) {
+  const rows = await store.listMembers(workspaceId);
+  return rows.filter((row) => normalizeMembershipRole(row.role)).length;
 }
 
 // --- Auth handlers ----------------------------------------------------------
@@ -988,12 +1004,7 @@ async function handleApi(req, res, url, seg, method) {
     if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
     const member = await loadMembership(workspace.id, auth.user.id);
     if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
-    const usage = await store.getServiceUsage(workspace.id);
-    const services = buildServiceCards({
-      workspace,
-      usage,
-      urls: { tenon: TENON_URL, workforce: WORKFORCE_URL, context4: CONTEXT4_URL },
-    });
+    const services = await loadServiceCardsForWorkspace(workspace);
     sendJson(res, 200, {
       workspace_id: workspace.id,
       workspace_slug: workspace.slug,
@@ -1338,6 +1349,204 @@ async function handleNew(req, res, url, auth) {
   sendRedirect(res, `/w/${encodeURIComponent(created.workspace.slug)}/settings?flash=created`, 303);
 }
 
+async function handleOverview(req, res, url, seg, auth) {
+  if (!auth) {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  const workspace = await store.resolveWorkspace(seg[1]);
+  if (!workspace) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That workspace does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (!member) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That page does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  if (workspace.slug !== seg[1]) {
+    sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}${url.search || ''}`, 303);
+    return;
+  }
+  const workspaceWithRole = { ...workspace, role: member.role };
+  const [services, memberCount] = await Promise.all([
+    loadServiceCardsForWorkspace(workspace),
+    countWorkspaceMembers(workspace.id),
+  ]);
+  const html = renderWorkspaceOverviewPage({
+    ctx: pageCtx(auth),
+    workspace: workspaceWithRole,
+    services,
+    memberCount,
+    flash: flashFrom(url),
+  });
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end();
+    return;
+  }
+  sendHtml(res, 200, html);
+}
+
+async function handleServicesPage(req, res, url, seg, auth) {
+  if (!auth) {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  const workspace = await store.resolveWorkspace(seg[1]);
+  if (!workspace) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That workspace does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (!member) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That page does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  if (workspace.slug !== seg[1]) {
+    sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/services${url.search || ''}`, 303);
+    return;
+  }
+  const workspaceWithRole = { ...workspace, role: member.role };
+  const services = await loadServiceCardsForWorkspace(workspace);
+  const html = renderServicesPage({
+    ctx: pageCtx(auth),
+    workspace: workspaceWithRole,
+    services,
+    flash: flashFrom(url),
+  });
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end();
+    return;
+  }
+  sendHtml(res, 200, html);
+}
+
+async function handleWorkspaceLifecycle(req, res, url, seg, auth) {
+  const action = seg[2];
+  if (!auth) {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+    sendHtml(res, 401, messagePage({
+      title: 'Session expired',
+      message: 'Sign in again to change workspace settings.',
+      link: '/login',
+      linkLabel: 'Sign in',
+    }));
+    return;
+  }
+  if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const workspace = await store.resolveWorkspace(seg[1]);
+  if (!workspace) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That workspace does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (!member) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That page does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const workspaceWithRole = { ...workspace, role: member.role };
+  if (!isAdminRole(member.role)) {
+    sendHtml(res, 403, messagePage({
+      title: 'Forbidden',
+      message: 'Only workspace owners or admins can archive or restore a workspace.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  checkSameOrigin(req);
+  const form = await readFormBody(req);
+  if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  const meta = requestMeta(req, res);
+  if (action === 'archive') {
+    if (isArchivedWorkspace(workspace)) {
+      sendHtml(res, 409, renderSettingsPage({
+        ctx: pageCtx(auth),
+        workspace: workspaceWithRole,
+        error: 'Workspace is archived',
+        errorCode: 'workspace_archived',
+        status: 409,
+      }));
+      return;
+    }
+    try {
+      normalizeArchiveConfirm({ confirm_slug: form.confirm_slug }, workspace);
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 400) {
+        sendHtml(res, 400, renderSettingsPage({
+          ctx: pageCtx(auth),
+          workspace: workspaceWithRole,
+          values: {
+            name: workspace.name,
+            slug: workspace.slug,
+            confirm_slug: String(form.confirm_slug ?? ''),
+          },
+          error: err.message,
+          errorCode: err.code || null,
+          status: 400,
+        }));
+        return;
+      }
+      throw err;
+    }
+    await store.archiveWorkspace(workspace.id, {
+      actor: auth.user.email || auth.user.id,
+      now: nowIso(),
+      ip: meta.ip,
+      requestId: meta.requestId,
+      auditId: newId('aud'),
+    });
+    sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/settings?flash=archived`, 303);
+    return;
+  }
+  await store.restoreWorkspace(workspace.id, {
+    actor: auth.user.email || auth.user.id,
+    now: nowIso(),
+    ip: meta.ip,
+    requestId: meta.requestId,
+    auditId: newId('aud'),
+  });
+  sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/settings?flash=restored`, 303);
+}
+
 async function handleSettings(req, res, url, seg, auth) {
   if (!auth) {
     if (req.method === 'GET' || req.method === 'HEAD') {
@@ -1552,22 +1761,16 @@ const server = http.createServer(async (req, res) => {
       await handleSettings(req, res, url, seg, auth);
       return;
     }
+    if (seg.length === 3 && seg[0] === 'w' && seg[2] === 'services') {
+      await handleServicesPage(req, res, url, seg, auth);
+      return;
+    }
+    if (seg.length === 3 && seg[0] === 'w' && (seg[2] === 'archive' || seg[2] === 'restore')) {
+      await handleWorkspaceLifecycle(req, res, url, seg, auth);
+      return;
+    }
     if (seg.length === 2 && seg[0] === 'w') {
-      if (!auth) {
-        sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
-        return;
-      }
-      const workspace = await store.resolveWorkspace(seg[1]);
-      const member = workspace ? await loadMembership(workspace.id, auth.user.id) : null;
-      if (!workspace || !member) {
-        sendHtml(res, 404, messagePage({
-          title: 'Not found',
-          message: 'That workspace does not exist.',
-          ctx: pageCtx(auth),
-        }));
-        return;
-      }
-      sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/settings`, 303);
+      await handleOverview(req, res, url, seg, auth);
       return;
     }
 

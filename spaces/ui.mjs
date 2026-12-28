@@ -1,4 +1,4 @@
-// Tenon Spaces — server-rendered HTML for the M0.1 UI slice.
+// Tenon Spaces — server-rendered HTML for the M0 UI slices (M0.1/M0.4).
 //
 // Pure render functions + inline CSS/JS. `spaces/server.mjs` owns routing, auth,
 // CSRF checks, store calls and HTTP status codes; it passes data in and sends the
@@ -10,11 +10,15 @@
 //   POST /api/workspaces          -> create workspace ({name, slug})
 //   GET  /api/workspaces/:id      -> read workspace
 //   PATCH /api/workspaces/:id     -> rename ({name, slug})
+//   GET  /api/workspaces/:id/services -> service usage cards (M0.4)
+//   POST /api/workspaces/:id/archive  -> archive ({confirm_slug}) (M0.4)
+//   POST /api/workspaces/:id/restore  -> restore (M0.4)
 // Response bodies are not fixed yet; renderers accept either a bare object/array or
 // `{workspace}` / `{workspaces}` wrappers and only read fields named in the outline.
 
 import crypto from 'node:crypto';
 import { esc, WORKSPACE_NAME_MAX, WORKSPACE_SLUG_MAX, WORKSPACE_SLUG_RE } from '../lib/core.mjs';
+import { isAdminRole } from '../lib/spaces-core.mjs';
 
 export const TENON_LOGIN_URL = 'https://tenon.page/login';
 
@@ -38,6 +42,8 @@ const SERVICE_LABELS = {
 export const FLASH_MESSAGES = {
   created: 'Workspace created.',
   renamed: 'Workspace updated.',
+  archived: 'Workspace archived.',
+  restored: 'Workspace restored.',
   saved: 'Saved.',
   signed_out: 'Signed out.',
 };
@@ -105,6 +111,26 @@ export const SPACES_CSS = `
   .service-badges { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
   .service-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: .72rem; font-weight: 600; background: #eef2ff; color: #3730a3; white-space: nowrap; }
   .service-badge.is-placeholder { background: #f8fafc; color: #6b7280; border: 1px dashed #cbd5e1; }
+  .service-list { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 10px; }
+  .service-card { margin-bottom: 0; }
+  .service-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+  .service-name { margin: 0; font-size: 1rem; color: #0F172A; }
+  .service-state { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: .72rem; font-weight: 700; white-space: nowrap; background: #e5e7eb; color: #374151; }
+  .service-state.is-used { background: #dcfce7; color: #166534; }
+  .service-state.is-referenced_only { background: #e0e7ff; color: #3730a3; }
+  .service-state.is-not_used { background: #f3f4f6; color: #4b5563; }
+  .service-counts { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 6px 12px; margin: 10px 0 0; }
+  .service-count { min-width: 0; }
+  .service-count dt { color: #6b7280; font-size: .75rem; }
+  .service-count dd { margin: 0; font-weight: 700; font-size: 1rem; color: #0F172A; }
+  .service-meta { color: #6b7280; font-size: .78rem; margin: 8px 0 0; overflow-wrap: anywhere; }
+  .service-link { display: inline-flex; align-items: center; min-height: 44px; margin-top: 2px; font-size: .86rem; font-weight: 600; }
+  .section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+  .section-note { color: #6b7280; font-size: .85rem; margin: 4px 0 10px; }
+  .danger-zone { border-color: #fecaca; }
+  .banner.archived { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
+  .btn.danger { color: #991b1b; border-color: #fecaca; }
+  .btn.danger:hover { background: #fef2f2; }
   .empty { background: #fff; border: 1px dashed #d1d5db; border-radius: 12px; padding: 16px; color: #6b7280; }
   .empty-title { font-weight: 700; color: #0F172A; margin: 0 0 4px; }
   .empty p { margin: 0 0 8px; }
@@ -137,8 +163,16 @@ export const SPACES_CSS = `
     .site-user-email { max-width: 140px; }
     .page-head { align-items: flex-start; }
     .page-head .btn { width: 100%; }
+    .section-head .btn { width: 100%; }
     .ws-row { flex-direction: column; }
     .service-badges { width: 100%; }
+    .service-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 360px) {
+    body { padding: 8px; }
+    .service-head { align-items: flex-start; }
+    .service-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .form-actions .btn { width: 100%; }
   }
 `;
 
@@ -335,6 +369,16 @@ function siteHeaderHtml({ ctx = {}, active = '', workspace = null } = {}) {
   const tabs = [{ id: 'workspaces', href: localHref('/', ctx), label: 'Workspaces' }];
   if (workspace && workspace.slug) {
     tabs.push({
+      id: 'overview',
+      href: localHref(`/w/${encodeURIComponent(workspace.slug)}`, ctx),
+      label: 'Overview',
+    });
+    tabs.push({
+      id: 'services',
+      href: localHref(`/w/${encodeURIComponent(workspace.slug)}/services`, ctx),
+      label: 'Services',
+    });
+    tabs.push({
       id: 'settings',
       href: localHref(`/w/${encodeURIComponent(workspace.slug)}/settings`, ctx),
       label: 'Settings',
@@ -400,17 +444,24 @@ function normalizeFieldErrors({ error = null, errorCode = null, status = null, f
   if (fieldErrors && typeof fieldErrors === 'object') {
     if (fieldErrors.name) out.name = String(fieldErrors.name);
     if (fieldErrors.slug) out.slug = String(fieldErrors.slug);
+    if (fieldErrors.confirm_slug) out.confirm_slug = String(fieldErrors.confirm_slug);
   }
   const message = typeof error === 'string'
     ? error
     : (error && typeof error === 'object' ? (error.message || error.error || '') : '');
   const code = errorCode || (error && typeof error === 'object' ? error.code : null);
   if (!out.slug) {
-    if (code === 'slug_taken' || status === 409) {
+    if (code === 'slug_taken') {
       out.slug = 'That slug is already taken. Choose another.';
     } else if (code === 'invalid_slug' || code === 'bad_slug') {
       out.slug = 'Use lowercase letters, digits and hyphens; start with a letter or digit.';
-    } else if (status === 400 && /slug/i.test(message) && !/name/i.test(message)) {
+    } else if (
+      status === 400
+      && code !== 'slug_mismatch'
+      && code !== 'confirm_slug_required'
+      && /slug/i.test(message)
+      && !/name/i.test(message)
+    ) {
       out.slug = 'Use lowercase letters, digits and hyphens; start with a letter or digit.';
     }
   }
@@ -419,6 +470,13 @@ function normalizeFieldErrors({ error = null, errorCode = null, status = null, f
       out.name = 'Enter a workspace name (100 characters or fewer).';
     } else if (status === 400 && /name/i.test(message) && !/slug/i.test(message)) {
       out.name = 'Enter a workspace name (100 characters or fewer).';
+    }
+  }
+  if (!out.confirm_slug) {
+    if (code === 'confirm_slug_required') {
+      out.confirm_slug = 'Type the workspace slug to confirm.';
+    } else if (code === 'slug_mismatch') {
+      out.confirm_slug = 'That does not match the workspace slug.';
     }
   }
   return out;
@@ -508,6 +566,95 @@ function serviceBadgesHtml(ws) {
   return `<div class="service-badges" aria-label="Services">${placeholders}</div>`;
 }
 
+const SERVICE_COUNT_LABELS = {
+  tasks: 'Tasks',
+  goals: 'Goals',
+  open_action_items: 'Open action items',
+  queue: 'Queue',
+  employees: 'Employees',
+  teams: 'Teams',
+  positions: 'Positions',
+  reporting_edges: 'Reporting edges',
+  draft_employees: 'Draft employees',
+  contracts: 'Contracts',
+};
+
+function countLabel(service, key) {
+  if (service === 'context4') {
+    if (key === 'goals') return 'Goals with context';
+    if (key === 'employees') return 'Employees with context';
+    if (key === 'total') return 'Total pointers';
+  }
+  return SERVICE_COUNT_LABELS[key] || String(key).replace(/[_-]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
+}
+
+function externalHref(value) {
+  const href = typeof value === 'string' ? value.trim() : '';
+  return /^https?:\/\//i.test(href) ? href : null;
+}
+
+function serviceStatusText(card, status) {
+  if (card && card.note) return String(card.note);
+  if (status === 'used') return 'Used';
+  return status.replace(/_/g, ' ');
+}
+
+function serviceCardHtml(card, { detail = false } = {}) {
+  const service = String(card && card.service || '').toLowerCase();
+  const name = (card && card.name) || SERVICE_LABELS[service]
+    || service.replace(/[_-]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
+  const rawStatus = String(card && card.status || (card && card.used === false ? 'not_used' : 'used')).toLowerCase();
+  const status = safeToken(rawStatus, 'not_used');
+  const statusText = serviceStatusText(card, rawStatus);
+  const counts = card && card.counts && typeof card.counts === 'object' && !Array.isArray(card.counts)
+    ? Object.entries(card.counts).filter(([, value]) => typeof value === 'number' && Number.isFinite(value))
+    : [];
+  const countsHtml = counts.length
+    ? `<dl class="service-counts">${counts.map(([key, value]) => (
+      `<div class="service-count"><dt>${esc(countLabel(service, key))}</dt><dd>${esc(String(value))}</dd></div>`
+    )).join('')}</dl>`
+    : '';
+  const link = externalHref(card && card.link_url);
+  const linkHtml = link
+    ? `<a class="service-link" href="${esc(link)}" rel="noopener">Open ${esc(name)}</a>`
+    : '';
+  const metaHtml = [];
+  if (detail && card && card.last_activity_at) {
+    const iso = String(card.last_activity_at);
+    metaHtml.push(`<p class="service-meta">Last activity: <time datetime="${esc(iso)}">${esc(iso)}</time></p>`);
+  }
+  if (!counts.length && rawStatus === 'not_used') {
+    metaHtml.push('<p class="service-meta">This service is not used in this workspace.</p>');
+  }
+  return `<li class="card service-card" data-service="${esc(service)}" data-status="${esc(rawStatus)}">
+      <div class="service-head">
+        <h3 class="service-name">${esc(name)}</h3>
+        <span class="service-state is-${esc(status)}">${esc(statusText)}</span>
+      </div>
+      ${countsHtml}
+      ${metaHtml.join('\n      ')}
+      ${linkHtml}
+    </li>`;
+}
+
+function serviceCardsHtml(services, { detail = false } = {}) {
+  const cards = asList(services, 'services');
+  if (!cards.length) {
+    return `<div class="empty">
+        <p class="empty-title">Service usage is not available yet</p>
+        <p>Usage counts will appear here when the service registry reports them.</p>
+      </div>`;
+  }
+  return `<ul class="service-list${detail ? ' service-list-detail' : ''}" aria-label="Service usage">${cards.map((card) => serviceCardHtml(card, { detail })).join('')}</ul>`;
+}
+
+function archivedBannerHtml(workspace, { canManage = false } = {}) {
+  if (!workspace || !workspace.archived_at) return '';
+  return `<div class="banner archived" role="status">
+    <strong>This workspace is archived.</strong> It is hidden from the workspace list and is read-only until restored.${canManage ? ' Restore it from workspace settings.' : ''}
+  </div>`;
+}
+
 function shell({ title, ctx = {}, active = '', workspace = null, body = '', flash = '' }) {
   const scriptHtml = ctx.scriptSrc && String(ctx.scriptSrc).startsWith('/')
     ? `<script src="${esc(ctx.scriptSrc)}" defer></script>`
@@ -550,7 +697,7 @@ export function renderWorkspacesPage({ ctx = {}, workspaces, flash = '', error =
   const rows = list.map((ws) => {
     const slug = ws && ws.slug ? String(ws.slug) : '';
     const name = (ws && (ws.name || slug)) || 'Untitled workspace';
-    const href = slug ? localHref(`/w/${encodeURIComponent(slug)}/settings`, ctx) : null;
+    const href = slug ? localHref(`/w/${encodeURIComponent(slug)}`, ctx) : null;
     const role = safeToken(ws && ws.role, 'member');
     const nameHtml = href
       ? `<a class="ws-name" href="${esc(href)}">${esc(name)}</a>`
@@ -584,6 +731,71 @@ export function renderWorkspacesPage({ ctx = {}, workspaces, flash = '', error =
         <p><a class="btn primary" href="${esc(localHref('/new', ctx))}">Create your first workspace</a></p>
       </div>`}`;
   return shell({ title: 'Your workspaces', ctx, active: 'workspaces', body, flash });
+}
+
+export function renderWorkspaceOverviewPage({
+  ctx = {},
+  workspace = {},
+  services = [],
+  memberCount = 0,
+  flash = '',
+} = {}) {
+  const slug = String(workspace.slug || '');
+  const name = String(workspace.name || slug || 'Workspace');
+  const role = safeToken(workspace.role, 'member');
+  const archived = Boolean(workspace.archived_at);
+  const canManage = isAdminRole(workspace.role);
+  const count = Number.isFinite(Number(memberCount)) ? Math.max(0, Number(memberCount)) : 0;
+  const overviewPath = `/w/${encodeURIComponent(slug)}`;
+  const servicesPath = `${overviewPath}/services`;
+  const settingsPath = `${overviewPath}/settings`;
+  const body = `<a class="back" href="${esc(localHref('/', ctx))}">← Your workspaces</a>
+  <div class="page-head">
+    <div>
+      <div class="ws-head">
+        <h1>${esc(name)}</h1>
+        ${archived ? '<span class="badge badge-archived">Archived</span>' : ''}
+      </div>
+      <div class="sub">Your role: <span class="badge role-${esc(role)}">${esc(workspace.role || role)}</span> · ${count} ${count === 1 ? 'member' : 'members'} · <code class="ws-slug">${esc(slug)}</code></div>
+    </div>
+    <a class="btn" href="${esc(localHref(settingsPath, ctx))}">Workspace settings</a>
+  </div>
+  ${archivedBannerHtml(workspace, { canManage })}
+  <section aria-labelledby="services-heading">
+    <div class="section-head">
+      <h2 id="services-heading">Services</h2>
+      <a class="btn" href="${esc(localHref(servicesPath, ctx))}">Service usage details</a>
+    </div>
+    ${serviceCardsHtml(services)}
+  </section>`;
+  return shell({ title: name, ctx, active: 'overview', workspace, body, flash });
+}
+
+export function renderServicesPage({
+  ctx = {},
+  workspace = {},
+  services = [],
+  flash = '',
+} = {}) {
+  const slug = String(workspace.slug || '');
+  const name = String(workspace.name || slug || 'Workspace');
+  const archived = Boolean(workspace.archived_at);
+  const canManage = isAdminRole(workspace.role);
+  const overviewPath = `/w/${encodeURIComponent(slug)}`;
+  const body = `<a class="back" href="${esc(localHref(overviewPath, ctx))}">← Workspace overview</a>
+  <div class="page-head">
+    <div>
+      <div class="ws-head">
+        <h1>Services</h1>
+        ${archived ? '<span class="badge badge-archived">Archived</span>' : ''}
+      </div>
+      <div class="sub">${esc(name)} · <code class="ws-slug">${esc(slug)}</code></div>
+    </div>
+  </div>
+  ${archivedBannerHtml(workspace, { canManage })}
+  ${serviceCardsHtml(services, { detail: true })}
+  <p class="form-note">Usage counts only — no names, emails, titles or records. Context4 pointers are counted, not exported.</p>`;
+  return shell({ title: 'Services', ctx, active: 'services', workspace, body, flash });
 }
 
 export function renderCreateWorkspacePage({
@@ -646,21 +858,60 @@ export function renderSettingsPage({
   flash = '',
 } = {}) {
   const v = values
-    ? { name: values.name != null ? String(values.name) : '', slug: values.slug != null ? String(values.slug) : '' }
-    : { name: String(workspace.name || ''), slug: String(workspace.slug || '') };
+    ? {
+        name: values.name != null ? String(values.name) : '',
+        slug: values.slug != null ? String(values.slug) : '',
+        confirm_slug: values.confirm_slug != null ? String(values.confirm_slug) : '',
+      }
+    : { name: String(workspace.name || ''), slug: String(workspace.slug || ''), confirm_slug: '' };
   const errs = normalizeFieldErrors({ error, errorCode, status, fieldErrors });
   const currentSlug = String(workspace.slug || v.slug || '');
   const action = localHref(`/w/${encodeURIComponent(currentSlug)}/settings`, ctx);
   const apiPrefix = typeof ctx.apiBase === 'string' ? ctx.apiBase.replace(/\/+$/, '') : '';
   const api = workspace.id ? `${apiPrefix}/api/workspaces/${encodeURIComponent(workspace.id)}` : '';
   const role = workspace.role ? `<span class="badge role-${esc(safeToken(workspace.role))}">${esc(workspace.role)}</span>` : '';
+  const archived = Boolean(workspace.archived_at);
+  const archivedBadge = archived ? ' <span class="badge badge-archived">Archived</span>' : '';
+  const canManage = isAdminRole(workspace.role);
+  const archiveHtml = `<section class="card danger-zone" aria-labelledby="archive-workspace-heading">
+    <h2 id="archive-workspace-heading">Archive workspace</h2>
+    <p class="section-note">Archiving hides this workspace from the workspace list, revokes pending invites and makes it read-only. You can restore it later.</p>
+    <form method="post" action="${esc(localHref(`/w/${encodeURIComponent(currentSlug)}/archive`, ctx))}" class="form" id="archive-workspace-form" novalidate>
+      ${hiddenCsrf(ctx)}
+      ${fieldHtml({
+        id: 'archive-confirm-slug',
+        name: 'confirm_slug',
+        label: 'Type the workspace slug to confirm',
+        value: v.confirm_slug,
+        maxlength: WORKSPACE_SLUG_MAX,
+        hint: `Type <strong>${esc(currentSlug)}</strong> to confirm archiving this workspace.`,
+        error: errs.confirm_slug || '',
+        extra: 'autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"',
+      })}
+      <div class="form-actions">
+        <button type="submit" class="btn danger">Archive workspace</button>
+      </div>
+    </form>
+  </section>`;
+  const restoreHtml = `<section class="card danger-zone" aria-labelledby="restore-workspace-heading">
+    <h2 id="restore-workspace-heading">Restore workspace</h2>
+    <p class="section-note">This workspace is archived. Restoring makes it active again; revoked invites stay revoked.</p>
+    <form method="post" action="${esc(localHref(`/w/${encodeURIComponent(currentSlug)}/restore`, ctx))}" class="form" id="restore-workspace-form">
+      ${hiddenCsrf(ctx)}
+      <div class="form-actions">
+        <button type="submit" class="btn primary">Restore workspace</button>
+      </div>
+    </form>
+  </section>`;
+  const lifecycleHtml = canManage ? (archived ? restoreHtml : archiveHtml) : '';
   const body = `<a class="back" href="${esc(localHref('/', ctx))}">← Your workspaces</a>
   <div class="page-head">
     <div>
       <h1>Workspace settings</h1>
-      <div class="sub">${esc(workspace.name || v.name || 'Workspace')} · ${esc(currentSlug)} ${role}</div>
+      <div class="sub">${esc(workspace.name || v.name || 'Workspace')} · ${esc(currentSlug)} ${role}${archivedBadge}</div>
     </div>
   </div>
+  ${archivedBannerHtml(workspace, { canManage })}
   ${errorBanner(error, errorCode, status)}
   <form method="post" action="${esc(action)}" class="form" id="workspace-settings-form" data-api="${esc(api)}" data-api-method="PATCH" data-success-kind="settings" data-success-flash="renamed" novalidate>
     ${hiddenCsrf(ctx)}
@@ -691,7 +942,8 @@ export function renderSettingsPage({
       <button type="submit" class="btn primary">Save changes</button>
       <a class="btn" href="${esc(localHref('/', ctx))}">Cancel</a>
     </div>
-  </form>`;
+  </form>
+  ${lifecycleHtml}`;
   return shell({ title: 'Workspace settings', ctx, active: 'settings', workspace, body, flash });
 }
 
