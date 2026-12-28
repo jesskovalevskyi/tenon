@@ -315,8 +315,19 @@ test('injected failure after import rolls back: B stays empty and A is intact', 
   assert.equal(hashOrgData(await store.readOrgData('ws_fail_src')), sourceBefore);
   assert.equal((await store.readOrgData('ws_fail')).org, null);
   assert.equal((await store.readOrgData('ws_fail')).employees.length, 0);
-  assert.equal((await store.listAuditEvents('ws_fail_src')).length, auditSourceBefore);
-  assert.equal((await store.listAuditEvents('ws_fail')).length, auditTargetBefore);
+  // SEC-02: a failed move still leaves one outcome=error row in both workspaces.
+  const sourceAudits = await store.listAuditEvents('ws_fail_src');
+  const targetAudits = await store.listAuditEvents('ws_fail');
+  assert.equal(sourceAudits.length, auditSourceBefore + 1);
+  assert.equal(targetAudits.length, auditTargetBefore + 1);
+  assert.equal(sourceAudits[0].action, 'crew.move');
+  assert.equal(sourceAudits[0].outcome, 'error');
+  assert.equal(sourceAudits[0].metadata.error_code, 'move_failed');
+  assert.equal(sourceAudits[0].target, 'ws_fail');
+  assert.equal(targetAudits[0].outcome, 'error');
+  assert.equal(targetAudits[0].target, 'ws_fail_src');
+  // The move lock is released after the rollback so writes can resume.
+  assert.equal(await store.getMoveLock('ws_fail_src'), null);
 });
 
 test('target with org is 409 and non-admin is 403', async () => {
@@ -355,4 +366,59 @@ test('planCrewMove rejects missing source org', async () => {
     () => planCrewMove({ source: { org: null }, fromWorkspaceId: 'a', toWorkspaceId: 'b', now: 'x' }),
     (err) => err.code === 'source_no_org',
   );
+});
+
+test('move lock: concurrent employee insert and lifecycle write reject 409 during a move', async () => {
+  const wf = store.forWorkspace('ws_active');
+  const lock = store.acquireMoveLock({ workspaceId: 'ws_active', actor: 'owner@example.com' });
+  assert.ok(lock.lock_id);
+  assert.ok(store.getMoveLock('ws_active'));
+
+  await assert.rejects(
+    () => wf.createEmployee({ display_name: 'Late', team_id: 'team_leadership' }),
+    (err) => err.status === 409 && err.code === 'move_in_progress',
+  );
+  await assert.rejects(
+    () => wf.terminateEmployee('emp_01', { reason: 'lock test' }),
+    (err) => err.status === 409 && err.code === 'move_in_progress',
+  );
+  await assert.rejects(
+    () => wf.applySyncReport({ report_id: 'rep_lock_test', employees: [] }),
+    (err) => err.status === 409 && err.code === 'move_in_progress',
+  );
+  assert.throws(
+    () => store.acquireMoveLock({ workspaceId: 'ws_active' }),
+    (err) => err.status === 409 && err.code === 'move_in_progress',
+  );
+
+  store.releaseMoveLock({ workspaceId: 'ws_active', lockId: lock.lock_id });
+  assert.equal(store.getMoveLock('ws_active'), null);
+  const created = await wf.createEmployee({ display_name: 'Late', team_id: 'team_leadership' });
+  assert.equal(created.display_name, 'Late');
+});
+
+test('move lock: an insert attempted during the transfer transaction is rejected 409', async () => {
+  let raceError = null;
+  setCrewMoveTestHook(async (stage) => {
+    if (stage !== 'after_import') return;
+    raceError = await store.forWorkspace('ws_fail_src').createEmployee({
+      display_name: 'Racer', team_id: 'team_leadership',
+    }).then(() => null, (err) => err);
+  });
+  try {
+    const res = await transfer({
+      token: ownerToken('ws_fail_src', 'ws_fail'),
+      idempotencyKey: 'move-lock-race-key',
+      body: { from_workspace_id: 'ws_fail_src', to_workspace_id: 'ws_fail', mode: 'move' },
+    });
+    assert.equal(res.status, 201, res.text);
+    assert.ok(raceError, 'hook must have attempted a concurrent insert');
+    assert.equal(raceError.status, 409);
+    assert.equal(raceError.code, 'move_in_progress');
+  } finally {
+    setCrewMoveTestHook(null);
+  }
+  assert.equal(store.getMoveLock('ws_fail_src'), null);
+  assert.equal((await store.readOrgData('ws_fail_src')).org, null);
+  assert.equal((await store.readOrgData('ws_fail')).employees.length, 14);
 });

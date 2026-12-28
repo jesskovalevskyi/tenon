@@ -4576,18 +4576,49 @@ async function handleOrgTransfer(req, res, url, method) {
   }));
   const meta = requestMeta(req, res);
   if (mode === 'move') {
-    const result = await store.moveCrewAtomic({
-      fromWorkspaceId: fromWs.id,
-      toWorkspaceId: toWs.id,
-      actor: claims.actor_email || claims.actor_user_id,
-      actorUserId: claims.actor_user_id,
-      actorEmail: claims.actor_email,
-      idempotencyKeyHash,
-      digest,
-      ip: meta.ip,
-      requestId: meta.requestId,
-      now: nowIso(),
-    });
+    let result;
+    try {
+      result = await store.moveCrewAtomic({
+        fromWorkspaceId: fromWs.id,
+        toWorkspaceId: toWs.id,
+        actor: claims.actor_email || claims.actor_user_id,
+        actorUserId: claims.actor_user_id,
+        actorEmail: claims.actor_email,
+        idempotencyKeyHash,
+        digest,
+        ip: meta.ip,
+        requestId: meta.requestId,
+        now: nowIso(),
+      });
+    } catch (err) {
+      // SEC-02: the transaction rolled back, so its success audit rows never landed.
+      // Record a best-effort outcome=error row in both workspaces, then rethrow the
+      // original error (an audit failure must never mask it).
+      try {
+        await store.recordCrewMoveFailure({
+          fromWorkspaceId: fromWs.id,
+          toWorkspaceId: toWs.id,
+          actor: claims.actor_email || claims.actor_user_id,
+          actorUserId: claims.actor_user_id,
+          actorEmail: claims.actor_email,
+          errorCode: (err && err.code) || (err instanceof HttpError ? `http_${err.status}` : 'move_failed'),
+          errorStatus: err instanceof HttpError ? err.status : 500,
+          blockers: err && err.details && Array.isArray(err.details.blockers)
+            ? err.details.blockers
+            : null,
+          digest,
+          ip: meta.ip,
+          requestId: meta.requestId,
+          now: nowIso(),
+        });
+      } catch (auditErr) {
+        console.error(
+          '[workforce] crew.move failure audit threw:',
+          auditErr && auditErr.message ? auditErr.message : String(auditErr),
+        );
+      }
+      throw err;
+    }
     sendJson(res, result.replayed ? 200 : 201, result);
     return;
   }

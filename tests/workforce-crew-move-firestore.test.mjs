@@ -12,9 +12,9 @@ async function setup() {
   const fake = new FakeFirestore();
   const store = await createFirestoreWorkforceStore({ client: fake });
   await store.init();
-  await store.createWorkspace({ id: 'wf_default', name: 'Default', slug: 'default', createdBy: 'test' });
-  await store.createWorkspace({ id: 'ws_fs', name: 'FS', slug: 'fs', createdBy: 'test' });
-  await store.createWorkspace({ id: 'ws_fail', name: 'Fail', slug: 'fail', createdBy: 'test' });
+  await store.createWorkspace({ id: 'wf_default', name: 'Default', slug: 'default', createdBy: 'test', ownerUserId: 'usr_owner' });
+  await store.createWorkspace({ id: 'ws_fs', name: 'FS', slug: 'fs', createdBy: 'test', ownerUserId: 'usr_owner' });
+  await store.createWorkspace({ id: 'ws_fail', name: 'Fail', slug: 'fail', createdBy: 'test', ownerUserId: 'usr_owner' });
   await seedCrewFixture(store.forWorkspace('wf_default'), { quiesced: true });
   await seedCrewFixture(store.forWorkspace('ws_fail_src'), { quiesced: true });
   // Tasks, goals, action items and shared agents stay in A.
@@ -38,7 +38,7 @@ function moveArgs(overrides = {}) {
     digest: sha256Hex(JSON.stringify({ mode: 'move', key })),
     ip: '127.0.0.1',
     requestId: 'req_fs_move',
-    now: '2026-12-28T03:00:00.000Z',
+    now: new Date().toISOString(),
     ...overrides,
   };
 }
@@ -150,4 +150,99 @@ test('Firestore move: non-quiesced source is 409 quiesce_violation', async () =>
   );
   assert.equal((await store.readOrgData('wf_default')).employees.length, 14);
   assert.equal((await store.readOrgData('ws_fs')).org, null);
+});
+
+test('Firestore move lock: writes reject 409 move_in_progress until the lock is released', async () => {
+  const { store } = await setup();
+  const wf = store.forWorkspace('wf_default');
+  const lock = await store.acquireMoveLock({ workspaceId: 'wf_default', actor: 'owner@example.com' });
+  assert.ok(lock.lock_id);
+  assert.ok(await store.getMoveLock('wf_default'));
+
+  await assert.rejects(
+    () => wf.createEmployee({ display_name: 'Late', team_id: 'team_leadership' }),
+    (err) => err.status === 409 && err.code === 'move_in_progress',
+  );
+  await assert.rejects(
+    () => wf.updateEmployee('emp_01', { title: 'Changed during move' }),
+    (err) => err.status === 409 && err.code === 'move_in_progress',
+  );
+  await assert.rejects(
+    () => wf.terminateEmployee('emp_01', { reason: 'lock test' }),
+    (err) => err.status === 409 && err.code === 'move_in_progress',
+  );
+  await assert.rejects(
+    () => wf.applySyncReport({ report_id: 'rep_lock_test', employees: [] }),
+    (err) => err.status === 409 && err.code === 'move_in_progress',
+  );
+  await assert.rejects(
+    () => store.acquireMoveLock({ workspaceId: 'wf_default' }),
+    (err) => err.status === 409 && err.code === 'move_in_progress',
+  );
+
+  await store.releaseMoveLock({ workspaceId: 'wf_default', lockId: lock.lock_id });
+  assert.equal(await store.getMoveLock('wf_default'), null);
+  const created = await wf.createEmployee({ display_name: 'Late', team_id: 'team_leadership' });
+  assert.equal(created.display_name, 'Late');
+});
+
+test('Firestore move lock: a concurrent employee insert during the transfer is rejected 409', async () => {
+  const { store } = await setup();
+  let raceError = null;
+  setCrewMoveTestHook(async (stage) => {
+    if (stage !== 'after_import') return;
+    raceError = await store.forWorkspace('wf_default').createEmployee({
+      display_name: 'Racer', team_id: 'team_leadership',
+    }).then(() => null, (err) => err);
+  });
+  try {
+    const res = await store.moveCrewAtomic(moveArgs({ key: 'lock-race-key' }));
+    assert.equal(res.mode, 'move');
+    assert.ok(raceError, 'hook must have attempted a concurrent insert');
+    assert.equal(raceError.status, 409);
+    assert.equal(raceError.code, 'move_in_progress');
+  } finally {
+    setCrewMoveTestHook(null);
+  }
+  assert.equal(await store.getMoveLock('wf_default'), null);
+  const source = await store.readOrgData('wf_default');
+  assert.equal(source.org, null);
+  assert.equal(source.employees.length, 0);
+  assert.equal((await store.readOrgData('ws_fs')).employees.length, 14);
+});
+
+test('Firestore: recordCrewMoveFailure writes outcome=error rows in both workspaces', async () => {
+  const { store } = await setup();
+  setCrewMoveTestHook(async (stage) => {
+    if (stage === 'after_import') throw new Error('injected firestore move failure');
+  });
+  try {
+    await assert.rejects(
+      store.moveCrewAtomic(moveArgs({ toWorkspaceId: 'ws_fail', key: 'fs-fail-audit-key' })),
+      /injected firestore move failure/,
+    );
+  } finally {
+    setCrewMoveTestHook(null);
+  }
+  assert.equal(await store.getMoveLock('wf_default'), null);
+  assert.equal((await store.listAuditEvents('wf_default')).length, 0);
+  const written = await store.recordCrewMoveFailure({
+    fromWorkspaceId: 'wf_default',
+    toWorkspaceId: 'ws_fail',
+    actorEmail: 'owner@example.com',
+    errorCode: 'move_failed',
+    errorStatus: 500,
+    now: new Date().toISOString(),
+  });
+  assert.equal(written.written.length, 2);
+  const a = await store.listAuditEvents('wf_default');
+  const b = await store.listAuditEvents('ws_fail');
+  assert.equal(a.length, 1);
+  assert.equal(b.length, 1);
+  assert.equal(a[0].action, 'crew.move');
+  assert.equal(a[0].outcome, 'error');
+  assert.equal(a[0].metadata.error_code, 'move_failed');
+  assert.equal(a[0].target, 'ws_fail');
+  assert.equal(b[0].outcome, 'error');
+  assert.equal(b[0].target, 'wf_default');
 });
