@@ -142,6 +142,7 @@ import {
   formatDurationCompact,
   formatPercent,
   computeMetrics,
+  goalReportsForRuns,
 } from './lib/pull-forward-ui.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
@@ -1499,6 +1500,21 @@ function pullForwardMetricsHtml(runs, state) {
     <div class="pf-metric"><span class="pf-metric-n">${esc(formatDurationCompact(metrics.lead_time_seconds))}</span><span class="pf-metric-label">Lead time recovered</span></div>
     <div class="pf-metric"><span class="pf-metric-n">${esc(formatPercent(metrics.bounce_rate))}</span><span class="pf-metric-label">Bounce rate</span></div>
     <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.goals_with_slack))}</span><span class="pf-metric-label">Goals with slack</span></div>
+  </div>`;
+}
+
+function goalReportsHtml(runs = []) {
+  const reports = goalReportsForRuns(runs);
+  if (!reports.length) {
+    return '<div class="empty">No goal-level reports from recent scans.</div>';
+  }
+  return `<div class="card pf-goal-reports">
+    <div class="meta">Report only. Target dates never change automatically.</div>
+    <ul class="pf-report-list">${reports.map((report) => `<li>
+      <strong>${esc(report.title || report.goal_id)}</strong>
+      — ${esc(report.message)}
+      ${report.target_date ? `<span class="meta">(target ${esc(report.target_date)})</span>` : ''}
+    </li>`).join('')}</ul>
   </div>`;
 }
 
@@ -2881,6 +2897,9 @@ ${ANALYTICS_BODY_HTML}
     <div class="pf-pinned-line">${esc(pinnedSummary(lastRun))}</div>
     ${lastRun ? `<div class="meta">Run <code>${esc(lastRun.run_id || lastRun.id || '—')}</code> · ${esc(runTriggerLabel(lastRun.trigger))} · ${esc(formatRunWhen(lastRun.started_at || lastRun.created_at))} UTC</div>` : '<div class="meta">The nightly scan has not run yet.</div>'}
   </div>
+
+  <h2>Goal reports <span class="meta">report only</span></h2>
+  ${goalReportsHtml(runs)}
 
   <h2>Metrics <span class="meta">last 7 days</span></h2>
   ${pullForwardMetricsHtml(runs, state)}
@@ -4642,7 +4661,13 @@ async function handleScanPullForward(ws, body = {}) {
   const runId = optionalString(body, 'run_id', 200) || newId('pfr');
   const trigger = optionalString(body, 'trigger', 40) || 'nightly';
   const now = TEST_HOOKS && body.now ? toIso(body.now, 'now') : nowIso();
-  const mode = body.mode === 'report_only' || body.report_only === true ? 'report_only' : 'auto';
+  let mode = body.report_only === true ? 'report_only' : 'auto';
+  if (body.mode !== undefined && body.mode !== null) {
+    if (body.mode !== 'auto' && body.mode !== 'report_only') {
+      throw new HttpError(400, 'mode must be auto or report_only', undefined, 'invalid_mode');
+    }
+    mode = body.mode;
+  }
   const agent = optionalString(body, 'agent', 300);
   let simulateError = null;
   const simulateRequested = body.simulate_error !== undefined

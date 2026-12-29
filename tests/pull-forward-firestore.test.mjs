@@ -81,6 +81,7 @@ async function runScenario(ws) {
   const standingId = enabled.standing_task.id;
   assert.equal(enabled.mode_goal.kind, 'mode');
   assert.equal(Boolean(enabled.mode_goal.locked), true);
+  assert.equal(enabled.mode_goal.created_by, 'system:pull-forward');
   assert.equal(Boolean(enabled.standing_task.recurring), true);
   assert.equal(Boolean(enabled.standing_task.locked), true);
   assert.equal(enabled.standing_task.next_check_at, '2026-12-30T03:00:00.000Z');

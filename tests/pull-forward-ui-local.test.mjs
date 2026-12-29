@@ -186,6 +186,9 @@ test('local locked goal detail is read-only and shows run history, moved tasks a
   assert.match(page.text, /pf_local_run_1/);
   assert.match(page.text, /Pulled forward by Pull forward mode at 03:00, was Dec 31, now Dec 29/);
   assert.match(page.text, /Tasks moved/);
+  assert.match(page.text, /Goal reports/);
+  assert.match(page.text, /Report only\. Target dates never change automatically\./);
+  assert.match(page.text, /target can move earlier by 8 days/);
   assert.doesNotMatch(page.text, /<h2>Add task<\/h2>/);
   assert.doesNotMatch(page.text, /class="goal-edit"/);
   assert.doesNotMatch(page.text, /class="goal-state-controls"/);

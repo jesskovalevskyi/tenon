@@ -391,6 +391,8 @@ test('locked goal detail: read-only, outcome, next scan, run history, moved task
   assert.match(page.text, /Lead time recovered/);
   assert.match(page.text, /Bounce rate/);
   assert.match(page.text, /Goals with slack/);
+  assert.match(page.text, /Goal reports/);
+  assert.match(page.text, /target can move earlier by 9 days/);
   assert.match(page.text, /<span class="pf-metric-n">2<\/span>/);
   assert.match(page.text, /<span class="pf-metric-n">50%<\/span>/);
   assert.match(page.text, /<span class="pf-metric-n">1<\/span><span class="pf-metric-label">Goals with slack/);

@@ -106,7 +106,9 @@ test('Test hooks are disabled on the production HTTP surface', async () => {
   let capError = null;
   let firstPickup = null;
   for (let i = 0; i < 6; i += 1) {
-    const res = await api('POST', '/api/pull-forward/pickup', { agent: 'idle-http' });
+    const res = await api('POST', '/api/pull-forward/pickup', {
+      agent: 'idle-http', run_id: `http-idle-${i}`,
+    });
     if (res.status === 200 && res.json.task) {
       claimed += 1;
       if (!firstPickup) firstPickup = res.json;

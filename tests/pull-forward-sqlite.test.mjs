@@ -89,6 +89,7 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
   assert.equal(enabled.json.mode_goal.kind, 'mode');
   assert.equal(enabled.json.mode_goal.system_key, 'pull_forward');
   assert.equal(enabled.json.mode_goal.locked, true);
+  assert.equal(enabled.json.mode_goal.created_by, 'system:pull-forward');
   assert.equal(enabled.json.mode_goal.state, 'active');
   assert.equal(enabled.json.mode_goal.target_date, null);
   assert.equal(enabled.json.mode_goal.owner_agent, null);
@@ -251,7 +252,8 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
   // Next candidate must not be another agent's task.
   const pickup2 = await api('POST', '/api/pull-forward/pickup', { agent: 'dev-agent', run_id: 'checkin-1', now: pickNow });
   assert.equal(pickup2.status, 200, pickup2.text);
-  if (pickup2.json.task) assert.notEqual(pickup2.json.task.id, other.id);
+  assert.ok(pickup2.json.task, 'second candidate returned after first was vetoed');
+  assert.notEqual(pickup2.json.task.id, other.id);
 
   // Candidate cap: 3 candidates per check-in.
   const veto2 = await api('POST', '/api/pull-forward/veto', {
@@ -269,6 +271,24 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
   assert.equal(blockedTask.json.action_items[0].status, 'open');
   assert.equal(blockedTask.json.action_items[0].source, 'pull_forward_veto');
   assert.equal(veto3.json.veto.action_item_id, blockedTask.json.action_items[0].id);
+
+  // Third candidate is allowed; each candidate is counted once even after a veto.
+  const vetoPicked2 = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'checkin-1', task_id: pickup2.json.task.id, reason: 'needs_input', outcome: 'waiting_on_condition',
+    condition: 'needs_input', timeout_at: '2027-01-04T18:00:00.000Z', agent: 'dev-agent',
+  });
+  assert.equal(vetoPicked2.status, 200, vetoPicked2.text);
+  const pickup3 = await api('POST', '/api/pull-forward/pickup', { agent: 'dev-agent', run_id: 'checkin-1', now: pickNow });
+  assert.equal(pickup3.status, 200, pickup3.text);
+  assert.ok(pickup3.json.task, 'third candidate returned');
+  assert.notEqual(pickup3.json.task.id, unowned.id);
+  assert.notEqual(pickup3.json.task.id, pickup2.json.task.id);
+  assert.notEqual(pickup3.json.task.id, other.id);
+  const vetoPicked3 = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'checkin-1', task_id: pickup3.json.task.id, reason: 'needs_input', outcome: 'waiting_on_condition',
+    condition: 'needs_input', timeout_at: '2027-01-04T18:00:00.000Z', agent: 'dev-agent',
+  });
+  assert.equal(vetoPicked3.status, 200, vetoPicked3.text);
 
   // Invalid or missing outcome is rejected; waiting_on_condition requires condition + timeout_at.
   const noOutcome = await api('POST', '/api/pull-forward/veto', {
@@ -289,6 +309,13 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
   const capped = await api('POST', '/api/pull-forward/pickup', { agent: 'dev-agent', run_id: 'checkin-1', now: pickNow });
   assert.equal(capped.status, 409);
   assert.equal(capped.json.code, 'candidate_limit_reached');
+
+  // Invalid scan mode is rejected instead of silently defaulting to auto.
+  const badMode = await api('POST', '/api/pull-forward/scan', {
+    run_id: 'run-bad-mode', mode: 'report-only', now: '2027-01-03T03:00:00.000Z',
+  });
+  assert.equal(badMode.status, 400, badMode.text);
+  assert.equal(badMode.json.code, 'invalid_mode');
 
   // Metrics.
   const metrics = await api('GET', '/api/pull-forward/metrics');
