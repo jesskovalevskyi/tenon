@@ -15,9 +15,11 @@
 //   CONTEXT_URL (default https://context4.tenon.page)
 //   SIGNUP_URL (default ${TASKS_URL}/signup)
 //   SIGNIN_URL (default ${TASKS_URL}/login)
-//   IMPORT_CREW_URL (default ${TASKS_URL}/w/public)
-//   IMPORT_CREW_LABEL (default "Import the public crew")
+//   IMPORT_CREW_URL (default "#import" when import is available, else ${TASKS_URL}/w/public)
+//   IMPORT_CREW_LABEL (default "Import the public crew", or "See the public crew" in fallback)
 //   IMPORT_CREW_ONE_CLICK (default "1"; set 0/false to use the "See the public crew" fallback)
+//   MCP_IMPORT_AVAILABLE (default "1"; set 0/false to use the "See the public crew"
+//     fallback and link to ${TASKS_URL}/w/public when the import tool is not live)
 //   PUBLIC_CREW_AVAILABLE (default "1"; set 0/false to drop the proof strip/roster and
 //     point the secondary CTAs at /skill.md per spec §5 ship gate)
 //   PUBLIC_CREW_AGENTS, PUBLIC_CREW_TEAMS, PUBLIC_CREW_REPORTING_LINES (default "—")
@@ -49,6 +51,9 @@ const ASSETS = new Map([
   ['/apple-touch-icon.png', { body: readBuffer('assets/apple-touch-icon.png'), type: 'image/png' }],
   ['/logo.svg', { body: readBuffer('assets/logo.svg'), type: 'image/svg+xml; charset=utf-8' }],
   ['/og.png', { body: readBuffer('assets/og-landing.png'), type: 'image/png' }],
+  ['/assets/engines/engine-muse.svg', { body: readBuffer('assets/engines/engine-muse.svg'), type: 'image/svg+xml; charset=utf-8' }],
+  ['/assets/engines/engine-openclaw.svg', { body: readBuffer('assets/engines/engine-openclaw.svg'), type: 'image/svg+xml; charset=utf-8' }],
+  ['/assets/engines/engine-antigravity.svg', { body: readBuffer('assets/engines/engine-antigravity.svg'), type: 'image/svg+xml; charset=utf-8' }],
 ]);
 
 const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
@@ -72,14 +77,15 @@ export function buildConfig(env = process.env) {
   const contextUrl = stripSlash(envValue(env, 'CONTEXT_URL', 'https://context4.tenon.page'));
   const signupUrl = envValue(env, 'SIGNUP_URL', `${tasksUrl}/signup`);
   const signinUrl = envValue(env, 'SIGNIN_URL', `${tasksUrl}/login`);
-  const importCrewUrl = envValue(env, 'IMPORT_CREW_URL', `${tasksUrl}/w/public`);
   const importCrewOneClick = !/^(0|false|no|off)$/i.test(envValue(env, 'IMPORT_CREW_ONE_CLICK', '1'));
+  const mcpImportAvailable = !/^(0|false|no|off)$/i.test(envValue(env, 'MCP_IMPORT_AVAILABLE', '1'));
+  const importAvailable = importCrewOneClick && mcpImportAvailable;
   const publicCrewAvailable = !/^(0|false|no|off)$/i.test(envValue(env, 'PUBLIC_CREW_AVAILABLE', '1'));
-  const importCrewLabel = envValue(
-    env,
-    'IMPORT_CREW_LABEL',
-    importCrewOneClick ? 'Import the public crew' : 'See the public crew',
-  );
+  // In fallback mode the label is fixed: IMPORT_CREW_LABEL must never turn the
+  // /w/public link into an "Import the public crew" CTA (spec §4).
+  const importCrewLabel = importAvailable
+    ? envValue(env, 'IMPORT_CREW_LABEL', 'Import the public crew')
+    : 'See the public crew';
   const gtmRaw = envValue(env, 'TENON_GTM_ID', '');
   const gaRaw = envValue(env, 'TENON_GA_ID', '');
   const config = {
@@ -91,9 +97,13 @@ export function buildConfig(env = process.env) {
     contextUrl,
     signupUrl,
     signinUrl,
-    importCrewUrl,
+    importCrewUrl: importAvailable
+      ? '#import'
+      : envValue(env, 'IMPORT_CREW_URL', `${tasksUrl}/w/public`),
     importCrewLabel,
     importCrewOneClick,
+    mcpImportAvailable,
+    importAvailable,
     publicCrewAvailable,
     repoUrl: REPO_URL,
     enterpriseEmail: ENTERPRISE_EMAIL,
@@ -353,6 +363,38 @@ const LANDING_JS = `(function () {
         var name = this.getAttribute('data-cta');
         if (name && typeof window.gtag === 'function') {
           window.gtag('event', name, { event_category: 'landing_cta', link_url: this.href || '' });
+        }
+      });
+    }
+    var copyButtons = document.querySelectorAll('[data-copy]');
+    function legacyCopy(text) {
+      var area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (e) { ok = false; }
+      document.body.removeChild(area);
+      return ok;
+    }
+    for (var k = 0; k < copyButtons.length; k++) {
+      copyButtons[k].addEventListener('click', function () {
+        var button = this;
+        var target = document.getElementById(button.getAttribute('data-copy'));
+        if (!target) return;
+        var text = target.textContent || '';
+        function done(ok) {
+          if (!ok) return;
+          button.textContent = 'Copied';
+          window.setTimeout(function () { button.textContent = 'Copy'; }, 1600);
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(legacyCopy(text)); });
+        } else {
+          done(legacyCopy(text));
         }
       });
     }
