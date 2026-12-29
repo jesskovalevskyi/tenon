@@ -1,9 +1,27 @@
-# Spaces M0.6 — export, purge, Workforce purge, tenon redirects (API contract v1)
+# Spaces M0.6 — export, purge, Workforce purge, tenon redirects (API contract v2)
 
-Status: written 2026-12-28 by Bob (developer) for Kit (frontend), Cipher and Vera.
+**v2 (2026-12-29, after Cipher FIX FIRST review SP-M06-SEC-01..09):**
+- **Export is POST-only** (SEC-04): `POST /api/workspaces/:id/export` with
+  `Content-Type: application/json`, body `{}`, same-origin, and `x-csrf-token`.
+  `GET`/`HEAD` return `405 { "error": "Method not allowed", "code": "method_not_allowed" }`
+  and write no export record or audit row. The UI must not render a GET export link.
+- **Purge idempotency is server-owned** (SEC-01): a fresh purge ignores any client `purge_id` and
+  returns the generated `purge_id` in the 200 response (or `details.purge_id` on `purge_incomplete`).
+  A retry must send that exact `purge_id`; a different one returns `409 purge_in_progress`.
+- **Purge verifies services are empty** (SEC-02): if either service reports `remaining > 0`, the
+  workspace stays `purging` and the response is `409 { "code": "purge_incomplete",
+  "details": { "remaining": { "workforce": N, "tenon": N }, "retryable": true } }`.
+- **Re-auth is single-use atomically** (SEC-03); a second concurrent purge gets
+  `403 reauth_required`.
+- **Keys page frozen** (SEC-05): `GET/HEAD /w/:slug/settings/keys` redirects `303` to
+  `${SPACES_URL}/w/<slug>/settings/keys`; `POST` (create or revoke) returns `409` with `Location`
+  and writes nothing in tenon.
+
+Status: v1 written 2026-12-28; v2 written 2026-12-29 after the Cipher FIX FIRST review, and synced
+into this repo on 2026-12-29 to match the shipped implementation (main @ e2e78b1).
 Source: `people/plans/spaces-m0-delivery-plan.md` §M0.6, `pm/initiatives/spaces/2026-12-27-spaces-outline.md` §4/§5/§9,
 `security/reviews/spaces-m0-threat-model.md` F4/F9/F10/F11/F12/F13,
-`qa/reports/spaces-m0-test-plan.md` M0.6. Branch: `feat/spaces-m06` (base `feat/spaces-m0-integration` @ 6bb7f68).
+`qa/reports/spaces-m0-test-plan.md` M0.6.
 
 This is the build contract for the Spaces settings danger zone. Field names and error codes below are
 authoritative for the UI; if a later implementation detail differs, this file is updated first.
@@ -23,9 +41,24 @@ authoritative for the UI; if a later implementation detail differs, this file is
 - Archived workspaces keep the M0.4 rule: reads work, every normal mutation returns
   `409 workspace_archived`. Purge is the exception (see §2).
 
-## 1. `GET /api/workspaces/:id/export`
+## 1. `POST /api/workspaces/:id/export`
 
 Owner or admin. Member `403 forbidden`; stranger `404 not_found`; no session `401 unauthorized`.
+
+### Request
+
+```
+POST /api/workspaces/:id/export
+Cookie: __Host-spaces_session=<session>
+Content-Type: application/json
+x-csrf-token: <csrf from GET /api/session>
+Origin: <same origin>
+
+{}
+```
+
+`GET`/`HEAD` are rejected with `405` and write no export record or audit row. Missing/invalid
+CSRF or cross-origin `POST` is `403`; non-JSON content type is `415`.
 
 Rate limited per user (`export:user:<uid>`, 10 per minute; over limit `429 rate_limited` with
 `Retry-After`). Never cached. No workspace data is mutated; the server writes an export record and
@@ -125,7 +158,7 @@ CSRF required.
 | query | `confirm` | yes* | Typed workspace slug. |
 | body | `confirm_slug` (alias `confirm`) | yes* | Typed workspace slug (trimmed, lowercased, exact). |
 | body | `delete_now` | no (default `false`) | Explicit boolean allowing purge of a **non-archived** workspace. |
-| body | `purge_id` | no | Retry idempotency key. Server generates one if absent. |
+| body | `purge_id` | no | Retry idempotency key. Only accepted when it matches the in-progress `workspace.purge_id`; a fresh purge always generates one server-side. |
 | query/body | `delete_now` | no | `1`/`true` accepted as the explicit boolean. |
 
 \* Either the query `confirm` or the body `confirm_slug` must be present and match
@@ -140,13 +173,14 @@ CSRF required.
 2. Resolve workspace; caller membership. Non-member `404`; non-owner `403`.
 3. If a purge is already in progress (`workspace.purging_at` set): resume it (see retry) — the
    remaining guards below are skipped because they were checked when the purge started. Only the
-   owner may resume.
+   owner may resume. If the resuming owner differs from the owner who started the purge, a fresh
+   single-use re-auth is required (`403 reauth_required`).
 4. Typed slug check → `400 confirm_slug_required` / `400 slug_mismatch`.
 5. **Re-auth (F4):** the caller's session must have `reauth_at` within the last 5 minutes, recorded
    server-side by a fresh Google login (`max_age=0`) bound to this session+user, and not already
    consumed by a purge. Missing/old/consumed → `403 reauth_required`.
 6. **Export record (F9):** a server-side export record for this workspace+actor exists and is less
-   than 24h old (written by `GET /export`). Missing/expired → `409 export_required`.
+   than 24h old (written by `POST /export`). Missing/expired → `409 export_required`.
 7. **Delete-now policy:** if the workspace is not archived and `delete_now` is not explicitly
    `true` → `409 workspace_not_archived`. An archived workspace may be purged without `delete_now`.
 8. If the workspace is archived, purge is allowed (it is the terminal step of the archive flow).
@@ -212,6 +246,9 @@ without a second re-auth; a new purge attempt after the workspace is gone return
 - Partial failure (one service fails): HTTP 502 (or the service's 4xx/5xx), body
   `{ "error": "...", "code": "purge_incomplete", "details": { "purge_id": "...", "workspace_id": "...", "failed_step": "workforce|tenon", "retryable": true, "tombstone_status": "failed" } }`.
   Nothing in the registry is deleted while data remains; a retry with the same `purge_id` resumes.
+- Services not empty (remaining data detected after deletion): HTTP 409, body
+  `{ "error": "...", "code": "purge_incomplete", "details": { "purge_id": "...", "workspace_id": "...", "retryable": true, "remaining": { "workforce": N, "tenon": N }, "tombstone_status": "incomplete" } }`.
+  The workspace stays `purging`; retry with the same `purge_id`.
 - Second purge after success: `404 not_found` (registry gone); tombstone remains readable.
 - `wf_default` and `main` are refused with `409 protected_workspace` (the default workspace id/slug
   and `ws_main`/`main` are never purgeable through this route).
@@ -318,4 +355,6 @@ With `TENON_SPACES_MEMBERS=on` (existing M0.3 cutover flag):
   created in tenon). Root `/` with zero memberships → `303` to `${SPACES_URL}/new`. `/signup`
   when signed in with zero memberships → `303` to `${SPACES_URL}/new`. Invite claim still runs
   first; a user who claims an invite lands in that workspace.
-- API keys pages (`/w/:slug/settings/keys` in tenon, `/w/:slug/keys` in Workforce) are unchanged.
+- `GET/HEAD /w/:slug/settings/keys` → `303` to `${SPACES_URL}/w/<slug>/settings/keys`;
+  `POST` to `/w/:slug/settings/keys` or `/w/:slug/settings/keys/:id/revoke` → `409` with
+  `Location: ${SPACES_URL}/w/<slug>/settings/keys`; no key is created/revoked in tenon.
