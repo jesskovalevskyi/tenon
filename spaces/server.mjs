@@ -398,6 +398,7 @@ function pageCtx(auth) {
   return {
     user: { email: auth.user.email, name: auth.user.name || null },
     csrf: auth.session.csrf_token,
+    urls: { tenon: TENON_URL, workforce: WORKFORCE_URL },
   };
 }
 
