@@ -165,10 +165,36 @@ async function runScenario(ws) {
 
   const veto = await ws.vetoPullForward({
     runId: 'checkin_fs', taskId: 't_pickup', reason: 'missing_input',
-    outcome: 'waiting_on_condition', agent: 'dev-agent', now: '2027-01-01T12:01:00.000Z',
+    outcome: 'waiting_on_condition', condition: { text: 'missing_input' },
+    timeoutAt: '2027-01-02T12:00:00.000Z', agent: 'dev-agent', now: '2027-01-01T12:01:00.000Z',
   });
   assert.equal(pullForwardRunOut(veto.run).vetoes.length, 1);
   assert.equal(veto.veto.reason, 'missing_input');
+  const taskWaiting = await ws.getTaskRow('t_pickup');
+  assert.equal(taskWaiting.state, 'waiting_on_condition');
+  assert.equal(taskWaiting.timeout_at, '2027-01-02T12:00:00.000Z');
+  const waitingCond = typeof taskWaiting.condition === 'string'
+    ? JSON.parse(taskWaiting.condition) : taskWaiting.condition;
+  assert.equal(waitingCond.text, 'missing_input');
+
+  const vetoBlocked = await ws.vetoPullForward({
+    runId: 'checkin_fs', taskId: 't_pickup', reason: 'needs_decision',
+    outcome: 'blocked_on_owner', agent: 'dev-agent', now: '2027-01-01T12:02:00.000Z',
+  });
+  assert.equal(vetoBlocked.veto.outcome, 'blocked_on_owner');
+  const taskBlocked = await ws.getTaskRow('t_pickup');
+  assert.equal(taskBlocked.state, 'blocked_on_owner');
+  const vetoItems = await ws.listActionItemsByTask('t_pickup');
+  assert.equal(vetoItems.length, 1);
+  assert.equal(vetoItems[0].source, 'pull_forward_veto');
+  assert.equal(vetoBlocked.veto.action_item_id, vetoItems[0].id);
+  await assert.rejects(
+    async () => ws.vetoPullForward({
+      runId: 'checkin_fs', taskId: 't_pickup', reason: 'bad', outcome: 'nonsense',
+      agent: 'dev-agent', now: '2027-01-01T12:03:00.000Z',
+    }),
+    (err) => err.status === 400 && err.code === 'invalid_outcome'
+  );
 
   const metrics = await ws.pullForwardMetrics({ now: '2027-01-02T00:00:00.000Z' });
   assert.ok(metrics.moved_total >= 2);
@@ -274,4 +300,108 @@ test('Firestore: mode goal/standing task excluded from summary counts but visibl
     pulled_forward: 2, errors: 0, detail: null, note: null, source: 'dev-agent',
   });
   assert.equal(heartbeatOut(hb).pulled_forward, 2);
+});
+
+async function runErrorScenario(ws) {
+  const t0 = '2027-03-01T02:00:00.000Z';
+  await ws.createTask({
+    id: 't_agent',
+    fields: taskFields({ title: 'Agent work', owner_agent: 'dev-agent', next_check_at: '2027-03-10T00:00:00.000Z' }),
+    actor: 'seed', now: t0,
+  });
+  const enabled = await ws.enablePullForward({ now: t0, actor: 'owner' });
+  const standingId = enabled.standing_task.id;
+
+  const e1 = await ws.scanPullForward({
+    runId: 'err_1', now: '2027-03-01T03:05:00.000Z', simulateError: 'boom',
+  });
+  const r1 = pullForwardRunOut(e1.run);
+  assert.equal(r1.errors[0].attempt, 1);
+  assert.equal(r1.errors[0].escalated, false);
+  assert.equal(r1.errors[0].retry_at, '2027-03-01T04:05:00.000Z');
+  let standing = await ws.getTaskRow(standingId);
+  assert.equal(standing.next_check_at, '2027-03-01T04:05:00.000Z');
+
+  const e2 = await ws.scanPullForward({
+    runId: 'err_2', now: '2027-03-01T04:05:00.000Z', simulateError: 'boom',
+  });
+  const r2 = pullForwardRunOut(e2.run);
+  assert.equal(r2.errors[0].attempt, 2);
+  assert.equal(r2.errors[0].retry_at, '2027-03-01T05:05:00.000Z');
+
+  const e3 = await ws.scanPullForward({
+    runId: 'err_3', now: '2027-03-01T05:05:00.000Z', simulateError: 'boom',
+  });
+  const r3 = pullForwardRunOut(e3.run);
+  assert.equal(r3.errors[0].attempt, 3);
+  assert.equal(r3.errors[0].escalated, true);
+  assert.equal(r3.errors[0].retry_at, '2027-03-02T03:00:00.000Z');
+  assert.ok(r3.errors[0].action_item_id);
+  standing = await ws.getTaskRow(standingId);
+  assert.equal(standing.state, 'scheduled');
+  assert.equal(standing.next_check_at, '2027-03-02T03:00:00.000Z');
+  const items = await ws.listActionItemsByTask(standingId);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].status, 'open');
+  assert.equal(items[0].headline, 'Pull forward scan failed 3 times');
+  assert.equal(items[0].source, 'pull_forward_scan_error');
+
+  const runs = await ws.listPullForwardRuns({ limit: 30 });
+  assert.ok(runs.some((r) => r.run_id === 'err_1'));
+  assert.ok(runs.some((r) => r.run_id === 'err_2'));
+  assert.ok(runs.some((r) => r.run_id === 'err_3'));
+
+  const e4 = await ws.scanPullForward({
+    runId: 'err_4', now: '2027-03-02T03:05:00.000Z', simulateError: 'boom',
+  });
+  assert.equal(pullForwardRunOut(e4.run).errors[0].attempt, 1);
+  const itemsAfter = await ws.listActionItemsByTask(standingId);
+  assert.equal(itemsAfter.length, 1);
+
+  return {
+    runs: runs.map(pullForwardRunOut).map((r) => ({
+      run_id: r.run_id, trigger: r.trigger, mode: r.mode,
+      errors: r.errors.map((e) => ({
+        attempt: e.attempt, escalated: e.escalated, retry_at: e.retry_at,
+        has_item: Boolean(e.action_item_id), message: e.message,
+      })),
+    })),
+    standing: { ...taskOut(await ws.getTaskRow(standingId)), id: 'x' },
+    items: items.map((i) => ({
+      status: i.status, headline: i.headline, source: i.source, dedupe_key: i.dedupe_key,
+      context: typeof i.context === 'string' ? JSON.parse(i.context) : i.context,
+    })),
+  };
+}
+
+test('SQLite and Firestore scan error retry/escalation parity', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-pf-err-parity-'));
+  try {
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    await sqlite.createWorkspace({ id: 'ws_err', name: 'Err', slug: 'err', now: '2027-03-01T00:00:00.000Z' });
+    const sqliteWs = sqlite.forWorkspace('ws_err');
+
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+    await firestore.createWorkspace({ id: 'ws_err', name: 'Err', slug: 'err', now: '2027-03-01T00:00:00.000Z' });
+    const fsWs = firestore.forWorkspace('ws_err');
+
+    const a = await runErrorScenario(sqliteWs);
+    const b = await runErrorScenario(fsWs);
+    const normalize = (snap) => ({
+      ...snap,
+      standing: { ...snap.standing, goal_id: 'mode', action_item_id: 'item' },
+      items: snap.items.map((item) => ({
+        ...item,
+        dedupe_key: item.dedupe_key.replace(/goal_[^:]+/, 'goal_x'),
+      })),
+    });
+    assert.deepEqual(normalize(b), normalize(a));
+    await sqlite.close();
+    await firestore.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

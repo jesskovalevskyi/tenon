@@ -4638,7 +4638,12 @@ async function handleScanPullForward(ws, body = {}) {
   const now = body.now ? toIso(body.now, 'now') : nowIso();
   const mode = body.mode === 'report_only' || body.report_only === true ? 'report_only' : 'auto';
   const agent = optionalString(body, 'agent', 300);
-  const result = await ws.scanPullForward({ runId, trigger, now, mode, agent });
+  let simulateError = null;
+  if (body.simulate_error === true) simulateError = 'simulated scan error';
+  else if (typeof body.simulate_error === 'string' && body.simulate_error.trim()) {
+    simulateError = body.simulate_error.trim();
+  }
+  const result = await ws.scanPullForward({ runId, trigger, now, mode, agent, simulateError });
   return { run: pullForwardRunOut(result.run), idempotent: Boolean(result.idempotent) };
 }
 
@@ -4667,9 +4672,13 @@ async function handleVetoPullForward(ws, body = {}) {
   const taskId = requiredString(body, 'task_id', 200);
   const reason = requiredString(body, 'reason', 500);
   const outcome = optionalString(body, 'outcome', 100);
+  const condition = body.condition === undefined ? null : body.condition;
+  const timeoutAt = body.timeout_at ? toIso(body.timeout_at, 'timeout_at') : null;
   const agent = optionalString(body, 'agent', 300);
   const now = body.now ? toIso(body.now, 'now') : nowIso();
-  const result = await ws.vetoPullForward({ runId, taskId, reason, outcome, agent, now });
+  const result = await ws.vetoPullForward({
+    runId, taskId, reason, outcome, condition, timeoutAt, agent, now,
+  });
   return { run: pullForwardRunOut(result.run), veto: result.veto };
 }
 

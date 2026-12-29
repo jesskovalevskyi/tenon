@@ -236,11 +236,16 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
 
   // Veto records on the run + task event.
   const veto = await api('POST', '/api/pull-forward/veto', {
-    run_id: 'checkin-1', task_id: unowned.id, reason: 'needs_input', outcome: 'waiting_on_condition', agent: 'dev-agent',
+    run_id: 'checkin-1', task_id: unowned.id, reason: 'needs_input', outcome: 'waiting_on_condition',
+    condition: 'needs_input', timeout_at: '2027-01-04T12:00:00.000Z', agent: 'dev-agent',
   });
   assert.equal(veto.status, 200, veto.text);
   assert.equal(veto.json.run.vetoes.length, 1);
   assert.equal(veto.json.veto.reason, 'needs_input');
+  const waitingTask = await api('GET', `/api/tasks/${unowned.id}`);
+  assert.equal(waitingTask.json.task.state, 'waiting_on_condition');
+  assert.equal(waitingTask.json.task.condition, 'needs_input');
+  assert.equal(waitingTask.json.task.timeout_at, '2027-01-04T12:00:00.000Z');
 
   // Next candidate must not be another agent's task.
   const pickup2 = await api('POST', '/api/pull-forward/pickup', { agent: 'dev-agent', run_id: 'checkin-1', now: pickNow });
@@ -249,13 +254,37 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
 
   // Candidate cap: 3 candidates per check-in.
   const veto2 = await api('POST', '/api/pull-forward/veto', {
-    run_id: 'checkin-1', task_id: unowned.id, reason: 'still_needs_input', outcome: 'waiting_on_condition', agent: 'dev-agent',
+    run_id: 'checkin-1', task_id: unowned.id, reason: 'still_needs_input', outcome: 'waiting_on_condition',
+    condition: 'still_needs_input', timeout_at: '2027-01-04T18:00:00.000Z', agent: 'dev-agent',
   });
   assert.equal(veto2.status, 200);
   const veto3 = await api('POST', '/api/pull-forward/veto', {
     run_id: 'checkin-1', task_id: unowned.id, reason: 'third', outcome: 'blocked_on_slava', agent: 'dev-agent',
   });
   assert.equal(veto3.status, 200);
+  const blockedTask = await api('GET', `/api/tasks/${unowned.id}`);
+  assert.equal(blockedTask.json.task.state, 'blocked_on_owner');
+  assert.equal(blockedTask.json.action_items.length, 1);
+  assert.equal(blockedTask.json.action_items[0].status, 'open');
+  assert.equal(blockedTask.json.action_items[0].source, 'pull_forward_veto');
+  assert.equal(veto3.json.veto.action_item_id, blockedTask.json.action_items[0].id);
+
+  // Invalid or missing outcome is rejected; waiting_on_condition requires condition + timeout_at.
+  const noOutcome = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'checkin-1', task_id: unowned.id, reason: 'missing', agent: 'dev-agent',
+  });
+  assert.equal(noOutcome.status, 400);
+  assert.equal(noOutcome.json.code, 'invalid_outcome');
+  const badOutcome = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'checkin-1', task_id: unowned.id, reason: 'bad', outcome: 'nonsense', agent: 'dev-agent',
+  });
+  assert.equal(badOutcome.status, 400);
+  const noCondition = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'checkin-1', task_id: unowned.id, reason: 'bad', outcome: 'waiting_on_condition',
+    timeout_at: '2027-01-04T18:00:00.000Z', agent: 'dev-agent',
+  });
+  assert.equal(noCondition.status, 400);
+  assert.equal(noCondition.json.code, 'condition_required');
   const capped = await api('POST', '/api/pull-forward/pickup', { agent: 'dev-agent', run_id: 'checkin-1', now: pickNow });
   assert.equal(capped.status, 409);
   assert.equal(capped.json.code, 'candidate_limit_reached');
@@ -295,4 +324,68 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
   const oldPatch = await api('PATCH', `/api/goals/${modeGoalId}`, { title: 'Nope' });
   assert.equal(oldPatch.status, 409);
   assert.equal(oldPatch.json.code, 'mode_goal_locked');
+});
+
+test('Pull forward scan errors retry hourly 3 times, escalate once, then resume 03:00', async () => {
+  const status0 = await api('GET', '/api/workspace/pull-forward');
+  if (!status0.json.enabled) {
+    const enabled = await api('POST', '/api/workspace/pull-forward/enable', {});
+    assert.equal(enabled.status, 200, enabled.text);
+  }
+  const status = await api('GET', '/api/workspace/pull-forward');
+  const standingId = status.json.standing_task.id;
+
+  const err1 = await api('POST', '/api/pull-forward/scan', {
+    run_id: 'err-1', now: '2027-03-01T03:05:00.000Z', simulate_error: 'boom',
+  });
+  assert.equal(err1.status, 200, err1.text);
+  assert.equal(err1.json.run.errors.length, 1);
+  assert.equal(err1.json.run.errors[0].attempt, 1);
+  assert.equal(err1.json.run.errors[0].escalated, false);
+  assert.equal(err1.json.run.errors[0].retry_at, '2027-03-01T04:05:00.000Z');
+  let standing = await api('GET', `/api/tasks/${standingId}`);
+  assert.equal(standing.json.task.next_check_at, '2027-03-01T04:05:00.000Z');
+
+  const err2 = await api('POST', '/api/pull-forward/scan', {
+    run_id: 'err-2', now: '2027-03-01T04:05:00.000Z', simulate_error: 'boom',
+  });
+  assert.equal(err2.status, 200, err2.text);
+  assert.equal(err2.json.run.errors[0].attempt, 2);
+  assert.equal(err2.json.run.errors[0].escalated, false);
+  assert.equal(err2.json.run.errors[0].retry_at, '2027-03-01T05:05:00.000Z');
+
+  const err3 = await api('POST', '/api/pull-forward/scan', {
+    run_id: 'err-3', now: '2027-03-01T05:05:00.000Z', simulate_error: 'boom',
+  });
+  assert.equal(err3.status, 200, err3.text);
+  assert.equal(err3.json.run.errors[0].attempt, 3);
+  assert.equal(err3.json.run.errors[0].escalated, true);
+  assert.equal(err3.json.run.errors[0].retry_at, '2027-03-02T03:00:00.000Z');
+  assert.ok(err3.json.run.errors[0].action_item_id);
+  standing = await api('GET', `/api/tasks/${standingId}`);
+  assert.equal(standing.json.task.state, 'scheduled');
+  assert.equal(standing.json.task.next_check_at, '2027-03-02T03:00:00.000Z');
+  const openItems = standing.json.action_items.filter((i) => i.status === 'open');
+  assert.equal(openItems.length, 1);
+  assert.equal(openItems[0].headline, 'Pull forward scan failed 3 times');
+  assert.equal(openItems[0].source, 'pull_forward_scan_error');
+  assert.match(openItems[0].question, /boom/);
+  const ctx = JSON.parse(openItems[0].context);
+  assert.equal(ctx.owner, 'owner');
+  assert.equal(ctx.attempts, 3);
+
+  const runs = await api('GET', '/api/pull-forward/runs?limit=100');
+  for (const id of ['err-1', 'err-2', 'err-3']) {
+    assert.ok(runs.json.runs.some((r) => r.run_id === id), `run ${id} retained`);
+  }
+
+  // The streak resets after escalation; a later failure retries again and never duplicates the item.
+  const err4 = await api('POST', '/api/pull-forward/scan', {
+    run_id: 'err-4', now: '2027-03-02T03:05:00.000Z', simulate_error: 'boom',
+  });
+  assert.equal(err4.status, 200, err4.text);
+  assert.equal(err4.json.run.errors[0].attempt, 1);
+  assert.equal(err4.json.run.errors[0].escalated, false);
+  const standingAfter = await api('GET', `/api/tasks/${standingId}`);
+  assert.equal(standingAfter.json.action_items.filter((i) => i.status === 'open').length, 1);
 });

@@ -79,6 +79,27 @@ test('Pull forward mode endpoints work with a hosted API key and workspace isola
   assert.equal(scan.status, 200, scan.text);
   assert.equal(scan.json.run.moved.length, 1);
 
+  const taskId = scan.json.run.moved[0].task_id;
+  const vetoWait = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'hosted-run-1', task_id: taskId, reason: 'needs_input',
+    outcome: 'waiting_on_condition', condition: { text: 'needs_input' },
+    timeout_at: '2027-01-02T00:00:00.000Z', agent: 'dev-agent',
+  }, key.key);
+  assert.equal(vetoWait.status, 200, vetoWait.text);
+  const waiting = await api('GET', `/api/tasks/${taskId}`, undefined, key.key);
+  assert.equal(waiting.json.task.state, 'waiting_on_condition');
+  const badOutcome = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'hosted-run-1', task_id: taskId, reason: 'bad', outcome: 'nonsense', agent: 'dev-agent',
+  }, key.key);
+  assert.equal(badOutcome.status, 400);
+
+  const failed = await api('POST', '/api/pull-forward/scan', {
+    run_id: 'hosted-err-1', now: '2027-03-01T03:05:00.000Z', simulate_error: 'boom',
+  }, key.key);
+  assert.equal(failed.status, 200, failed.text);
+  assert.equal(failed.json.run.errors[0].attempt, 1);
+  assert.equal(failed.json.run.errors[0].retry_at, '2027-03-01T04:05:00.000Z');
+
   const hb = await api('POST', '/api/heartbeat', { tasks_checked: 1, pulled_forward: 1, source: 'dev-agent' }, key.key);
   assert.equal(hb.status, 201, hb.text);
   assert.equal(hb.json.heartbeat.pulled_forward, 1);

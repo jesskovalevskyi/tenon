@@ -87,6 +87,40 @@ test('Pull forward mode API works on TENON_STORE=firestore', async () => {
   assert.equal(runs.status, 200);
   assert.equal(runs.json.runs[0].run_id, 'fs-run-1');
 
+  // Veto path transitions the task and creates one action item for blocked_on_owner.
+  const vetoWait = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'fs-run-1', task_id: task.id, reason: 'needs_input',
+    outcome: 'waiting_on_condition', condition: { text: 'needs_input' },
+    timeout_at: '2027-01-02T00:00:00.000Z', agent: 'dev-agent',
+  });
+  assert.equal(vetoWait.status, 200, vetoWait.text);
+  const waiting = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(waiting.json.task.state, 'waiting_on_condition');
+  assert.equal(waiting.json.task.condition.text, 'needs_input');
+  const vetoBlocked = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'fs-run-1', task_id: task.id, reason: 'needs_decision',
+    outcome: 'blocked_on_owner', agent: 'dev-agent',
+  });
+  assert.equal(vetoBlocked.status, 200, vetoBlocked.text);
+  const blocked = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(blocked.json.task.state, 'blocked_on_owner');
+  assert.equal(blocked.json.action_items.length, 1);
+  assert.equal(blocked.json.action_items[0].source, 'pull_forward_veto');
+  const badOutcome = await api('POST', '/api/pull-forward/veto', {
+    run_id: 'fs-run-1', task_id: task.id, reason: 'bad', outcome: 'nonsense', agent: 'dev-agent',
+  });
+  assert.equal(badOutcome.status, 400);
+
+  // Failed scan is recorded with an hourly retry on the standing task.
+  const failed = await api('POST', '/api/pull-forward/scan', {
+    run_id: 'fs-err-1', now: '2027-03-01T03:05:00.000Z', simulate_error: 'boom',
+  });
+  assert.equal(failed.status, 200, failed.text);
+  assert.equal(failed.json.run.errors[0].attempt, 1);
+  assert.equal(failed.json.run.errors[0].retry_at, '2027-03-01T04:05:00.000Z');
+  const standing = await api('GET', `/api/tasks/${enabled.json.standing_task.id}`);
+  assert.equal(standing.json.task.next_check_at, '2027-03-01T04:05:00.000Z');
+
   const hb = await api('POST', '/api/heartbeat', { tasks_checked: 1, pulled_forward: 1, source: 'dev-agent' });
   assert.equal(hb.status, 201, hb.text);
   assert.equal(hb.json.heartbeat.pulled_forward, 1);
