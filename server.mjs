@@ -1492,10 +1492,10 @@ function movedTasksTableHtml(runs = []) {
 function pullForwardMetricsHtml(runs, state) {
   const metrics = computeMetrics(runs, state && state.metrics);
   return `<div class="pf-metrics">
-    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.tasks_moved))}</span><span class="pf-metric-label">Tasks moved (7d)</span></div>
-    <div class="pf-metric"><span class="pf-metric-n">${esc(formatDurationCompact(metrics.lead_time_seconds))}</span><span class="pf-metric-label">Lead time recovered (7d)</span></div>
-    <div class="pf-metric"><span class="pf-metric-n">${esc(formatPercent(metrics.bounce_rate))}</span><span class="pf-metric-label">Bounce rate (7d)</span></div>
-    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.goals_with_slack))}</span><span class="pf-metric-label">Goals with slack (7d)</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.tasks_moved))}</span><span class="pf-metric-label">Tasks moved</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(formatDurationCompact(metrics.lead_time_seconds))}</span><span class="pf-metric-label">Lead time recovered</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(formatPercent(metrics.bounce_rate))}</span><span class="pf-metric-label">Bounce rate</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.goals_with_slack))}</span><span class="pf-metric-label">Goals with slack</span></div>
   </div>`;
 }
 

@@ -387,10 +387,10 @@ test('locked goal detail: read-only, outcome, next scan, run history, moved task
   assert.match(page.text, /Dec 31 09:00 UTC/);
   assert.match(page.text, /Dec 29 03:00 UTC/);
   assert.match(page.text, /Pulled forward by Pull forward mode at 03:00, was Dec 31, now Dec 29/);
-  assert.match(page.text, /Tasks moved \(7d\)/);
-  assert.match(page.text, /Lead time recovered \(7d\)/);
-  assert.match(page.text, /Bounce rate \(7d\)/);
-  assert.match(page.text, /Goals with slack \(7d\)/);
+  assert.match(page.text, /Tasks moved/);
+  assert.match(page.text, /Lead time recovered/);
+  assert.match(page.text, /Bounce rate/);
+  assert.match(page.text, /Goals with slack/);
   assert.match(page.text, /<span class="pf-metric-n">2<\/span>/);
   assert.match(page.text, /<span class="pf-metric-n">50%<\/span>/);
   assert.match(page.text, /<span class="pf-metric-n">1<\/span><span class="pf-metric-label">Goals with slack/);
