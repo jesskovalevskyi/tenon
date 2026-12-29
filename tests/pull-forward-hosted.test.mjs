@@ -17,6 +17,10 @@ process.env.TENON_GOOGLE_CLIENT_ID = 'test-client-id';
 process.env.TENON_GOOGLE_CLIENT_SECRET = 'test-client-secret';
 process.env.TENON_SESSION_SECRET = 'test-session-secret-0123456789abcdef0123456789abcdef';
 process.env.TENON_PUBLIC_URL = 'http://tenon.test';
+delete process.env.NODE_ENV;
+delete process.env.K_SERVICE;
+delete process.env.TENON_SURFACE;
+process.env.TENON_TEST_HOOKS = '1';
 
 const { server, store } = await import('../server.mjs');
 if (!server.listening) await once(server, 'listening');
@@ -75,7 +79,9 @@ test('Pull forward mode endpoints work with a hosted API key and workspace isola
   assert.equal(locked.json.code, 'mode_goal_locked');
 
   const scanNow = new Date(Date.now() + 60_000).toISOString();
-  const scan = await api('POST', '/api/pull-forward/scan', { run_id: 'hosted-run-1', now: scanNow }, key.key);
+  const scan = await api('POST', '/api/pull-forward/scan', {
+    run_id: 'hosted-run-1', trigger: 'idle_checkin', agent: 'dev-agent', now: scanNow,
+  }, key.key);
   assert.equal(scan.status, 200, scan.text);
   assert.equal(scan.json.run.moved.length, 1);
 

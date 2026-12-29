@@ -170,6 +170,9 @@ if (process.env.K_SERVICE !== undefined) HOSTED_INDICATORS.push('K_SERVICE');
 if (process.env.TENON_SURFACE !== undefined) HOSTED_INDICATORS.push('TENON_SURFACE');
 if (String(process.env.NODE_ENV || '').toLowerCase() === 'production') HOSTED_INDICATORS.push('NODE_ENV=production');
 const DEV_INSECURE = process.env.TENON_DEV_INSECURE === '1';
+// Test-only hooks (deterministic `now`, `simulate_error`, caller-supplied check-in ids).
+// Disabled in production / hosted indicators even if the env var is set.
+const TEST_HOOKS = process.env.TENON_TEST_HOOKS === '1' && HOSTED_INDICATORS.length === 0;
 function isLoopbackHost(host) {
   return host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
 }
@@ -4274,6 +4277,9 @@ async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null } 
   if (TERMINAL_STATES.has(task.state)) {
     throw new HttpError(409, `Cannot add an action item to a task in state ${task.state}`);
   }
+  if (isSystemTask(task)) {
+    throw new HttpError(409, 'System task is locked', undefined, 'system_task_locked');
+  }
   const fields = validateActionItemFields(body);
   const { headline, question, options, kind, links } = fields;
   let dedupeKey = null;
@@ -4635,13 +4641,20 @@ async function handleDisablePullForward(ws, body = {}) {
 async function handleScanPullForward(ws, body = {}) {
   const runId = optionalString(body, 'run_id', 200) || newId('pfr');
   const trigger = optionalString(body, 'trigger', 40) || 'nightly';
-  const now = body.now ? toIso(body.now, 'now') : nowIso();
+  const now = TEST_HOOKS && body.now ? toIso(body.now, 'now') : nowIso();
   const mode = body.mode === 'report_only' || body.report_only === true ? 'report_only' : 'auto';
   const agent = optionalString(body, 'agent', 300);
   let simulateError = null;
-  if (body.simulate_error === true) simulateError = 'simulated scan error';
-  else if (typeof body.simulate_error === 'string' && body.simulate_error.trim()) {
-    simulateError = body.simulate_error.trim();
+  const simulateRequested = body.simulate_error !== undefined
+    && body.simulate_error !== null && body.simulate_error !== false && body.simulate_error !== '';
+  if (simulateRequested) {
+    if (!TEST_HOOKS) {
+      throw new HttpError(400, 'simulate_error is a test-only hook', undefined, 'test_hook_disabled');
+    }
+    if (body.simulate_error === true) simulateError = 'simulated scan error';
+    else if (typeof body.simulate_error === 'string' && body.simulate_error.trim()) {
+      simulateError = body.simulate_error.trim();
+    }
   }
   const result = await ws.scanPullForward({ runId, trigger, now, mode, agent, simulateError });
   return { run: pullForwardRunOut(result.run), idempotent: Boolean(result.idempotent) };
@@ -4656,8 +4669,12 @@ async function handleListPullForwardRuns(ws, url) {
 
 async function handlePickupPullForward(ws, body = {}) {
   const agent = requiredString(body, 'agent', 300);
-  const runId = optionalString(body, 'run_id', 200) || null;
-  const now = body.now ? toIso(body.now, 'now') : nowIso();
+  const now = TEST_HOOKS && body.now ? toIso(body.now, 'now') : nowIso();
+  let runId = optionalString(body, 'run_id', 200) || null;
+  if (!runId && !TEST_HOOKS) {
+    // Server-side check-in identity: one per agent per UTC day.
+    runId = `pf_checkin_${String(now).slice(0, 10)}_${sha256Hex(agent).slice(0, 16)}`;
+  }
   const result = await ws.pickupPullForward({ agent, runId, now });
   return {
     task: taskOut(result.task),
@@ -4675,7 +4692,7 @@ async function handleVetoPullForward(ws, body = {}) {
   const condition = body.condition === undefined ? null : body.condition;
   const timeoutAt = body.timeout_at ? toIso(body.timeout_at, 'timeout_at') : null;
   const agent = optionalString(body, 'agent', 300);
-  const now = body.now ? toIso(body.now, 'now') : nowIso();
+  const now = TEST_HOOKS && body.now ? toIso(body.now, 'now') : nowIso();
   const result = await ws.vetoPullForward({
     runId, taskId, reason, outcome, condition, timeoutAt, agent, now,
   });

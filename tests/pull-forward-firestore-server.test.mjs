@@ -14,6 +14,7 @@ delete process.env.NODE_ENV;
 delete process.env.K_SERVICE;
 delete process.env.TENON_SURFACE;
 process.env.TENON_DEV_INSECURE = '1';
+process.env.TENON_TEST_HOOKS = '1';
 
 const { setFirestoreClientFactory } = await import('../lib/store-firestore.mjs');
 setFirestoreClientFactory(async () => fake);
@@ -76,7 +77,9 @@ test('Pull forward mode API works on TENON_STORE=firestore', async () => {
   assert.equal(locked.json.code, 'mode_goal_locked');
 
   const scanNow = new Date(Date.now() + 60_000).toISOString();
-  const scan = await api('POST', '/api/pull-forward/scan', { run_id: 'fs-run-1', now: scanNow });
+  const scan = await api('POST', '/api/pull-forward/scan', {
+    run_id: 'fs-run-1', trigger: 'idle_checkin', agent: 'dev-agent', now: scanNow,
+  });
   assert.equal(scan.status, 200, scan.text);
   assert.equal(scan.json.run.moved.length, 1);
   assert.equal(scan.json.run.moved[0].task_id, task.id);
