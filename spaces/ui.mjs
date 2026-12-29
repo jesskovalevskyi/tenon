@@ -781,6 +781,25 @@ function productSwitcherHtml() {
   </details>`;
 }
 
+function keysLinksHtml({ ctx = {}, workspace = {} } = {}) {
+  const slug = String(workspace.slug || '');
+  if (!slug || !isAdminRole(workspace.role)) return '';
+  const urls = ctx && typeof ctx.urls === 'object' && ctx.urls ? ctx.urls : {};
+  const tenonBase = String(urls.tenon || 'https://tenon.page').replace(/\/+$/, '');
+  const workforceBase = String(urls.workforce || 'https://crew.tenon.page').replace(/\/+$/, '');
+  const encodedSlug = encodeURIComponent(slug);
+  const tenonKeysHref = `${tenonBase}/w/${encodedSlug}/settings/keys`;
+  const workforceKeysHref = `${workforceBase}/w/${encodedSlug}/keys`;
+  return `<section class="card" id="api-keys-section" aria-labelledby="api-keys-heading">
+    <h2 id="api-keys-heading">API keys</h2>
+    <p class="section-note">API keys are scoped to this workspace and managed in each service. Keys stay in the service that uses them.</p>
+    <div class="form-actions">
+      <a class="btn" id="tenon-keys-link" href="${esc(tenonKeysHref)}">Manage tenon API keys</a>
+      <a class="btn" id="workforce-keys-link" href="${esc(workforceKeysHref)}">Manage Workforce API keys</a>
+    </div>
+  </section>`;
+}
+
 function siteHeaderHtml({ ctx = {}, active = '', workspace = null } = {}) {
   const tabs = [{ id: 'workspaces', href: localHref('/', ctx), label: 'Workspaces' }];
   if (workspace && workspace.slug) {
@@ -1211,7 +1230,8 @@ export function renderWorkspaceOverviewPage({
       <a class="btn" href="${esc(localHref(servicesPath, ctx))}">Service usage details</a>
     </div>
     ${serviceCardsHtml(services)}
-  </section>`;
+  </section>
+  ${keysLinksHtml({ ctx, workspace })}`;
   return shell({ title: name, ctx, active: 'overview', workspace, body, flash });
 }
 
@@ -1449,6 +1469,7 @@ export function renderSettingsPage({
       <a class="btn" href="${esc(localHref('/', ctx))}">Cancel</a>
     </div>
   </form>` : ''}
+  ${keysLinksHtml({ ctx, workspace })}
   ${exportHtml}
   ${lifecycleHtml}
   ${purgeHtml}`;
