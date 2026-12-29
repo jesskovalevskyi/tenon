@@ -63,7 +63,12 @@ import {
   newOidcState,
   newOidcNonce,
 } from './lib/oidc.mjs';
-import { signSpacesServiceToken, safeSpacesReturnPath, verifySpacesToTenonToken } from './lib/spaces-sso.mjs';
+import {
+  signSpacesServiceToken,
+  signTenonToSpacesServiceToken,
+  safeSpacesReturnPath,
+  verifySpacesToTenonToken,
+} from './lib/spaces-sso.mjs';
 import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
   SERVICE_VERSION,
@@ -6481,8 +6486,8 @@ async function handleHostedApi(req, res, url, seg, method) {
 }
 
 async function handleHostedMcp(req, res, method) {
-  const { key, ws, actorOverride } = await authorizeHostedApiRequest(req, res, method, { countWrite: false });
-  await handleMcp(req, res, method, { ws, actorOverride, key });
+  const { key, workspace, ws, actorOverride } = await authorizeHostedApiRequest(req, res, method, { countWrite: false });
+  await handleMcp(req, res, method, { ws, workspace, actorOverride, key });
 }
 
 // --- Spaces -> tenon.page service endpoints (M0.6, service token only) -----
@@ -6777,8 +6782,101 @@ function mcpApiBody(args, actorOverride) {
   return body;
 }
 
+// MCP `import_public_crew`: copy the public crew into the key's workspace.
+// Spaces owns the public-crew copy flow (and the Workforce service key), so the
+// task server signs a short-lived sp3 service token naming the acting user and
+// calls Spaces. Same guards as the UI import: target must not be the reserved
+// public workspace, the actor must be owner/admin, the target must not already
+// have a crew, and the copy is non-destructive with idempotent replay.
+async function handleMcpImportPublicCrew({ workspace, key }) {
+  if (!workspace || !key) {
+    throw new HttpError(403, 'Import requires a workspace API key', undefined, 'forbidden');
+  }
+  const createdBy = typeof key.created_by === 'string' ? key.created_by.trim() : '';
+  let user = null;
+  if (createdBy) {
+    user = createdBy.includes('@')
+      ? await store.getUserByEmail(createdBy)
+      : await store.getUser(createdBy);
+  }
+  if (!user) {
+    throw new HttpError(403, 'Only workspace owners or admins can import a crew', undefined, 'forbidden');
+  }
+  const member = await store.getMembership(workspace.id, user.id);
+  if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+  if (!['owner', 'admin'].includes(String(member.role || '').toLowerCase())) {
+    throw new HttpError(403, 'Only workspace owners or admins can import a crew', undefined, 'forbidden');
+  }
+  const publicWs = await store.resolveWorkspace('public');
+  if ((publicWs && publicWs.id === workspace.id)
+      || String(workspace.slug || '').toLowerCase() === 'public') {
+    throw new HttpError(400, 'Source and target workspaces must differ', undefined, 'same_workspace');
+  }
+  if (workspace.purging_at) {
+    throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+  }
+  if (workspace.archived_at) {
+    throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+  }
+  if (!SPACES_SSO_KEY) {
+    throw new HttpError(503, 'Spaces service is not configured', undefined, 'spaces_unavailable');
+  }
+  const idempotencyKey = `mcp-public-crew-${workspace.id}`;
+  const token = signTenonToSpacesServiceToken({
+    op: 'import_public_crew',
+    actor_user_id: user.id,
+    actor_email: user.email || createdBy,
+    workspace_id: workspace.id,
+  }, SPACES_SSO_KEY);
+  let response;
+  try {
+    response = await fetch(`${SPACES_URL}/api/service/public-crew/import`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'idempotency-key': idempotencyKey,
+      },
+      body: JSON.stringify({ target_workspace_id: workspace.id }),
+      signal: AbortSignal.timeout(20_000),
+    });
+  } catch {
+    throw new HttpError(502, 'Spaces service is unavailable', undefined, 'spaces_unavailable');
+  }
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!response.ok) {
+    const status = response.status >= 400 && response.status < 600 ? response.status : 502;
+    const code = data && data.code;
+    const message = code === 'target_has_org'
+      ? 'Workspace already has a crew; one import per workspace'
+      : (data && data.error) || `Public crew import failed (${response.status})`;
+    throw new HttpError(status, message, data && data.details, code);
+  }
+  if (!data || typeof data !== 'object') {
+    throw new HttpError(502, 'Spaces service returned an invalid response', undefined, 'spaces_unavailable');
+  }
+  const counts = data.counts || {};
+  return {
+    ok: true,
+    workspace: data.workspace || { id: workspace.id, name: workspace.name, slug: workspace.slug },
+    imported: {
+      teams: counts.teams ?? null,
+      positions: counts.positions ?? null,
+      employees: counts.employees ?? null,
+      reporting_edges: counts.reporting_edges ?? null,
+    },
+    counts: data.counts ?? null,
+    summary: data.summary ?? null,
+    org: data.org ?? null,
+    transfer_id: data.transfer_id ?? null,
+    replayed: Boolean(data.replayed),
+  };
+}
+
 // Tools map 1:1 onto the REST core handlers; no business logic lives here.
-function mcpToolHandlers(ws, actorOverride) {
+function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {}) {
   return {
     list_goals: (args) => handleListGoals(ws, mcpQueryUrl({ system: args.system })),
     get_goal: (args) => handleGetGoal(ws, args.id),
@@ -6844,10 +6942,11 @@ function mcpToolHandlers(ws, actorOverride) {
       type: args.type,
       limit: args.limit,
     })),
+    import_public_crew: () => handleMcpImportPublicCrew({ workspace, key }),
   };
 }
 
-async function handleMcp(req, res, method, { ws, actorOverride = null, key = null }) {
+async function handleMcp(req, res, method, { ws, workspace = null, actorOverride = null, key = null }) {
   if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
   checkSameOrigin(req);
   requireJsonContentType(req);
@@ -6868,7 +6967,7 @@ async function handleMcp(req, res, method, { ws, actorOverride = null, key = nul
     req,
     res,
     parsedBody: body,
-    handlers: mcpToolHandlers(ws, actorOverride),
+    handlers: mcpToolHandlers(ws, actorOverride, { workspace, key }),
     serverInfo: { name: 'tenon', version: SERVICE_VERSION },
   });
 }
@@ -7252,7 +7351,7 @@ const server = http.createServer(async (req, res) => {
 
     if (seg.length === 1 && seg[0] === 'mcp') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
-      await handleMcp(req, res, method, { ws, actorOverride: null, key: null });
+      await handleMcp(req, res, method, { ws, workspace, actorOverride: null, key: null });
       return;
     }
 

@@ -77,8 +77,14 @@ Tools map 1:1 onto the REST handlers:
 | `drop_action_item` | `POST /api/action-items/:id/drop` |
 | `post_heartbeat` | `POST /api/heartbeat` |
 | `list_events` | `GET /api/events` |
+| `import_public_crew` | — (copies the public crew into this workspace; same flow as the Spaces import) |
 
 Use MCP for interactive agents. The REST API below is still supported for cron heartbeats and existing agents.
+
+To import the public crew, tell the agent **"Import the public crew into my workspace."** It calls
+`import_public_crew` with no arguments and returns the workspace plus the created counts (teams,
+positions, employees, reporting edges). One import per workspace; the key must be minted by a
+workspace owner or admin.
 
 ## 2. Get an API key
 

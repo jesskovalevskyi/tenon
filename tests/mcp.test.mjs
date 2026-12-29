@@ -133,7 +133,7 @@ function payloadOf(result) {
 const TOOL_NAMES = [
   'list_goals', 'get_goal', 'create_goal', 'patch_goal', 'list_tasks', 'get_task', 'create_task', 'patch_task',
   'transition_task', 'list_queue', 'create_action_item', 'answer_action_item',
-  'defer_action_item', 'drop_action_item', 'post_heartbeat', 'list_events',
+  'defer_action_item', 'drop_action_item', 'post_heartbeat', 'list_events', 'import_public_crew',
 ];
 
 test('POST /mcp requires a workspace bearer key and GET is 405', async () => {
@@ -173,6 +173,29 @@ test('initialize and tools/list work over Streamable HTTP', async () => {
     assert.equal(tool.inputSchema.type, 'object');
     assert.ok(tool.description);
   }
+});
+
+test('skill.md documents the public crew import prompt and MCP tool', async () => {
+  const res = await http('GET', '/skill.md');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') || '', /text\/markdown/);
+  assert.match(res.text, /Import the public crew/);
+  assert.match(res.text, /Import the public crew into my workspace\./);
+  assert.match(res.text, /import_public_crew/);
+});
+
+test('import_public_crew requires a key minted by a workspace member', async () => {
+  const orphanGen = generateApiKey();
+  await store.createApiKey({
+    id: 'key_orphan', workspaceId: 'ws_acme', keyHash: orphanGen.keyHash,
+    prefix: orphanGen.prefix, label: 'orphan', createdBy: 'nobody@example.com', now: T0,
+  });
+  const res = await callTool(orphanGen.key, 11, 'import_public_crew');
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.result.isError, true);
+  const payload = payloadOf(res.json.result);
+  assert.equal(payload.status, 403);
+  assert.equal(payload.code, 'forbidden');
 });
 
 test('tools/call reads workspace-scoped data and cross-workspace ids return 404', async () => {
