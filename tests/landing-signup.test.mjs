@@ -59,7 +59,7 @@ function cookiePairFrom(res) {
 function assertProductSwitcher(html, label) {
   const menu = /<details class="product-menu">\s*<summary class="product-toggle">Products<\/summary>[\s\S]*?<\/details>/.exec(html);
   assert.ok(menu, `${label}: product switcher`);
-  assert.match(menu[0], /<a href="https:\/\/tenon\.page" aria-current="page">Tenon<\/a>/);
+  assert.match(menu[0], /<a href="https:\/\/tasks\.tenon\.page" aria-current="page">Tasks<\/a>/);
   assert.match(menu[0], /<a href="https:\/\/context4\.tenon\.page">Context4<\/a>/);
   assert.match(menu[0], /<a href="https:\/\/crew\.tenon\.page">Tenon Crew<\/a>/);
 }
