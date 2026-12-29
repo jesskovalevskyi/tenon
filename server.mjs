@@ -664,6 +664,14 @@ const PAGE_CSS = `
   .misc-note { font-size: .85rem; color: #6b7280; margin: 4px 0 12px; }
   .goal-card .goal-title::after { content: ""; position: absolute; inset: 0; border-radius: 12px; }
   .goal-card .goal-title:focus-visible::after { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+  details.goal-closed, details.goal-edit { margin: 8px 0 12px; }
+  details.goal-closed > summary, details.goal-edit > summary { cursor: pointer; font-size: .9rem; font-weight: 600; color: #374151; margin: 0; padding: 4px 0; }
+  details.goal-closed[open] > summary { margin-bottom: 8px; }
+  details.goal-edit { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 8px 14px; }
+  details.goal-edit[open] > summary { margin-bottom: 8px; }
+  .goal-state-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0; }
+  .goal-state-controls .goal-state-form { margin: 0; }
+  .goal-state-controls .btn { min-height: 44px; }
   .chooser-list { list-style: none; padding: 0; margin: 0; }
   .chooser-row { position: relative; margin: 8px 0; }
   .chooser-link { display: block; padding: 10px 12px; border-radius: 8px; color: inherit; text-decoration: none; }
@@ -1050,7 +1058,7 @@ const PAGE_CSS = `
   }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'priority_updated']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'goal_updated', 'goal_done', 'goal_dropped', 'goal_paused', 'goal_resumed', 'priority_updated']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -1141,6 +1149,16 @@ async function flashHtml(ws, url) {
     message = 'Context4 context removed.';
   } else if (code === 'goal_created') {
     message = 'Goal created';
+  } else if (code === 'goal_updated') {
+    message = 'Goal updated';
+  } else if (code === 'goal_done') {
+    message = 'Goal marked done';
+  } else if (code === 'goal_dropped') {
+    message = 'Goal dropped';
+  } else if (code === 'goal_paused') {
+    message = 'Goal paused';
+  } else if (code === 'goal_resumed') {
+    message = 'Goal resumed';
   } else if (code === 'priority_updated') {
     message = 'Priority updated';
   } else {
@@ -1878,10 +1896,14 @@ async function renderPage(ws, url, ctx = {}) {
   const queue = await ws.queueRows({ filter: 'all' });
   const flash = await flashHtml(ws, url);
   const allGoalRows = await ws.listGoals();
-  const goalRows = allGoalRows.filter((row) => row.state === 'active');
+  const goalRows = allGoalRows.filter((row) => row.state === 'active' || row.state === 'paused');
+  const closedGoalRows = allGoalRows.filter((row) => row.state === 'done' || row.state === 'dropped');
   const goals = [];
   for (const row of goalRows) goals.push(await goalWithRollup(ws, row));
   goals.sort(compareGoalOrder);
+  const closedGoals = [];
+  for (const row of closedGoalRows) closedGoals.push(await goalWithRollup(ws, row));
+  closedGoals.sort(compareGoalOrder);
   const tasks = (await ws.listAllTasksOrdered()).slice().sort(compareTaskOrder);
   const keys = ctx.workspace ? await store.listApiKeys(ctx.workspace.id) : [];
   // Any real goal (including paused/done) means the workspace is past first run.
@@ -1892,21 +1914,20 @@ async function renderPage(ws, url, ctx = {}) {
 
   const banner = heartbeatBanner(hb);
 
-  const goalsHtml = goals.length
-    ? goals.map((g) => {
-        const blockedItems = g.blocked.length
-          ? `<ul class="goal-blocked">${g.blocked.map((item) => {
-              const due = item.needs_by
-                ? `<span class="goal-due ${item.overdue ? 'overdue' : ''}">needs by ${esc(fmtTime(item.needs_by))}</span>`
-                : '<span class="goal-due">no deadline</span>';
-              if (item.parent_title) {
-                const href = `${base}/goals/${encodeURIComponent(g.id)}#progress-task-${encodeURIComponent(item.task_id)}`;
-                return `<li><a class="goal-blocked-headline goal-blocked-child" href="${href}">${esc(item.parent_title)} &gt; ${esc(item.task_title || item.task_id)}</a> ${due}</li>`;
-              }
-              return `<li><a class="goal-blocked-headline" href="${base}/decisions#item-${esc(item.id)}">${esc(item.headline)}</a> ${due}</li>`;
-            }).join('')}</ul>`
-          : '<div class="meta">Nothing blocked on owner.</div>';
-        return `<div class="card goal-card" id="goal-${esc(g.id)}">
+  const renderGoalCard = (g) => {
+    const blockedItems = g.blocked.length
+      ? `<ul class="goal-blocked">${g.blocked.map((item) => {
+          const due = item.needs_by
+            ? `<span class="goal-due ${item.overdue ? 'overdue' : ''}">needs by ${esc(fmtTime(item.needs_by))}</span>`
+            : '<span class="goal-due">no deadline</span>';
+          if (item.parent_title) {
+            const href = `${base}/goals/${encodeURIComponent(g.id)}#progress-task-${encodeURIComponent(item.task_id)}`;
+            return `<li><a class="goal-blocked-headline goal-blocked-child" href="${href}">${esc(item.parent_title)} &gt; ${esc(item.task_title || item.task_id)}</a> ${due}</li>`;
+          }
+          return `<li><a class="goal-blocked-headline" href="${base}/decisions#item-${esc(item.id)}">${esc(item.headline)}</a> ${due}</li>`;
+        }).join('')}</ul>`
+      : '<div class="meta">Nothing blocked on owner.</div>';
+    return `<div class="card goal-card" id="goal-${esc(g.id)}">
           <div class="row">
             <a class="goal-title" href="${base}/goals/${encodeURIComponent(g.id)}">${esc(g.title)}</a>
             ${g.is_misc ? '<span class="goal-note">One-off</span>' : ''}
@@ -1921,8 +1942,15 @@ async function renderPage(ws, url, ctx = {}) {
           <div class="progress">${progressLine(g.counts)}</div>
           ${blockedItems}
         </div>`;
-      }).join('')
+  };
+  const goalsHtml = goals.length
+    ? goals.map(renderGoalCard).join('')
     : `<div class="empty">No goals yet. Your agent creates them, or <a href="${base}/goals/new">create a new goal</a>.</div>`;
+  const closedGoalsHtml = closedGoals.length
+    ? `<details class="goal-closed"><summary>Done & dropped (${closedGoals.length})</summary>
+  ${closedGoals.map(renderGoalCard).join('\n  ')}
+</details>`
+    : '';
 
   const setupHtml = isFirstRun
     ? firstRunSetupHtml(base, { hosted: Boolean(ctx.hosted), hasKey: keys.length > 0, agentsDocUrl, docOrigin })
@@ -1930,7 +1958,8 @@ async function renderPage(ws, url, ctx = {}) {
   const goalsBlockHtml = isFirstRun
     ? setupHtml
     : `<h2>Active goals <span class="count">${goals.length}</span></h2>
-  ${goalsHtml}`;
+  ${goalsHtml}
+  ${closedGoalsHtml}`;
 
   const tasksHtml = tasks.length
     ? tasks.map((t) => {
@@ -2425,6 +2454,38 @@ function contextBlockHtml(goal, ctx, opts = {}) {
 async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const base = ctx.base || '';
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)) };
+  const editValues = opts.editValues || {
+    title: goal.title ?? '',
+    outcome: goal.outcome ?? '',
+    target_date: goal.target_date ?? '',
+    owner_agent: goal.owner_agent ?? '',
+    next_steps: goal.next_steps_source === 'explicit'
+      ? (goal.next_steps_effective ?? '')
+      : (goal.next_steps ?? ''),
+  };
+  const editErrors = opts.editErrors || {};
+  const editFieldValue = (name) => esc(editValues[name] === undefined || editValues[name] === null ? '' : String(editValues[name]));
+  const editErrFor = (name) => editErrors[name] || null;
+  const editInvalid = (name) => (editErrFor(name) ? ' aria-invalid="true"' : '');
+  const editDescribedBy = (name, hintId) => {
+    const ids = [];
+    if (editErrFor(name)) ids.push(`goal-${name}-error`);
+    if (hintId) ids.push(hintId);
+    return ids.length ? ` aria-describedby="${ids.join(' ')}"` : '';
+  };
+  const editErrorHtml = (name) => (editErrFor(name)
+    ? `\n        <span class="field-error" id="goal-${name}-error">${esc(editErrFor(name))}</span>`
+    : '');
+  const editErrorKeys = Object.keys(editErrors).filter((name) => editErrors[name]);
+  const editSummaryHtml = editErrorKeys.length
+    ? `\n  <div class="form-error-summary" role="alert">
+    <strong>Fix ${editErrorKeys.length === 1 ? 'this field' : 'these fields'} to update the goal:</strong>
+    <ul>${editErrorKeys.map((name) => {
+      const msg = esc(editErrors[name]);
+      return name === '_form' ? `<li>${msg}</li>` : `<li><a href="#goal-${esc(name)}">${msg}</a></li>`;
+    }).join('')}</ul>
+  </div>`
+    : '';
   const counts = await ws.goalCounts(goal.id);
   const closed = await ws.goalClosedItems(goal.id);
   const inlineItems = await ws.goalInlineItems(goal.id);
@@ -2658,6 +2719,63 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       </details>`
     : '';
   const addTaskForm = renderGoalTaskForm(goal, allTasks, ctx, opts.values || {});
+  const goalStateForms = [];
+  if (goal.state === 'active' || goal.state === 'paused') {
+    goalStateForms.push(`<form method="post" action="${base}/ui/goals/${encodeURIComponent(goal.id)}/state" class="goal-state-form" onsubmit="return confirm('Mark this goal as done?')">
+      ${hiddenCsrf(ctx)}
+      <input type="hidden" name="state" value="done">
+      <button type="submit" class="btn">Mark done</button>
+    </form>`);
+    goalStateForms.push(`<form method="post" action="${base}/ui/goals/${encodeURIComponent(goal.id)}/state" class="goal-state-form" onsubmit="return confirm('Drop this goal?')">
+      ${hiddenCsrf(ctx)}
+      <input type="hidden" name="state" value="dropped">
+      <button type="submit" class="btn danger">Drop</button>
+    </form>`);
+  }
+  if (goal.state === 'active') {
+    goalStateForms.push(`<form method="post" action="${base}/ui/goals/${encodeURIComponent(goal.id)}/state" class="goal-state-form">
+      ${hiddenCsrf(ctx)}
+      <input type="hidden" name="state" value="paused">
+      <button type="submit" class="btn">Pause</button>
+    </form>`);
+  } else if (goal.state === 'paused') {
+    goalStateForms.push(`<form method="post" action="${base}/ui/goals/${encodeURIComponent(goal.id)}/state" class="goal-state-form">
+      ${hiddenCsrf(ctx)}
+      <input type="hidden" name="state" value="active">
+      <button type="submit" class="btn">Resume</button>
+    </form>`);
+  }
+  const goalStateHtml = goalStateForms.length
+    ? `<div class="goal-state-controls">${goalStateForms.join('\n      ')}</div>`
+    : '';
+  const goalEditHtml = `<details class="goal-edit"${editErrorKeys.length ? ' open' : ''}><summary>Edit goal</summary>
+    ${editSummaryHtml}
+    <form method="post" action="${base}/ui/goals/${encodeURIComponent(goal.id)}/edit" class="add-task-form">
+      ${hiddenCsrf(ctx)}
+      <div class="form-grid">
+        <label class="field field-wide">Title
+          <input type="text" id="goal-title" name="title" required maxlength="300" value="${editFieldValue('title')}"${editInvalid('title')}${editDescribedBy('title')}>${editErrorHtml('title')}
+        </label>
+        <label class="field field-wide">Outcome
+          <textarea id="goal-outcome" name="outcome" required maxlength="4000" rows="4"${editInvalid('outcome')}${editDescribedBy('outcome')}>${editFieldValue('outcome')}</textarea>${editErrorHtml('outcome')}
+        </label>
+        <label class="field">Target date (optional)
+          <input type="date" id="goal-target_date" name="target_date" value="${editFieldValue('target_date')}"${editInvalid('target_date')}${editDescribedBy('target_date')}>${editErrorHtml('target_date')}
+        </label>
+        <label class="field">Owner agent (optional)
+          <input type="text" id="goal-owner_agent" name="owner_agent" maxlength="300" placeholder="developer" value="${editFieldValue('owner_agent')}"${editInvalid('owner_agent')}${editDescribedBy('owner_agent')}>${editErrorHtml('owner_agent')}
+        </label>
+        <label class="field field-wide">Next steps (optional)
+          <textarea id="goal-next_steps" name="next_steps" maxlength="240" rows="2"${editInvalid('next_steps')}${editDescribedBy('next_steps', 'goal-next_steps-hint')}>${editFieldValue('next_steps')}</textarea>
+          <span class="field-hint" id="goal-next_steps-hint">240 characters max</span>${editErrorHtml('next_steps')}
+        </label>
+      </div>
+      <div class="form-actions">
+        <button type="submit" class="btn primary">Save</button>
+        <a class="btn" href="${base}/goals/${encodeURIComponent(goal.id)}">Cancel</a>
+      </div>
+    </form>
+  </details>`;
 
   return `<!doctype html>
 <html lang="en">
@@ -2687,12 +2805,14 @@ ${ANALYTICS_BODY_HTML}
       ${priorityBadge(goal.priority)}
       ${priorityFormHtml({ kind: 'goal', id: goal.id, priority: goal.priority, returnPath, ctx, label: `Priority for ${goal.title}` })}
     </div>
+    ${goalStateHtml}
     ${goal.outcome ? `<p class="outcome">${linkify(goal.outcome)}</p>` : ''}
     ${goal.status_note ? `<p class="status-note">${linkify(goal.status_note)}</p>` : '<p class="meta">No status note yet.</p>'}
     ${nextStepsHtml(goal)}
     <div class="progress">${progressLine(counts)}</div>
     ${contextBlockHtml(goal, ctx, opts)}
   </div>
+  ${goalEditHtml}
 
   ${addTaskForm}
   ${inProgressSection}
@@ -2736,6 +2856,10 @@ function validateNewGoalForm(form = {}) {
   const nextSteps = values.next_steps.replace(/\r\n?/g, '\n').trim();
   if (nextSteps.length > 240) errors.next_steps = 'Next steps must be 240 characters or fewer';
   return { values, errors };
+}
+
+function validateGoalEditForm(form = {}) {
+  return validateNewGoalForm(form);
 }
 
 async function renderNewGoalPage(ws, url, ctx = {}, opts = {}) {
@@ -5574,6 +5698,58 @@ async function handleGoalContextForm(res, form, row, ws, ctx, url, { actor = 'ow
   }
 }
 
+const GOAL_STATE_FLASH = {
+  done: 'goal_done',
+  dropped: 'goal_dropped',
+  paused: 'goal_paused',
+  active: 'goal_resumed',
+};
+
+async function handleGoalStateForm(res, form, row, ws, ctx, { actor = 'owner', base = '' } = {}) {
+  const state = typeof form.state === 'string' ? form.state : '';
+  const backLink = `${base}/goals/${encodeURIComponent(row.id)}`;
+  if (!GOAL_STATES.includes(state)) {
+    const html = renderMessagePage('Bad request', `state must be one of: ${GOAL_STATES.join(', ')}`, {
+      link: backLink,
+      linkLabel: 'Back to goal',
+    });
+    sendHtml(res, 400, html);
+    return;
+  }
+  try {
+    await handlePatchGoal(ws, row.id, { state, actor });
+  } catch (err) {
+    if (err instanceof HttpError && (err.status === 400 || err.status === 404)) {
+      const title = err.status === 404 ? 'Not found' : 'Bad request';
+      const html = renderMessagePage(title, err.message, { link: backLink, linkLabel: 'Back to goal' });
+      sendHtml(res, err.status, html);
+      return;
+    }
+    throw err;
+  }
+  sendRedirect(res, `${backLink}?flash=${GOAL_STATE_FLASH[state]}`, 303);
+}
+
+async function handleGoalEditForm(res, form, row, ws, ctx, url, { actor = 'owner', base = '' } = {}) {
+  const { values, errors } = validateGoalEditForm(form);
+  if (Object.keys(errors).length) {
+    const html = await renderGoalPage(ws, row, url, ctx, { editValues: values, editErrors: errors });
+    sendHtml(res, 400, html);
+    return;
+  }
+  try {
+    await handlePatchGoal(ws, row.id, { ...values, actor });
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 400) {
+      const html = await renderGoalPage(ws, row, url, ctx, { editValues: values, editErrors: { _form: err.message } });
+      sendHtml(res, 400, html);
+      return;
+    }
+    throw err;
+  }
+  sendRedirect(res, `${base}/goals/${encodeURIComponent(row.id)}?flash=goal_updated`, 303);
+}
+
 async function handlePriorityForm(res, form, kind, id, ws, ctx, { actor = 'owner', base = '', hosted = false } = {}) {
   const fallback = kind === 'goal' ? `${base}/goals/${encodeURIComponent(id)}` : `${base}/`;
   const returnPath = hosted
@@ -5843,6 +6019,27 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       actor,
       hosted: true,
     });
+    return;
+  }
+
+  // Goal state change / edit: POST /w/:slug/ui/goals/:id/{state,edit}
+  if (seg[2] === 'ui' && seg[3] === 'goals' && seg.length === 6 && (seg[5] === 'state' || seg[5] === 'edit')) {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const row = await ws.getGoalRow(seg[4]);
+    if (!row) {
+      sendHtml(res, 404, renderMessagePage('Not found', `No goal with id "${seg[4]}".`, { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (seg[5] === 'state') {
+      await handleGoalStateForm(res, form, row, ws, ctx, { actor, base });
+    } else {
+      await handleGoalEditForm(res, form, row, ws, ctx, url, { actor, base });
+    }
     return;
   }
 
@@ -6991,6 +7188,22 @@ const server = http.createServer(async (req, res) => {
           actor: 'owner',
           hosted: false,
         });
+        return;
+      }
+      if (seg.length === 4 && seg[1] === 'goals' && (seg[3] === 'state' || seg[3] === 'edit')) {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        checkSameOrigin(req);
+        const form = await readFormBody(req);
+        const row = await ws.getGoalRow(seg[2]);
+        if (!row) {
+          sendHtml(res, 404, renderNotFoundPage(`No goal with id "${seg[2]}".`));
+          return;
+        }
+        if (seg[3] === 'state') {
+          await handleGoalStateForm(res, form, row, ws, {}, { actor: 'owner', base: '' });
+        } else {
+          await handleGoalEditForm(res, form, row, ws, {}, url, { actor: 'owner', base: '' });
+        }
         return;
       }
       if (seg.length === 4 && seg[1] === 'tasks' && seg[3] === 'bump') {
