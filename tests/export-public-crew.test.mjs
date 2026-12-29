@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   PUBLIC_MODEL_LABEL,
-  parseRoleBriefs,
+  scrubInstructions,
   buildSanitizedCrew,
   assertNoInternalLeaks,
 } from '../scripts/export-public-crew.mjs';
@@ -24,13 +24,14 @@ function rawFixture() {
       {
         id: 'emp_lead', display_name: 'Lead', title: 'Lead', role_key: 'lead', team_id: 'team_a',
         position_id: 'pos_lead', agent_handle: 'lead', state: 'active', reports_to_employee_id: null,
-        program: 'openclaw', model: 'm1', tools: [], instructions: 'INTERNAL SECRET slava@example.com',
+        program: 'openclaw', model: 'm1', tools: [],
+        instructions: 'Slava leads this crew. Mail slava@example.com. Everything else stays as written.',
         runtime: { token: 'wfe_secret' }, context_ref: 'private-project', created_by: 'upload-org',
       },
       {
         id: 'emp_member', display_name: 'Member', title: 'Member', role_key: 'member', team_id: 'team_b',
         position_id: 'pos_member', agent_handle: 'member', state: 'active', reports_to_employee_id: 'emp_lead',
-        program: 'openclaw', model: 'm1', tools: ['shell'], instructions: 'INTERNAL',
+        program: 'openclaw', model: 'm1', tools: ['shell'], instructions: 'A clean prompt that must not change.',
       },
       { id: 'emp_gone', display_name: 'Gone', title: 'Gone', role_key: 'gone', team_id: 'team_b', state: 'terminated' },
     ],
@@ -41,16 +42,74 @@ function rawFixture() {
   };
 }
 
-test('parseRoleBriefs maps role_key to the brief body', () => {
-  const briefs = parseRoleBriefs(`# pack\n\n## 1. Lead — Lead (\`lead\`, Alpha)\n\nLead brief.\n\n---\n\n## 2. Member — Member (\`member\`, Beta)\n\nMember brief.\n`);
-  assert.equal(briefs.get('lead'), 'Lead brief.');
-  assert.equal(briefs.get('member'), 'Member brief.');
-  assert.equal(briefs.size, 2);
+test('scrubInstructions replaces the operator name with USER and keeps the rest', () => {
+  const input = 'Slava runs this crew. Slava\'s directives win. Everything else stays as written.';
+  assert.equal(
+    scrubInstructions(input),
+    'USER runs this crew. USER\'s directives win. Everything else stays as written.',
+  );
 });
 
-test('buildSanitizedCrew keeps roster and replaces internal instructions', () => {
-  const briefs = new Map([['lead', 'Sanitized lead brief.'], ['member', 'Sanitized member brief.']]);
-  const payload = buildSanitizedCrew(rawFixture(), { briefs, exportedAt: NOW });
+test('scrubInstructions replaces real and placeholder emails with user@example.com', () => {
+  const input = 'Mail jess@kovalevskyi.com or use [redacted-email]. Keep the rest.';
+  assert.equal(
+    scrubInstructions(input),
+    'Mail user@example.com or use user@example.com. Keep the rest.',
+  );
+});
+
+test('scrubInstructions removes family and personal-life references without touching the program', () => {
+  const input = [
+    '# AGENTS.md',
+    '',
+    '## Privacy on outbound messages (hard rule)',
+    '',
+    '**Slava\'s personal life never leaves this machine.** Family, interviews and friends stay private.',
+    '',
+    '## Memory hygiene',
+    '',
+    'Keep notes concise.',
+  ].join('\n');
+  const out = scrubInstructions(input);
+  assert.ok(!/personal life|family|interviews|friends/i.test(out));
+  assert.match(out, /## Memory hygiene/);
+  assert.match(out, /Keep notes concise\./);
+
+  const persona = [
+    '- **Facebook Page:** https://www.facebook.com/123 (@JessicaFox)',
+    '- **First light:** March 2026, via Telegram direct message',
+    '- **Role:** USER\'s assistant',
+    '- **`legacy/workspace-ivanna/**` is off-limits** — another principal\'s private assistant.',
+    '- **Old infrastructure** (jess-playground, Graphiti, wiki, old Facebook page) is legacy.',
+  ].join('\n');
+  const scrubbed = scrubInstructions(persona);
+  assert.ok(!/facebook|telegram|ivanna/i.test(scrubbed));
+  assert.match(scrubbed, /- \*\*Role:\*\* USER's assistant/);
+  assert.match(scrubbed, /\(jess-playground, Graphiti, wiki\) is legacy/);
+});
+
+test('scrubInstructions removes private hosts and secret-store references', () => {
+  const input = [
+    '- UI https://tenon.page (run URL https://tenon-ui-abc.us-west1.run.app)',
+    '- API https://tenon-api-abc.us-west1.run.app/health',
+    'GOG_KEYRING_PASSWORD="$(cat [openclaw-path])"',
+    'skills/github-private/scripts/gh.sh',
+  ].join('\n');
+  const out = scrubInstructions(input);
+  assert.ok(!/run\.app|keyring|github-private/i.test(out));
+  assert.match(out, /https:\/\/tenon\.page/);
+  assert.match(out, /https:\/\/api\.tenon\.page\/health/);
+  assert.match(out, /\[secret-ref\]/);
+  assert.match(out, /skills\/\[private-github\]\/scripts\/gh\.sh/);
+});
+
+test('scrubInstructions leaves a clean prompt byte-for-byte unchanged', () => {
+  const clean = '# AGENTS.md\n\n## Scope\n\nYou own a cited brief. Do not publish or decide.\n\n- Read the brief first.\n';
+  assert.equal(scrubInstructions(clean), clean);
+});
+
+test('buildSanitizedCrew carries real instructions through the scrub', () => {
+  const payload = buildSanitizedCrew(rawFixture(), { exportedAt: NOW });
 
   assert.equal(payload.teams.length, 2);
   assert.equal(payload.positions.length, 2);
@@ -59,7 +118,10 @@ test('buildSanitizedCrew keeps roster and replaces internal instructions', () =>
   assert.equal(payload.reporting_edges[0].effective_from, '2026-12-27T00:00:00.000Z', 'uses the active edge');
 
   const lead = payload.employees.find((e) => e.id === 'emp_lead');
-  assert.equal(lead.instructions, 'Sanitized lead brief.');
+  assert.equal(lead.instructions, 'USER leads this crew. Mail user@example.com. Everything else stays as written.');
+  const member = payload.employees.find((e) => e.id === 'emp_member');
+  assert.equal(member.instructions, 'A clean prompt that must not change.');
+
   // F6: export bookkeeping fields are stripped from the seed artifact.
   for (const field of [
     'budget_monthly_usd', 'budget_used_usd', 'context_ref', 'runtime',
@@ -75,7 +137,6 @@ test('buildSanitizedCrew keeps roster and replaces internal instructions', () =>
   assert.equal(lead.state, 'active');
   assert.equal(lead.reported_state, null);
   assert.equal(lead.sync_state, 'pending');
-  assert.ok(!JSON.stringify(payload).includes('INTERNAL'));
   assert.ok(!JSON.stringify(payload).includes('wfe_secret'));
   assert.ok(!JSON.stringify(payload).includes('private-project'));
 
@@ -83,18 +144,28 @@ test('buildSanitizedCrew keeps roster and replaces internal instructions', () =>
   assert.doesNotThrow(() => validateImportPayload(payload));
 });
 
-test('buildSanitizedCrew fails when a role has no sanitized brief', () => {
-  const briefs = new Map([['lead', 'Only lead.']]);
-  assert.throws(() => buildSanitizedCrew(rawFixture(), { briefs, exportedAt: NOW }), /Missing sanitized role brief/);
+test('buildSanitizedCrew fails when a role has no instructions', () => {
+  const raw = rawFixture();
+  raw.employees[0].instructions = '';
+  assert.throws(() => buildSanitizedCrew(raw, { exportedAt: NOW }), /Missing instructions/);
 });
 
-test('assertNoInternalLeaks rejects personal data and secrets', () => {
-  assert.throws(() => assertNoInternalLeaks({ name: 'Slava' }), /internal denylist/);
-  assert.throws(() => assertNoInternalLeaks({ contact: 'a@b.co' }), /email address/);
+test('assertNoInternalLeaks rejects personal data, secrets and private hosts', () => {
+  assert.throws(() => assertNoInternalLeaks({ name: 'Slava' }), /denylist/);
+  assert.throws(() => assertNoInternalLeaks({ note: 'family' }), /denylist/);
+  assert.throws(() => assertNoInternalLeaks({ contact: 'a@b.co' }), /denylist/);
   assert.throws(() => assertNoInternalLeaks({ path: '/home/node/x' }), /denylist/);
-  assert.throws(() => assertNoInternalLeaks({ model: 'spark-cluster/DeepSeek' }), /internal denylist/);
-  assert.throws(() => assertNoInternalLeaks({ host: 'https://tenon-api-xyz.run.app' }), /internal denylist/);
-  assert.throws(() => assertNoInternalLeaks({ name: 'Context4' }), /internal denylist/);
-  assert.throws(() => assertNoInternalLeaks({ company: 'Alpaca' }), /internal denylist/);
-  assert.doesNotThrow(() => assertNoInternalLeaks({ name: 'Tenon Crew', instructions: 'A generic brief.' }));
+  assert.throws(() => assertNoInternalLeaks({ model: 'spark-cluster/DeepSeek' }), /denylist/);
+  assert.throws(() => assertNoInternalLeaks({ host: 'https://tenon-api-xyz.run.app' }), /denylist/);
+  assert.throws(() => assertNoInternalLeaks({ name: 'Context4' }), /denylist/);
+  assert.throws(() => assertNoInternalLeaks({ company: 'Alpaca' }), /denylist/);
+  assert.throws(() => assertNoInternalLeaks({ project: 'gen-lang-client-0666974601' }), /denylist/);
+  assert.throws(() => assertNoInternalLeaks({ token: 'ghp_abcdefghijklmnop' }), /denylist/);
+});
+
+test('assertNoInternalLeaks allows the public product and the placeholder email', () => {
+  assert.doesNotThrow(() => assertNoInternalLeaks({
+    name: 'Tenon Crew',
+    instructions: 'USER runs Tenon at https://tenon.page. Mail user@example.com. Deploy with gcloud.',
+  }));
 });

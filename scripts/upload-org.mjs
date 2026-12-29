@@ -27,6 +27,7 @@ import {
   buildPublicOrg,
   redactRecord,
   assertPublicPayloadClean,
+  assertPublicCrewPayloadClean,
   validatePublicSlug,
   publicOrgUrl,
 } from '../lib/workforce-public.mjs';
@@ -67,7 +68,7 @@ export const TEAM_DEFS = [
   },
 ];
 
-const BOOLEAN_FLAGS = new Set(['fromOpenclaw', 'dryRun', 'help']);
+const BOOLEAN_FLAGS = new Set(['fromOpenclaw', 'dryRun', 'help', 'publicCrew']);
 
 function parseArgs(argv) {
   const out = {
@@ -78,6 +79,7 @@ function parseArgs(argv) {
     fromOpenclaw: false,
     file: null,
     publicSlug: null,
+    publicCrew: false,
     dryRun: false,
     project: process.env.WORKFORCE_FIRESTORE_PROJECT || null,
     database: process.env.WORKFORCE_FIRESTORE_DATABASE || '(default)',
@@ -108,6 +110,7 @@ function helpText() {
   --from-openclaw              Build the payload from openclaw.json + workspace/<id>
   --file <export.json>         Use an existing Workforce export payload
   --public-slug <slug>         Publish the workspace under this public slug
+  --public-crew                Validate as the designated public crew showcase
   --dry-run                    Build, redact and validate without writing
   --store sqlite|firestore     Store kind (default sqlite)
   --db <path>                  SQLite database path (default ./workforce.sqlite)
@@ -300,7 +303,7 @@ function promptStats(data) {
   };
 }
 
-function buildPublicPreview(slug, data) {
+function buildPublicPreview(slug, data, { publicCrew = false } = {}) {
   const envelope = redactRecord(buildPublicOrg({
     slug,
     org: data.org,
@@ -308,8 +311,9 @@ function buildPublicPreview(slug, data) {
     positions: data.positions,
     employees: data.employees,
     edges: data.reporting_edges,
-  }));
-  assertPublicPayloadClean(envelope);
+  }), null, { keepPlaceholderEmail: publicCrew });
+  if (publicCrew) assertPublicCrewPayloadClean(envelope);
+  else assertPublicPayloadClean(envelope);
   return envelope;
 }
 
@@ -329,11 +333,11 @@ async function main() {
     : JSON.parse(readText(args.file, 'import payload'));
 
   // Redact before validation/storage so no email, path, token or project id is written.
-  const payload = redactRecord(rawPayload);
+  const payload = redactRecord(rawPayload, null, { keepPlaceholderEmail: args.publicCrew });
   const data = validateImportPayload(payload);
   const stats = promptStats(data);
   const previewSlug = args.publicSlug || 'preview';
-  buildPublicPreview(previewSlug, data);
+  buildPublicPreview(previewSlug, data, { publicCrew: args.publicCrew });
 
   console.log(`[upload-org] payload: teams=${data.teams.length} positions=${data.positions.length} employees=${data.employees.length} reporting_edges=${data.reporting_edges.length}`);
   console.log(`[upload-org] instructions: ${stats.with_prompts}/${stats.total} set, min=${stats.min} max=${stats.max}${stats.max_employee ? ` (${stats.max_employee})` : ''}, limit=${MAX_INSTRUCTIONS_CHARS}`);
@@ -378,7 +382,7 @@ async function main() {
   ]);
   const stored = { org, teams, positions, employees, reporting_edges: edges };
   const storedStats = promptStats(stored);
-  const storedEnvelope = buildPublicPreview(previewSlug, stored);
+  const storedEnvelope = buildPublicPreview(previewSlug, stored, { publicCrew: args.publicCrew });
 
   let published = null;
   if (args.publicSlug) {

@@ -10,6 +10,8 @@ import {
   redactText,
   redactRecord,
   assertPublicPayloadClean,
+  assertPublicCrewPayloadClean,
+  findPublicCrewHits,
 } from '../lib/workforce-public.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workforce-public-'));
@@ -306,4 +308,31 @@ test('instructions cap is 16,000 chars on create, patch, default_spec and import
   const imported = await api('POST', '/api/import', payload);
   assert.equal(imported.status, 400, imported.text);
   assert.match(imported.json.error, /max 16000/);
+});
+
+test('public crew payload allows the placeholder email and Tenon product names, but not PII or private hosts', () => {
+  const clean = {
+    name: 'Tenon Crew',
+    instructions: 'USER runs Tenon at https://tenon.page. Mail user@example.com. Deploy with gcloud.',
+  };
+  assert.deepEqual(findPublicCrewHits(clean), []);
+  assert.doesNotThrow(() => assertPublicCrewPayloadClean(clean));
+
+  for (const bad of [
+    { instructions: 'Slava' },
+    { instructions: 'family' },
+    { instructions: 'mail a@b.co' },
+    { instructions: 'https://tenon-api-x.run.app' },
+    { instructions: 'ghp_abcdefghijklmnop' },
+    { instructions: 'gen-lang-client-0666974601' },
+  ]) {
+    assert.throws(() => assertPublicCrewPayloadClean(bad), /denylist/);
+  }
+
+  // The public-crew read path preserves the placeholder email; the normal
+  // public-org path still redacts it.
+  const kept = redactRecord({ instructions: 'Mail user@example.com.' }, null, { keepPlaceholderEmail: true });
+  assert.equal(kept.instructions, 'Mail user@example.com.');
+  const normal = redactRecord({ instructions: 'Mail user@example.com.' });
+  assert.ok(!normal.instructions.includes('@'));
 });
