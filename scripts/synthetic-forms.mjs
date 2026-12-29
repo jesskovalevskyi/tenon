@@ -348,18 +348,6 @@ export function parseCookieEnv(raw, defaultName) {
   return { name: first.slice(0, eq).trim(), value: first.slice(eq + 1).trim() };
 }
 
-function parseCookieHeader(header) {
-  const out = {};
-  for (const part of String(header || '').split(';')) {
-    const p = part.trim();
-    if (!p) continue;
-    const eq = p.indexOf('=');
-    if (eq === -1) continue;
-    out[p.slice(0, eq).trim()] = p.slice(eq + 1).trim();
-  }
-  return out;
-}
-
 function formatCookieHeader(jar) {
   return Object.entries(jar).map(([k, v]) => `${k}=${v}`).join('; ');
 }
@@ -379,8 +367,14 @@ export class HttpSession {
     this.log = log || (() => {});
     this.jarByOrigin = new Map();
     this.responses = [];
-    if (cookie) this.addCookie(this.baseUrl.origin, parseCookieHeader(cookie));
-    if (spacesCookie) this.addCookie(new URL(this.spacesUrl).origin, parseCookieHeader(spacesCookie));
+    if (cookie) {
+      const c = parseCookieEnv(cookie, '__Host-tenon_session');
+      if (c) this.addCookie(this.baseUrl.origin, { [c.name]: c.value });
+    }
+    if (spacesCookie) {
+      const c = parseCookieEnv(spacesCookie, '__Host-spaces_session');
+      if (c) this.addCookie(new URL(this.spacesUrl).origin, { [c.name]: c.value });
+    }
   }
 
   addCookie(origin, cookies) {
@@ -1162,6 +1156,10 @@ export async function runSynthetic({
   try {
     const title = `synthetic add-task ${stamp}`;
     const result = await session.addTaskTextOnly({ workspace, goalId: pre.goalId, title });
+    const immediateTaskId = Number(result.exchange && result.exchange.status) === 303
+      ? extractTaskIdFromLocation(result.exchange)
+      : '';
+    if (immediateTaskId && !taskIds.includes(immediateTaskId)) taskIds.push(immediateTaskId);
     const { query } = requireRedirect(result, {
       status: 303,
       pathname: `/w/${workspace}/goals/${pre.goalId}`,
@@ -1173,7 +1171,7 @@ export async function runSynthetic({
     if (!taskExistsInHtml(result.html, taskId)) {
       fail(result.exchange, `case a: task ${taskId} not rendered on the goal page`);
     }
-    taskIds.push(taskId);
+    if (!taskIds.includes(taskId)) taskIds.push(taskId);
     cases.push({ name: 'a add-task text-only', ok: true, taskId, status: result.exchange.status });
     log(`PASS a add-task text-only: 303 -> ${result.url} (task ${taskId})`);
   } catch (err) {
@@ -1191,6 +1189,11 @@ export async function runSynthetic({
     const created = await session.createSmokeActionItem({
       workspace, goalId: pre.goalId, title, headline, question,
     });
+    const immediateTaskId = Number(created.exchange && created.exchange.status) === 303
+      ? extractTaskIdFromLocation(created.exchange)
+      : '';
+    const earlyTaskId = immediateTaskId || created.taskId || '';
+    if (earlyTaskId && !taskIds.includes(earlyTaskId)) taskIds.push(earlyTaskId);
     const createdRedirect = requireRedirect(created, {
       status: 303,
       pathname: `/w/${workspace}/goals/${pre.goalId}`,
@@ -1198,7 +1201,7 @@ export async function runSynthetic({
       detail: 'case b create smoke action item',
     });
     const taskId = createdRedirect.query.get('task') || created.taskId || '';
-    if (taskId) taskIds.push(taskId);
+    if (taskId && !taskIds.includes(taskId)) taskIds.push(taskId);
     if (!taskId) fail(created.exchange, 'case b: no task id returned');
     if (!taskExistsInHtml(created.html, taskId)) {
       fail(created.exchange, `case b: task ${taskId} not rendered on the goal page`);
@@ -1233,6 +1236,10 @@ export async function runSynthetic({
   try {
     const name = `Synthetic crew ${stamp}`;
     const result = await session.importPublicCrew({ name });
+    spacesOrigin = result.spacesOrigin || '';
+    if (Number(result.exchange && result.exchange.status) === 303) {
+      importedSlug = extractSlugFromLocation(result.exchange) || importedSlug;
+    }
     const { url } = requireRedirect(result, {
       status: 303,
       query: { flash: 'crew_imported' },
@@ -1241,7 +1248,6 @@ export async function runSynthetic({
     const slug = extractSlugFromLocation(result.exchange);
     if (!slug) fail(result.exchange, 'case c: redirect did not include a workspace slug');
     importedSlug = slug;
-    spacesOrigin = result.spacesOrigin || '';
     if (!/^\/w\/[^/]+\/?$/.test(url.pathname)) {
       fail(result.exchange, `case c: unexpected redirect path ${url.pathname}`);
     }

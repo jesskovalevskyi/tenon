@@ -19,6 +19,7 @@ import {
   isHttpErrorStatus,
   parseArgs,
   parseAutoSubmitForm,
+  parseCookieEnv,
   parseLocationQuery,
   responseFailure,
   runSynthetic,
@@ -170,6 +171,31 @@ test('redirect Location parsing resolves relative URLs and extracts task/slug', 
   assert.equal(extractSlugFromLocation(importResp), 'synthetic-crew-1');
 });
 
+test('parseCookieEnv and HttpSession accept a bare cookie value with the default name', () => {
+  assert.deepEqual(parseCookieEnv('bare-value', '__Host-tenon_session'), {
+    name: '__Host-tenon_session',
+    value: 'bare-value',
+  });
+  assert.deepEqual(parseCookieEnv('custom=value; other=x', '__Host-tenon_session'), {
+    name: 'custom',
+    value: 'value',
+  });
+
+  const bare = new HttpSession({
+    base: 'https://tasks.tenon.page',
+    cookie: 'dummy',
+    spacesCookie: 'spaces-dummy',
+  });
+  assert.equal(bare.cookieHeaderFor('https://tasks.tenon.page/w/main'), '__Host-tenon_session=dummy');
+  assert.equal(bare.cookieHeaderFor('https://spaces.tenon.page/w/public'), '__Host-spaces_session=spaces-dummy');
+
+  const named = new HttpSession({
+    base: 'https://tasks.tenon.page',
+    cookie: '__Host-tenon_session=explicit',
+  });
+  assert.equal(named.cookieHeaderFor('https://tasks.tenon.page/w/main'), '__Host-tenon_session=explicit');
+});
+
 // --- end-to-end HTTP transport against a tiny mock server -----------------
 
 function page({ tasks = [], items = [], answered = null, flash = '' } = {}) {
@@ -208,15 +234,17 @@ function page({ tasks = [], items = [], answered = null, flash = '' } = {}) {
   </body></html>`;
 }
 
-function startMock({ failAddTask = false, failFinalGoal = false } = {}) {
+function startMock({ failAddTask = false, failFinalGoal = false, failImportFinal = false } = {}) {
   const state = {
     tasks: [],
     items: [],
     answered: null,
     postedBodies: [],
     imported: false,
+    apiCalls: [],
     failAddTask,
     failFinalGoal,
+    failImportFinal,
   };
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
@@ -230,6 +258,11 @@ function startMock({ failAddTask = false, failFinalGoal = false } = {}) {
       const flash = url.searchParams.get('flash') === 'crew_imported'
         ? 'Crew imported into your workspace.'
         : '';
+      if (state.failImportFinal && url.searchParams.get('flash') === 'crew_imported') {
+        res.writeHead(404, { 'content-type': 'text/html', 'x-request-id': 'req_import_404' });
+        res.end('<h1>Not found</h1>');
+        return;
+      }
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end(page({ tasks: state.tasks, items: state.items, answered: state.answered, flash }));
       return;
@@ -306,6 +339,13 @@ function startMock({ failAddTask = false, failFinalGoal = false } = {}) {
         'x-request-id': 'req_import',
       });
       res.end();
+      return;
+    }
+    if (req.method === 'POST' && pathname.startsWith('/api/tasks/')) {
+      const id = decodeURIComponent(pathname.split('/')[3] || '');
+      state.apiCalls.push(id);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
       return;
     }
     res.writeHead(404, { 'content-type': 'text/plain' });
@@ -402,6 +442,70 @@ test('runSynthetic fails when the final redirect lands on a 4xx', async () => {
     assert.equal(failedA.failure.path, '/w/main/goals/goal_1?flash=task_created&task=tsk_1');
     assert.equal(failedA.failure.status, 404);
     assert.equal(failedA.failure.requestId, 'req_final_404');
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+    await once(server, 'close');
+  }
+});
+
+test('cleanup still runs when a later assertion fails after a 303', async () => {
+  const { server, state } = startMock({ failFinalGoal: true });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const session = new HttpSession({ base, cookie: '__Host-tenon_session=dummy', csrf: '' });
+  try {
+    const logs = [];
+    const result = await runSynthetic({
+      session,
+      workspace: 'main',
+      goal: '',
+      keep: false,
+      apiUrl: base,
+      apiKey: 'test-key',
+      log: (line) => logs.push(line),
+    });
+    assert.equal(result.ok, false);
+    const failedA = result.cases.find((c) => c.name.startsWith('a '));
+    assert.equal(failedA.ok, false);
+    // The task id came from the 303 even though the follow-up page was a 404.
+    assert.ok(result.taskIds.includes('tsk_1'), `taskIds=${result.taskIds.join(',')}`);
+    assert.ok(state.apiCalls.includes('tsk_1'), `apiCalls=${state.apiCalls.join(',')}`);
+    assert.ok(logs.some((l) => l.includes('cleanup: dropped task tsk_1')));
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+    await once(server, 'close');
+  }
+});
+
+test('imported workspace slug is recorded from the 303 even when the final page fails', async () => {
+  const { server, state } = startMock({ failImportFinal: true });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const session = new HttpSession({ base, cookie: '__Host-tenon_session=dummy', csrf: '' });
+  try {
+    const logs = [];
+    const result = await runSynthetic({
+      session,
+      workspace: 'main',
+      goal: '',
+      keep: false,
+      apiUrl: base,
+      apiKey: 'test-key',
+      log: (line) => logs.push(line),
+    });
+    assert.equal(result.ok, false);
+    const failedC = result.cases.find((c) => c.name.startsWith('c '));
+    assert.equal(failedC.ok, false);
+    assert.equal(failedC.failure.status, 404);
+    assert.equal(result.importedSlug, 'main');
+    assert.ok(logs.some((l) => l.includes('cleanup: could not archive workspace main'))
+      || logs.some((l) => l.includes('cleanup: archived workspace main')),
+    `logs=${logs.join('\n')}`);
+    assert.equal(state.imported, true);
   } finally {
     server.closeAllConnections?.();
     server.close();
