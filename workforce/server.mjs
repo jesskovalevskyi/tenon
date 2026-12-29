@@ -48,6 +48,7 @@ import {
   MEMBER_WRITE_ROLE_SET,
   orgOut,
 } from '../lib/workforce-core.mjs';
+import { PROTECTED_WORKSPACE_SLUGS } from '../lib/spaces-core.mjs';
 import {
   verifyWorkforceServiceToken,
   verifySpacesToWorkforceToken,
@@ -4017,8 +4018,9 @@ async function resolveHostedApiContext(req, auth) {
 
 async function createPersonalWorkspace(user, email, claims) {
   const base = workspaceSlugFromEmail(email, user.name || '');
-  let slug = base;
-  for (let i = 2; i < 100; i += 1) {
+  const reserved = PROTECTED_WORKSPACE_SLUGS.has(base);
+  let slug = reserved ? `${base}-2` : base;
+  for (let i = reserved ? 3 : 2; i < 100; i += 1) {
     try {
       const id = newId('ws');
       const name = user.name ? `${user.name}'s workspace` : `${base}'s workspace`;
@@ -4169,6 +4171,10 @@ async function handleSso(req, res, url) {
     const slug = String(claims.workspace_slug);
     if (!WORKSPACE_SLUG_RE.test(slug)) {
       sendHtml(res, 400, renderMessagePage('SSO sign-in failed', 'The workspace slug in the token is invalid.', { link: '/login', linkLabel: 'Sign in' }));
+      return;
+    }
+    if (PROTECTED_WORKSPACE_SLUGS.has(slug.toLowerCase())) {
+      sendHtml(res, 409, renderMessagePage('SSO sign-in failed', 'That workspace slug is reserved.', { link: '/login', linkLabel: 'Sign in' }));
       return;
     }
     try {

@@ -12,7 +12,9 @@ async function setup() {
   const fake = new FakeFirestore();
   const store = await createFirestoreWorkforceStore({ client: fake });
   await store.init();
-  await store.createWorkspace({ id: 'wf_default', name: 'Default', slug: 'default', createdBy: 'test', ownerUserId: 'usr_owner' });
+  await store.createWorkspace({
+    id: 'wf_default', name: 'Default', slug: 'default', createdBy: 'test', ownerUserId: 'usr_owner', allowReservedSlug: true,
+  });
   await store.createWorkspace({ id: 'ws_fs', name: 'FS', slug: 'fs', createdBy: 'test', ownerUserId: 'usr_owner' });
   await store.createWorkspace({ id: 'ws_fail', name: 'Fail', slug: 'fail', createdBy: 'test', ownerUserId: 'usr_owner' });
   await seedCrewFixture(store.forWorkspace('wf_default'), { quiesced: true });

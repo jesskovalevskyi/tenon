@@ -37,6 +37,7 @@ import { HttpError, nowIso, newId } from '../lib/core.mjs';
 import {
   SPACES_SERVICE,
   SPACES_VERSION,
+  PROTECTED_WORKSPACE_SLUGS,
   assertWorkspaceRenameAllowed,
   assertWorkspaceSlugAvailable,
   canGrantRole,
@@ -2278,7 +2279,7 @@ async function importPublicCrew({
       const baseSlug = suggestSlug(desiredName) || 'crew';
       let slug = baseSlug;
       let n = 2;
-      while (await store.resolveWorkspace(slug)) {
+      while (PROTECTED_WORKSPACE_SLUGS.has(slug) || await store.resolveWorkspace(slug)) {
         slug = `${baseSlug.slice(0, 55)}-${n}`;
         n += 1;
         if (n > 20) { slug = `${baseSlug.slice(0, 50)}-${digest.slice(0, 6)}`; break; }

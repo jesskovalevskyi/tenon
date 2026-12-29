@@ -103,7 +103,9 @@ await spacesStore.createWorkspace({
   id: 'wf_public', name: 'Public Crew', slug: 'public', actor: 'owner@example.com', ownerUserId: owner.id,
 });
 await spacesStore.addMember('wf_public', owner.id, 'owner');
-await wfStore.createWorkspace({ id: 'wf_public', name: 'Public Crew', slug: 'public', createdBy: 'test' });
+await wfStore.createWorkspace({
+  id: 'wf_public', name: 'Public Crew', slug: 'public', createdBy: 'test', allowReservedSlug: true,
+});
 await wfStore.addMember('wf_public', owner.id, 'owner');
 await seedCrewFixture(wfStore.forWorkspace('wf_public'));
 
@@ -331,6 +333,32 @@ test('import into an existing owned target workspace works', async () => {
   assert.equal(r.status, 303, r.text);
   assert.equal(r.location, '/w/caller-co?flash=crew_imported');
   assert.equal((await wfStore.forWorkspace('ws_caller').listEmployees()).length, FIXTURE_COUNTS.employees);
+});
+
+test('import auto-create skips reserved workspace slugs (F15)', async () => {
+  for (const [key, name, expected] of [
+    ['reserved-main-key-1', 'Main', 'main-2'],
+    ['reserved-default-key-1', 'Default', 'default-2'],
+  ]) {
+    const r = await req('POST', '/w/public/import', {
+      cookie: callerAuth.cookie,
+      headers: { origin: base, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        _csrf: callerAuth.csrf,
+        _idempotency_key: key,
+        name,
+        target_workspace_id: '',
+      }).toString(),
+    });
+    assert.equal(r.status, 303, r.text);
+    const slug = decodeURIComponent(r.location.split('?')[0].split('/').pop());
+    assert.equal(slug, expected);
+    const ws = await spacesStore.resolveWorkspace(slug);
+    assert.ok(ws);
+    assert.notEqual(ws.slug, name.toLowerCase());
+  }
+  assert.equal(await spacesStore.resolveWorkspace('main'), null);
+  assert.equal(await spacesStore.resolveWorkspace('default'), null);
 });
 
 test('API preview and import are signed-in, CSRF-protected and idempotent', async () => {
