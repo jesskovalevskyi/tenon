@@ -99,7 +99,7 @@ Always pass evidence for `done`: put it in `evidence` (string or JSON) and say w
 ```bash
 curl -s -X POST $TENON/api/tasks/tsk_xxxxxxxxxxxx/action-items -H 'content-type: application/json' -d '{
   "kind": "decision",
-  "headline": "Approve the onboarding outline",
+  "headline": "Choose the onboarding outline order",
   "question": "Should the onboarding doc lead with the API or the working loop?",
   "context": "One page, 1-2 minutes to read. Recommended: loop first.",
   "options": ["Loop first", "API first", "Rewrite as a checklist"],
@@ -113,6 +113,7 @@ curl -s -X POST $TENON/api/tasks/tsk_xxxxxxxxxxxx/action-items -H 'content-type:
 ```
 - **`kind`** is explicit and stored: `decision` (pick from 1–4 options), `action` (the human must do a thing; no options), or `info` (the human must supply information; no options). If omitted, it is derived: `options.length > 0 ? "decision" : "info"`. An invalid kind or kind/options mismatch is a 400. Decision option keys must be unique.
 - Options may be strings or `{key, label, consequence, recommended}`; the server normalizes `key = key ?? label`, `label = label ?? key` and stores the normalized objects. Submit the `key` in answers; the human sees `label`.
+- **Approval asks:** when the headline starts with `Approve …`, use exactly two options with labels `Approve` and `Not approve` (the UI renders them as named buttons). Set `recommendation` to the option you advise; either answer may include an optional comment. Do not add other options or reword the labels.
 - Make it stand alone: one-sentence `question`, short `options` for a decision, `recommendation` when useful, `needs_by`, `if_missed`. If you cannot, it is not ready to ask.
 - **One open item per task.** A second create returns 409 with `details.existing_action_item_id` — use that item.
 - **Dedupe:** stable `dedupe_key` per blocking event (or `blocking_event_id`; server builds `<task_id>:<blocking_event_id>`). Repeats on the same task return 200 with the existing item and `deduped: true`. A key already used by another task is a 409. Never reuse a key for a different question.
@@ -218,7 +219,7 @@ curl -s "${AUTH[@]}" -X POST $TENON/api/tasks -H 'content-type: application/json
 
 # Block on one human decision (this moves the task to blocked_on_owner; kind derives from options)
 curl -s "${AUTH[@]}" -X POST $TENON/api/tasks/tsk_xxx/action-items -H 'content-type: application/json' -d '{
-  "headline":"Approve the onboarding outline",
+  "headline":"Choose the onboarding outline order",
   "question":"Should the doc lead with the API or the working loop?",
   "options":["Loop first","API first"],"recommendation":"Loop first",
   "needs_by":"2026-12-23T17:00:00Z","if_missed":"Publish draft without approval",

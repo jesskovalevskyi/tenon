@@ -1266,6 +1266,7 @@ function actionControls(item, returnPath, ctx = {}) {
   if (kind === 'decision') {
     main = `<form method="post" action="${base}/ui/action-items/${id}/answer" class="action-form">
       ${hidden}
+      <textarea name="note" maxlength="4000" rows="2" placeholder="Add a comment (optional)"></textarea>
       <div class="option-list">
         ${options.map((opt) => `<button type="submit" name="option" value="${esc(opt.key)}" class="btn option-btn">
           <span class="opt-label">${esc(opt.label)}</span>

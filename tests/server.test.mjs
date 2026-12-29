@@ -630,6 +630,68 @@ test('UI action form: optional note with I did it stores done + note, shown in c
   assert.doesNotMatch(blankFlash, /Marked done:/);
 });
 
+test('UI decision form: optional comment submits with the chosen option, stores and shows it; blank stays null', async () => {
+  const goal = (await api('POST', '/api/goals', {
+    title: uniq('Decision comment goal'),
+    outcome: 'Track optional decision comments',
+  })).json.goal;
+  const task = await makeTask({ goal_id: goal.id, title: uniq('Decision comment task') });
+  const action = (await makeItem(task.id, {
+    kind: 'decision',
+    headline: uniq('Approve the Q1 budget'),
+    question: 'Approve the Q1 budget as written?',
+    options: ['Approve', 'Not approve'],
+    recommendation: 'Approve',
+  })).json.action_item;
+
+  const decisionsHtml = await (await fetch(`${base}/decisions`)).text();
+  const actionPath = `/ui/action-items/${action.id}/answer`;
+  assert.match(decisionsHtml, new RegExp(`action="${actionPath}"`));
+  const formHtml = decisionsHtml.split(`action="${actionPath}"`)[1].split('</form>')[0];
+  assert.match(
+    formHtml,
+    /<textarea name="note" maxlength="4000" rows="2" placeholder="Add a comment \(optional\)"><\/textarea>/
+  );
+  assert.match(formHtml, /name="option" value="Approve"/);
+  assert.match(formHtml, /name="option" value="Not approve"/);
+
+  const withNote = await formPost(`/ui/action-items/${action.id}/answer`, {
+    option: 'Approve',
+    note: '  Looks good after the demo  ',
+    return: `/goals/${goal.id}`,
+  });
+  assert.equal(withNote.status, 303);
+  assert.equal(withNote.headers.get('location'), `/goals/${goal.id}?flash=answered&item=${action.id}`);
+
+  const detail = await api('GET', `/api/tasks/${task.id}`);
+  assert.equal(detail.json.action_items[0].status, 'answered');
+  assert.equal(detail.json.action_items[0].answer_option, 'Approve');
+  assert.equal(detail.json.action_items[0].answer, 'option: Approve');
+  assert.equal(detail.json.action_items[0].answer_note, 'Looks good after the demo');
+
+  const goalHtml = await (await fetch(`${base}/goals/${goal.id}`)).text();
+  assert.match(goalHtml, /Answered: option: Approve · note: Looks good after the demo/);
+
+  // Whitespace-only comment stays null.
+  const task2 = await makeTask({ goal_id: goal.id, title: uniq('Blank decision task') });
+  const action2 = (await makeItem(task2.id, {
+    kind: 'decision',
+    headline: uniq('Approve the launch'),
+    question: 'Approve the launch?',
+    options: ['Approve', 'Not approve'],
+    recommendation: 'Not approve',
+  })).json.action_item;
+  const blank = await formPost(`/ui/action-items/${action2.id}/answer`, {
+    option: 'Not approve',
+    note: '   ',
+    return: `/goals/${goal.id}`,
+  });
+  assert.equal(blank.status, 303);
+  const detail2 = await api('GET', `/api/tasks/${task2.id}`);
+  assert.equal(detail2.json.action_items[0].answer_option, 'Not approve');
+  assert.equal(detail2.json.action_items[0].answer_note, null);
+});
+
 test('UI action reply: Send back to agent stores reply text, moves task to scheduled, flash text', async () => {
   const goal = (await api('POST', '/api/goals', {
     title: uniq('Action reply goal'),
