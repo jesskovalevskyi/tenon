@@ -6868,6 +6868,7 @@ async function handleMcpImportPublicCrew({ workspace, key }) {
       teams: counts.teams ?? null,
       positions: counts.positions ?? null,
       employees: counts.employees ?? null,
+      reporting_lines: counts.edges_active ?? null,
       reporting_edges: counts.reporting_edges ?? null,
     },
     counts: data.counts ?? null,

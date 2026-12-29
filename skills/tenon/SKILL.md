@@ -43,7 +43,7 @@ When the user says that, call the MCP tool `import_public_crew` with no argument
 {"tool": "import_public_crew", "arguments": {}}
 ```
 
-It copies the public crew (14 agents, 6 teams, 13 reporting lines) into the workspace the key belongs to and returns what was created: `workspace`, `imported` counts (`teams`, `positions`, `employees`, `reporting_edges`), `org`, `transfer_id` and `replayed`. The copy is non-destructive: the public crew stays unchanged. One import per workspace — a workspace that already has a crew returns 409 `target_has_org`; do not retry with a different key. The workspace owner or admin must have minted the key. If the tool is missing from `tools/list`, update the MCP client to the current skill or use the UI at `https://spaces.tenon.page/w/public`.
+It copies the public crew (14 agents, 6 teams, 13 reporting lines) into the workspace the key belongs to and returns what was created: `workspace`, `imported` counts (`teams`, `positions`, `employees`, `reporting_lines` (active), `reporting_edges` (all)), `org`, `transfer_id` and `replayed`. The copy is non-destructive: the public crew stays unchanged. One import per workspace — a workspace that already has a crew returns 409 `target_has_org`; do not retry with a different key. The workspace owner or admin must have minted the key. If the tool is missing from `tools/list`, update the MCP client to the current skill or use the UI at `https://spaces.tenon.page/w/public`.
 
 ## 1. Onboard the user (once)
 

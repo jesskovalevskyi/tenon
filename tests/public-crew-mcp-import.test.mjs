@@ -200,6 +200,7 @@ test('import_public_crew copies the public crew into the key workspace and retur
   assert.equal(payload.imported.employees, FIXTURE_COUNTS.employees);
   assert.equal(payload.imported.teams, FIXTURE_COUNTS.teams);
   assert.equal(payload.imported.positions, FIXTURE_COUNTS.positions);
+  assert.equal(payload.imported.reporting_lines, FIXTURE_COUNTS.edges_active);
   assert.equal(payload.imported.reporting_edges, FIXTURE_COUNTS.reporting_edges);
   assert.equal(payload.replayed, false);
   assert.ok(payload.transfer_id);
