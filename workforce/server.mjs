@@ -4692,6 +4692,9 @@ async function handleOrgTransfer(req, res, url, method) {
     digest,
     ip: meta.ip,
     requestId: meta.requestId,
+    // Cipher F4: the public source is a shared template; never write a
+    // per-import audit row (visitor email/IP) into it. Target audit stays.
+    skipSourceAudit: publicSource,
     now: nowIso(),
   });
   sendJson(res, result.replayed ? 200 : 201, result);

@@ -37,6 +37,8 @@ import { HttpError, nowIso, newId } from '../lib/core.mjs';
 import {
   SPACES_SERVICE,
   SPACES_VERSION,
+  assertWorkspaceRenameAllowed,
+  assertWorkspaceSlugAvailable,
   canGrantRole,
   buildServiceCards,
   isAdminRole,
@@ -54,6 +56,7 @@ import {
   normalizeMembershipRole,
   normalizeWorkspaceCreate,
   normalizeWorkspaceRename,
+  publicWorkspaceOut,
   workspaceOut,
   workspaceListItemOut,
 } from '../lib/spaces-core.mjs';
@@ -1501,7 +1504,7 @@ async function handleApi(req, res, url, seg, method) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
     const publicWs = await resolvePublicWorkspace();
     const crew = await loadPublicCrew({ workspace: publicWs, auth, requestId: meta.requestId });
-    sendJson(res, 200, { public_workspace: workspaceOut(publicWs, null), crew });
+    sendJson(res, 200, { public_workspace: publicWorkspaceOut(publicWs), crew });
     return;
   }
   if (seg.length === 4 && seg[1] === 'public' && seg[2] === 'crew' && seg[3] === 'import') {
@@ -2046,6 +2049,7 @@ async function handleApi(req, res, url, seg, method) {
       requireJsonContentType(req);
       const body = await readJsonBody(req);
       const norm = normalizeWorkspaceCreate(body);
+      assertWorkspaceSlugAvailable(norm.slug);
       const created = await store.createWorkspace({
         id: newId('ws'),
         name: norm.name,
@@ -2087,6 +2091,7 @@ async function handleApi(req, res, url, seg, method) {
       const body = await readJsonBody(req);
       const nextName = body.name !== undefined ? body.name : workspace.name;
       const nextSlug = body.slug !== undefined ? body.slug : workspace.slug;
+      assertWorkspaceRenameAllowed(workspace, nextSlug);
       const updated = await store.renameWorkspace(workspace.id, {
         name: nextName,
         slug: nextSlug,
@@ -2165,6 +2170,7 @@ async function handleNew(req, res, url, auth) {
   let created;
   try {
     const norm = normalizeWorkspaceCreate(values);
+    assertWorkspaceSlugAvailable(norm.slug);
     created = await store.createWorkspace({
       id: newId('ws'),
       name: norm.name,
@@ -2409,8 +2415,11 @@ async function handlePublicImport(req, res, url, seg, auth) {
     target_workspace_id: String(form.target_workspace_id ?? '').trim(),
     name: String(form.name ?? ''),
   };
-  const idempotencyKey = String(form._idempotency_key ?? '').trim() || newId('imp');
+  const idempotencyKey = String(form._idempotency_key ?? '').trim();
   try {
+    if (!idempotencyKey) {
+      throw new HttpError(400, 'idempotency_key is required', undefined, 'idempotency_key_required');
+    }
     const imported = await importPublicCrew({
       auth,
       targetRef: values.target_workspace_id || null,
@@ -2426,7 +2435,8 @@ async function handlePublicImport(req, res, url, seg, auth) {
     return;
   } catch (err) {
     if (!(err instanceof HttpError)) throw err;
-    const publicWs = await store.resolveWorkspace('public').catch(() => null);
+    let publicWs = null;
+    try { publicWs = await store.resolveWorkspace('public'); } catch { publicWs = null; }
     let crew = { employees: [], teams: [], positions: [], reporting_edges: [] };
     if (publicWs) {
       try {
@@ -2439,7 +2449,7 @@ async function handlePublicImport(req, res, url, seg, auth) {
       crew,
       workspaces: memberships.map(workspaceListItemOut),
       csrf: auth.session.csrf_token,
-      idempotencyKey,
+      idempotencyKey: idempotencyKey || newId('imp'),
       values,
       error: err.message,
       errorCode: err.code || null,
@@ -2742,6 +2752,7 @@ async function handleSettings(req, res, url, seg, auth) {
   let updated;
   try {
     const norm = normalizeWorkspaceRename(values);
+    assertWorkspaceRenameAllowed(workspace, norm.slug);
     updated = await store.renameWorkspace(workspace.id, {
       name: norm.name,
       slug: norm.slug,

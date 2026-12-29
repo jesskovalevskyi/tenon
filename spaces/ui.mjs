@@ -1263,7 +1263,9 @@ export function renderPublicCrewPage({
   const message = typeof error === 'string'
     ? error
     : (error && (error.message || error.error)) || null;
-  const errorHtml = message ? `<div class="banner err" role="alert">${esc(message)}</div>` : '';
+  const errorHtml = message
+    ? `<div class="banner err" role="alert"${code ? ` data-error-code="${esc(code)}"` : ''}>${esc(message)}</div>`
+    : '';
   const targets = (Array.isArray(workspaces) ? workspaces : []).filter((ws) => ws && ws.id && isAdminRole(ws.role));
   const selected = String(valuesObj.target_workspace_id || '');
   const targetOptions = [
