@@ -107,6 +107,29 @@ export const SPACES_CSS = `
   .btn:disabled { opacity: .55; cursor: default; }
   .btn:focus-visible, a:focus-visible, button:focus-visible, summary:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
   .card { background: #fff; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 1px 2px rgba(0,0,0,.06); border: 1px solid #e5e7eb; min-width: 0; overflow-wrap: anywhere; }
+  .kicker { margin: 0 0 4px; color: #6b7280; font-size: .72rem; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+  .public-crew-intro { margin: 0 0 14px; max-width: 720px; }
+  .import-form { max-width: 720px; }
+  .import-form .section-note { margin: 0 0 12px; }
+  .import-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .import-actions .form-note { flex: 1 1 220px; margin: 0; min-width: 0; }
+  .team-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 10px; margin-bottom: 10px; }
+  .team-list .team-card { margin-bottom: 0; }
+  .team-head, .role-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 4px 10px; }
+  .team-name, .role-name { margin: 0; font-size: 1rem; line-height: 1.25; color: #0F172A; }
+  .team-charter { margin: 6px 0 0; color: #374151; font-size: .84rem; line-height: 1.45; }
+  .role-title { margin: 2px 0 0; color: #4b5563; font-size: .88rem; }
+  .badge-team { background: #eef2ff; color: #3730a3; }
+  .role-meta { display: flex; flex-wrap: wrap; gap: 2px 14px; margin: 8px 0 0; color: #6b7280; font-size: .82rem; }
+  .role-meta div { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+  .role-meta dt { font-weight: 600; }
+  .role-meta dd { margin: 0; color: #374151; }
+  .role-brief-preview { margin: 8px 0 0; color: #374151; font-size: .86rem; line-height: 1.45; }
+  .role-brief-empty { color: #6b7280; }
+  .role-brief { margin-top: 4px; }
+  .role-brief summary { display: flex; align-items: center; min-height: 44px; cursor: pointer; color: #1d4ed8; font-size: .84rem; font-weight: 600; }
+  .brief { margin: 4px 0 0; padding: 10px 12px; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; color: #374151; font: inherit; font-size: .82rem; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .role-extra { margin: 8px 0 0; color: #6b7280; font-size: .78rem; }
   .ws-list { list-style: none; padding: 0; margin: 12px 0 0; }
   .ws-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 16px; }
   .ws-main { flex: 1 1 260px; min-width: 0; }
@@ -251,6 +274,10 @@ export const SPACES_CSS = `
     .copy-counts { grid-template-columns: minmax(0, 1fr); }
     .copy-actions { flex-direction: column; align-items: stretch; }
     .copy-actions .btn { width: 100%; }
+    .import-actions { flex-direction: column; align-items: stretch; }
+    .import-actions .btn { width: 100%; }
+    .import-actions .form-note { flex: 0 0 auto; }
+    .team-list { grid-template-columns: minmax(0, 1fr); }
     .service-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .move-blocker { flex-direction: column; align-items: flex-start; }
     .purge-step { flex-direction: column; align-items: stretch; }
@@ -740,6 +767,28 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
       });
       sync();
     })(purgeForms[p]);
+  }
+  var publicImportForms = document.querySelectorAll('form[data-public-import]');
+  for (var pf = 0; pf < publicImportForms.length; pf += 1) {
+    (function (form) {
+      var select = form.querySelector('[name="target_workspace_id"]');
+      var nameField = form.querySelector('[data-new-workspace-field]');
+      var nameInput = form.querySelector('[name="name"]');
+      var submit = form.querySelector('[data-import-submit]');
+      function syncTarget() {
+        var creating = !select || !select.value;
+        if (nameField) nameField.hidden = !creating;
+        if (nameInput) nameInput.disabled = !creating;
+        if (submit) submit.textContent = creating ? 'Import this crew' : 'Import into this workspace';
+      }
+      if (select) select.addEventListener('change', syncTarget);
+      syncTarget();
+      form.addEventListener('submit', function () {
+        if (!submit || submit.disabled) return;
+        submit.disabled = true;
+        submit.textContent = 'Importing…';
+      });
+    })(publicImportForms[pf]);
   }
 })();`;
 
@@ -1236,6 +1285,55 @@ export function renderWorkspaceOverviewPage({
   return shell({ title: name, ctx, active: 'overview', workspace, body, flash });
 }
 
+function briefPreview(text, max = 180) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  if (clean.length <= max) return clean;
+  let cut = clean.slice(0, max);
+  const space = cut.lastIndexOf(' ');
+  if (space > max * 0.6) cut = cut.slice(0, space);
+  return `${cut.replace(/[\s,.;:]+$/, '')}…`;
+}
+
+function publicImportErrorMessage(error, errorCode, status) {
+  const obj = error && typeof error === 'object' ? error : {};
+  const code = String(errorCode || obj.code || '').toLowerCase();
+  const explicit = typeof error === 'string'
+    ? error.trim()
+    : String(obj.message || obj.error || '').trim();
+  switch (code) {
+    case 'target_has_org':
+      return 'That workspace already has a crew. Choose another workspace or create a new one.';
+    case 'forbidden':
+      return 'Only workspace owners or admins can import a crew into that workspace.';
+    case 'not_found':
+      return 'That workspace isn\'t available. Choose another target.';
+    case 'workspace_archived':
+      return 'Archived workspaces can\'t receive a crew.';
+    case 'workspace_purging':
+      return 'That workspace is being purged. Choose another target.';
+    case 'same_workspace':
+      return 'Choose a workspace other than the public crew.';
+    case 'idempotency_conflict':
+      return 'That import conflicts with an earlier request. Reload the page and try again.';
+    case 'idempotency_key_required':
+      return 'Reload the page and try again.';
+    case 'csrf':
+      return 'Your session expired. Reload the page and try again.';
+    case 'invalid_request':
+      return explicit || 'Check the form and try again.';
+    default:
+      break;
+  }
+  if (explicit) return explicit;
+  if (status === 403) return 'You do not have permission to do that.';
+  if (status === 404) return 'That workspace isn\'t available. Choose another target.';
+  if (status === 409) return 'That import can\'t run right now. Check the target and try again.';
+  if (status === 400) return 'Check the form and try again.';
+  if (status >= 500) return 'The crew service is unavailable right now. Try again.';
+  return '';
+}
+
 // Public crew preview at /w/public: readable by any signed-in user, read-only,
 // with a one-click import into a workspace they own (or a new one).
 export function renderPublicCrewPage({
@@ -1257,60 +1355,121 @@ export function renderPublicCrewPage({
   const edges = Array.isArray(crew.reporting_edges) ? crew.reporting_edges : [];
   const teamName = new Map(teams.map((t) => [t.id, t.name || t.slug || t.id]));
   const empName = new Map(employees.map((e) => [e.id, e.display_name || e.agent_handle || e.id]));
+  const managerByEmployee = new Map();
+  for (const edge of edges) {
+    if (!edge || !edge.employee_id || !edge.manager_employee_id) continue;
+    if (edge.kind && edge.kind !== 'line') continue;
+    if (!managerByEmployee.has(edge.employee_id)) {
+      managerByEmployee.set(edge.employee_id, edge.manager_employee_id);
+    }
+  }
   const name = String(crew.name || crew.org?.name || 'Public crew');
   const valuesObj = values && typeof values === 'object' ? values : {};
   const code = errorCode || (error && typeof error === 'object' ? error.code : null);
-  const message = typeof error === 'string'
-    ? error
-    : (error && (error.message || error.error)) || null;
+  const message = publicImportErrorMessage(error, errorCode, status);
   const errorHtml = message
     ? `<div class="banner err" role="alert"${code ? ` data-error-code="${esc(code)}"` : ''}>${esc(message)}</div>`
     : '';
-  const targets = (Array.isArray(workspaces) ? workspaces : []).filter((ws) => ws && ws.id && isAdminRole(ws.role));
+  const targets = (Array.isArray(workspaces) ? workspaces : []).filter((ws) => (
+    ws && ws.id && isAdminRole(ws.role) && !ws.archived_at
+    && String(ws.slug || '').toLowerCase() !== 'public'
+  ));
   const selected = String(valuesObj.target_workspace_id || '');
   const targetOptions = [
     '<option value="">Create a new workspace</option>',
     ...targets.map((ws) => `<option value="${esc(ws.id)}"${ws.id === selected ? ' selected' : ''}>${esc(ws.name || ws.slug || ws.id)}</option>`),
   ].join('');
+  const teamRoleCounts = new Map();
+  for (const e of employees) {
+    if (!e || !e.team_id) continue;
+    teamRoleCounts.set(e.team_id, (teamRoleCounts.get(e.team_id) || 0) + 1);
+  }
   const teamCards = teams.length
-    ? teams.map((t) => `<div class="card">
-        <strong>${esc(t.name || t.slug || t.id)}</strong>
-        ${t.charter ? `<div class="sub">${esc(t.charter)}</div>` : ''}
-        <div class="sub">Lead: ${esc(t.lead_employee_id ? (empName.get(t.lead_employee_id) || t.lead_employee_id) : '—')}</div>
-      </div>`).join('')
+    ? teams.map((t) => {
+        const teamLabel = t.name || t.slug || t.id;
+        const count = teamRoleCounts.get(t.id) || 0;
+        const lead = t.lead_employee_id
+          ? (empName.get(t.lead_employee_id) || t.lead_employee_id)
+          : '—';
+        return `<article class="card team-card" data-team-id="${esc(t.id)}">
+        <div class="team-head">
+          <h3 class="team-name">${esc(teamLabel)}</h3>
+          <span class="badge">${esc(String(count))} ${count === 1 ? 'role' : 'roles'}</span>
+        </div>
+        ${t.charter ? `<p class="team-charter">${esc(t.charter)}</p>` : ''}
+        <dl class="role-meta"><div><dt>Lead</dt><dd>${esc(lead)}</dd></div></dl>
+      </article>`;
+      }).join('')
     : '<p class="empty">No teams in the public crew yet.</p>';
   const employeeCards = employees.length
-    ? employees.map((e) => `<div class="card" data-employee-id="${esc(e.id)}">
-        <strong>${esc(e.display_name || e.agent_handle || e.id)}</strong> — ${esc(e.title || '')}
-        <div class="sub">Team: ${esc(teamName.get(e.team_id) || '—')} · Reports to: ${esc(e.reports_to_employee_id ? (empName.get(e.reports_to_employee_id) || e.reports_to_employee_id) : '—')}</div>
-        <div class="sub">Model: ${esc(e.model || '—')} · Tools: ${esc(Array.isArray(e.tools) && e.tools.length ? e.tools.join(', ') : 'none')}</div>
-        ${e.instructions ? `<details><summary>Role brief</summary><pre class="brief">${esc(e.instructions)}</pre></details>` : ''}
-      </div>`).join('')
+    ? employees.map((e) => {
+        const displayName = e.display_name || e.agent_handle || e.id;
+        const title = e.title ? String(e.title) : '';
+        const team = teamName.get(e.team_id) || '—';
+        const managerId = e.reports_to_employee_id || managerByEmployee.get(e.id) || null;
+        const manager = managerId ? (empName.get(managerId) || managerId) : '—';
+        const brief = String(e.instructions || '').trim();
+        const preview = briefPreview(brief);
+        const briefHtml = brief
+          ? `<p class="role-brief-preview">${esc(preview)}</p>${
+            brief !== preview
+              ? `<details class="role-brief"><summary>Read full brief</summary><pre class="brief">${esc(brief)}</pre></details>`
+              : ''
+          }`
+          : '<p class="role-brief-preview role-brief-empty">No brief yet.</p>';
+        const model = e.model ? String(e.model) : '—';
+        const tools = Array.isArray(e.tools) && e.tools.length ? e.tools.join(', ') : 'none';
+        return `<article class="card role-card" data-employee-id="${esc(e.id)}">
+        <div class="role-head">
+          <div>
+            <h3 class="role-name">${esc(displayName)}</h3>
+            ${title ? `<p class="role-title">${esc(title)}</p>` : ''}
+          </div>
+          <span class="badge badge-team">${esc(team)}</span>
+        </div>
+        <dl class="role-meta">
+          <div><dt>Reports to</dt><dd>${esc(manager)}</dd></div>
+        </dl>
+        ${briefHtml}
+        <p class="role-extra">Model: ${esc(model)} · Tools: ${esc(tools)}</p>
+      </article>`;
+      }).join('')
     : '<p class="empty">No roles in the public crew yet.</p>';
   const body = `<a class="back" href="${esc(localHref('/', c))}">← Your workspaces</a>
   <div class="page-head">
     <div>
+      <div class="kicker">Public crew · Read-only preview</div>
       <h1>${esc(name)}</h1>
-      <div class="sub">Read-only preview · ${employees.length} roles · ${teams.length} teams · ${positions.length} positions · ${edges.length} reporting lines</div>
+      <div class="sub">${employees.length} roles · ${teams.length} teams · ${positions.length} positions · ${edges.length} reporting lines</div>
     </div>
   </div>
+  <p class="section-note public-crew-intro">Preview the teams, roles, reporting lines and briefs in the public crew. Import a copy into a workspace you own to make it yours.</p>
   ${errorHtml}
   <section aria-labelledby="import-heading">
     <div class="section-head"><h2 id="import-heading">Import this crew</h2></div>
-    <form method="post" action="${esc(localHref('/w/public/import', c))}" class="form" id="public-crew-import-form">
+    <form method="post" action="${esc(localHref('/w/public/import', c))}" class="form import-form" id="public-crew-import-form" data-public-import>
       ${hiddenCsrf(c)}
       <input type="hidden" name="_idempotency_key" value="${esc(idempotencyKey)}">
-      <label for="target_workspace_id">Target workspace</label>
-      <select id="target_workspace_id" name="target_workspace_id">${targetOptions}</select>
-      <label for="name">New workspace name</label>
-      <input id="name" name="name" type="text" maxlength="120" value="${esc(valuesObj.name ?? 'My Crew')}">
-      <p class="form-note">Leave the target empty to create a new workspace you own. Importing copies the crew as a draft; the public crew is not changed.</p>
-      <button type="submit" class="btn primary">Import this crew</button>
+      <p class="section-note">Copy ${employees.length} ${employees.length === 1 ? 'role' : 'roles'} and ${teams.length} ${teams.length === 1 ? 'team' : 'teams'} into a workspace you own. Imported roles start as drafts; the public crew stays unchanged.</p>
+      <div class="field">
+        <label for="target_workspace_id">Target workspace</label>
+        <select id="target_workspace_id" name="target_workspace_id" aria-describedby="target-workspace-hint">${targetOptions}</select>
+        <p class="hint" id="target-workspace-hint">Choose a workspace you own or administer, or create a new one.</p>
+      </div>
+      <div class="field" data-new-workspace-field>
+        <label for="name">New workspace name</label>
+        <input id="name" name="name" type="text" maxlength="120" value="${esc(valuesObj.name ?? 'My Crew')}" aria-describedby="name-hint">
+        <p class="hint" id="name-hint">Used only when creating a new workspace.</p>
+      </div>
+      <div class="form-actions import-actions">
+        <button type="submit" class="btn primary" data-import-submit>Import this crew</button>
+        <span class="form-note">Read-only preview. Import copies the crew as drafts; the public crew is not changed.</span>
+      </div>
     </form>
   </section>
   <section aria-labelledby="teams-heading">
     <div class="section-head"><h2 id="teams-heading">Teams</h2></div>
-    ${teamCards}
+    ${teams.length ? `<div class="team-list">${teamCards}</div>` : teamCards}
   </section>
   <section aria-labelledby="roles-heading">
     <div class="section-head"><h2 id="roles-heading">Roles</h2></div>
