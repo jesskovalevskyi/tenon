@@ -1,6 +1,6 @@
 // Tenon M0.3 cutover flag: /w/:slug/settings/members and /w/:slug/invites redirect
 // to Spaces (303) and the tenon write paths are frozen (409). /w/:slug/settings/keys
-// stays in tenon. Login invite claim calls Spaces /api/invite-claims with an sp1
+// is frozen too (SEC-05). Login invite claim calls Spaces /api/invite-claims with an sp1
 // token instead of writing locally. No live data.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,7 +10,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
-import { SESSION_COOKIE, OIDC_COOKIE } from '../lib/auth.mjs';
+import {
+  SESSION_COOKIE, OIDC_COOKIE, hashSessionId, verifySessionCookieValue,
+} from '../lib/auth.mjs';
 import { verifySpacesServiceToken } from '../lib/spaces-sso.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-spaces-members-redirect-'));
@@ -46,7 +48,8 @@ process.env.TENON_AUTH = 'google';
 process.env.TENON_STORE = 'sqlite';
 process.env.TENON_GOOGLE_CLIENT_ID = 'test-client-id';
 process.env.TENON_GOOGLE_CLIENT_SECRET = 'test-client-secret';
-process.env.TENON_SESSION_SECRET = 'test-session-secret-0123456789abcdef0123456789abcdef';
+const SESSION_SECRET = 'test-session-secret-0123456789abcdef0123456789abcdef';
+process.env.TENON_SESSION_SECRET = SESSION_SECRET;
 process.env.TENON_PUBLIC_URL = 'http://tenon.test';
 process.env.TENON_SPACES_MEMBERS = 'on';
 process.env.SPACES_PUBLIC_URL = SPACES_URL;
@@ -127,7 +130,7 @@ assert.equal(ownerLogin.status, 303, ownerLogin.text);
 const ownerCookie = cookiePairFrom(ownerLogin);
 assert.ok(ownerCookie, 'owner login must set a session cookie');
 
-test('redirects: settings/members and invites redirect to Spaces; keys stays in tenon', async () => {
+test('redirects: settings/members, invites and keys redirect to Spaces', async () => {
   const members = await req('GET', '/w/acme/settings/members', { cookie: ownerCookie });
   assert.equal(members.status, 303, members.text);
   assert.equal(members.location, `${SPACES_URL}/w/acme/members`);
@@ -137,13 +140,20 @@ test('redirects: settings/members and invites redirect to Spaces; keys stays in 
   assert.equal(invites.location, `${SPACES_URL}/w/acme/members`);
 
   const keys = await req('GET', '/w/acme/settings/keys', { cookie: ownerCookie });
-  assert.equal(keys.status, 200, keys.text);
-  assert.match(keys.text, /API keys/);
+  assert.equal(keys.status, 303, keys.text);
+  assert.equal(keys.location, `${SPACES_URL}/w/acme/settings/keys`);
+  const keysPost = await req('POST', '/w/acme/settings/keys', {
+    cookie: ownerCookie, form: { _csrf: 'ignored', label: 'should-not-create' },
+  });
+  assert.equal(keysPost.status, 409, keysPost.text);
+  assert.equal(keysPost.location, `${SPACES_URL}/w/acme/settings/keys`);
+  assert.equal((await store.listApiKeys('ws_acme')).length, 0);
 });
 
 test('frozen writes: tenon member/invite POSTs return 409 and do not mutate', async () => {
-  const keysPage = await req('GET', '/w/acme/settings/keys', { cookie: ownerCookie });
-  const csrf = csrfFrom(keysPage.text);
+  const sessionId = verifySessionCookieValue(ownerCookie.split('=')[1], SESSION_SECRET);
+  const session = await store.getSession(hashSessionId(sessionId));
+  const csrf = session.csrf_token;
 
   const rolePost = await req('POST', `/w/acme/settings/members/${bobUser.id}/role`, {
     cookie: ownerCookie, form: { _csrf: csrf, role: 'admin' },
