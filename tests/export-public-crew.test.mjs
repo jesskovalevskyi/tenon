@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseRoleBriefs, buildSanitizedCrew, assertNoInternalLeaks } from '../scripts/export-public-crew.mjs';
+import {
+  PUBLIC_MODEL_LABEL,
+  parseRoleBriefs,
+  buildSanitizedCrew,
+  assertNoInternalLeaks,
+} from '../scripts/export-public-crew.mjs';
 import { validateImportPayload } from '../lib/workforce-core.mjs';
 
 const NOW = '2026-12-29T00:00:00.000Z';
@@ -55,9 +60,21 @@ test('buildSanitizedCrew keeps roster and replaces internal instructions', () =>
 
   const lead = payload.employees.find((e) => e.id === 'emp_lead');
   assert.equal(lead.instructions, 'Sanitized lead brief.');
-  assert.equal(lead.context_ref, null);
-  assert.deepEqual(lead.runtime, {});
-  assert.equal(lead.created_by, 'public-crew-export');
+  // F6: export bookkeeping fields are stripped from the seed artifact.
+  for (const field of [
+    'budget_monthly_usd', 'budget_used_usd', 'context_ref', 'runtime',
+    'shared_agent_id', 'shared_agent_version', 'source', 'hired_at', 'activated_at',
+    'paused_at', 'terminated_at', 'termination_reason', 'offboard_checklist', 'created_by',
+  ]) {
+    assert.ok(!(field in lead), `bookkeeping field ${field} must be stripped`);
+  }
+  // F1: public model label, never the internal namespace.
+  assert.equal(lead.model, PUBLIC_MODEL_LABEL);
+  for (const p of payload.positions) assert.equal(p.default_spec.model, PUBLIC_MODEL_LABEL);
+  // F2: showcase state only; no false reported/sync state.
+  assert.equal(lead.state, 'active');
+  assert.equal(lead.reported_state, null);
+  assert.equal(lead.sync_state, 'pending');
   assert.ok(!JSON.stringify(payload).includes('INTERNAL'));
   assert.ok(!JSON.stringify(payload).includes('wfe_secret'));
   assert.ok(!JSON.stringify(payload).includes('private-project'));
@@ -75,5 +92,9 @@ test('assertNoInternalLeaks rejects personal data and secrets', () => {
   assert.throws(() => assertNoInternalLeaks({ name: 'Slava' }), /internal denylist/);
   assert.throws(() => assertNoInternalLeaks({ contact: 'a@b.co' }), /email address/);
   assert.throws(() => assertNoInternalLeaks({ path: '/home/node/x' }), /denylist/);
+  assert.throws(() => assertNoInternalLeaks({ model: 'spark-cluster/DeepSeek' }), /internal denylist/);
+  assert.throws(() => assertNoInternalLeaks({ host: 'https://tenon-api-xyz.run.app' }), /internal denylist/);
+  assert.throws(() => assertNoInternalLeaks({ name: 'Context4' }), /internal denylist/);
+  assert.throws(() => assertNoInternalLeaks({ company: 'Alpaca' }), /internal denylist/);
   assert.doesNotThrow(() => assertNoInternalLeaks({ name: 'Tenon Crew', instructions: 'A generic brief.' }));
 });

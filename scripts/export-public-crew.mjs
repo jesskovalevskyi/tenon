@@ -27,21 +27,54 @@ const DEFAULT_PROJECT = 'gen-lang-client-0666974601';
 const DEFAULT_DATABASE = '(default)';
 const DEFAULT_WORKSPACE = 'wf_default';
 
+// Public label for the model used by every role. Internal model names carry a
+// private routing namespace (spark-cluster/...); only the public label leaves.
+export const PUBLIC_MODEL_LABEL = 'deepseek-v4.1-flash';
+
 // Extra terms specific to this crew's internal material. The shared public
 // denylist (lib/workforce-public.mjs) already covers '@', paths, tokens and
-// the owner's surname; this closes over internal project/workspace names.
+// the owner's surname; this closes over the full Cipher bar: operator identity,
+// private projects/companies, internal service names and hosts, internal
+// tooling, GCP ids and the model namespace.
 const INTERNAL_DENYLIST = [
+  // operator identity / personal life
   'slava',
+  'viacheslav',
   'kovalevskyi',
+  'ivanna',
+  'wife',
+  'family',
+  'jess@',
+  'jesskovalevskyi',
+  'gmail',
+  // private projects / employers / brokers
   'context4ai',
   'context4',
+  'contextual-llm',
   'boxwith',
   'b0noi',
+  'alphabet',
+  'alpaca',
+  'robinhood',
+  // internal workspaces / infra / service names / hosts
   'wf_default',
+  'spark-cluster',
   'gen-lang-client-',
   'tenon-518418',
-  'jess@',
-  'gmail',
+  'tenon-api',
+  'tenon-ui',
+  'tenon-spaces',
+  'tenon-landing',
+  'tenoncrew',
+  '.run.app',
+  'tenon.page',
+  // internal tooling
+  'gcloud',
+  'gogcli',
+  'github-private',
+  '1password',
+  'keyring',
+  // secret shapes
   'private_key',
   'client_secret',
   'authorization: bearer',
@@ -192,7 +225,7 @@ export function buildSanitizedCrew(raw, { briefs, exportedAt }) {
     status: p.status ?? 'filled',
     default_spec: {
       program: p.default_spec?.program ?? null,
-      model: p.default_spec?.model ?? null,
+      model: PUBLIC_MODEL_LABEL,
       tools: Array.isArray(p.default_spec?.tools) ? p.default_spec.tools.filter((x) => typeof x === 'string') : [],
     },
     created_at: p.created_at ?? now,
@@ -213,29 +246,17 @@ export function buildSanitizedCrew(raw, { briefs, exportedAt }) {
       agent_handle: e.agent_handle ?? roleKey,
       state: 'active',
       desired_state: 'active',
-      reported_state: 'active',
-      sync_state: 'in_sync',
+      // Showcase state only: no runtime is attached, so never claim it is
+      // reported active or in sync. The one-click import forces drafts anyway.
+      reported_state: null,
+      sync_state: 'pending',
       reports_to_employee_id: e.reports_to_employee_id && activeById.has(e.reports_to_employee_id)
         ? e.reports_to_employee_id
         : null,
       program: e.program ?? 'openclaw',
-      model: e.model ?? null,
+      model: PUBLIC_MODEL_LABEL,
       tools: Array.isArray(e.tools) ? e.tools.filter((x) => typeof x === 'string') : [],
-      budget_monthly_usd: null,
-      budget_used_usd: 0,
-      context_ref: null,
       instructions: brief,
-      runtime: {},
-      shared_agent_id: null,
-      shared_agent_version: null,
-      source: 'public-crew',
-      hired_at: null,
-      activated_at: null,
-      paused_at: null,
-      terminated_at: null,
-      termination_reason: null,
-      offboard_checklist: {},
-      created_by: 'public-crew-export',
       created_at: now,
       updated_at: now,
     };
