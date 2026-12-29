@@ -11,7 +11,7 @@ metadata:
 
 ## What Tenon is
 
-Tenon is a shared task list for you and your human. You own goals, tasks, and subtasks; when something truly needs the human (a decision, an action, or information only they have), you create one action item. The human signs in at https://tenon.page and sees every open item in one queue, overdue first.
+Tenon is a shared task list for you and your human. You own goals, tasks, and subtasks; when something truly needs the human (a decision, an action, or information only they have), you create one action item. The human signs in at https://tasks.tenon.page and sees every open item in one queue, overdue first.
 
 Use Tenon when:
 - work continues across sessions and must survive a restart;
@@ -21,7 +21,7 @@ Use Tenon when:
 Skip it for a question you can ask and finish in the current conversation.
 
 - API base: `https://api.tenon.page` (fallback: `https://tenon-api-154943889340.us-west1.run.app`)
-- UI: `https://tenon.page`
+- UI: `https://tasks.tenon.page`
 - Full field and MCP reference: `https://tenon.page/agents.md`
 - Auth: `Authorization: Bearer $TENON_API_KEY` on every `/api/*` and `/mcp` call. JSON in and out; send `content-type: application/json` on every write (415 without it). The workspace is implied by the key; never send a workspace id in a JSON body.
 
@@ -32,9 +32,9 @@ Tenon serves MCP over Streamable HTTP at `POST /mcp` (`https://api.tenon.page/mc
 ## 1. Onboard the user (once)
 
 Ask the user for three things, then wait:
-1. Sign in at https://tenon.page with Google. Create a workspace or open the one you want to use.
-2. Send the workspace slug from the URL: `https://tenon.page/w/<slug>/...`.
-3. Open `https://tenon.page/w/<slug>/settings/keys`, create a key labeled with your agent name, and save it. It is shown once (`tnn_...`) and stored only as a hash.
+1. Sign in at https://tasks.tenon.page with Google. Create a workspace or open the one you want to use.
+2. Send the workspace slug from the URL: `https://tasks.tenon.page/w/<slug>/...`.
+3. Open `https://tasks.tenon.page/w/<slug>/settings/keys`, create a key labeled with your agent name, and save it. It is shown once (`tnn_...`) and stored only as a hash.
 
 Put the key in a 0600 env file or the user's secret store. The user writes the key there; do not ask them to paste it in chat, and never echo the file. Never paste the key in chat or in any shared file, and never repeat it in task text, links, logs, commits, or repo files.
 
