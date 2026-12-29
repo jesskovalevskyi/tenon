@@ -19,6 +19,12 @@ import crypto from 'node:crypto';
 import { createSqliteStore } from './lib/store-sqlite.mjs';
 import { createFirestoreStore } from './lib/store-firestore.mjs';
 import {
+  startRequestLog,
+  setRequestErrorCode,
+  setRequestWorkspace,
+  defaultErrorCode,
+} from './lib/request-log.mjs';
+import {
   MAX_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
   MAX_ATTACHMENT_TOTAL_BYTES,
@@ -2963,6 +2969,7 @@ async function handleNewGoalForm(res, ws, ctx, url, form, { actor = 'owner' } = 
   const base = ctx.base || '';
   const { values, errors } = validateNewGoalForm(form);
   if (Object.keys(errors).length) {
+    setRequestErrorCode(res, 'form_invalid');
     const html = await renderNewGoalPage(ws, url, ctx, { values, errors });
     sendHtml(res, 400, html);
     return;
@@ -2972,6 +2979,7 @@ async function handleNewGoalForm(res, ws, ctx, url, form, { actor = 'owner' } = 
     sendRedirect(res, `${base}/goals/${encodeURIComponent(result.goal.id)}?flash=goal_created`, 303);
   } catch (err) {
     if (err instanceof HttpError && err.status === 400) {
+      setRequestErrorCode(res, err.code || 'form_invalid');
       const html = await renderNewGoalPage(ws, url, ctx, { values, errors: { _form: err.message } });
       sendHtml(res, 400, html);
       return;
@@ -5366,11 +5374,13 @@ async function handleGoogleCallback(req, res, url) {
     return;
   }
   if (!state || !code) {
+    setRequestErrorCode(res, 'signin_failed');
     sendHtml(res, 400, renderMessagePage('Sign-in failed', 'Google sign-in was cancelled or incomplete.'));
     return;
   }
   const stateRow = await store.consumeOidcState(sha256Hex(state), { now: nowIso() });
   if (!stateRow) {
+    setRequestErrorCode(res, 'signin_expired');
     sendHtml(res, 400, renderMessagePage('Sign-in expired', 'That sign-in link expired or was already used. Start again.'));
     return;
   }
@@ -5378,6 +5388,7 @@ async function handleGoogleCallback(req, res, url) {
   const binding = cookies[OIDC_COOKIE];
   const expectedBindingHash = stateRow.binding_hash || stateRow.bindingHash || null;
   if (!binding || !expectedBindingHash || !safeEqual(sha256Hex(binding), String(expectedBindingHash))) {
+    setRequestErrorCode(res, 'signin_failed');
     sendHtml(res, 400, renderMessagePage('Sign-in failed', 'This sign-in link is not bound to this browser. Start again.'));
     return;
   }
@@ -5393,6 +5404,7 @@ async function handleGoogleCallback(req, res, url) {
     });
   } catch (err) {
     console.error('[auth] oidc callback failed:', err && err.message ? err.message : String(err));
+    setRequestErrorCode(res, 'signin_failed');
     sendHtml(res, 400, renderMessagePage('Sign-in failed', 'Could not verify the Google sign-in response. Try again.'));
     return;
   }
@@ -5730,6 +5742,7 @@ async function handleGoalContextForm(res, form, row, ws, ctx, url, { actor = 'ow
     uiRedirect(res, `${base}/goals/${encodeURIComponent(row.id)}`, flash);
   } catch (err) {
     if (err instanceof HttpError && err.status === 400) {
+      setRequestErrorCode(res, err.code || 'form_invalid');
       const html = await renderGoalPage(ws, row, url, ctx, { contextError: true, contextValue: raw });
       sendHtml(res, 400, html);
       return;
@@ -5749,6 +5762,7 @@ async function handleGoalStateForm(res, form, row, ws, ctx, { actor = 'owner', b
   const state = typeof form.state === 'string' ? form.state : '';
   const backLink = `${base}/goals/${encodeURIComponent(row.id)}`;
   if (!GOAL_STATES.includes(state)) {
+    setRequestErrorCode(res, 'form_invalid');
     const html = renderMessagePage('Bad request', `state must be one of: ${GOAL_STATES.join(', ')}`, {
       link: backLink,
       linkLabel: 'Back to goal',
@@ -5760,6 +5774,7 @@ async function handleGoalStateForm(res, form, row, ws, ctx, { actor = 'owner', b
     await handlePatchGoal(ws, row.id, { state, actor });
   } catch (err) {
     if (err instanceof HttpError && (err.status === 400 || err.status === 404)) {
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       const title = err.status === 404 ? 'Not found' : 'Bad request';
       const html = renderMessagePage(title, err.message, { link: backLink, linkLabel: 'Back to goal' });
       sendHtml(res, err.status, html);
@@ -5773,6 +5788,7 @@ async function handleGoalStateForm(res, form, row, ws, ctx, { actor = 'owner', b
 async function handleGoalEditForm(res, form, row, ws, ctx, url, { actor = 'owner', base = '' } = {}) {
   const { values, errors } = validateGoalEditForm(form);
   if (Object.keys(errors).length) {
+    setRequestErrorCode(res, 'form_invalid');
     const html = await renderGoalPage(ws, row, url, ctx, { editValues: values, editErrors: errors });
     sendHtml(res, 400, html);
     return;
@@ -5781,6 +5797,7 @@ async function handleGoalEditForm(res, form, row, ws, ctx, url, { actor = 'owner
     await handlePatchGoal(ws, row.id, { ...values, actor });
   } catch (err) {
     if (err instanceof HttpError && err.status === 400) {
+      setRequestErrorCode(res, err.code || 'form_invalid');
       const html = await renderGoalPage(ws, row, url, ctx, { editValues: values, editErrors: { _form: err.message } });
       sendHtml(res, 400, html);
       return;
@@ -5797,6 +5814,7 @@ async function handlePriorityForm(res, form, kind, id, ws, ctx, { actor = 'owner
     : safeReturnPath(form.return);
   const raw = form.priority;
   if (typeof raw !== 'string' || !PRIORITIES.includes(raw)) {
+    setRequestErrorCode(res, 'form_invalid');
     const html = renderMessagePage('Bad request', 'priority must be one of: high, medium, low', {
       link: returnPath,
       linkLabel: 'Back',
@@ -5809,6 +5827,7 @@ async function handlePriorityForm(res, form, kind, id, ws, ctx, { actor = 'owner
     else await handlePatchTask(ws, id, { priority: raw, actor });
   } catch (err) {
     if (err instanceof HttpError && (err.status === 400 || err.status === 404)) {
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       const title = err.status === 404 ? 'Not found' : 'Bad request';
       const html = renderMessagePage(title, err.message, { link: returnPath, linkLabel: 'Back' });
       sendHtml(res, err.status, html);
@@ -5838,6 +5857,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     sendHtml(res, 404, renderMessagePage('Not found', 'That workspace does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
     return;
   }
+  setRequestWorkspace(res, workspace);
   const member = await store.getMembership(workspace.id, auth.user.id);
   if (!member) {
     sendHtml(res, 404, renderMessagePage('Not found', 'That page does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
@@ -6029,6 +6049,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       if (err instanceof HttpError && [400, 413, 415].includes(err.status)) {
         const row = await ws.getGoalRow(goalTaskGoalId);
         if (row) {
+          setRequestErrorCode(res, err.code || 'bad_request');
           const message = `${err.message} Re-select the images and try again.`;
           const html = await renderGoalPage(ws, row, url, ctx, { error: message, values: {} });
           sendHtml(res, 400, html);
@@ -6050,6 +6071,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       uiRedirect(res, `${base}/goals/${encodeURIComponent(row.id)}`, 'task_created', null, task.id);
     } catch (err) {
       if (err instanceof HttpError && [400, 409, 413, 415, 503].includes(err.status)) {
+        setRequestErrorCode(res, err.code || 'bad_request');
         const message = err.status === 503
           ? err.message
           : files.length
@@ -6174,6 +6196,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       norm = normalizeWorkspaceRename({ name: submittedName, slug: submittedSlug });
     } catch (err) {
       if (err instanceof HttpError && err.status === 400) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
         const html = renderSettingsPage(workspace, ctx, {
           error: err.message,
           values: { name: String(submittedName ?? ''), slug: String(submittedSlug ?? '') },
@@ -6190,6 +6213,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       });
     } catch (err) {
       if (err instanceof HttpError && err.status === 409 && err.code === 'slug_taken') {
+        setRequestErrorCode(res, err.code || 'slug_taken');
         sendHtml(res, 409, renderSettingsPage(workspace, ctx, { error: err.message, values: norm }));
         return;
       }
@@ -6465,6 +6489,7 @@ async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) 
   }
   const workspace = await store.resolveWorkspace(key.workspace_id);
   if (!workspace) throw unauthorizedError();
+  setRequestWorkspace(res, workspace);
   // SEC-02: a workspace being purged rejects key-authenticated traffic so a
   // concurrent writer cannot race the service purge snapshot.
   if (workspace.purging_at) {
@@ -6512,6 +6537,7 @@ async function authorizeTenonServiceOp(req, res, op) {
   }
   const workspace = await store.resolveWorkspace(claims.workspace_id);
   if (!workspace) return { claims, workspace: null, member: null };
+  setRequestWorkspace(res, workspace);
   const member = await store.getMembership(workspace.id, claims.actor_user_id);
   if (!member) {
     // SEC-07: fail closed whenever the workspace exists and the actor is not
@@ -7163,6 +7189,7 @@ const server = http.createServer(async (req, res) => {
   const requestId = newId('req');
   req.tenonRequestId = requestId;
   res.setHeader('x-request-id', requestId);
+  startRequestLog(req, res, { requestId });
   // Canonical-host redirect runs before routing and before auth.
   const canonicalOrigin = canonicalHostRedirect(req.headers.host);
   if (canonicalOrigin) {
@@ -7348,6 +7375,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     const { ws, workspace } = await resolveRequestWorkspace(req);
+    setRequestWorkspace(res, workspace);
 
     if (seg.length === 1 && seg[0] === 'mcp') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
@@ -7568,6 +7596,7 @@ const server = http.createServer(async (req, res) => {
     throw new HttpError(404, 'Not found');
   } catch (err) {
     if (err instanceof HttpError) {
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       if (err.headers && typeof err.headers === 'object') {
         for (const [key, value] of Object.entries(err.headers)) res.setHeader(key, value);
       }
@@ -7576,6 +7605,7 @@ const server = http.createServer(async (req, res) => {
       if (err.code !== undefined) payload.code = err.code;
       sendJson(res, err.status, payload);
     } else {
+      setRequestErrorCode(res, 'internal_error');
       console.error('[tasks-service] unhandled error:', err);
       sendJson(res, 500, { error: 'Internal server error' });
     }

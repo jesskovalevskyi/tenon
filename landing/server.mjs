@@ -30,6 +30,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { esc } from './markdown.mjs';
 import { renderLandingPage, renderDocPage } from './page.mjs';
+import { startRequestLog, setRequestErrorCode } from '../lib/request-log.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, '..');
@@ -556,7 +557,9 @@ export function createLandingServer(overrides = {}) {
   const analytics = buildAnalytics(config);
   const headers = securityHeaders(analytics);
   const server = http.createServer((req, res) => {
+    startRequestLog(req, res);
     handleRequest(req, res, config, analytics, headers).catch((err) => {
+      setRequestErrorCode(res, 'internal_error');
       console.error('[tenon-landing] request error:', err && err.stack ? err.stack : String(err));
       if (!res.headersSent) {
         applySecurityHeaders(res, headers);

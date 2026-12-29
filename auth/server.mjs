@@ -15,6 +15,7 @@ import {
   CONSENT_JS,
   CONSENT_CSS,
 } from '../lib/analytics.mjs';
+import { startRequestLog } from '../lib/request-log.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -91,6 +92,7 @@ ${CONSENT_CSS}
 
 const server = http.createServer((req, res) => {
   applySecurityHeaders(res);
+  startRequestLog(req, res);
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const method = req.method || 'GET';
 
