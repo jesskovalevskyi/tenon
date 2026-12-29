@@ -484,6 +484,80 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
     purge_incomplete: 'The purge started but did not finish. Nothing was removed from the workspace registry; retry to resume.',
     rate_limited: 'Too many attempts. Wait a minute and try again.'
   };
+  var exportMessages = {
+    csrf: 'Your session security token expired. Reload the page and try again.',
+    forbidden: 'You do not have permission to export this workspace.',
+    not_found: 'Workspace not found.',
+    rate_limited: 'Too many export attempts. Wait a minute and try again.',
+    workspace_purging: 'This workspace is already being purged.',
+    tenon_unavailable: 'The Tasks service is unavailable. Try again.',
+    workforce_unavailable: 'The Workforce service is unavailable. Try again.'
+  };
+  function startWorkspaceExport(button, url, filename, errorTarget) {
+    if (!url || typeof window.fetch !== 'function') return;
+    if (errorTarget) {
+      errorTarget.textContent = '';
+      errorTarget.setAttribute('hidden', '');
+    }
+    if (button) button.disabled = true;
+    var meta = document.querySelector('meta[name="csrf-token"]');
+    var csrf = meta ? meta.getAttribute('content') : '';
+    var headers = { 'content-type': 'application/json', 'accept': 'application/json' };
+    if (csrf) headers['x-csrf-token'] = csrf;
+    function showError(message) {
+      if (!errorTarget) return;
+      errorTarget.textContent = message;
+      errorTarget.removeAttribute('hidden');
+    }
+    window.fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: headers,
+      body: '{}'
+    }).then(function (res) {
+      if (res.status === 401) { window.location.assign('/login'); return null; }
+      if (!res.ok) {
+        return res.json().catch(function () { return null; }).then(function (data) {
+          var code = data && data.code;
+          var message = (data && (data.error || data.message)) || exportMessages[code] || 'Could not export the workspace. Try again.';
+          showError(message);
+        });
+      }
+      return res.blob().then(function (blob) {
+        var objectUrl = window.URL && typeof window.URL.createObjectURL === 'function'
+          ? window.URL.createObjectURL(blob)
+          : '';
+        if (!objectUrl) { showError('Could not download the export in this browser.'); return; }
+        var link = document.createElement('a');
+        link.setAttribute('href', objectUrl);
+        link.setAttribute('download', filename || 'spaces-export.json');
+        link.setAttribute('hidden', '');
+        if (document.body) document.body.appendChild(link);
+        if (typeof link.click === 'function') link.click();
+        if (typeof link.remove === 'function') link.remove();
+        else if (link.parentNode && link.parentNode.removeChild) link.parentNode.removeChild(link);
+        setTimeout(function () {
+          if (window.URL && typeof window.URL.revokeObjectURL === 'function') window.URL.revokeObjectURL(objectUrl);
+        }, 1000);
+      });
+    }).catch(function () {
+      showError('Could not reach the server. Try again.');
+    }).then(function () {
+      if (button) button.disabled = false;
+    });
+  }
+  var exportButtons = document.querySelectorAll('[data-export-button]');
+  for (var x = 0; x < exportButtons.length; x += 1) {
+    (function (button) {
+      button.addEventListener('click', function () {
+        var url = button.getAttribute('data-export-url') || '';
+        var filename = button.getAttribute('data-export-filename') || 'spaces-export.json';
+        var targetId = button.getAttribute('data-export-error-for') || '';
+        var target = targetId ? document.querySelector('[data-export-error="' + targetId + '"]') : null;
+        startWorkspaceExport(button, url, filename, target);
+      });
+    })(exportButtons[x]);
+  }
   var purgeForms = document.querySelectorAll('form[data-purge-form]');
   for (var p = 0; p < purgeForms.length; p += 1) {
     (function (form) {
@@ -493,6 +567,7 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
       var purging = form.getAttribute('data-purging') === 'true';
       var reauthHref = form.getAttribute('data-reauth-url') || '/auth/reauth';
       var exportHref = form.getAttribute('data-export-url') || '';
+      var exportFilename = form.getAttribute('data-export-filename') || 'spaces-export.json';
       var input = form.querySelector('[name="confirm_slug"]');
       var exported = form.querySelector('[name="exported"]');
       var deleteNow = form.querySelector('[name="delete_now"]');
@@ -534,7 +609,22 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
         var href = '';
         var label = '';
         if (code === 'reauth_required') { href = reauthHref; label = 'Sign in again'; }
-        else if (code === 'export_required') { href = exportHref; label = 'Download export'; }
+        else if (code === 'export_required' && exportHref) {
+          banner.appendChild(document.createTextNode(' '));
+          var exportButton = document.createElement('button');
+          exportButton.setAttribute('type', 'button');
+          exportButton.setAttribute('class', 'btn');
+          exportButton.setAttribute('data-export-button', '');
+          exportButton.setAttribute('data-export-url', exportHref);
+          exportButton.setAttribute('data-export-filename', exportFilename);
+          exportButton.setAttribute('data-export-error-for', 'purge-export-error');
+          exportButton.textContent = 'Download export';
+          exportButton.addEventListener('click', function () {
+            var target = document.querySelector('[data-export-error="purge-export-error"]');
+            startWorkspaceExport(exportButton, exportHref, exportFilename, target);
+          });
+          banner.appendChild(exportButton);
+        }
         if (href && label) {
           banner.appendChild(document.createTextNode(' '));
           var link = document.createElement('a');
@@ -778,9 +868,14 @@ function errorBanner(error, errorCode, status, { link = null } = {}) {
     else if (status === 403) message = 'You do not have permission to do that.';
   }
   if (!message) return '';
-  const linkHtml = link && link.href && link.label
-    ? ` <a href="${esc(link.href)}">${esc(link.label)}</a>`
-    : '';
+  let linkHtml = '';
+  if (link && link.label) {
+    if (link.exportUrl) {
+      linkHtml = ` <button type="button" class="btn" data-export-button data-export-url="${esc(link.exportUrl)}" data-export-filename="${esc(link.exportFilename || '')}" data-export-error-for="error-banner-export">${esc(link.label)}</button><span data-export-error="error-banner-export" role="alert" hidden></span>`;
+    } else if (link.href) {
+      linkHtml = ` <a href="${esc(link.href)}">${esc(link.label)}</a>`;
+    }
+  }
   return `<div class="banner err" role="alert">${esc(message)}${linkHtml}</div>`;
 }
 
@@ -1220,19 +1315,21 @@ export function renderSettingsPage({
   const archivedBadge = archived ? ' <span class="badge badge-archived">Archived</span>' : '';
   const canManage = isAdminRole(workspace.role);
   const isOwner = isOwnerRole(workspace.role);
-  const exportHref = workspace.id
+  const exportUrl = workspace.id
     ? `${apiPrefix}/api/workspaces/${encodeURIComponent(workspace.id)}/export`
     : '';
+  const exportFilename = currentSlug ? `spaces-export-${currentSlug}.json` : 'spaces-export.json';
   const settingsPath = `/w/${encodeURIComponent(currentSlug)}/settings`;
   const reauthHref = `/auth/reauth?redirect_to=/w/${encodeURIComponent(currentSlug)}/settings`;
   let errorLink = null;
   if (errorCode === 'reauth_required') errorLink = { href: reauthHref, label: 'Sign in again' };
-  else if (errorCode === 'export_required' && exportHref) errorLink = { href: exportHref, label: 'Download export' };
-  const exportHtml = canManage && exportHref
+  else if (errorCode === 'export_required' && exportUrl) errorLink = { exportUrl, exportFilename, label: 'Download export' };
+  const exportHtml = canManage && exportUrl
     ? `<section class="card" id="export-workspace-section" aria-labelledby="export-workspace-heading">
     <h2 id="export-workspace-heading">Export workspace</h2>
     <p class="section-note">Download a JSON bundle of this workspace's tasks, goals, Workforce data, service usage and Context4 pointer references. Exports do not include tokens, passwords or member emails.</p>
-    <p><a class="btn" id="export-workspace-link" href="${esc(exportHref)}">Download workspace export</a></p>
+    <p><button type="button" class="btn" id="export-workspace-button" data-export-button data-export-url="${esc(exportUrl)}" data-export-filename="${esc(exportFilename)}" data-export-error-for="export-workspace-error">Download workspace export</button></p>
+    <div class="banner err" id="export-workspace-error" data-export-error="export-workspace-error" role="alert" hidden></div>
     <p class="form-note">Purging requires a fresh export made in the last 24 hours.</p>
   </section>`
     : '';
@@ -1273,13 +1370,14 @@ export function renderSettingsPage({
     <h2 id="purge-workspace-heading">Permanently delete workspace</h2>
     <p class="section-note"><strong>Purging is permanent and cannot be undone.</strong> It deletes this workspace's tasks, goals, Workforce data, members and invites, and unlists shared agents. If you might need the workspace again, <strong>archive it instead</strong> — archive and restore is the reversible path.</p>
     ${purging ? '<div class="banner warn" role="status">This workspace is already being purged. Reload the page to check its status.</div>' : ''}
-    <form method="post" action="${esc(localHref(settingsPath, ctx))}" class="form purge-form" id="purge-workspace-form" data-purge-form data-workspace-slug="${esc(currentSlug)}" data-workspace-id="${esc(workspace.id || '')}" data-api="${esc(api)}" data-export-url="${esc(exportHref)}" data-reauth-url="${esc(reauthHref)}" data-requires-delete-now="${archived ? 'false' : 'true'}" data-purging="${purging ? 'true' : 'false'}" novalidate>
+    <form method="post" action="${esc(localHref(settingsPath, ctx))}" class="form purge-form" id="purge-workspace-form" data-purge-form data-workspace-slug="${esc(currentSlug)}" data-workspace-id="${esc(workspace.id || '')}" data-api="${esc(api)}" data-export-url="${esc(exportUrl)}" data-export-filename="${esc(exportFilename)}" data-reauth-url="${esc(reauthHref)}" data-requires-delete-now="${archived ? 'false' : 'true'}" data-purging="${purging ? 'true' : 'false'}" novalidate>
       ${hiddenCsrf(ctx)}
       <div class="banner err" data-purge-error role="alert" hidden></div>
       <div class="purge-step">
-        ${exportHref ? `<a class="btn" id="purge-export-link" href="${esc(exportHref)}">Download export</a>` : ''}
+        ${exportUrl ? `<button type="button" class="btn" id="purge-export-button" data-export-button data-export-url="${esc(exportUrl)}" data-export-filename="${esc(exportFilename)}" data-export-error-for="purge-export-error">Download export</button>` : ''}
         <p class="form-note">Export the workspace before purging. A fresh export within the last 24 hours is required.</p>
       </div>
+      <div class="banner err" id="purge-export-error" data-export-error="purge-export-error" role="alert" hidden></div>
       <label class="checkbox-row" for="purge-exported">
         <input type="checkbox" id="purge-exported" name="exported" value="1"${purgeDisabled}>
         <span>I have exported a copy of this workspace's data.</span>

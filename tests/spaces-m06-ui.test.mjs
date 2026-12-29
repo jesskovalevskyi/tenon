@@ -1,4 +1,4 @@
-// Spaces M0.6 UI: settings danger zone — export link, purge confirmation
+// Spaces M0.6 UI: settings danger zone — export POST download, purge confirmation
 // (typed slug, "I have exported", delete-now for non-archived workspaces,
 // re-auth link), error states and the 320px layout.
 import test from 'node:test';
@@ -34,7 +34,8 @@ test('settings: owner sees export, permanent-purge copy and disabled purge butto
   assertSafeShell(html);
   // Export link for owner/admin.
   assert.match(html, /id="export-workspace-section"/);
-  assert.match(html, /id="export-workspace-link" href="\/api\/workspaces\/ws_alpha\/export"/);
+  assert.match(html, /id="export-workspace-button" data-export-button data-export-url="\/api\/workspaces\/ws_alpha\/export" data-export-filename="spaces-export-alpha\.json"/);
+  assert.doesNotMatch(html, /href="\/api\/workspaces\/ws_alpha\/export"/);
   // Purge is permanent; archive/restore is the reversible path.
   assert.match(html, /id="purge-workspace-section"/);
   assert.match(html, /<h2 id="purge-workspace-heading">Permanently delete workspace<\/h2>/);
@@ -42,8 +43,8 @@ test('settings: owner sees export, permanent-purge copy and disabled purge butto
   assert.match(html, /archive it instead/);
   assert.match(html, /archive and restore is the reversible path/);
   // Confirmation form wiring and disabled initial state.
-  assert.match(html, /<form method="post" action="\/w\/alpha\/settings" class="form purge-form" id="purge-workspace-form" data-purge-form data-workspace-slug="alpha" data-workspace-id="ws_alpha" data-api="\/api\/workspaces\/ws_alpha" data-export-url="\/api\/workspaces\/ws_alpha\/export" data-reauth-url="\/auth\/reauth\?redirect_to=\/w\/alpha\/settings" data-requires-delete-now="true" data-purging="false" novalidate>/);
-  assert.match(html, /id="purge-export-link" href="\/api\/workspaces\/ws_alpha\/export"/);
+  assert.match(html, /<form method="post" action="\/w\/alpha\/settings" class="form purge-form" id="purge-workspace-form" data-purge-form data-workspace-slug="alpha" data-workspace-id="ws_alpha" data-api="\/api\/workspaces\/ws_alpha" data-export-url="\/api\/workspaces\/ws_alpha\/export" data-export-filename="spaces-export-alpha\.json" data-reauth-url="\/auth\/reauth\?redirect_to=\/w\/alpha\/settings" data-requires-delete-now="true" data-purging="false" novalidate>/);
+  assert.match(html, /id="purge-export-button" data-export-button data-export-url="\/api\/workspaces\/ws_alpha\/export" data-export-filename="spaces-export-alpha\.json" data-export-error-for="purge-export-error">Download export<\/button>/);
   assert.match(html, /id="purge-exported" name="exported" value="1"/);
   assert.match(html, /I have exported a copy of this workspace's data\./);
   assert.match(html, /<label for="purge-confirm-slug">Type the workspace slug to confirm<\/label>/);
@@ -75,7 +76,8 @@ test('settings: admin gets export but no purge; member gets neither', () => {
     ctx,
     workspace: { id: 'ws_alpha', name: 'Alpha', slug: 'alpha', role: 'admin' },
   });
-  assert.match(adminHtml, /id="export-workspace-link" href="\/api\/workspaces\/ws_alpha\/export"/);
+  assert.match(adminHtml, /id="export-workspace-button" data-export-button data-export-url="\/api\/workspaces\/ws_alpha\/export"/);
+  assert.doesNotMatch(adminHtml, /href="\/api\/workspaces\/ws_alpha\/export"/);
   assert.doesNotMatch(adminHtml, /id="purge-workspace-form"/);
   assert.doesNotMatch(adminHtml, /id="purge-workspace-button"/);
   assert.doesNotMatch(adminHtml, /id="purge-reauth-link"/);
@@ -119,7 +121,8 @@ test('settings: purge error codes render clear messages and re-auth/export links
     ctx, workspace: ownerWs, errorCode: 'export_required', status: 409,
   });
   assert.match(exportRequired, /Export this workspace before purging it\./);
-  assert.match(exportRequired, /href="\/api\/workspaces\/ws_alpha\/export">Download export<\/a>/);
+  assert.match(exportRequired, /data-export-button data-export-url="\/api\/workspaces\/ws_alpha\/export"[^>]*>Download export<\/button>/);
+  assert.doesNotMatch(exportRequired, /href="\/api\/workspaces\/ws_alpha\/export"/);
 
   const notArchived = renderSettingsPage({
     ctx, workspace: ownerWs, errorCode: 'workspace_not_archived', status: 409,
@@ -164,8 +167,14 @@ test('purge CSS: 320px layout, tap targets and wrapping', () => {
 test('purge script parses and carries the M0.6 contract codes', () => {
   assert.doesNotThrow(() => new vm.Script(SPACES_UI_SCRIPT_BODY));
   assert.match(SPACES_UI_SCRIPT_BODY, /data-purge-form/);
+  assert.match(SPACES_UI_SCRIPT_BODY, /data-export-button/);
+  assert.match(SPACES_UI_SCRIPT_BODY, /method: 'POST'/);
   assert.match(SPACES_UI_SCRIPT_BODY, /method: 'DELETE'/);
+  assert.match(SPACES_UI_SCRIPT_BODY, /credentials: 'same-origin'/);
   assert.match(SPACES_UI_SCRIPT_BODY, /'x-csrf-token'/);
+  assert.match(SPACES_UI_SCRIPT_BODY, /createObjectURL/);
+  assert.match(SPACES_UI_SCRIPT_BODY, /revokeObjectURL/);
+  assert.match(SPACES_UI_SCRIPT_BODY, /download/);
   assert.match(SPACES_UI_SCRIPT_BODY, /delete_now/);
   assert.match(SPACES_UI_SCRIPT_BODY, /reauth_required/);
   assert.match(SPACES_UI_SCRIPT_BODY, /export_required/);
@@ -215,6 +224,7 @@ function makePurgeHarness() {
     'data-purging': 'false',
     'data-reauth-url': '/auth/reauth?redirect_to=/w/alpha/settings',
     'data-export-url': '/api/workspaces/ws_alpha/export',
+    'data-export-filename': 'spaces-export-alpha.json',
   };
   const input = makeNode('input');
   input.value = '';
@@ -242,6 +252,7 @@ function makePurgeHarness() {
   const document = {
     querySelectorAll(sel) {
       if (sel === 'form[data-purge-form]') return [form];
+      if (sel === '[data-export-button]') return [];
       if (sel.includes('#workspace-settings-form')) return [renameForm];
       return [];
     },
@@ -338,9 +349,9 @@ test('purge flow: 409 export_required links the export; 400 mismatch marks the f
   h.setResponse(false, 409, { error: 'Export the workspace first', code: 'export_required' });
   h.form.dispatch('submit', { preventDefault() {} });
   await flush();
-  const exportLink = h.banner.children.find((child) => child.tagName === 'A');
-  assert.equal(exportLink.attrs.href, '/api/workspaces/ws_alpha/export');
-  assert.equal(exportLink.textContent, 'Download export');
+  const exportButton = h.banner.children.find((child) => child.tagName === 'BUTTON');
+  assert.equal(exportButton.attrs['data-export-url'], '/api/workspaces/ws_alpha/export');
+  assert.equal(exportButton.textContent, 'Download export');
 
   h.setResponse(false, 400, { error: 'Typed slug does not match', code: 'slug_mismatch' });
   h.form.dispatch('submit', { preventDefault() {} });
@@ -381,4 +392,141 @@ test('purge flow: success replaces the form with a result panel and counts', asy
   assert.deepEqual(values, ['4', '1', '2', '3', '1', '2', '1', '2']);
   const back = h.result.children.find((child) => child.tagName === 'A');
   assert.equal(back.attrs.href, '/');
+});
+
+// --- DOM-simulated export flow ---------------------------------------------
+
+function makeExportHarness() {
+  const button = makeNode('button');
+  button.attrs = {
+    'data-export-url': '/api/workspaces/ws_alpha/export',
+    'data-export-filename': 'spaces-export-alpha.json',
+    'data-export-error-for': 'export-workspace-error',
+  };
+  const errorEl = makeNode('div');
+  errorEl.setAttribute('hidden', '');
+  const meta = { getAttribute: () => 'csrf-test-token' };
+  const anchors = [];
+  const appended = [];
+  const revoked = [];
+  const timers = [];
+  const document = {
+    querySelectorAll(sel) {
+      if (sel === '[data-export-button]') return [button];
+      if (sel === 'form[data-purge-form]') return [];
+      return [];
+    },
+    querySelector(sel) {
+      if (sel === 'meta[name="csrf-token"]') return meta;
+      if (sel === '[data-export-error="export-workspace-error"]') return errorEl;
+      if (sel === '[data-export-error="purge-export-error"]') return null;
+      return null;
+    },
+    createElement(tag) {
+      const node = makeNode(tag);
+      if (String(tag).toLowerCase() === 'a') {
+        node.click = () => {
+          anchors.push({ href: node.attrs.href, download: node.attrs.download });
+        };
+      }
+      return node;
+    },
+    createTextNode(text) { return { nodeType: 3, textContent: String(text) }; },
+    body: {
+      appendChild(node) {
+        appended.push(node);
+        node.parentNode = this;
+        return node;
+      },
+      removeChild(node) {
+        const i = appended.indexOf(node);
+        if (i >= 0) appended.splice(i, 1);
+      },
+    },
+    addEventListener() {},
+  };
+  const fetchCalls = [];
+  const redirects = [];
+  let response = null;
+  const window = {
+    fetch(url, opts) {
+      fetchCalls.push({ url, opts });
+      return Promise.resolve({
+        ok: response.ok,
+        status: response.status,
+        json: () => Promise.resolve(response.body),
+        blob: () => Promise.resolve(response.blob),
+      });
+    },
+    location: { assign(url) { redirects.push(url); } },
+    URL: {
+      createObjectURL(blob) {
+        return `blob:test-${blob && blob.size ? blob.size : 0}`;
+      },
+      revokeObjectURL(url) { revoked.push(url); },
+    },
+  };
+  const sandbox = {
+    document,
+    window,
+    navigator: {},
+    setTimeout(fn) { timers.push(fn); return 1; },
+    console,
+  };
+  vm.runInNewContext(SPACES_UI_SCRIPT_BODY, sandbox);
+  return {
+    button, errorEl, fetchCalls, anchors, appended, revoked, timers, redirects,
+    setResponse(ok, status, body, blob = { size: 24, type: 'application/json' }) {
+      response = { ok, status, body, blob };
+    },
+    runTimers() {
+      while (timers.length) timers.shift()();
+    },
+  };
+}
+
+test('export flow: button POSTs with CSRF and downloads the JSON bundle as a file', async () => {
+  const h = makeExportHarness();
+  h.setResponse(true, 200, null, { size: 24, type: 'application/json' });
+  h.button.dispatch('click');
+  await flush();
+  assert.equal(h.fetchCalls.length, 1);
+  const call = h.fetchCalls[0];
+  assert.equal(call.url, '/api/workspaces/ws_alpha/export');
+  assert.equal(call.opts.method, 'POST');
+  assert.equal(call.opts.credentials, 'same-origin');
+  assert.equal(call.opts.headers['content-type'], 'application/json');
+  assert.equal(call.opts.headers['accept'], 'application/json');
+  assert.equal(call.opts.headers['x-csrf-token'], 'csrf-test-token');
+  assert.equal(h.anchors.length, 1);
+  assert.equal(h.anchors[0].href, 'blob:test-24');
+  assert.equal(h.anchors[0].download, 'spaces-export-alpha.json');
+  assert.equal(h.revoked.length, 0, 'object URL is revoked after the download starts');
+  h.runTimers();
+  assert.deepEqual(h.revoked, ['blob:test-24']);
+  assert.equal(h.button.disabled, false);
+  assert.equal(h.errorEl.attrs.hidden, '');
+});
+
+test('export flow: error codes show a message, 401 redirects and button re-enables', async () => {
+  const h = makeExportHarness();
+  h.setResponse(false, 403, { error: 'Invalid CSRF token', code: 'csrf' });
+  h.button.dispatch('click');
+  await flush();
+  assert.equal(h.errorEl.attrs.hidden, undefined);
+  assert.equal(h.errorEl.textContent, 'Invalid CSRF token');
+  assert.equal(h.anchors.length, 0);
+  assert.equal(h.button.disabled, false);
+
+  h.setResponse(false, 429, { code: 'rate_limited' });
+  h.button.dispatch('click');
+  await flush();
+  assert.match(h.errorEl.textContent, /Too many export attempts\. Wait a minute and try again\./);
+  assert.equal(h.anchors.length, 0);
+
+  h.setResponse(false, 401, { error: 'Unauthorized' });
+  h.button.dispatch('click');
+  await flush();
+  assert.deepEqual(h.redirects, ['/login']);
+  assert.equal(h.anchors.length, 0);
 });
