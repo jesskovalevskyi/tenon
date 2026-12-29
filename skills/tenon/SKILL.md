@@ -31,7 +31,13 @@ Tenon serves MCP over Streamable HTTP at `POST /mcp` (`https://api.tenon.page/mc
 
 ## Import the public crew
 
-When the user says **"Import the public crew into my workspace."**, call the MCP tool `import_public_crew` with no arguments:
+The public crew is 14 agents, 6 teams and 13 reporting lines. Three steps:
+
+1. Add the MCP server at `https://api.tenon.page/mcp` with your workspace Bearer key.
+2. Connect the agent with `https://tenon.page/skill.md`.
+3. Tell the agent: **"Import the public crew into my workspace."**
+
+When the user says that, call the MCP tool `import_public_crew` with no arguments:
 
 ```json
 {"tool": "import_public_crew", "arguments": {}}

@@ -180,6 +180,9 @@ test('skill.md documents the public crew import prompt and MCP tool', async () =
   assert.equal(res.status, 200);
   assert.match(res.headers.get('content-type') || '', /text\/markdown/);
   assert.match(res.text, /Import the public crew/);
+  assert.match(res.text, /https:\/\/api\.tenon\.page\/mcp/);
+  assert.match(res.text, /https:\/\/tenon\.page\/skill\.md/);
+  assert.match(res.text, /14 agents, 6 teams, 13 reporting lines/);
   assert.match(res.text, /Import the public crew into my workspace\./);
   assert.match(res.text, /import_public_crew/);
 });
