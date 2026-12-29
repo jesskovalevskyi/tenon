@@ -5089,7 +5089,12 @@ async function handleSpacesAuth(req, res, url) {
 </body>
 </html>`;
   res.setHeader('cache-control', 'no-store');
-  res.setHeader('referrer-policy', 'no-referrer');
+  // The handoff POST is cross-origin (tenon.page -> spaces.tenon.page). With
+  // no-referrer the browser suppresses the referrer and sends `Origin: null`,
+  // which Spaces rejects (SEC-05). This policy still sends only the origin
+  // (never the path/query) to other origins, and keeps a real Origin header
+  // on the HTTPS -> HTTPS form POST.
+  res.setHeader('referrer-policy', 'strict-origin-when-cross-origin');
   res.setHeader('content-security-policy', [
     "default-src 'self'",
     `script-src 'sha256-${scriptHash}'`,
