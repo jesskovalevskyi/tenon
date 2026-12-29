@@ -94,13 +94,18 @@ test('scrubInstructions removes private hosts and secret-store references', () =
     '- API https://tenon-api-abc.us-west1.run.app/health',
     'GOG_KEYRING_PASSWORD="$(cat [openclaw-path])"',
     'skills/github-private/scripts/gh.sh',
+    '- Secrets `tenon-google-client-secret`, `tenon-session-secret` (Secret Manager)',
+    '--remove-secrets TENON_GOOGLE_CLIENT_SECRET,TENON_SESSION_SECRET --remove-env-vars TENON_GOOGLE_CLIENT_ID',
   ].join('\n');
   const out = scrubInstructions(input);
   assert.ok(!/run\.app|keyring|github-private/i.test(out));
+  assert.ok(!/tenon-google-client-secret|tenon-session-secret|TENON_|Secret Manager/i.test(out));
   assert.match(out, /https:\/\/tenon\.page/);
   assert.match(out, /https:\/\/api\.tenon\.page\/health/);
   assert.match(out, /\[secret-ref\]/);
   assert.match(out, /skills\/\[private-github\]\/scripts\/gh\.sh/);
+  assert.match(out, /- Secrets `\[secret-name\]`, `\[secret-name\]`/);
+  assert.match(out, /--remove-secrets \[secret-name\],\[secret-name\] --remove-env-vars \[env-var\]/);
 });
 
 test('scrubInstructions leaves a clean prompt byte-for-byte unchanged', () => {
@@ -161,6 +166,7 @@ test('assertNoInternalLeaks rejects personal data, secrets and private hosts', (
   assert.throws(() => assertNoInternalLeaks({ company: 'Alpaca' }), /denylist/);
   assert.throws(() => assertNoInternalLeaks({ project: 'gen-lang-client-0666974601' }), /denylist/);
   assert.throws(() => assertNoInternalLeaks({ token: 'ghp_abcdefghijklmnop' }), /denylist/);
+  assert.throws(() => assertNoInternalLeaks({ name: 'tenon-session-secret' }), /denylist/);
 });
 
 test('assertNoInternalLeaks allows the public product and the placeholder email', () => {

@@ -140,6 +140,13 @@ export function scrubInstructions(input) {
   text = text.replace(/GOG_KEYRING_PASSWORD="\$\(cat \[openclaw-path\]\)"/g, '[secret-ref]');
   text = text.replace(/GOG_KEYRING_PASSWORD/g, '[secret-ref]');
   text = text.replace(/skills\/github-private\//g, 'skills/[private-github]/');
+  // Secret Manager secret / env-var names (Cipher v2 F1).
+  text = text.replace(/`tenon-google-client-secret`/g, '`[secret-name]`');
+  text = text.replace(/`tenon-session-secret`/g, '`[secret-name]`');
+  text = text.replace(/ \(Secret Manager\)/g, '');
+  text = text.replace(/TENON_GOOGLE_CLIENT_SECRET/g, '[secret-name]');
+  text = text.replace(/TENON_SESSION_SECRET/g, '[secret-name]');
+  text = text.replace(/TENON_GOOGLE_CLIENT_ID/g, '[env-var]');
 
   // Private hosts: keep the public product URL, never the Cloud Run host.
   text = text.replace(/https:\/\/tenon-ui-[^\s)]*\.run\.app/g, '[internal-host]');
