@@ -57,6 +57,7 @@ export const FLASH_MESSAGES = {
   invite_revoked: 'Invite revoked.',
   role_updated: 'Member role updated.',
   member_removed: 'Member removed.',
+  crew_imported: 'Crew imported into your workspace.',
 };
 
 const FAVICON_LINKS = `<link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -1233,6 +1234,89 @@ export function renderWorkspaceOverviewPage({
   </section>
   ${keysLinksHtml({ ctx, workspace })}`;
   return shell({ title: name, ctx, active: 'overview', workspace, body, flash });
+}
+
+// Public crew preview at /w/public: readable by any signed-in user, read-only,
+// with a one-click import into a workspace they own (or a new one).
+export function renderPublicCrewPage({
+  ctx = {},
+  crew = {},
+  workspaces = [],
+  csrf = null,
+  idempotencyKey = '',
+  values = {},
+  error = null,
+  errorCode = null,
+  status = null,
+  flash = '',
+} = {}) {
+  const c = withCsrf(ctx, csrf);
+  const employees = Array.isArray(crew.employees) ? crew.employees : [];
+  const teams = Array.isArray(crew.teams) ? crew.teams : [];
+  const positions = Array.isArray(crew.positions) ? crew.positions : [];
+  const edges = Array.isArray(crew.reporting_edges) ? crew.reporting_edges : [];
+  const teamName = new Map(teams.map((t) => [t.id, t.name || t.slug || t.id]));
+  const empName = new Map(employees.map((e) => [e.id, e.display_name || e.agent_handle || e.id]));
+  const name = String(crew.name || crew.org?.name || 'Public crew');
+  const valuesObj = values && typeof values === 'object' ? values : {};
+  const code = errorCode || (error && typeof error === 'object' ? error.code : null);
+  const message = typeof error === 'string'
+    ? error
+    : (error && (error.message || error.error)) || null;
+  const errorHtml = message
+    ? `<div class="banner err" role="alert"${code ? ` data-error-code="${esc(code)}"` : ''}>${esc(message)}</div>`
+    : '';
+  const targets = (Array.isArray(workspaces) ? workspaces : []).filter((ws) => ws && ws.id && isAdminRole(ws.role));
+  const selected = String(valuesObj.target_workspace_id || '');
+  const targetOptions = [
+    '<option value="">Create a new workspace</option>',
+    ...targets.map((ws) => `<option value="${esc(ws.id)}"${ws.id === selected ? ' selected' : ''}>${esc(ws.name || ws.slug || ws.id)}</option>`),
+  ].join('');
+  const teamCards = teams.length
+    ? teams.map((t) => `<div class="card">
+        <strong>${esc(t.name || t.slug || t.id)}</strong>
+        ${t.charter ? `<div class="sub">${esc(t.charter)}</div>` : ''}
+        <div class="sub">Lead: ${esc(t.lead_employee_id ? (empName.get(t.lead_employee_id) || t.lead_employee_id) : '—')}</div>
+      </div>`).join('')
+    : '<p class="empty">No teams in the public crew yet.</p>';
+  const employeeCards = employees.length
+    ? employees.map((e) => `<div class="card" data-employee-id="${esc(e.id)}">
+        <strong>${esc(e.display_name || e.agent_handle || e.id)}</strong> — ${esc(e.title || '')}
+        <div class="sub">Team: ${esc(teamName.get(e.team_id) || '—')} · Reports to: ${esc(e.reports_to_employee_id ? (empName.get(e.reports_to_employee_id) || e.reports_to_employee_id) : '—')}</div>
+        <div class="sub">Model: ${esc(e.model || '—')} · Tools: ${esc(Array.isArray(e.tools) && e.tools.length ? e.tools.join(', ') : 'none')}</div>
+        ${e.instructions ? `<details><summary>Role brief</summary><pre class="brief">${esc(e.instructions)}</pre></details>` : ''}
+      </div>`).join('')
+    : '<p class="empty">No roles in the public crew yet.</p>';
+  const body = `<a class="back" href="${esc(localHref('/', c))}">← Your workspaces</a>
+  <div class="page-head">
+    <div>
+      <h1>${esc(name)}</h1>
+      <div class="sub">Read-only preview · ${employees.length} roles · ${teams.length} teams · ${positions.length} positions · ${edges.length} reporting lines</div>
+    </div>
+  </div>
+  ${errorHtml}
+  <section aria-labelledby="import-heading">
+    <div class="section-head"><h2 id="import-heading">Import this crew</h2></div>
+    <form method="post" action="${esc(localHref('/w/public/import', c))}" class="form" id="public-crew-import-form">
+      ${hiddenCsrf(c)}
+      <input type="hidden" name="_idempotency_key" value="${esc(idempotencyKey)}">
+      <label for="target_workspace_id">Target workspace</label>
+      <select id="target_workspace_id" name="target_workspace_id">${targetOptions}</select>
+      <label for="name">New workspace name</label>
+      <input id="name" name="name" type="text" maxlength="120" value="${esc(valuesObj.name ?? 'My Crew')}">
+      <p class="form-note">Leave the target empty to create a new workspace you own. Importing copies the crew as a draft; the public crew is not changed.</p>
+      <button type="submit" class="btn primary">Import this crew</button>
+    </form>
+  </section>
+  <section aria-labelledby="teams-heading">
+    <div class="section-head"><h2 id="teams-heading">Teams</h2></div>
+    ${teamCards}
+  </section>
+  <section aria-labelledby="roles-heading">
+    <div class="section-head"><h2 id="roles-heading">Roles</h2></div>
+    ${employeeCards}
+  </section>`;
+  return shell({ title: 'Public crew', ctx: c, body, flash });
 }
 
 export function renderServicesPage({

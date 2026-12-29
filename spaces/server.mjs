@@ -7,6 +7,7 @@
 //   SPACES_FIRESTORE_PROJECT, SPACES_FIRESTORE_DATABASE (must be (default)),
 //   SPACES_AUTH=tenon-sso|google (default tenon-sso),
 //   SPACES_PUBLIC_URL, SPACES_TENON_URL (default https://tenon.page),
+//   SPACES_TASKS_URL (default https://tasks.tenon.page),
 //   SPACES_WORKFORCE_URL (default https://crew.tenon.page),
 //   SPACES_WORKFORCE_SERVICE_KEY (svc1 key shared with Workforce WORKFORCE_SPACES_SERVICE_KEY),
 //   SPACES_SESSION_COOKIE (default __Host-spaces_session),
@@ -37,6 +38,9 @@ import { HttpError, nowIso, newId } from '../lib/core.mjs';
 import {
   SPACES_SERVICE,
   SPACES_VERSION,
+  PROTECTED_WORKSPACE_SLUGS,
+  assertWorkspaceRenameAllowed,
+  assertWorkspaceSlugAvailable,
   canGrantRole,
   buildServiceCards,
   isAdminRole,
@@ -54,6 +58,7 @@ import {
   normalizeMembershipRole,
   normalizeWorkspaceCreate,
   normalizeWorkspaceRename,
+  publicWorkspaceOut,
   workspaceOut,
   workspaceListItemOut,
 } from '../lib/spaces-core.mjs';
@@ -79,6 +84,8 @@ import {
   renderCrewCopyResult,
   renderCrewMovePage,
   renderCrewMoveResult,
+  renderPublicCrewPage,
+  suggestSlug,
   renderMessagePage,
 } from '../spaces/ui.mjs';
 import { createSqliteSpacesStore } from '../lib/spaces-store-sqlite.mjs';
@@ -97,6 +104,7 @@ if (!['tenon-sso', 'google'].includes(AUTH_MODE)) {
 const DB_PATH = process.env.SPACES_DB || '/data/spaces.sqlite';
 const PUBLIC_URL = (process.env.SPACES_PUBLIC_URL || `http://127.0.0.1:${PORT}`).replace(/\/+$/, '');
 const TENON_URL = (process.env.SPACES_TENON_URL || 'https://tenon.page').replace(/\/+$/, '');
+const TASKS_URL = (process.env.SPACES_TASKS_URL || 'https://tasks.tenon.page').replace(/\/+$/, '');
 const WORKFORCE_URL = (process.env.SPACES_WORKFORCE_URL || 'https://crew.tenon.page').replace(/\/+$/, '');
 const CONTEXT4_URL = (process.env.SPACES_CONTEXT4_URL || 'https://context4.tenon.page').replace(/\/+$/, '');
 const WORKFORCE_SERVICE_KEY = process.env.SPACES_WORKFORCE_SERVICE_KEY || null;
@@ -1005,6 +1013,51 @@ async function callWorkforceService({
   return data;
 }
 
+// Public workspace preview: Workforce allows this op only for the workspace
+// whose slug is "public" and returns the allowlist-only public envelope.
+async function callWorkforcePublicExport({
+  workspaceId, actorUserId, actorEmail, requestId = null,
+}) {
+  if (!WORKFORCE_SERVICE_KEY) {
+    throw new HttpError(503, 'Workforce service is not configured', undefined, 'workforce_unavailable');
+  }
+  const claims = {
+    op: 'public_export',
+    actor_user_id: actorUserId,
+    actor_email: actorEmail,
+    workspace_id: workspaceId,
+  };
+  const token = signSpacesToWorkforceOpToken(claims, WORKFORCE_SERVICE_KEY);
+  const headers = { authorization: `Bearer ${token}` };
+  if (requestId) headers['x-request-id'] = requestId;
+  let response;
+  try {
+    response = await fetch(`${WORKFORCE_URL}/api/org/public-export`, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch {
+    throw new HttpError(502, 'Workforce service is unavailable', undefined, 'workforce_unavailable');
+  }
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!response.ok) {
+    const status = response.status >= 400 && response.status < 600 ? response.status : 502;
+    throw new HttpError(
+      status,
+      (data && data.error) || `Workforce public export failed (${response.status})`,
+      data && data.details,
+      data && data.code,
+    );
+  }
+  if (!data || typeof data !== 'object') {
+    throw new HttpError(502, 'Workforce service returned an invalid response', undefined, 'workforce_unavailable');
+  }
+  return data;
+}
+
 function taskCountsFromExport(tasks = {}) {
   return {
     goals: Array.isArray(tasks.goals) ? tasks.goals.length : 0,
@@ -1445,6 +1498,45 @@ async function handleApi(req, res, url, seg, method) {
       auth: 'session',
       user: { id: auth.user.id, email: auth.user.email, name: auth.user.name || null },
       csrf_token: auth.session.csrf_token,
+    });
+    return;
+  }
+
+  // Public crew preview + one-click import (signed-in, any user).
+  if (seg.length === 3 && seg[1] === 'public' && seg[2] === 'crew') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const publicWs = await resolvePublicWorkspace();
+    const crew = await loadPublicCrew({ workspace: publicWs, auth, requestId: meta.requestId });
+    sendJson(res, 200, { public_workspace: publicWorkspaceOut(publicWs), crew });
+    return;
+  }
+  if (seg.length === 4 && seg[1] === 'public' && seg[2] === 'crew' && seg[3] === 'import') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    requireJsonContentType(req);
+    const body = await readJsonBody(req);
+    const headerKey = typeof req.headers['idempotency-key'] === 'string'
+      ? req.headers['idempotency-key'].trim()
+      : '';
+    const bodyKey = typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : '';
+    if (headerKey && bodyKey && headerKey !== bodyKey) {
+      throw new HttpError(400, 'Idempotency-Key header and body idempotency_key differ', undefined, 'idempotency_conflict');
+    }
+    const idempotencyKey = headerKey || bodyKey;
+    if (!idempotencyKey) {
+      throw new HttpError(400, 'idempotency_key is required', undefined, 'idempotency_key_required');
+    }
+    const targetRef = typeof body.target_workspace_id === 'string' && body.target_workspace_id.trim()
+      ? body.target_workspace_id.trim()
+      : null;
+    const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : null;
+    const imported = await importPublicCrew({
+      auth, targetRef, name, idempotencyKey, meta,
+    });
+    const status = imported.result.replayed ? 200 : 201;
+    sendJson(res, status, {
+      ...imported.result,
+      workspace: workspaceOut(imported.workspace, 'owner'),
+      created_workspace: imported.created,
     });
     return;
   }
@@ -1960,6 +2052,7 @@ async function handleApi(req, res, url, seg, method) {
       requireJsonContentType(req);
       const body = await readJsonBody(req);
       const norm = normalizeWorkspaceCreate(body);
+      assertWorkspaceSlugAvailable(norm.slug);
       const created = await store.createWorkspace({
         id: newId('ws'),
         name: norm.name,
@@ -2001,6 +2094,7 @@ async function handleApi(req, res, url, seg, method) {
       const body = await readJsonBody(req);
       const nextName = body.name !== undefined ? body.name : workspace.name;
       const nextSlug = body.slug !== undefined ? body.slug : workspace.slug;
+      assertWorkspaceRenameAllowed(workspace, nextSlug);
       const updated = await store.renameWorkspace(workspace.id, {
         name: nextName,
         slug: nextSlug,
@@ -2079,6 +2173,7 @@ async function handleNew(req, res, url, auth) {
   let created;
   try {
     const norm = normalizeWorkspaceCreate(values);
+    assertWorkspaceSlugAvailable(norm.slug);
     created = await store.createWorkspace({
       id: newId('ws'),
       name: norm.name,
@@ -2104,6 +2199,269 @@ async function handleNew(req, res, url, auth) {
     throw err;
   }
   sendRedirect(res, `/w/${encodeURIComponent(created.workspace.slug)}/settings?flash=created`, 303);
+}
+
+// --- Public crew preview + one-click import --------------------------------
+//
+// /w/public is readable by any signed-in user (read-only). Import copies the
+// public workspace's crew into a workspace the caller administers, or creates
+// a new workspace they own. The copy itself reuses the Workforce crew copy
+// primitive (POST /api/org/transfer mode=copy); Workforce allows the public
+// workspace as a read-only source without source membership.
+
+async function resolvePublicWorkspace() {
+  const workspace = await store.resolveWorkspace('public');
+  if (!workspace) throw new HttpError(404, 'Public workspace not found', undefined, 'not_found');
+  if (workspace.slug !== 'public') {
+    throw new HttpError(404, 'Public workspace not found', undefined, 'not_found');
+  }
+  return workspace;
+}
+
+async function loadPublicCrew({ workspace, auth, requestId }) {
+  return callWorkforcePublicExport({
+    workspaceId: workspace.id,
+    actorUserId: auth.user.id,
+    actorEmail: auth.user.email || auth.user.id,
+    requestId,
+  });
+}
+
+async function importPublicCrew({
+  auth, targetRef = null, name = null, idempotencyKey, meta,
+}) {
+  const publicWs = await resolvePublicWorkspace();
+  if (isPurgingWorkspace(publicWs)) {
+    throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+  }
+  if (isArchivedWorkspace(publicWs)) {
+    throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+  }
+  if (!idempotencyKey || !String(idempotencyKey).trim()) {
+    throw new HttpError(400, 'idempotency_key is required', undefined, 'idempotency_key_required');
+  }
+  const key = String(idempotencyKey).trim();
+  if (key.length > 200) {
+    throw new HttpError(400, 'Idempotency key is too long', undefined, 'invalid_request');
+  }
+  const actor = auth.user.email || auth.user.id;
+
+  let target = null;
+  let created = false;
+  if (targetRef) {
+    target = await store.resolveWorkspace(targetRef);
+    if (!target) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (target.id === publicWs.id) {
+      throw new HttpError(400, 'Source and target workspaces must differ', undefined, 'same_workspace');
+    }
+    const member = await loadMembership(target.id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdminRole(member.role)) {
+      throw new HttpError(403, 'Only workspace owners or admins can import a crew', undefined, 'forbidden');
+    }
+    if (isPurgingWorkspace(target)) {
+      throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+    }
+    if (isArchivedWorkspace(target)) {
+      throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+    }
+  } else {
+    // Deterministic workspace id from (user, idempotency key) so a retried
+    // one-click import reuses the same target instead of creating another one.
+    const digest = crypto.createHash('sha256').update(`${auth.user.id}:${key}`).digest('hex');
+    const wid = `ws_${digest.slice(0, 12)}`;
+    target = await store.resolveWorkspace(wid);
+    if (target) {
+      const member = await loadMembership(target.id, auth.user.id);
+      if (!member || !isAdminRole(member.role)) {
+        throw new HttpError(409, 'Import target is not available', undefined, 'idempotency_conflict');
+      }
+    } else {
+      const desiredName = typeof name === 'string' && name.trim() ? name.trim() : 'My Crew';
+      const baseSlug = suggestSlug(desiredName) || 'crew';
+      let slug = baseSlug;
+      let n = 2;
+      while (PROTECTED_WORKSPACE_SLUGS.has(slug) || await store.resolveWorkspace(slug)) {
+        slug = `${baseSlug.slice(0, 55)}-${n}`;
+        n += 1;
+        if (n > 20) { slug = `${baseSlug.slice(0, 50)}-${digest.slice(0, 6)}`; break; }
+      }
+      try {
+        const result = await store.createWorkspace({
+          id: wid,
+          name: desiredName,
+          slug,
+          actor,
+          ownerUserId: auth.user.id,
+          auditId: newId('aud'),
+          now: nowIso(),
+          ip: meta?.ip ?? null,
+          requestId: meta?.requestId ?? null,
+        });
+        target = await store.resolveWorkspace(result.workspace.id) || result.workspace;
+        created = true;
+      } catch (err) {
+        if (err instanceof HttpError && (err.code === 'workspace_exists' || err.code === 'slug_taken')) {
+          target = await store.resolveWorkspace(wid);
+        }
+        if (!target) throw err;
+      }
+    }
+  }
+
+  const payload = {
+    from_workspace_id: publicWs.id,
+    to_workspace_id: target.id,
+    mode: 'copy',
+  };
+  if (name && String(name).trim()) payload.name = String(name).trim();
+  // In split-store local/test deployments the target workspace may not exist
+  // in Workforce yet; Workforce creates its registry row from these fields.
+  // In the shared Firestore tree the workspace already exists and this is a no-op.
+  payload.target_workspace_name = target.name || 'My Crew';
+  payload.target_workspace_slug = target.slug || target.id;
+  const result = await callWorkforceTransfer({
+    actorUserId: auth.user.id,
+    actorEmail: auth.user.email || auth.user.id,
+    fromWorkspaceId: publicWs.id,
+    toWorkspaceId: target.id,
+    payload,
+    idempotencyKey: key,
+    requestId: meta?.requestId ?? null,
+  });
+  return { result, workspace: target, created, publicWorkspace: publicWs };
+}
+
+async function handlePublicOverview(req, res, url, seg, auth) {
+  if (!auth) {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+  if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  const workspace = await store.resolveWorkspace('public');
+  if (!workspace || workspace.slug !== 'public') {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'The public crew workspace is not available.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (member) {
+    // Members get the normal workspace overview.
+    await handleOverview(req, res, url, seg, auth);
+    return;
+  }
+  const meta = requestMeta(req, res);
+  let crew;
+  try {
+    crew = await loadPublicCrew({ workspace, auth, requestId: meta.requestId });
+  } catch (err) {
+    sendHtml(res, err instanceof HttpError ? err.status : 502, messagePage({
+      title: 'Public crew unavailable',
+      message: err instanceof HttpError ? err.message : 'The public crew is unavailable right now.',
+      ctx: pageCtx(auth),
+      link: '/',
+      linkLabel: 'Your workspaces',
+    }));
+    return;
+  }
+  const memberships = await listMembershipsForUser(auth.user.id, { includeArchived: false });
+  const workspaces = memberships.map(workspaceListItemOut);
+  const html = renderPublicCrewPage({
+    ctx: pageCtx(auth),
+    crew,
+    workspaces,
+    csrf: auth.session.csrf_token,
+    idempotencyKey: newId('imp'),
+    flash: flashFrom(url),
+  });
+  if (req.method === 'HEAD') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end();
+    return;
+  }
+  sendHtml(res, 200, html);
+}
+
+async function handlePublicImport(req, res, url, seg, auth) {
+  if (!auth) {
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+    sendHtml(res, 401, messagePage({
+      title: 'Session expired',
+      message: 'Sign in again to import the public crew.',
+      link: '/login',
+      linkLabel: 'Sign in',
+    }));
+    return;
+  }
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    sendRedirect(res, '/w/public', 303);
+    return;
+  }
+  if (req.method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  checkSameOrigin(req);
+  const form = await readFormBody(req);
+  if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  await rateLimitWrite(auth, res);
+  const meta = requestMeta(req, res);
+  const values = {
+    target_workspace_id: String(form.target_workspace_id ?? '').trim(),
+    name: String(form.name ?? ''),
+  };
+  const idempotencyKey = String(form._idempotency_key ?? '').trim();
+  try {
+    if (!idempotencyKey) {
+      throw new HttpError(400, 'idempotency_key is required', undefined, 'idempotency_key_required');
+    }
+    const imported = await importPublicCrew({
+      auth,
+      targetRef: values.target_workspace_id || null,
+      name: values.name,
+      idempotencyKey,
+      meta,
+    });
+    // Land the user in the task queue, as the spec says, not the Spaces
+    // overview. The queue renders the `crew_imported` flash confirmation.
+    sendRedirect(
+      res,
+      `${TASKS_URL}/w/${encodeURIComponent(imported.workspace.slug)}?flash=crew_imported`,
+      303
+    );
+    return;
+  } catch (err) {
+    if (!(err instanceof HttpError)) throw err;
+    let publicWs = null;
+    try { publicWs = await store.resolveWorkspace('public'); } catch { publicWs = null; }
+    let crew = { employees: [], teams: [], positions: [], reporting_edges: [] };
+    if (publicWs) {
+      try {
+        crew = await loadPublicCrew({ workspace: publicWs, auth, requestId: meta.requestId });
+      } catch { /* render with empty crew */ }
+    }
+    const memberships = await listMembershipsForUser(auth.user.id, { includeArchived: false });
+    const html = renderPublicCrewPage({
+      ctx: pageCtx(auth),
+      crew,
+      workspaces: memberships.map(workspaceListItemOut),
+      csrf: auth.session.csrf_token,
+      idempotencyKey: idempotencyKey || newId('imp'),
+      values,
+      error: err.message,
+      errorCode: err.code || null,
+      status: err.status,
+    });
+    sendHtml(res, err.status, html);
+  }
 }
 
 async function handleOverview(req, res, url, seg, auth) {
@@ -2399,6 +2757,7 @@ async function handleSettings(req, res, url, seg, auth) {
   let updated;
   try {
     const norm = normalizeWorkspaceRename(values);
+    assertWorkspaceRenameAllowed(workspace, norm.slug);
     updated = await store.renameWorkspace(workspace.id, {
       name: norm.name,
       slug: norm.slug,
@@ -3014,6 +3373,14 @@ const server = http.createServer(async (req, res) => {
     }
     if (seg.length === 3 && seg[0] === 'w' && (seg[2] === 'archive' || seg[2] === 'restore')) {
       await handleWorkspaceLifecycle(req, res, url, seg, auth);
+      return;
+    }
+    if (seg.length === 3 && seg[0] === 'w' && seg[1] === 'public' && seg[2] === 'import') {
+      await handlePublicImport(req, res, url, seg, auth);
+      return;
+    }
+    if (seg.length === 2 && seg[0] === 'w' && seg[1] === 'public') {
+      await handlePublicOverview(req, res, url, seg, auth);
       return;
     }
     if (seg.length === 2 && seg[0] === 'w') {

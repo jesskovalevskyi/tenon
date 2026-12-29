@@ -1058,7 +1058,7 @@ const PAGE_CSS = `
   }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'goal_updated', 'goal_done', 'goal_dropped', 'goal_paused', 'goal_resumed', 'priority_updated']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'goal_updated', 'goal_done', 'goal_dropped', 'goal_paused', 'goal_resumed', 'priority_updated', 'crew_imported']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -1161,6 +1161,8 @@ async function flashHtml(ws, url) {
     message = 'Goal resumed';
   } else if (code === 'priority_updated') {
     message = 'Priority updated';
+  } else if (code === 'crew_imported') {
+    message = 'Crew imported into your workspace.';
   } else {
     message = 'Could not update that item';
   }
@@ -3096,18 +3098,32 @@ function applySecurityHeaders(res) {
 const CANONICAL_HOST_REDIRECTS = new Map([
   ['www.tenon.page', 'https://tenon.page'],
 ]);
-function canonicalHostRedirect(hostHeader) {
+function hostOnly(hostHeader) {
   const raw = String(hostHeader || '').trim().toLowerCase();
   if (!raw) return null;
-  let host = raw;
   if (raw.startsWith('[')) {
     const end = raw.indexOf(']');
-    if (end !== -1) host = raw.slice(0, end + 1);
-  } else {
-    const colon = raw.lastIndexOf(':');
-    if (colon !== -1) host = raw.slice(0, colon);
+    return end !== -1 ? raw.slice(0, end + 1) : raw;
   }
-  return CANONICAL_HOST_REDIRECTS.get(host) || null;
+  const colon = raw.lastIndexOf(':');
+  return colon !== -1 ? raw.slice(0, colon) : raw;
+}
+
+function canonicalHostRedirect(hostHeader) {
+  return CANONICAL_HOST_REDIRECTS.get(hostOnly(hostHeader)) || null;
+}
+
+// Public crew preview + import live in Spaces. The spec/landing CTA is
+// https://tasks.tenon.page/w/public, so on the tasks host send /w/public and
+// /w/public/* straight to Spaces with the same path and query, before auth or
+// the workspace membership check. Harmless on tenon.page: the apex already
+// 301s to tasks.tenon.page.
+const TASKS_HOST = 'tasks.tenon.page';
+function tasksPublicCrewRedirect(hostHeader, url) {
+  if (hostOnly(hostHeader) !== TASKS_HOST) return null;
+  const pathname = url.pathname;
+  if (pathname !== '/w/public' && !pathname.startsWith('/w/public/')) return null;
+  return `${SPACES_URL}${pathname}${url.search}`;
 }
 
 function sendJson(res, status, payload) {
@@ -6556,6 +6572,20 @@ async function handleTenonServicePurge(req, res, method) {
 }
 
 async function handleHosted(req, res, url, seg, method) {
+  // Public crew preview/import lives in Spaces. Redirect before any session or
+  // workspace membership check so the spec CTA works for signed-out visitors.
+  const publicCrewTarget = tasksPublicCrewRedirect(req.headers.host, url);
+  if (publicCrewTarget) {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    res.writeHead(302, {
+      location: publicCrewTarget,
+      'cache-control': 'no-store',
+      'content-length': 0,
+    });
+    res.end();
+    return;
+  }
+
   // Public routes.
   if (seg.length === 1 && seg[0] === 'health') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');

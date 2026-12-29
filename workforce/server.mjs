@@ -48,6 +48,7 @@ import {
   MEMBER_WRITE_ROLE_SET,
   orgOut,
 } from '../lib/workforce-core.mjs';
+import { PROTECTED_WORKSPACE_SLUGS } from '../lib/spaces-core.mjs';
 import {
   verifyWorkforceServiceToken,
   verifySpacesToWorkforceToken,
@@ -4017,8 +4018,9 @@ async function resolveHostedApiContext(req, auth) {
 
 async function createPersonalWorkspace(user, email, claims) {
   const base = workspaceSlugFromEmail(email, user.name || '');
-  let slug = base;
-  for (let i = 2; i < 100; i += 1) {
+  const reserved = PROTECTED_WORKSPACE_SLUGS.has(base);
+  let slug = reserved ? `${base}-2` : base;
+  for (let i = reserved ? 3 : 2; i < 100; i += 1) {
     try {
       const id = newId('ws');
       const name = user.name ? `${user.name}'s workspace` : `${base}'s workspace`;
@@ -4169,6 +4171,10 @@ async function handleSso(req, res, url) {
     const slug = String(claims.workspace_slug);
     if (!WORKSPACE_SLUG_RE.test(slug)) {
       sendHtml(res, 400, renderMessagePage('SSO sign-in failed', 'The workspace slug in the token is invalid.', { link: '/login', linkLabel: 'Sign in' }));
+      return;
+    }
+    if (PROTECTED_WORKSPACE_SLUGS.has(slug.toLowerCase())) {
+      sendHtml(res, 409, renderMessagePage('SSO sign-in failed', 'That workspace slug is reserved.', { link: '/login', linkLabel: 'Sign in' }));
       return;
     }
     try {
@@ -4517,7 +4523,23 @@ async function handleOrgTransfer(req, res, url, method) {
   }
 
   const fromWs = await store.resolveWorkspace(fromWorkspaceId);
-  const toWs = await store.resolveWorkspace(toWorkspaceId);
+  let toWs = await store.resolveWorkspace(toWorkspaceId);
+  // In split-store deployments the Spaces workspace may not have a Workforce
+  // registry row yet. Spaces is the trusted service caller; create it from the
+  // name/slug it supplies so the copy has a real target.
+  if (!toWs && mode === 'copy'
+    && typeof body.target_workspace_name === 'string' && body.target_workspace_name.trim()
+    && typeof body.target_workspace_slug === 'string' && body.target_workspace_slug.trim()) {
+    const created = await store.createWorkspace({
+      id: toWorkspaceId,
+      name: body.target_workspace_name.trim(),
+      slug: body.target_workspace_slug.trim(),
+      createdBy: 'spaces',
+      ownerUserId: claims.actor_user_id,
+      now: nowIso(),
+    });
+    toWs = created.workspace;
+  }
   if (!fromWs || !toWs) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
   if (fromWs.archived_at || toWs.archived_at) {
     throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
@@ -4525,10 +4547,20 @@ async function handleOrgTransfer(req, res, url, method) {
 
   const fromMember = await store.getMembership(fromWs.id, claims.actor_user_id);
   const toMember = await store.getMembership(toWs.id, claims.actor_user_id);
-  if (!fromMember || !toMember) throw new HttpError(404, 'Not found', undefined, 'not_found');
   const isAdmin = (m) => ['owner', 'admin'].includes(String(m.role || '').toLowerCase());
-  if (!isAdmin(fromMember) || !isAdmin(toMember)) {
-    throw new HttpError(403, 'Caller must be owner or admin in both workspaces', undefined, 'forbidden');
+  // The designated public workspace (slug "public") is a read-only template:
+  // any signed-in caller may copy its crew into a workspace they administer,
+  // without being a member of the public workspace itself.
+  const publicSource = mode === 'copy' && fromWs.slug === 'public';
+  if (!toMember) throw new HttpError(404, 'Not found', undefined, 'not_found');
+  if (!isAdmin(toMember)) {
+    throw new HttpError(403, 'Caller must be owner or admin in the target workspace', undefined, 'forbidden');
+  }
+  if (!publicSource) {
+    if (!fromMember) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdmin(fromMember)) {
+      throw new HttpError(403, 'Caller must be owner or admin in both workspaces', undefined, 'forbidden');
+    }
   }
 
   const name = typeof body.name === 'string' && body.name.trim() ? body.name.trim() : null;
@@ -4666,6 +4698,9 @@ async function handleOrgTransfer(req, res, url, method) {
     digest,
     ip: meta.ip,
     requestId: meta.requestId,
+    // Cipher F4: the public source is a shared template; never write a
+    // per-import audit row (visitor email/IP) into it. Target audit stays.
+    skipSourceAudit: publicSource,
     now: nowIso(),
   });
   sendJson(res, result.replayed ? 200 : 201, result);
@@ -4694,6 +4729,11 @@ async function authorizeWorkforceServiceOp(req, res, op) {
   if (!ws) {
     return { claims, ws: null, member: null };
   }
+  if (op === 'public_export') {
+    if (ws.slug !== 'public') throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (ws.archived_at) throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+    return { claims, ws, member: null };
+  }
   const member = await store.getMembership(ws.id, claims.actor_user_id);
   if (!member) {
     // SEC-07: fail closed whenever the workspace exists and the actor is not
@@ -4719,6 +4759,27 @@ async function handleOrgServiceExport(req, res, method) {
   if (!ws) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
   const wf = store.forWorkspace(ws.id);
   sendJson(res, 200, await wf.exportData(ws));
+}
+
+// Public workspace preview for Spaces /w/public. Allowlist-only envelope
+// (buildPublicOrg), readable by any signed-in caller via the Spaces service.
+async function handleOrgPublicExport(req, res, method) {
+  if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  const { ws } = await authorizeWorkforceServiceOp(req, res, 'public_export');
+  if (!ws) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+  const wf = store.forWorkspace(ws.id);
+  const data = await wf.exportData(ws);
+  const envelope = redactRecord(buildPublicOrg({
+    slug: 'public',
+    org: data.org,
+    teams: data.teams,
+    positions: data.positions,
+    employees: data.employees,
+    edges: data.reporting_edges,
+    now: nowIso(),
+  }));
+  assertPublicPayloadClean(envelope);
+  sendJson(res, 200, envelope);
 }
 
 async function handleOrgServicePurge(req, res, method) {
@@ -5011,6 +5072,10 @@ const server = http.createServer(async (req, res) => {
     }
     if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'org' && seg[2] === 'export') {
       await handleOrgServiceExport(req, res, method);
+      return;
+    }
+    if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'org' && seg[2] === 'public-export') {
+      await handleOrgPublicExport(req, res, method);
       return;
     }
     if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'org' && seg[2] === 'purge') {

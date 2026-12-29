@@ -24,12 +24,14 @@ function parseArgs(argv) {
     workspaceName: 'Tenon Crew',
     slug: null,
     reset: false,
+    allowReservedSlug: false,
     project: process.env.WORKFORCE_FIRESTORE_PROJECT || null,
     database: process.env.WORKFORCE_FIRESTORE_DATABASE || '(default)',
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--reset') out.reset = true;
+    else if (arg === '--allow-reserved-slug') out.allowReservedSlug = true;
     else if (arg === '--help' || arg === '-h') out.help = true;
     else if (arg.startsWith('--')) {
       const key = arg.slice(2).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -50,6 +52,7 @@ if (args.help) {
   --workspace <id-or-slug>   Workspace id or slug (default wf_default)
   --workspace-name <name>    Name if the workspace is created (default Tenon Crew)
   --slug <slug>              Slug if the workspace is created
+  --allow-reserved-slug      Admin/seed only: allow default, main or public
   --reset                    Replace existing org data with the fixture
   --firestore-project <id>   GCP project for Firestore
   --firestore-database <id>  Named Firestore database (default (default))`);
@@ -73,6 +76,7 @@ if (!workspace) {
     slug,
     createdBy: 'seed',
     now: nowIso(),
+    allowReservedSlug: args.allowReservedSlug === true,
   });
   workspace = created.workspace;
   console.log(`[seed-workforce] created workspace ${workspace.id} (${workspace.slug})`);

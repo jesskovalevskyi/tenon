@@ -237,6 +237,53 @@ test('API writes require CSRF; UI forms require CSRF; workspace isolation holds'
   assert.match(afterLogout.location, /^\/login/);
 });
 
+test('open signup with local part public gets a non-reserved workspace slug (F14)', async () => {
+  const { res, cookie } = await login('public@example.com', { sub: 'sub_public', name: 'Public Person' });
+  assert.equal(res.status, 303, res.text);
+  assert.equal(res.location, '/w/public-2/');
+  assert.ok(cookie);
+
+  const user = await store.getUserByEmail('public@example.com');
+  assert.ok(user);
+  const memberships = await store.listUserWorkspaces(user.id);
+  assert.equal(memberships.length, 1);
+  assert.equal(memberships[0].workspace.slug, 'public-2');
+  assert.equal(await store.resolveWorkspace('public'), null);
+});
+
+test('Workforce store refuses reserved workspace slugs unless admin override is explicit (F14)', async () => {
+  for (const slug of ['public', 'default', 'main']) {
+    await assert.rejects(
+      async () => store.createWorkspace({
+        id: `ws_reserved_${slug}`, name: 'Reserved', slug, createdBy: 'test',
+      }),
+      (err) => err && err.status === 409 && err.code === 'slug_reserved',
+      `slug ${slug} must be refused`,
+    );
+  }
+  const seeded = await store.createWorkspace({
+    id: 'ws_seed_main', name: 'Seed Main', slug: 'main', createdBy: 'seed', allowReservedSlug: true,
+  });
+  assert.equal(seeded.workspace.slug, 'main');
+});
+
+test('SSO sign-in cannot create a reserved workspace slug (F14)', async () => {
+  const claims = {
+    sub: 'sub_sso_reserved',
+    email: 'sso-reserved@example.com',
+    name: 'SSO Reserved',
+    workspace_id: 'ws_reserved_sso',
+    workspace_slug: 'public',
+    workspace_name: 'Reserved',
+    role: 'owner',
+  };
+  const token = signWorkforceServiceToken(claims, SERVICE_TOKEN_KEY);
+  const res = await req('GET', `/auth/sso?token=${encodeURIComponent(token)}`);
+  assert.equal(res.status, 409, res.text);
+  assert.match(res.text, /reserved/i);
+  assert.equal(await store.resolveWorkspace('ws_reserved_sso'), null);
+});
+
 test('SSO service token verifies signature/audience/expiry and creates membership', async () => {
   const claims = {
     sub: 'sub_sso',

@@ -477,7 +477,9 @@ test('Firestore store: copy is transactional, provenance persists, audit both, i
   const fake = new FakeFirestore();
   const fsStore = await createFirestoreWorkforceStore({ client: fake });
   await fsStore.init();
-  await fsStore.createWorkspace({ id: 'wf_default', name: 'Default', slug: 'default', createdBy: 'test' });
+  await fsStore.createWorkspace({
+    id: 'wf_default', name: 'Default', slug: 'default', createdBy: 'test', allowReservedSlug: true,
+  });
   await fsStore.createWorkspace({ id: 'ws_fs', name: 'FS', slug: 'fs', createdBy: 'test' });
   await seedCrewFixture(fsStore.forWorkspace('wf_default'));
 
@@ -514,4 +516,26 @@ test('Firestore store: copy is transactional, provenance persists, audit both, i
   assert.equal(replay.transfer_id, first.transfer_id);
   assert.equal((await fsStore.readOrgData('ws_fs')).employees.length, 14);
   assert.equal((await fsStore.listAuditEvents('ws_fs')).length, 1);
+});
+
+test('transfer target auto-create refuses a reserved workspace slug (F14)', async () => {
+  const res = await transfer({
+    token: serviceToken({
+      actorUserId: owner.id,
+      actorEmail: owner.email,
+      from: 'wf_default',
+      to: 'ws_reserved_transfer',
+    }),
+    body: {
+      from_workspace_id: 'wf_default',
+      to_workspace_id: 'ws_reserved_transfer',
+      mode: 'copy',
+      target_workspace_name: 'Main',
+      target_workspace_slug: 'main',
+    },
+    idempotencyKey: 'reserved-target-key-1',
+  });
+  assert.equal(res.status, 409, res.text);
+  assert.equal(res.json.code, 'slug_reserved');
+  assert.equal(await store.resolveWorkspace('ws_reserved_transfer'), null);
 });
