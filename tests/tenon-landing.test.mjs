@@ -1,64 +1,16 @@
 // Tenon landing service: apex page, CTA map, /skill.md, /agents.md, legal pages,
-// assets, and the /auth/* proxy to tenon-ui.
+// assets, and the /auth/* 302 redirect to the tasks host.
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
 import { createLandingServer, buildConfig } from '../landing/server.mjs';
 
-let fakeUpstream;
-let fakeBase;
 let server;
 let base;
 let config;
 
 before(async () => {
-  fakeUpstream = http.createServer((req, res) => {
-    const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
-    req.on('end', () => {
-      const body = Buffer.concat(chunks).toString('utf8');
-      if (req.url.startsWith('/auth/service-token')) {
-        res.writeHead(200, {
-          'content-type': 'application/json',
-          'x-upstream': 'yes',
-          'set-cookie': [
-            '__Host-tenon_session=test-session; Path=/; HttpOnly; Secure; SameSite=Lax',
-            'second=1; Path=/',
-          ],
-        });
-        res.end(JSON.stringify({
-          method: req.method,
-          url: req.url,
-          body,
-          host: req.headers.host,
-          forwardedHost: req.headers['x-forwarded-host'],
-          forwardedProto: req.headers['x-forwarded-proto'],
-          cookie: req.headers.cookie,
-          contentType: req.headers['content-type'],
-        }));
-        return;
-      }
-      if (req.url.startsWith('/auth/google/callback')) {
-        res.writeHead(303, {
-          location: '/w/public/',
-          'set-cookie': 'clear=1; Path=/',
-        });
-        res.end();
-        return;
-      }
-      if (req.url.startsWith('/auth/boom')) {
-        req.socket.destroy();
-        return;
-      }
-      res.writeHead(200, { 'content-type': 'text/plain' });
-      res.end(`upstream:${req.url}`);
-    });
-  });
-  fakeUpstream.listen(0, '127.0.0.1');
-  await once(fakeUpstream, 'listening');
-  fakeBase = `http://127.0.0.1:${fakeUpstream.address().port}`;
-
   const started = createLandingServer({
     PORT: '0',
     HOST: '127.0.0.1',
@@ -73,7 +25,6 @@ before(async () => {
     PUBLIC_CREW_AGENTS: '14',
     PUBLIC_CREW_TEAMS: '6',
     PUBLIC_CREW_REPORTING_LINES: '13',
-    TENON_UI_URL: fakeBase,
     TENON_GTM_ID: '',
     TENON_GA_ID: '',
   });
@@ -87,8 +38,6 @@ before(async () => {
 after(async () => {
   server.closeAllConnections?.();
   await new Promise((resolve) => server.close(resolve));
-  fakeUpstream.closeAllConnections?.();
-  await new Promise((resolve) => fakeUpstream.close(resolve));
 });
 
 async function req(method, pathname, { headers = {}, body } = {}) {
@@ -387,56 +336,40 @@ test('/signup and /login 301 to the tasks host and preserve query params', async
   assert.equal(login.location, 'https://tasks.tenon.page/login');
 });
 
-test('/auth/google/start redirects to tenon-ui so the OIDC cookie lands on its host', async () => {
-  const res = await req('GET', '/auth/google/start?redirect_to=%2F&entry=signup');
-  assert.equal(res.status, 302);
-  assert.equal(res.location, `${fakeBase}/auth/google/start?redirect_to=%2F&entry=signup`);
-  assertSecurityHeaders(res, '/auth/google/start');
+test('/auth/* 302s to the tasks host with path and query preserved and no-store', async () => {
+  for (const [path, expected] of [
+    ['/auth', 'https://tasks.tenon.page/auth'],
+    ['/auth/spaces', 'https://tasks.tenon.page/auth/spaces'],
+    ['/auth/google/start?redirect_to=%2F&entry=signup', 'https://tasks.tenon.page/auth/google/start?redirect_to=%2F&entry=signup'],
+    ['/auth/google/callback?code=abc&state=xyz', 'https://tasks.tenon.page/auth/google/callback?code=abc&state=xyz'],
+    ['/auth/service-token?workspace=wf_default', 'https://tasks.tenon.page/auth/service-token?workspace=wf_default'],
+    ['/auth/unknown', 'https://tasks.tenon.page/auth/unknown'],
+  ]) {
+    const res = await req('GET', path);
+    assert.equal(res.status, 302, path);
+    assert.equal(res.location, expected, path);
+    assert.equal(res.headers.get('cache-control'), 'no-store', path);
+    assertSecurityHeaders(res, path);
+  }
+
+  const head = await req('HEAD', '/auth/spaces');
+  assert.equal(head.status, 302);
+  assert.equal(head.location, 'https://tasks.tenon.page/auth/spaces');
 });
 
-test('/auth/service-token is proxied with method, body, query, cookies, Host, and Set-Cookie intact', async () => {
-  const res = await rawRequest('POST', '/auth/service-token?workspace=wf_default', {
-    headers: {
-      host: 'tenon.page',
-      'content-type': 'application/json',
-      cookie: 'a=b',
-      origin: 'https://tenon.page',
-    },
-    body: JSON.stringify({ hello: 'world' }),
-  });
-  assert.equal(res.status, 200);
-  assert.equal(res.headers['content-type'], 'application/json');
-  assert.equal(res.headers['x-upstream'], 'yes');
-  assert.match(String(res.headers['set-cookie']), /__Host-tenon_session=test-session/);
-  assert.match(String(res.headers['set-cookie']), /second=1/);
-
-  const payload = JSON.parse(res.text);
-  assert.equal(payload.method, 'POST');
-  assert.equal(payload.url, '/auth/service-token?workspace=wf_default');
-  assert.equal(payload.body, JSON.stringify({ hello: 'world' }));
-  assert.equal(payload.host, new URL(fakeBase).host);
-  assert.equal(payload.forwardedHost, 'tenon.page');
-  assert.equal(payload.forwardedProto, 'http');
-  assert.equal(payload.cookie, 'a=b');
-  assert.equal(payload.contentType, 'application/json');
-  assertSecurityHeaders(res, '/auth/service-token');
-});
-
-test('/auth/google/callback and unknown /auth/* paths are proxied', async () => {
-  const callback = await req('GET', '/auth/google/callback?code=abc&state=xyz');
-  assert.equal(callback.status, 303);
-  assert.equal(callback.location, '/w/public/');
-  assert.match(callback.setCookies.join(';'), /clear=1/);
-
-  const other = await req('GET', '/auth/unknown');
-  assert.equal(other.status, 200);
-  assert.equal(other.text, 'upstream:/auth/unknown');
-});
-
-test('/auth/* returns 502 when tenon-ui is unavailable', async () => {
-  const res = await req('GET', '/auth/boom');
-  assert.equal(res.status, 502);
-  assert.deepEqual(JSON.parse(res.text), { error: 'auth_upstream_unavailable' });
+test('/w/* and /api/* 301 to the tasks host with path and query preserved', async () => {
+  for (const [path, expected] of [
+    ['/w', 'https://tasks.tenon.page/w'],
+    ['/w/public', 'https://tasks.tenon.page/w/public'],
+    ['/w/public/?tab=roles', 'https://tasks.tenon.page/w/public/?tab=roles'],
+    ['/api', 'https://tasks.tenon.page/api'],
+    ['/api/health?x=1', 'https://tasks.tenon.page/api/health?x=1'],
+  ]) {
+    const res = await req('GET', path);
+    assert.equal(res.status, 301, path);
+    assert.equal(res.location, expected, path);
+    assert.equal(res.headers.get('cache-control'), 'no-store', path);
+  }
 });
 
 test('assets, robots, sitemap, and 404 work', async () => {
@@ -487,17 +420,17 @@ test('www.tenon.page redirects to the apex', async () => {
   assert.equal(res.headers.location, 'https://tenon.page/privacy?x=1');
 });
 
-test('buildConfig defaults are safe while import/counts are unconfirmed', () => {
+test('buildConfig defaults use the tasks host and the confirmed import label', () => {
   const cfg = buildConfig({});
   assert.equal(cfg.siteUrl, 'https://tenon.page');
   assert.equal(cfg.signupUrl, 'https://tasks.tenon.page/signup');
   assert.equal(cfg.signinUrl, 'https://tasks.tenon.page/login');
   assert.equal(cfg.importCrewUrl, 'https://tasks.tenon.page/w/public');
-  assert.equal(cfg.importCrewLabel, 'See the public crew');
+  assert.equal(cfg.importCrewLabel, 'Import the public crew');
   assert.equal(cfg.stats.agents, '—');
   assert.equal(cfg.stats.teams, '—');
   assert.equal(cfg.stats.reportingLines, '—');
-  assert.equal(cfg.tenonUiUrl, 'https://tasks.tenon.page');
+  assert.equal(buildConfig({ IMPORT_CREW_LABEL: 'Custom label' }).importCrewLabel, 'Custom label');
   assert.equal(cfg.gtmId, null);
   assert.equal(cfg.gaId, null);
 });

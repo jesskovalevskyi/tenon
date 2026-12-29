@@ -2,8 +2,10 @@
 // Tenon landing service — apex tenon.page.
 //
 // Standalone Node service with no runtime dependencies. Serves the landing page,
-// /health, /skill.md, /agents.md, legal pages, and proxies /auth/* to tenon-ui so
-// SSO/OIDC keeps working when the apex mapping moves off tenon-ui.
+// /health, /skill.md, /agents.md, legal pages, and redirects app routes to the
+// tasks host. /auth/* is a 302 (no-store) rather than a proxy: the session and
+// OIDC binding cookies are host-only and TENON_PUBLIC_URL is baked into the
+// OAuth exchange, so a root proxy cannot complete login on tenon.page.
 //
 // Env:
 //   PORT (default 8080), HOST (default 0.0.0.0)
@@ -14,15 +16,11 @@
 //   SIGNUP_URL (default ${TASKS_URL}/signup)
 //   SIGNIN_URL (default ${TASKS_URL}/login)
 //   IMPORT_CREW_URL (default ${TASKS_URL}/w/public)
-//   IMPORT_CREW_LABEL (default "See the public crew"; set to "Import the public crew"
-//     once one-click import is confirmed in tsk_fd5d35c0256c)
+//   IMPORT_CREW_LABEL (default "Import the public crew")
 //   PUBLIC_CREW_AGENTS, PUBLIC_CREW_TEAMS, PUBLIC_CREW_REPORTING_LINES (default "—")
-//   TENON_UI_URL (default ${TASKS_URL}) — /auth/* upstream
-//   AUTH_PROXY_TIMEOUT_MS (default 10000)
 //   TENON_GTM_ID, TENON_GA_ID (optional analytics; existing GA property/container)
 
 import http from 'node:http';
-import https from 'node:https';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
@@ -53,15 +51,6 @@ const ASSETS = new Map([
 const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
 const ENTERPRISE_EMAIL = 'viacheslav@kovalevskyi.com';
 const SITEMAP_LASTMOD = '2026-12-29';
-const HOP_BY_HOP = new Set([
-  'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-  'te', 'trailer', 'transfer-encoding', 'upgrade',
-]);
-const SECURITY_HEADER_NAMES = new Set([
-  'strict-transport-security', 'content-security-policy', 'x-frame-options',
-  'x-content-type-options', 'referrer-policy',
-]);
-
 function stripSlash(value) {
   return String(value || '').replace(/\/+$/, '');
 }
@@ -81,10 +70,7 @@ export function buildConfig(env = process.env) {
   const signupUrl = envValue(env, 'SIGNUP_URL', `${tasksUrl}/signup`);
   const signinUrl = envValue(env, 'SIGNIN_URL', `${tasksUrl}/login`);
   const importCrewUrl = envValue(env, 'IMPORT_CREW_URL', `${tasksUrl}/w/public`);
-  // One-click import is still an open question (tsk_fd5d35c0256c). Do not label a
-  // button "Import" until the target actually imports; see the spec's import contract.
-  const importCrewLabel = envValue(env, 'IMPORT_CREW_LABEL', 'See the public crew');
-  const tenonUiUrl = stripSlash(envValue(env, 'TENON_UI_URL', tasksUrl));
+  const importCrewLabel = envValue(env, 'IMPORT_CREW_LABEL', 'Import the public crew');
   const gtmRaw = envValue(env, 'TENON_GTM_ID', '');
   const gaRaw = envValue(env, 'TENON_GA_ID', '');
   return {
@@ -100,8 +86,6 @@ export function buildConfig(env = process.env) {
     importCrewLabel,
     repoUrl: REPO_URL,
     enterpriseEmail: ENTERPRISE_EMAIL,
-    tenonUiUrl,
-    authProxyTimeoutMs: Number(envValue(env, 'AUTH_PROXY_TIMEOUT_MS', '10000')),
     stats: {
       agents: envValue(env, 'PUBLIC_CREW_AGENTS', '—'),
       teams: envValue(env, 'PUBLIC_CREW_TEAMS', '—'),
@@ -333,73 +317,6 @@ const LANDING_JS = `(function () {
 })();
 `;
 
-function proxyAuth(req, res, url, config) {
-  let target;
-  try {
-    target = new URL(config.tenonUiUrl);
-  } catch {
-    sendJson(res, 502, { error: 'auth_upstream_invalid' });
-    return;
-  }
-  const isHttps = target.protocol === 'https:';
-  const client = isHttps ? https : http;
-  const headers = { ...req.headers };
-  const originalHost = req.headers.host || '';
-  // Let Node set Host to the upstream hostname so Cloud Run routes to tenon-ui
-  // rather than back to this apex service. Forward the original host separately,
-  // and rewrite a matching browser Origin so tenon-ui's same-origin checks pass.
-  delete headers.host;
-  headers['x-forwarded-host'] = originalHost;
-  if (headers.origin) {
-    try {
-      const origin = new URL(headers.origin);
-      if (origin.host === originalHost) {
-        origin.host = target.host;
-        headers.origin = origin.origin;
-      }
-    } catch {
-      // Leave a malformed Origin untouched; upstream will reject it.
-    }
-  }
-  const proto = String(req.headers['x-forwarded-proto'] || (isHttps ? 'https' : 'http'))
-    .split(',')[0].trim();
-  headers['x-forwarded-proto'] = proto;
-  delete headers.connection;
-  delete headers['proxy-connection'];
-
-  const options = {
-    protocol: target.protocol,
-    hostname: target.hostname,
-    port: target.port || (isHttps ? 443 : 80),
-    method: req.method,
-    path: `${url.pathname}${url.search}`,
-    headers,
-    timeout: config.authProxyTimeoutMs,
-  };
-  const upReq = client.request(options, (upRes) => {
-    const outHeaders = {};
-    for (const [key, value] of Object.entries(upRes.headers)) {
-      if (value === undefined) continue;
-      const lower = key.toLowerCase();
-      if (HOP_BY_HOP.has(lower) || SECURITY_HEADER_NAMES.has(lower)) continue;
-      outHeaders[key] = value;
-    }
-    res.writeHead(upRes.statusCode || 502, outHeaders);
-    upRes.pipe(res);
-  });
-  upReq.on('timeout', () => upReq.destroy(new Error('auth upstream timeout')));
-  upReq.on('error', (err) => {
-    console.error('[tenon-landing] /auth proxy error:', err && err.message ? err.message : String(err));
-    if (res.headersSent) {
-      res.destroy();
-      return;
-    }
-    sendJson(res, 502, { error: 'auth_upstream_unavailable' });
-  });
-  req.on('aborted', () => upReq.destroy());
-  req.pipe(upReq);
-}
-
 async function handleRequest(req, res, config, analytics, headers) {
   applySecurityHeaders(res, headers);
   const method = req.method || 'GET';
@@ -514,15 +431,16 @@ async function handleRequest(req, res, config, analytics, headers) {
     return;
   }
 
+  if (pathname === '/w' || pathname.startsWith('/w/') || pathname === '/api' || pathname.startsWith('/api/')) {
+    sendRedirect(res, `${config.tasksUrl}${pathname}${url.search}`, 301);
+    return;
+  }
+
   if (pathname === '/auth' || pathname.startsWith('/auth/')) {
-    // Login starts on the tenon-ui host so the OIDC binding cookie is set on the
-    // host whose /auth/google/callback receives it. Everything else under /auth/*
-    // (service tokens, callbacks) is proxied with the original Host preserved.
-    if ((method === 'GET' || method === 'HEAD') && pathname === '/auth/google/start') {
-      sendRedirect(res, `${config.tenonUiUrl}${pathname}${url.search}`, 302);
-      return;
-    }
-    proxyAuth(req, res, url, config);
+    // Host-only session/OIDC cookies and the PUBLIC_URL-bound OAuth exchange mean
+    // login must start and finish on tasks.tenon.page. A 302 keeps
+    // https://tenon.page/auth/* as a stable URL without a broken binding cookie.
+    sendRedirect(res, `${config.tasksUrl}${pathname}${url.search}`, 302);
     return;
   }
 
