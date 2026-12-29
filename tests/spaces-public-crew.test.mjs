@@ -241,7 +241,7 @@ test('form import requires an idempotency key', async () => {
   assert.equal((await spacesStore.listUserWorkspaces(callerAuth.user.id)).length, before);
 });
 
-test('import target authz: viewer is 403 and non-member is 404', async () => {
+test('import target authz: viewer is 403 and non-member/missing targets are the same 404', async () => {
   const viewer = await req('POST', '/api/public/crew/import', {
     cookie: callerAuth.cookie,
     headers: {
@@ -265,6 +265,22 @@ test('import target authz: viewer is 403 and non-member is 404', async () => {
   });
   assert.equal(nonMember.status, 404, nonMember.text);
   assert.equal(nonMember.json.code, 'not_found');
+  assert.deepEqual(nonMember.json, { error: 'Not found', code: 'not_found' });
+
+  const missing = await req('POST', '/api/public/crew/import', {
+    cookie: callerAuth.cookie,
+    headers: {
+      origin: base,
+      'x-csrf-token': callerAuth.csrf,
+      'idempotency-key': 'missing-target-key-1',
+    },
+    body: { target_workspace_id: 'ws_does_not_exist' },
+  });
+  assert.equal(missing.status, 404, missing.text);
+  assert.equal(missing.json.code, 'not_found');
+  // PC-QA-02: non-member and nonexistent target must be indistinguishable.
+  assert.deepEqual(missing.json, nonMember.json);
+  assert.equal(missing.json.error, 'Not found');
 });
 
 test('one-click import creates a workspace and copies the crew; retry is idempotent', async () => {

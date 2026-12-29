@@ -2250,7 +2250,7 @@ async function importPublicCrew({
   let created = false;
   if (targetRef) {
     target = await store.resolveWorkspace(targetRef);
-    if (!target) throw new HttpError(404, 'Target workspace not found', undefined, 'not_found');
+    if (!target) throw new HttpError(404, 'Not found', undefined, 'not_found');
     if (target.id === publicWs.id) {
       throw new HttpError(400, 'Source and target workspaces must differ', undefined, 'same_workspace');
     }
