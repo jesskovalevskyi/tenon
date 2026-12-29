@@ -449,3 +449,60 @@ test('blocked on Slava: creates the action item in the same request, task lands 
   assert.equal(actionItem.kind, 'action');
   assert.deepEqual(JSON.parse(actionItem.options), []);
 });
+
+test('hosted decision form: optional comment submits with the chosen option, stores and shows it', async () => {
+  const page = await req('GET', '/w/ui/goals/goal_ui', { cookie: aliceCookie });
+  assert.equal(page.status, 200, page.text);
+  const csrf = csrfFrom(page.text);
+
+  const created = await req('POST', '/w/ui/goals/goal_ui/tasks', {
+    cookie: aliceCookie,
+    form: {
+      title: 'Approve budget task',
+      headline: 'Approve the Q1 budget',
+      question: 'Approve the Q1 budget as written?',
+      kind: 'decision',
+      options: 'Approve\nNot approve',
+      recommendation: 'Approve',
+      next_check_at: new Date(Date.now() + 3600000).toISOString(),
+      blocked_needs_by: new Date(Date.now() + 7200000).toISOString(),
+      _csrf: csrf,
+    },
+  });
+  assert.equal(created.status, 303, created.text);
+  const taskId = new URL(created.location, base).searchParams.get('task');
+  const task = await ws.getTaskRow(taskId);
+  const item = await ws.getActionItemRow(task.action_item_id);
+  assert.equal(item.headline, 'Approve the Q1 budget');
+  assert.deepEqual(JSON.parse(item.options).map((o) => o.label), ['Approve', 'Not approve']);
+
+  const goalPage = await req('GET', '/w/ui/goals/goal_ui', { cookie: aliceCookie });
+  const actionPath = `/w/ui/ui/action-items/${item.id}/answer`;
+  assert.match(goalPage.text, new RegExp(`action="${actionPath}"`));
+  const formHtml = goalPage.text.split(`action="${actionPath}"`)[1].split('</form>')[0];
+  assert.match(
+    formHtml,
+    /<textarea name="note" maxlength="4000" rows="2" placeholder="Add a comment \(optional\)"><\/textarea>/
+  );
+  assert.match(formHtml, /name="option" value="Approve"/);
+  assert.match(formHtml, /name="option" value="Not approve"/);
+
+  const posted = await req('POST', actionPath, {
+    cookie: aliceCookie,
+    form: {
+      option: 'Approve',
+      note: '  Looks good after the demo  ',
+      return: '/w/ui/goals/goal_ui',
+      _csrf: csrf,
+    },
+  });
+  assert.equal(posted.status, 303, posted.text);
+  assert.equal(posted.location, `/w/ui/goals/goal_ui?flash=answered&item=${item.id}`);
+  const answered = await ws.getActionItemRow(item.id);
+  assert.equal(answered.status, 'answered');
+  assert.equal(answered.answer_option, 'Approve');
+  assert.equal(answered.answer_note, 'Looks good after the demo');
+
+  const after = await req('GET', '/w/ui/goals/goal_ui', { cookie: aliceCookie });
+  assert.match(after.text, /Answered: option: Approve · note: Looks good after the demo/);
+});

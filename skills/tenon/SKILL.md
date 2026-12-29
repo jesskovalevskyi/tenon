@@ -151,7 +151,7 @@ If no active goal fits, do not invent one and do not omit `goal_id`: look up the
 curl -s -X POST "$TENON_API_URL/api/tasks/tsk_xxx/action-items" \
   -H "Authorization: Bearer $TENON_API_KEY" -H 'content-type: application/json' -d '{
   "kind": "decision",
-  "headline": "Approve the onboarding outline",
+  "headline": "Choose the onboarding outline order",
   "question": "Should the doc lead with the API or the working loop?",
   "context": "One page, 1-2 minutes. Recommended: loop first.",
   "options": ["Loop first", "API first"],
@@ -163,9 +163,24 @@ curl -s -X POST "$TENON_API_URL/api/tasks/tsk_xxx/action-items" \
 ```
 
 - `kind`: `decision` (1 to 4 options), `action` (the human does a thing), `info` (the human supplies a fact). Options may be strings or `{key,label,consequence,recommended}`.
+- **Approval asks:** when the headline starts with `Approve …`, use exactly two options with labels `Approve` and `Not approve` (the UI renders them as named buttons). Set `recommendation` to the option you advise; either answer may include an optional comment. Do not add other options or reword the labels.
 - Make it stand alone: one-sentence question, short options, a recommendation, a deadline, and what happens if missed. If you cannot, it is not ready to ask.
 - One open item per task. A second create returns 409 with `details.existing_action_item_id`; use that item. A repeat with the same `dedupe_key` returns 200 with `deduped: true`.
 - Do not also message the human about it. The queue is the ask.
+
+```json
+{
+  "kind": "decision",
+  "headline": "Approve the Q1 budget",
+  "question": "Approve the Q1 budget as written?",
+  "options": ["Approve", "Not approve"],
+  "recommendation": "Approve",
+  "needs_by": "2026-12-30T17:00:00Z",
+  "if_missed": "Hold the budget at last quarter's level",
+  "dedupe_key": "q1-budget-v1"
+}
+```
+
 7. Answers: check `GET /api/tasks/:id` for `action_items[].status` and `answer`/`answer_option`/`answer_note`. When the human answers, the task automatically moves to `scheduled` with `next_check_at` set to now and `action_item_id` cleared. Apply the answer, add evidence, and set the real next `next_check_at`. `deferred` means leave it and re-check after `deferred_until`. Never record an answer the human did not give.
 8. Goal hygiene: for each active goal, `PATCH /api/goals/:id` with `next_steps` (240 chars max) and `status_note` when it changed, and `priority` when it changed. One or two lines, concrete dates, owner plus start or blocker. Never present `needs_by` as a start; say "start not scheduled".
 9. End with the heartbeat.
