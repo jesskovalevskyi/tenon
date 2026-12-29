@@ -17,6 +17,9 @@
 //   SIGNIN_URL (default ${TASKS_URL}/login)
 //   IMPORT_CREW_URL (default ${TASKS_URL}/w/public)
 //   IMPORT_CREW_LABEL (default "Import the public crew")
+//   IMPORT_CREW_ONE_CLICK (default "1"; set 0/false to use the "See the public crew" fallback)
+//   PUBLIC_CREW_AVAILABLE (default "1"; set 0/false to drop the proof strip/roster and
+//     point the secondary CTAs at /skill.md per spec §5 ship gate)
 //   PUBLIC_CREW_AGENTS, PUBLIC_CREW_TEAMS, PUBLIC_CREW_REPORTING_LINES (default "—")
 //   TENON_GTM_ID, TENON_GA_ID (optional analytics; existing GA property/container)
 
@@ -70,10 +73,16 @@ export function buildConfig(env = process.env) {
   const signupUrl = envValue(env, 'SIGNUP_URL', `${tasksUrl}/signup`);
   const signinUrl = envValue(env, 'SIGNIN_URL', `${tasksUrl}/login`);
   const importCrewUrl = envValue(env, 'IMPORT_CREW_URL', `${tasksUrl}/w/public`);
-  const importCrewLabel = envValue(env, 'IMPORT_CREW_LABEL', 'Import the public crew');
+  const importCrewOneClick = !/^(0|false|no|off)$/i.test(envValue(env, 'IMPORT_CREW_ONE_CLICK', '1'));
+  const publicCrewAvailable = !/^(0|false|no|off)$/i.test(envValue(env, 'PUBLIC_CREW_AVAILABLE', '1'));
+  const importCrewLabel = envValue(
+    env,
+    'IMPORT_CREW_LABEL',
+    importCrewOneClick ? 'Import the public crew' : 'See the public crew',
+  );
   const gtmRaw = envValue(env, 'TENON_GTM_ID', '');
   const gaRaw = envValue(env, 'TENON_GA_ID', '');
-  return {
+  const config = {
     port: Number(envValue(env, 'PORT', '8080')),
     host: envValue(env, 'HOST', '0.0.0.0'),
     siteUrl,
@@ -84,6 +93,8 @@ export function buildConfig(env = process.env) {
     signinUrl,
     importCrewUrl,
     importCrewLabel,
+    importCrewOneClick,
+    publicCrewAvailable,
     repoUrl: REPO_URL,
     enterpriseEmail: ENTERPRISE_EMAIL,
     stats: {
@@ -94,6 +105,36 @@ export function buildConfig(env = process.env) {
     gtmId: /^GTM-[A-Z0-9]+$/.test(gtmRaw) ? gtmRaw : null,
     gaId: /^G-[A-Z0-9]+$/.test(gaRaw) ? gaRaw : null,
   };
+  validateRedirectTargets(config);
+  return config;
+}
+
+function validateRedirectTargets(config) {
+  let apexHost;
+  try {
+    apexHost = new URL(config.siteUrl).hostname.toLowerCase();
+  } catch {
+    throw new Error(`[tenon-landing] SITE_URL is not a valid URL: ${config.siteUrl}`);
+  }
+  const selfHosts = new Set([apexHost, `www.${apexHost}`]);
+  for (const [key, value] of [
+    ['SIGNUP_URL', config.signupUrl],
+    ['SIGNIN_URL', config.signinUrl],
+    ['TASKS_URL', config.tasksUrl],
+  ]) {
+    let parsed;
+    try {
+      parsed = new URL(value);
+    } catch {
+      throw new Error(`[tenon-landing] ${key} is not a valid URL: ${value}`);
+    }
+    if (selfHosts.has(parsed.hostname.toLowerCase())) {
+      throw new Error(
+        `[tenon-landing] ${key} points at the apex host (${parsed.hostname}); ` +
+        'this would redirect tenon.page to itself. Use the tasks host instead.',
+      );
+    }
+  }
 }
 
 function buildAnalytics(config) {
@@ -205,6 +246,10 @@ function sendRedirect(res, location, status = 302) {
     'content-length': 0,
   });
   res.end();
+}
+
+function redirectStatus(method) {
+  return method === 'GET' || method === 'HEAD' ? 301 : 308;
 }
 
 function acceptsHtml(req) {
@@ -323,12 +368,6 @@ async function handleRequest(req, res, config, analytics, headers) {
   const hostHeader = String(req.headers.host || '').toLowerCase();
   const hostname = hostHeader.replace(/:\d+$/, '');
 
-  // www.tenon.page → apex, preserving path/query (cookies stay on the apex).
-  if (hostname === 'www.tenon.page') {
-    sendRedirect(res, `${config.siteUrl}${req.url || '/'}`, 301);
-    return;
-  }
-
   let url;
   try {
     url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
@@ -337,6 +376,13 @@ async function handleRequest(req, res, config, analytics, headers) {
     return;
   }
   const pathname = url.pathname;
+
+  // www.tenon.page → apex, preserving the parsed path/query (cookies stay on the
+  // apex). Using pathname+search rejects absolute-form and //host targets.
+  if (hostname === 'www.tenon.page') {
+    sendRedirect(res, `${config.siteUrl}${pathname}${url.search}`, redirectStatus(method));
+    return;
+  }
 
   if (pathname === '/health') {
     if (method !== 'GET' && method !== 'HEAD') {
@@ -432,7 +478,9 @@ async function handleRequest(req, res, config, analytics, headers) {
   }
 
   if (pathname === '/w' || pathname.startsWith('/w/') || pathname === '/api' || pathname.startsWith('/api/')) {
-    sendRedirect(res, `${config.tasksUrl}${pathname}${url.search}`, 301);
+    // 308 preserves the method/body for stale non-GET bookmarks and API clients;
+    // GET/HEAD keep the cheap 301.
+    sendRedirect(res, `${config.tasksUrl}${pathname}${url.search}`, redirectStatus(method));
     return;
   }
 

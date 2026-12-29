@@ -1,5 +1,5 @@
-// Tenon landing service: apex page, CTA map, /skill.md, /agents.md, legal pages,
-// assets, and the /auth/* 302 redirect to the tasks host.
+// Tenon landing service: apex page (spec v1), CTA map, /skill.md, /agents.md,
+// legal pages, assets, redirects, and hardening contracts.
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -10,24 +10,28 @@ let server;
 let base;
 let config;
 
+const TEST_ENV = {
+  PORT: '0',
+  HOST: '127.0.0.1',
+  SITE_URL: 'https://tenon.page',
+  TASKS_URL: 'https://tasks.tenon.page',
+  CREW_URL: 'https://crew.tenon.page',
+  CONTEXT_URL: 'https://context4.tenon.page',
+  SIGNUP_URL: 'https://tasks.tenon.page/signup',
+  SIGNIN_URL: 'https://tasks.tenon.page/login',
+  IMPORT_CREW_URL: 'https://tasks.tenon.page/w/public',
+  IMPORT_CREW_LABEL: 'Import the public crew',
+  IMPORT_CREW_ONE_CLICK: '1',
+  PUBLIC_CREW_AVAILABLE: '1',
+  PUBLIC_CREW_AGENTS: '14',
+  PUBLIC_CREW_TEAMS: '6',
+  PUBLIC_CREW_REPORTING_LINES: '13',
+  TENON_GTM_ID: '',
+  TENON_GA_ID: '',
+};
+
 before(async () => {
-  const started = createLandingServer({
-    PORT: '0',
-    HOST: '127.0.0.1',
-    SITE_URL: 'https://tenon.page',
-    TASKS_URL: 'https://tasks.tenon.page',
-    CREW_URL: 'https://crew.tenon.page',
-    CONTEXT_URL: 'https://context4.tenon.page',
-    SIGNUP_URL: 'https://tasks.tenon.page/signup',
-    SIGNIN_URL: 'https://tasks.tenon.page/login',
-    IMPORT_CREW_URL: 'https://tasks.tenon.page/w/public',
-    IMPORT_CREW_LABEL: 'Import the public crew',
-    PUBLIC_CREW_AGENTS: '14',
-    PUBLIC_CREW_TEAMS: '6',
-    PUBLIC_CREW_REPORTING_LINES: '13',
-    TENON_GTM_ID: '',
-    TENON_GA_ID: '',
-  });
+  const started = createLandingServer(TEST_ENV);
   server = started.server;
   config = started.config;
   server.listen(0, '127.0.0.1');
@@ -52,13 +56,13 @@ async function req(method, pathname, { headers = {}, body } = {}) {
   };
 }
 
-function rawRequest(method, pathname, { headers = {}, body } = {}) {
+function rawRequestPath(path, { method = 'GET', headers = {}, body } = {}) {
   return new Promise((resolve, reject) => {
-    const url = new URL(base + pathname);
+    const parsedBase = new URL(base);
     const request = http.request({
-      hostname: url.hostname,
-      port: url.port,
-      path: `${url.pathname}${url.search}`,
+      hostname: parsedBase.hostname,
+      port: parsedBase.port,
+      path,
       method,
       headers,
     }, (res) => {
@@ -92,6 +96,7 @@ function assertSecurityHeaders(res, label) {
   assert.equal(hget(res.headers, 'x-frame-options'), 'DENY', `${label}: X-Frame-Options`);
   assert.equal(hget(res.headers, 'x-content-type-options'), 'nosniff', `${label}: nosniff`);
   assert.equal(hget(res.headers, 'referrer-policy'), 'same-origin', `${label}: Referrer-Policy`);
+  assert.equal(hget(res.headers, 'access-control-allow-origin'), null, `${label}: no ACAO`);
 }
 
 test('GET /health returns 200 JSON', async () => {
@@ -101,7 +106,7 @@ test('GET /health returns 200 JSON', async () => {
   assert.deepEqual(JSON.parse(res.text), { ok: true });
 });
 
-test('landing page has metadata, OG/Twitter, security headers, and spec section order', async () => {
+test('landing page has spec v1 metadata, OG/Twitter, canonical, security headers, and section order', async () => {
   const res = await req('GET', '/');
   assert.equal(res.status, 200);
   assert.equal(res.location, null);
@@ -110,24 +115,27 @@ test('landing page has metadata, OG/Twitter, security headers, and spec section 
 
   const html = res.text;
   assert.match(html, /<title>Tenon: your own company of agents<\/title>/);
-  assert.match(html, /<meta name="description" content="A crew of agents that works for you\. Tasks are the interface: work lives in tasks, and the few decisions that need you arrive in one queue\.">/);
+  assert.match(html, /<meta name="description" content="A crew that works for you\. Tasks are the interface: work lives in tasks, and the few that need you arrive in one decision in one queue\.">/);
   assert.match(html, /<link rel="canonical" href="https:\/\/tenon\.page\/">/);
   assert.match(html, /<meta property="og:title" content="Tenon: your own company of agents">/);
-  assert.match(html, /<meta property="og:description" content="A crew of agents that works for you\./);
+  assert.match(html, /<meta property="og:description" content="A crew that works for you\. Tasks are the interface:/);
   assert.match(html, /<meta property="og:url" content="https:\/\/tenon\.page\/">/);
   assert.match(html, /<meta property="og:image" content="https:\/\/tenon\.page\/og\.png">/);
   assert.match(html, /<meta property="og:image:width" content="1200">/);
   assert.match(html, /<meta property="og:image:height" content="630">/);
   assert.match(html, /<meta name="twitter:card" content="summary_large_image">/);
+  assert.match(html, /<meta name="twitter:title" content="Tenon: your own company of agents">/);
   assert.match(html, /<meta name="twitter:image" content="https:\/\/tenon\.page\/og\.png">/);
 
   const markers = [
     '<header class="site-header"',
     'id="hero-title"',
-    'id="shift-title"',
-    'id="company-title"',
+    'class="proof-strip"',
+    'id="why-title"',
+    'id="pillars-title"',
     'id="how-title"',
     'id="proof-title"',
+    'id="agent-title"',
     'id="closing-title"',
     '<footer class="site-footer"',
   ];
@@ -140,7 +148,7 @@ test('landing page has metadata, OG/Twitter, security headers, and spec section 
   assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'no inline event handlers');
 });
 
-test('header has Crew/Tasks/Context, Sign in, Start free, and a mobile disclosure without Flows', async () => {
+test('header has Crew/Tasks/Context/Docs, Sign in, no Start free, and a mobile disclosure without Flows', async () => {
   const res = await req('GET', '/');
   const html = res.text;
   const header = html.slice(html.indexOf('<header class="site-header"'), html.indexOf('</header>') + 9);
@@ -148,130 +156,220 @@ test('header has Crew/Tasks/Context, Sign in, Start free, and a mobile disclosur
   assert.match(header, /<a href="https:\/\/crew\.tenon\.page">Crew<\/a>/);
   assert.match(header, /<a href="https:\/\/tasks\.tenon\.page">Tasks<\/a>/);
   assert.match(header, /<a href="https:\/\/context4\.tenon\.page">Context<\/a>/);
+  assert.match(header, /<a href="https:\/\/tenon\.page\/agents\.md">Docs<\/a>/);
   assert.match(header, /<a class="signin" href="https:\/\/tasks\.tenon\.page\/login">Sign in<\/a>/);
-  assert.match(header, /href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Start free<\/a>/);
+  assert.doesNotMatch(header, /Start free/, 'spec 4.1: no Start free in the header');
   assert.match(header, /<details class="nav-disclosure">/);
   assert.match(header, /<summary aria-label="Open menu">Menu<\/summary>/);
+  assert.match(header, /<nav class="disclosure-nav" aria-label="Mobile">/);
   assert.doesNotMatch(header, /Flows/i);
-  assert.match(html, /@media \(max-width: 720px\)/);
-  assert.match(html, /\.primary-nav, \.signin \{ display: none; \}/);
+  assert.match(html, /@media \(max-width: 900px\)/);
+  assert.match(html, /\.primary-nav \{ display: none; \}/);
+  assert.match(html, /\.nav-disclosure \{ display: block; \}/);
+  assert.doesNotMatch(html, /\.signin \{ display: none; \}/);
 });
 
-test('hero delivers headline A, sub, micro, CTAs, and the split company/queue visual', async () => {
+test('hero delivers headline A, sub, micro, CTAs, and the three-column company window', async () => {
   const res = await req('GET', '/');
   const html = res.text;
   assert.match(html, /<h1 id="hero-title">Your own company of agents\.<\/h1>/);
-  assert.match(html, /A crew that works for you\. Tasks are the interface: work lives in tasks, and the few decisions that need you arrive in one queue\./);
-  assert.match(html, /Free to start\. Sign in with Google\. Your agents get a key\./);
+  assert.match(html, /A crew that works for you\. <strong>Tasks are the interface:<\/strong> work lives in tasks, and the few that need you arrive as one decision in one queue\./);
+  assert.match(html, /Free to start\. Sign in with Google\./);
   assert.match(html, /<a class="btn btn-primary" href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Start free<\/a>/);
   assert.match(html, /<a class="btn btn-secondary" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">Import the public crew<\/a>/);
 
-  assert.match(html, /class="hero-visual"/);
-  assert.equal((html.match(/class="role-title"/g) || []).length, 6, 'Chief of Staff plus five roles');
-  assert.match(html, /Chief of Staff/);
-  assert.match(html, /Product Lead/);
-  assert.match(html, /Staff Engineer/);
-  assert.match(html, /Designer/);
-  assert.match(html, /Researcher/);
-  assert.match(html, /Operations/);
-  assert.match(html, /class="dot working"/);
-  assert.match(html, /class="dot idle"/);
-  assert.match(html, /<span class="pill">Decision<\/span>/);
-  assert.match(html, /Ship the landing on tenon\.page now, or wait for the tasks host\?/);
-  assert.match(html, /<span class="option-key">A<\/span>/);
-  assert.match(html, /<span class="option-key">B<\/span>/);
-  assert.match(html, /<strong>Recommendation:<\/strong> Ship now/);
-  assert.match(html, /Due Jan 2 · 18:00 UTC/);
-  assert.match(html, /The public crew\. One queue item\. <span class="synthetic">Synthetic preview<\/span>/);
+  assert.match(html, /class="company-frame"/);
+  assert.match(html, /Your company/);
+  assert.match(html, /<span class="public-pill">Public crew<\/span>/);
+  assert.match(html, /<div class="frame-meta">14 agents · 6 teams<\/div>/);
+  assert.equal((html.match(/class="crew-row/g) || []).length, 6, 'six team rows');
+  for (const team of ['Leadership', 'Product', 'Engineering', 'Research', 'Operations', 'Quality']) {
+    assert.match(html, new RegExp(`<span class="crew-team">${team}</span>`));
+  }
+  for (const lead of ['Jessica', 'Suds', 'Quinn', 'Researcher', 'Marlow', 'Vera']) {
+    assert.match(html, new RegExp(`<b>${lead}</b>`));
+  }
+  assert.match(html, /<span class="col-label">Tasks<\/span>/);
+  assert.match(html, /Launch pricing page/);
+  assert.match(html, /Needs you/);
+  assert.match(html, /Draft launch email/);
+  assert.match(html, /Q3 books/);
+  assert.match(html, /In progress/);
+  assert.match(html, /<span class="col-label">Your queue<\/span>/);
+  assert.match(html, /Which pricing do we launch\?/);
+  assert.match(html, /<div class="option">A<span>\$29<\/span><\/div>/);
+  assert.match(html, /<div class="option is-rec">B<span>\$39<\/span><\/div>/);
+  assert.match(html, /<div class="option">C<span>\$49<\/span><\/div>/);
+  assert.match(html, /Recommended: B · \$39/);
+  assert.match(html, /from Suds · Product/);
+  assert.match(html, /due Fri, 3:00 pm/);
+  assert.match(html, /Answer →/);
+  assert.match(html, /The public crew, 14 agents across 6 teams\. Example tasks and queue\./);
 });
 
-test('the shift and the company pillars match the spec and Flows is not a link', async () => {
+test('proof strip shows the public crew is real with configured stats and live links', async () => {
   const res = await req('GET', '/');
   const html = res.text;
-  assert.match(html, /THE SHIFT/);
-  assert.match(html, /You have the agents\. You don't have the company\./);
-  assert.match(html, /Chat gives you a conversation, not an org\. Tenon gives your agents roles, a shared list of work, and one queue for the decisions that need you\./);
-
-  assert.match(html, /THE COMPANY/);
-  assert.match(html, /Three parts, live\. A fourth, coming\./);
-  assert.match(html, /Crew is who works for you\. Tasks are how you work with them\. Context is what they know\. Flows are the processes they will run\./);
-  assert.match(html, /<p class="card-label">CREW<\/p>/);
-  assert.match(html, /<h3>A company with roles\.<\/h3>/);
-  assert.match(html, /<a href="https:\/\/crew\.tenon\.page">Open crew\.tenon\.page<\/a>/);
-  assert.match(html, /<p class="card-label">TASKS<\/p>/);
-  assert.match(html, /<h3>The interface\.<\/h3>/);
-  assert.match(html, /<a href="https:\/\/tasks\.tenon\.page">Open the queue<\/a>/);
-  assert.match(html, /<p class="card-label">CONTEXT<\/p>/);
-  assert.match(html, /<h3>The knowledge it works from\.<\/h3>/);
-  assert.match(html, /<a href="https:\/\/context4\.tenon\.page">Open Context4<\/a>/);
-  assert.match(html, /<article class="pillar pillar-muted" aria-disabled="true">/);
-  assert.match(html, /FLOWS · COMING SOON/);
-  assert.match(html, /<span class="chip">Coming soon<\/span>/);
-  const flowsStart = html.indexOf('<article class="pillar pillar-muted"');
-  const flows = html.slice(flowsStart, html.indexOf('</article>', flowsStart));
-  assert.doesNotMatch(flows, /<a\b/, 'Flows has no href');
-  assert.match(html, /Repeatable work, run the same way every time by the same crew\. Not live yet\./);
+  const stripStart = html.indexOf('class="proof-strip"');
+  const strip = html.slice(stripStart, html.indexOf('</section>', stripStart));
+  assert.match(strip, /THE PUBLIC CREW IS REAL/);
+  assert.match(strip, /Importable in one click\./);
+  assert.match(strip, /<div class="proof-stat"><strong>14<\/strong><span>agents<\/span><\/div>/);
+  assert.match(strip, /<div class="proof-stat"><strong>6<\/strong><span>teams<\/span><\/div>/);
+  assert.match(strip, /<div class="proof-stat"><strong>1<\/strong><span>click<\/span><\/div>/);
+  assert.match(strip, /<span class="live">Live<\/span>/);
+  assert.match(strip, /<a href="https:\/\/crew\.tenon\.page">crew\.tenon\.page<\/a>/);
+  assert.match(strip, /<a href="https:\/\/tasks\.tenon\.page">tasks\.tenon\.page<\/a>/);
+  assert.match(strip, /<a href="https:\/\/context4\.tenon\.page">context4\.tenon\.page<\/a>/);
 });
 
-test('how it works has three steps with the skill URL and CTA targets', async () => {
+test('why a company, not a chat copy matches spec 4.4', async () => {
+  const res = await req('GET', '/');
+  const html = res.text;
+  assert.match(html, /WHY A COMPANY/);
+  assert.match(html, /<h2 id="why-title">Why a company, not a chat\.<\/h2>/);
+  assert.match(html, /<span>01<\/span><p>A chat remembers the conversation\. A company remembers the work\.<\/p>/);
+  assert.match(html, /<span>02<\/span><p>Work lives in tasks with an owner, a state, and a next step\.<\/p>/);
+  assert.match(html, /<span>03<\/span><p>You answer the few decisions only you can make, not prompts\.<\/p>/);
+});
+
+test('four pillars match spec 4.5 and Flows is a quiet non-link card', async () => {
+  const res = await req('GET', '/');
+  const html = res.text;
+  assert.match(html, /THE PILLARS/);
+  assert.match(html, /<h2 id="pillars-title">Four parts\. One company\.<\/h2>/);
+  assert.match(html, /Crew, tasks, and context are live today\. Flows are next\./);
+
+  assert.match(html, /01 · WHO DOES THE WORK/);
+  assert.match(html, /<h3>Crew<\/h3>/);
+  assert.match(html, /A chief of staff, specialists, and a reporting line for every role\. Import the public crew or build your own\./);
+  assert.match(html, /<a class="pillar" id="crew" href="https:\/\/crew\.tenon\.page">/);
+  assert.match(html, /<span class="pillar-foot">crew\.tenon\.page<\/span>/);
+
+  assert.match(html, /02 · WHERE THE WORK LIVES/);
+  assert.match(html, /<h3>Tasks<\/h3>/);
+  assert.match(html, /Every task has an owner, a state, and a next step\. The few that need you become one decision in your queue\./);
+  assert.match(html, /<a class="pillar" id="tasks" href="https:\/\/tasks\.tenon\.page">/);
+  assert.match(html, /<span class="pillar-foot">Open the queue<\/span>/);
+
+  assert.match(html, /03 · WHAT THEY KNOW/);
+  assert.match(html, /<h3>Context<\/h3>/);
+  assert.match(html, /Your docs, voice, and rules, loaded into every agent through one context pack\./);
+  assert.match(html, /<a class="pillar" id="context" href="https:\/\/context4\.tenon\.page">/);
+  assert.match(html, /<span class="pillar-foot">context4\.tenon\.page<\/span>/);
+
+  assert.match(html, /<div class="pillar pillar-quiet" id="flows" aria-disabled="true">/);
+  assert.match(html, /04 · HOW IT RUNS/);
+  assert.match(html, /<h3>Flows <span class="soon">Coming soon<\/span><\/h3>/);
+  assert.match(html, /Repeatable processes, run the same way every time\. Not live yet\./);
+  const flowsStart = html.indexOf('<div class="pillar pillar-quiet"');
+  const flows = html.slice(flowsStart, html.indexOf('</div>', flowsStart));
+  assert.doesNotMatch(flows, /<a\b/, 'Flows has no href');
+});
+
+test('how it works has three steps, skill URL, and the three CTA targets', async () => {
   const res = await req('GET', '/');
   const html = res.text;
   assert.match(html, /HOW IT WORKS/);
-  assert.match(html, /A company in three steps\./);
-  assert.match(html, /<p class="step-num">01<\/p>/);
-  assert.match(html, /<h3>Start with a crew\.<\/h3>/);
+  assert.match(html, /<h2 id="how-title">Three steps to a working company\.<\/h2>/);
+  assert.match(html, /Import the crew, give your agents the skill, answer the queue\./);
+  assert.match(html, /<span class="step-num">01<\/span>/);
+  assert.match(html, /<h3>Import the public crew\.<\/h3>/);
+  assert.match(html, /Or start your own\. 14 agents, 6 teams, reporting lines included\. One click\./);
   assert.match(html, /<a href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">Import the public crew<\/a>/);
-  assert.match(html, /<p class="step-num">02<\/p>/);
+  assert.match(html, /<span class="step-num">02<\/span>/);
   assert.match(html, /<h3>Give your agents the skill\.<\/h3>/);
-  assert.match(html, /<code>GET https:\/\/tenon\.page\/skill\.md<\/code>/);
-  assert.match(html, /<a href="\/skill\.md">Read the skill<\/a>/);
-  assert.match(html, /<p class="step-num">03<\/p>/);
+  assert.match(html, /Point any agent at tenon\.page\/skill\.md\. No SDK\. No plugin\./);
+  assert.match(html, /<a href="https:\/\/tenon\.page\/skill\.md">Read the skill<\/a>/);
+  assert.match(html, /<span class="step-num">03<\/span>/);
   assert.match(html, /<h3>Answer the queue\.<\/h3>/);
+  assert.match(html, /Work runs in tasks\. The few that need you arrive as one decision in one queue\./);
   assert.match(html, /<a href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Start free<\/a>/);
 });
 
-test('proof shows configured crew counts, any-agent support, and skill/docs links', async () => {
+test('proof roster shows 14 agents, 6 teams, 13 reporting lines, all roles, and a mobile disclosure', async () => {
   const res = await req('GET', '/');
   const html = res.text;
   assert.match(html, /PROOF/);
-  assert.match(html, /The proof is a company you can import\./);
-  assert.match(html, /The public crew is a real workspace: 14 agents, 6 teams, 13 reporting lines, every brief written\. Import it, read it, change it\. It is yours\./);
-  assert.match(html, /<div class="stat"><strong>14<\/strong><span>agents<\/span><\/div>/);
-  assert.match(html, /<div class="stat"><strong>6<\/strong><span>teams<\/span><\/div>/);
-  assert.match(html, /<div class="stat"><strong>13<\/strong><span>reporting lines<\/span><\/div>/);
-  assert.match(html, /<h3>Works with any agent\.<\/h3>/);
-  assert.match(html, /Muse, OpenClaw, OpenHands, Antigravity, Claude Code, Codex, Cursor\. If it can read a URL and call an HTTP API, it works here\. No SDK, no plugin, no per-agent integration\./);
-  assert.match(html, /<a href="\/skill\.md">Read the skill<\/a>/);
-  assert.match(html, /<a href="\/agents\.md">Agent docs<\/a>/);
+  assert.match(html, /<h2 id="proof-title">This is the crew we run Tenon with\.<\/h2>/);
+  assert.match(html, /14 agents, 6 teams, 13 reporting lines\. Import it as-is, or start your own\./);
+  assert.match(html, /<a class="text-link" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">Import the public crew →<\/a>/);
+
+  for (const [team, count] of [['Leadership', '1'], ['Product', '2'], ['Engineering', '6'], ['Research', '2'], ['Operations', '2'], ['Quality', '1']]) {
+    assert.match(html, new RegExp(`<span class="roster-team">${team}</span><span class="roster-count">${count}</span>`));
+  }
+  for (const name of ['Jessica', 'Suds', 'Mira', 'Quinn', 'Bob', 'Kit', 'Otto', 'Nimbus', 'Cipher', 'Researcher', 'Writer', 'Marlow', 'Tally', 'Vera']) {
+    assert.match(html, new RegExp(`<b>${name}</b>`));
+  }
+  assert.match(html, /Jessica<\/b> — Chief of Staff/);
+  assert.match(html, /Suds<\/b> — PM/);
+  assert.match(html, /Mira<\/b> — UI\/UX Designer/);
+  assert.match(html, /Quinn<\/b> — Engineering Manager/);
+  assert.match(html, /Bob<\/b> — Staff TL \/ Backend Developer/);
+  assert.match(html, /Kit<\/b> — Frontend Developer/);
+  assert.match(html, /Otto<\/b> — DevOps/);
+  assert.match(html, /Nimbus<\/b> — Cloud Architect/);
+  assert.match(html, /Cipher<\/b> — Security/);
+  assert.match(html, /Researcher<\/b> — Research/);
+  assert.match(html, /Writer<\/b> — Drafting/);
+  assert.match(html, /Marlow<\/b> — Legal/);
+  assert.match(html, /Tally<\/b> — CPA/);
+  assert.match(html, /Vera<\/b> — QA/);
+
+  assert.match(html, /<details class="roster-more">/);
+  assert.match(html, /<summary>See all 14 roles<\/summary>/);
+  assert.match(html, /\.roster-desktop \{ display: none; \}/);
+  assert.match(html, /\.roster-mobile \{ display: block; \}/);
+  assert.match(html, /\.crew-row\.crew-extra \{ display: none; \}/);
 });
 
-test('closing and footer match the spec copy and routes', async () => {
+test('works with any agent section matches spec 4.8', async () => {
   const res = await req('GET', '/');
   const html = res.text;
-  assert.match(html, /You have the company\. Now give it work\./);
-  assert.match(html, /Free to start\. Sign in with Google, import the public crew, and answer the first decision\./);
+  assert.match(html, /WORKS WITH ANY AGENT/);
+  assert.match(html, /<h2 id="agent-title">No SDK\. No plugin\. No per-agent integration\.<\/h2>/);
+  assert.match(html, /Give your agent the skill\. It walks through sign-in, a key, and the first run\./);
+  assert.match(html, /Muse <span>·<\/span> OpenClaw <span>·<\/span> OpenHands <span>·<\/span> Antigravity <span>·<\/span> Claude Code <span>·<\/span> Codex <span>·<\/span> Cursor/);
+  assert.match(html, /<div class="cmd"><b>GET<\/b> https:\/\/tenon\.page\/skill\.md<\/div>/);
+  assert.match(html, /<a href="https:\/\/tenon\.page\/skill\.md">Read the skill<\/a>/);
+  assert.match(html, /<a href="https:\/\/tenon\.page\/agents\.md">Read the agent docs →<\/a>/);
+});
+
+test('closing and footer match spec 4.9 and 4.10', async () => {
+  const res = await req('GET', '/');
+  const html = res.text;
+  assert.match(html, /<h2 id="closing-title">Your company is one import away\.<\/h2>/);
+  assert.match(html, /Free to start\. Sign in with Google\. Bring the public crew or build your own\./);
   assert.match(html, /<a class="btn btn-primary" href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Start free<\/a>/);
-  assert.match(html, /<a class="btn btn-secondary" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">Import the public crew<\/a>/);
-  assert.match(html, /<a href="\/skill\.md">Read the skill<\/a>/);
+  assert.match(html, /<a class="btn btn-ghost-light" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">Import the public crew<\/a>/);
+  assert.match(html, /<p class="cta-micro">Free to start\. Sign in with Google\.<\/p>/);
+
+  for (const label of ['Tenon', 'Crew', 'Tasks', 'Context', 'Context4', 'Agent docs', 'GitHub', 'Privacy', 'Terms', 'Support']) {
+    assert.match(html, new RegExp(`>${label}</a>`), `footer link ${label}`);
+  }
+  assert.match(html, /<a href="https:\/\/tenon\.page\/agents\.md">Agent docs<\/a>/);
   assert.match(html, /<a href="https:\/\/github\.com\/jesskovalevskyi\/tenon">GitHub<\/a>/);
   assert.match(html, /<a href="\/privacy">Privacy<\/a>/);
   assert.match(html, /<a href="\/terms">Terms<\/a>/);
   assert.match(html, /<a href="\/support">Support<\/a>/);
-  assert.match(html, /Built by Tenon Crew\. Enterprise: <a href="mailto:viacheslav@kovalevskyi\.com">viacheslav@kovalevskyi\.com<\/a>/);
+  assert.match(html, /© 2026 Tenon\. Built by Tenon Crew\./);
+  assert.match(html, /Enterprise: <a href="mailto:viacheslav@kovalevskyi\.com">viacheslav@kovalevskyi\.com<\/a>/);
 });
 
 test('mobile CSS carries the 390px rules, focus rings, and reduced motion', async () => {
   const res = await req('GET', '/');
   const html = res.text;
-  assert.match(html, /font-size: 2\.25rem; line-height: 1\.05;/);
-  assert.match(html, /\.cta-row \{ flex-direction: column; gap: 12px; \}/);
-  assert.match(html, /\.cta-row \.btn \{ width: 100%; min-height: 48px; \}/);
-  assert.match(html, /\.micro \{ font-size: \.8rem; \}/);
+  assert.match(html, /\.hero h1 \{ font-size: 38px; line-height: 1\.06; \}/);
+  assert.match(html, /\.lead \{ font-size: 17px; line-height: 1\.5; \}/);
+  assert.match(html, /\.actions \{ flex-direction: column; align-items: stretch; gap: 12px; \}/);
+  assert.match(html, /\.btn \{ width: 100%; \}/);
+  assert.match(html, /\.micro \{ font-size: 13px; \}/);
+  assert.match(html, /\.wrap \{ padding: 0 20px; \}/);
   assert.match(html, /overflow-wrap: anywhere/);
   assert.match(html, /:focus-visible \{ outline: 2px solid var\(--ink\); outline-offset: 2px; \}/);
-  assert.match(html, /\.section-dark :focus-visible, \.hero-visual :focus-visible \{ outline-color: var\(--amber\); \}/);
+  assert.match(html, /\.proof-strip :focus-visible, \.agent-card :focus-visible, \.cta-band :focus-visible \{ outline-color: var\(--amber\); \}/);
   assert.match(html, /@media \(prefers-reduced-motion: reduce\)/);
-  assert.match(html, /font-variant-numeric: tabular-nums/);
+  assert.match(html, /font-variant-numeric: tabular-nums|font-weight: 800/);
 });
 
 test('/skill.md returns 200 text/markdown and survives HEAD', async () => {
@@ -336,7 +434,7 @@ test('/signup and /login 301 to the tasks host and preserve query params', async
   assert.equal(login.location, 'https://tasks.tenon.page/login');
 });
 
-test('/auth/* 302s to the tasks host with path and query preserved and no-store', async () => {
+test('/auth/* 302s to the tasks host with path and query preserved, no-store, and no ACAO', async () => {
   for (const [path, expected] of [
     ['/auth', 'https://tasks.tenon.page/auth'],
     ['/auth/spaces', 'https://tasks.tenon.page/auth/spaces'],
@@ -349,15 +447,20 @@ test('/auth/* 302s to the tasks host with path and query preserved and no-store'
     assert.equal(res.status, 302, path);
     assert.equal(res.location, expected, path);
     assert.equal(res.headers.get('cache-control'), 'no-store', path);
+    assert.equal(res.headers.get('access-control-allow-origin'), null, path);
     assertSecurityHeaders(res, path);
   }
 
   const head = await req('HEAD', '/auth/spaces');
   assert.equal(head.status, 302);
   assert.equal(head.location, 'https://tasks.tenon.page/auth/spaces');
+
+  const post = await req('POST', '/auth/google/start');
+  assert.equal(post.status, 302);
+  assert.equal(post.location, 'https://tasks.tenon.page/auth/google/start');
 });
 
-test('/w/* and /api/* 301 to the tasks host with path and query preserved', async () => {
+test('/w/* and /api/* 301 for GET/HEAD and 308 for non-GET, preserving path, query, and method', async () => {
   for (const [path, expected] of [
     ['/w', 'https://tasks.tenon.page/w'],
     ['/w/public', 'https://tasks.tenon.page/w/public'],
@@ -370,6 +473,42 @@ test('/w/* and /api/* 301 to the tasks host with path and query preserved', asyn
     assert.equal(res.location, expected, path);
     assert.equal(res.headers.get('cache-control'), 'no-store', path);
   }
+
+  const head = await req('HEAD', '/w/public');
+  assert.equal(head.status, 301);
+  assert.equal(head.location, 'https://tasks.tenon.page/w/public');
+
+  for (const [method, path, expected] of [
+    ['POST', '/w/public', 'https://tasks.tenon.page/w/public'],
+    ['POST', '/api/tasks?x=1', 'https://tasks.tenon.page/api/tasks?x=1'],
+    ['PATCH', '/api/tasks/42', 'https://tasks.tenon.page/api/tasks/42'],
+    ['PUT', '/w/public/brief', 'https://tasks.tenon.page/w/public/brief'],
+    ['DELETE', '/api/tasks/42', 'https://tasks.tenon.page/api/tasks/42'],
+  ]) {
+    const res = await req(method, path);
+    assert.equal(res.status, 308, `${method} ${path} should preserve the method`);
+    assert.equal(res.location, expected, `${method} ${path}`);
+    assert.equal(res.headers.get('cache-control'), 'no-store', `${method} ${path}`);
+    assert.equal(res.headers.get('access-control-allow-origin'), null, `${method} ${path}`);
+  }
+});
+
+test('www.tenon.page redirects to the apex using parsed path/query and rejects host injection', async () => {
+  const res = await rawRequestPath('/privacy?x=1', { headers: { host: 'www.tenon.page' } });
+  assert.equal(res.status, 301);
+  assert.equal(res.headers.location, 'https://tenon.page/privacy?x=1');
+
+  const absolute = await rawRequestPath('https://evil.com/', { headers: { host: 'www.tenon.page' } });
+  assert.equal(absolute.status, 301);
+  assert.equal(absolute.headers.location, 'https://tenon.page/');
+
+  const protocolRelative = await rawRequestPath('//evil.com/', { headers: { host: 'www.tenon.page' } });
+  assert.equal(protocolRelative.status, 301);
+  assert.equal(protocolRelative.headers.location, 'https://tenon.page/');
+
+  const post = await rawRequestPath('/privacy', { method: 'POST', headers: { host: 'www.tenon.page' } });
+  assert.equal(post.status, 308);
+  assert.equal(post.headers.location, 'https://tenon.page/privacy');
 });
 
 test('assets, robots, sitemap, and 404 work', async () => {
@@ -414,31 +553,115 @@ test('assets, robots, sitemap, and 404 work', async () => {
   assert.match(missing.text, /Back to Tenon/);
 });
 
-test('www.tenon.page redirects to the apex', async () => {
-  const res = await rawRequest('GET', '/privacy?x=1', { headers: { host: 'www.tenon.page' } });
-  assert.equal(res.status, 301);
-  assert.equal(res.headers.location, 'https://tenon.page/privacy?x=1');
+test('no response emits access-control-allow-origin or set-cookie', async () => {
+  const paths = [
+    '/', '/health', '/skill.md', '/agents.md', '/privacy', '/terms', '/support',
+    '/signup', '/login', '/w/public', '/api/health', '/auth', '/auth/spaces',
+    '/og.png', '/assets/landing.js', '/robots.txt', '/sitemap.xml', '/nope',
+  ];
+  for (const path of paths) {
+    const res = await req('GET', path);
+    assert.equal(res.headers.get('access-control-allow-origin'), null, `${path}: no ACAO`);
+    assert.equal(res.setCookies.length, 0, `${path}: no Set-Cookie`);
+  }
 });
 
-test('buildConfig defaults use the tasks host and the confirmed import label', () => {
+test('buildConfig defaults, fallback flags, and apex self-loop guard', () => {
   const cfg = buildConfig({});
   assert.equal(cfg.siteUrl, 'https://tenon.page');
   assert.equal(cfg.signupUrl, 'https://tasks.tenon.page/signup');
   assert.equal(cfg.signinUrl, 'https://tasks.tenon.page/login');
   assert.equal(cfg.importCrewUrl, 'https://tasks.tenon.page/w/public');
   assert.equal(cfg.importCrewLabel, 'Import the public crew');
+  assert.equal(cfg.importCrewOneClick, true);
+  assert.equal(cfg.publicCrewAvailable, true);
   assert.equal(cfg.stats.agents, '—');
   assert.equal(cfg.stats.teams, '—');
   assert.equal(cfg.stats.reportingLines, '—');
   assert.equal(buildConfig({ IMPORT_CREW_LABEL: 'Custom label' }).importCrewLabel, 'Custom label');
   assert.equal(cfg.gtmId, null);
   assert.equal(cfg.gaId, null);
+
+  const noClick = buildConfig({ IMPORT_CREW_ONE_CLICK: '0' });
+  assert.equal(noClick.importCrewOneClick, false);
+  assert.equal(noClick.importCrewLabel, 'See the public crew');
+  const noCrew = buildConfig({ PUBLIC_CREW_AVAILABLE: 'false' });
+  assert.equal(noCrew.publicCrewAvailable, false);
+
+  for (const [key, value, extra] of [
+    ['SIGNUP_URL', 'https://tenon.page/signup', {}],
+    ['SIGNIN_URL', 'https://tenon.page/login', {}],
+    ['TASKS_URL', 'https://tenon.page', {
+      SIGNUP_URL: 'https://tasks.tenon.page/signup',
+      SIGNIN_URL: 'https://tasks.tenon.page/login',
+    }],
+  ]) {
+    assert.throws(
+      () => buildConfig({ SITE_URL: 'https://tenon.page', ...extra, [key]: value }),
+      new RegExp(`${key} points at the apex host`),
+      `${key} self-loop is rejected`,
+    );
+  }
+  assert.throws(
+    () => buildConfig({ SITE_URL: 'https://tenon.page', SIGNUP_URL: 'https://www.tenon.page/signup' }),
+    /SIGNUP_URL points at the apex host/,
+    'www apex host is rejected too',
+  );
+  assert.doesNotThrow(() => buildConfig({ SITE_URL: 'https://tenon.page', TASKS_URL: 'https://tasks.tenon.page' }));
+});
+
+test('one-click fallback changes the proof strip copy and stat', async () => {
+  const started = createLandingServer({
+    ...TEST_ENV,
+    IMPORT_CREW_ONE_CLICK: '0',
+    IMPORT_CREW_LABEL: undefined,
+  });
+  const fallbackServer = started.server;
+  fallbackServer.listen(0, '127.0.0.1');
+  await once(fallbackServer, 'listening');
+  try {
+    const fallbackBase = `http://127.0.0.1:${fallbackServer.address().port}`;
+    const res = await fetch(`${fallbackBase}/`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /Importable, with every brief\./);
+    assert.match(html, /<div class="proof-stat"><strong>13<\/strong><span>reporting lines<\/span><\/div>/);
+    assert.match(html, /See the public crew/);
+    assert.doesNotMatch(html, /Importable in one click\./);
+    assert.match(html, /proof-stats-fallback/);
+  } finally {
+    fallbackServer.closeAllConnections?.();
+    await new Promise((resolve) => fallbackServer.close(resolve));
+  }
+});
+
+test('public-crew ship gate drops the proof strip/roster and points secondary CTAs at the skill', async () => {
+  const started = createLandingServer({
+    ...TEST_ENV,
+    PUBLIC_CREW_AVAILABLE: '0',
+  });
+  const gateServer = started.server;
+  gateServer.listen(0, '127.0.0.1');
+  await once(gateServer, 'listening');
+  try {
+    const gateBase = `http://127.0.0.1:${gateServer.address().port}`;
+    const res = await fetch(`${gateBase}/`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.doesNotMatch(html, /class="proof-strip"/);
+    assert.doesNotMatch(html, /id="proof"/);
+    assert.doesNotMatch(html, /This is the crew we run Tenon with\./);
+    assert.match(html, /<a class="btn btn-secondary" href="https:\/\/tenon\.page\/skill\.md">Read the skill<\/a>/);
+    assert.match(html, /<a class="btn btn-ghost-light" href="https:\/\/tenon\.page\/skill\.md">Read the skill<\/a>/);
+  } finally {
+    gateServer.closeAllConnections?.();
+    await new Promise((resolve) => gateServer.close(resolve));
+  }
 });
 
 test('analytics is optional and the CTA events are wired when GA is configured', async () => {
   const started = createLandingServer({
-    PORT: '0',
-    HOST: '127.0.0.1',
+    ...TEST_ENV,
     TENON_GA_ID: 'G-TEST1234',
     TENON_GTM_ID: '',
   });
