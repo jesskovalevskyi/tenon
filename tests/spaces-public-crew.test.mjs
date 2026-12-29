@@ -69,6 +69,7 @@ async function req(method, pathname, { cookie = null, headers = {}, body = undef
     status: res.status,
     text,
     json,
+    headers: res.headers,
     location: res.headers.get('location'),
     setCookies: res.headers.getSetCookie ? res.headers.getSetCookie() : [],
   };
@@ -165,6 +166,16 @@ test('one-click import creates a workspace and copies the crew; retry is idempot
   assert.equal((await wf.listEmployees()).length, FIXTURE_COUNTS.employees);
   assert.equal((await wf.listTeams()).length, FIXTURE_COUNTS.teams);
   assert.equal((await wf.listPositions()).length, FIXTURE_COUNTS.positions);
+  // F2: imported employees always land as drafts, whatever the source state was.
+  for (const e of await wf.listEmployees()) {
+    assert.equal(e.state, 'draft');
+    assert.equal(e.agent_handle, null);
+    assert.equal(e.desired_state, 'draft');
+    assert.equal(e.reported_state, null);
+    assert.equal(e.sync_state, 'pending');
+  }
+  // F9: import stays on the authenticated /api surface with no wildcard ACAO.
+  assert.equal(first.headers.get('access-control-allow-origin'), null);
 
   // Retry with the same key: same workspace, no second workspace, transfer replayed.
   const retry = await req('POST', '/w/public/import', {
@@ -219,6 +230,7 @@ test('API preview and import are signed-in, CSRF-protected and idempotent', asyn
   });
   assert.equal(created.status, 201, created.text);
   assert.ok(!created.json.replayed);
+  assert.equal(created.headers.get('access-control-allow-origin'), null);
   const wsId = created.json.workspace.id;
 
   const replay = await req('POST', '/api/public/crew/import', {

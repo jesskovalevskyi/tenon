@@ -77,6 +77,19 @@ test('redaction replaces emails, paths, tokens, project ids and surnames; denyli
   assert.equal(rec.slug, 'sk-abcdefgh');
   assert.equal(rec.id, 'emp_sk-abcdefgh');
   assert.equal(rec.name, '[redacted-token]');
+
+  // F8: `source` is not a structural key; a path there is redacted and rejected raw.
+  assert.throws(() => assertPublicPayloadClean({ source: '/home/node/secret' }), /denylist/);
+  assert.equal(redactRecord({ source: '/home/node/secret' }).source, '[openclaw-path]');
+
+  // F5/F7: the runtime denylist covers the full sanitization bar.
+  for (const leak of [
+    'spark-cluster/DeepSeek-V4.1-Flash-1214', 'Context4', 'b0noi', 'https://crew.tenon.page',
+    'https://tenon-api-xyz.run.app', 'Alpaca', 'gen-lang-client-0666974601', 'tenon-spaces',
+    'github-private', '1password',
+  ]) {
+    assert.ok(findDenylistHits({ x: leak }).length > 0, `denylist must catch ${leak}`);
+  }
 });
 
 test('public org publication, allowlist envelope, live read, list, 404 and immediate unpublish', async () => {
