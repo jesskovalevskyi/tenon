@@ -131,6 +131,12 @@ test('signed-out /w/public redirects to login', async () => {
   assert.match(r.location, /^\/login\?redirect_to=%2Fw%2Fpublic$/);
 });
 
+test('signed-out login redirect returns to /w/public', async () => {
+  const r = await req('GET', '/login?redirect_to=%2Fw%2Fpublic');
+  assert.equal(r.status, 303);
+  assert.match(r.location, /redirect_to=%2Fw%2Fpublic/);
+});
+
 test('signed-in non-member sees the read-only public crew preview', async () => {
   const r = await req('GET', '/w/public', { cookie: callerAuth.cookie });
   assert.equal(r.status, 200, r.text);
@@ -139,6 +145,21 @@ test('signed-in non-member sees the read-only public crew preview', async () => 
   assert.match(r.text, /Read-only preview/);
   assert.match(r.text, /Chief of Staff/);
   assert.match(r.text, /14 roles/);
+});
+
+test('public preview shows reporting lines, brief previews and safe import targets', async () => {
+  const r = await req('GET', '/w/public', { cookie: callerAuth.cookie });
+  assert.equal(r.status, 200, r.text);
+  // Fixture: Grace (emp_02) reports to Ada (emp_01) via reporting_edges.
+  assert.match(r.text, /<dt>Reports to<\/dt><dd>Ada<\/dd>/);
+  assert.match(r.text, /Read full brief/);
+  assert.match(r.text, /class="role-brief-preview">/);
+  assert.match(r.text, /<button type="submit" class="btn primary" data-import-submit>Import this crew<\/button>/);
+  // Only workspaces the caller owns or administers are offered.
+  assert.match(r.text, /<option value="ws_caller">Caller Co<\/option>/);
+  assert.doesNotMatch(r.text, /<option value="ws_viewer"/);
+  assert.doesNotMatch(r.text, /<option value="ws_private"/);
+  assert.doesNotMatch(r.text, /created_by|owner@example\.com|agent_handle/);
 });
 
 test('public preview exposes only minimal workspace metadata', async () => {
