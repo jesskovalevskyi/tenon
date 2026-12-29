@@ -1042,7 +1042,7 @@ function context4PointersFromExports(tasks = {}, wf = {}) {
   return pointers;
 }
 
-async function handleWorkspaceExport(req, res, url, seg, auth, meta, method) {
+async function handleWorkspaceExport(req, res, url, seg, auth, meta) {
   const workspace = await store.resolveWorkspace(seg[2]);
   if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
   const member = await loadMembership(workspace.id, auth.user.id);
@@ -1129,7 +1129,7 @@ async function handleWorkspaceExport(req, res, url, seg, auth, meta, method) {
     'content-disposition': `attachment; filename="spaces-export-${workspace.slug}.json"`,
     'content-length': Buffer.byteLength(body),
   });
-  res.end(method === 'HEAD' ? undefined : body);
+  res.end(body);
 }
 
 async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
@@ -1178,7 +1178,19 @@ async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
         purge_id: purgeId,
       }, 'purge_in_progress');
     }
-    purgeId = purgeId || requestedPurgeId || newId('purge');
+    purgeId = purgeId || newId('purge');
+    // SEC-09: a different owner resuming another owner's purge must re-authenticate.
+    const startedBy = tombstone && tombstone.actor_user_id ? tombstone.actor_user_id : null;
+    if (!startedBy || startedBy !== actorUserId) {
+      const reauthAt = auth.session.reauth_at ? Date.parse(auth.session.reauth_at) : 0;
+      if (!reauthAt || (Date.now() - reauthAt) > 5 * 60 * 1000) {
+        throw new HttpError(403, 'Re-authenticate with Google before purging', undefined, 'reauth_required');
+      }
+      const consumed = await store.consumeSessionReauth(auth.idHash, { now });
+      if (!consumed || consumed.id_hash !== auth.idHash) {
+        throw new HttpError(403, 'Re-authenticate with Google before purging', undefined, 'reauth_required');
+      }
+    }
   } else {
     // Re-auth (F4): fresh Google login (max_age=0) within 5 minutes, server-recorded
     // on this session, not already consumed by a purge.
@@ -1203,9 +1215,23 @@ async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
         'workspace_not_archived',
       );
     }
-    purgeId = requestedPurgeId || newId('purge');
+    // SEC-01: a fresh purge never trusts a client purge_id; generate it server-side.
+    purgeId = newId('purge');
     counts = exportRecord.counts || counts;
-    await store.consumeSessionReauth(auth.idHash, { now });
+    // SEC-03: consume re-auth atomically in the same transaction that marks the
+    // workspace purging, so concurrent purges cannot reuse one re-auth.
+    const begun = await store.beginPurge(workspace.id, {
+      purgeId, actor, now, sessionIdHash: auth.idHash,
+    });
+    if (!begun) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    if (begun.already_purging) {
+      throw new HttpError(409, 'A different purge is already in progress', {
+        purge_id: begun.workspace.purge_id || null,
+      }, 'purge_in_progress');
+    }
+    if (!begun.session || begun.session.id_hash !== auth.idHash) {
+      throw new HttpError(403, 'Re-authenticate with Google before purging', undefined, 'reauth_required');
+    }
   }
 
   const snapshotCounts = counts || {
@@ -1230,7 +1256,6 @@ async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
       status: 'purging',
       steps: {},
     });
-    await store.markWorkspacePurging(workspace.id, { purgeId, actor, now });
   }
 
   const steps = (retrying && tombstone && tombstone.steps) ? { ...tombstone.steps } : {};
@@ -1281,6 +1306,26 @@ async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
       err instanceof HttpError ? err.status : 502,
       err instanceof HttpError ? err.message : 'Workspace purge failed',
       { purge_id: purgeId, workspace_id: workspace.id, failed_step: failedStep, retryable: true, tombstone_status: 'failed' },
+      'purge_incomplete',
+    );
+  }
+
+  // SEC-02: the registry is deleted only after every service reports empty.
+  const workforceRemaining = Number(workforceResult.remaining ?? 0);
+  const tenonRemaining = Number(tenonResult.remaining ?? 0);
+  if (workforceRemaining > 0 || tenonRemaining > 0) {
+    const remaining = { workforce: workforceRemaining, tenon: tenonRemaining };
+    await store.writeWorkspaceTombstone(workspace.id, {
+      ...baseTombstone,
+      status: 'incomplete',
+      steps,
+      remaining,
+      updated_at: nowIso(),
+    });
+    throw new HttpError(
+      409,
+      'Purge incomplete: data remains in services',
+      { purge_id: purgeId, workspace_id: workspace.id, retryable: true, remaining, tombstone_status: 'incomplete' },
       'purge_incomplete',
     );
   }
@@ -1405,8 +1450,12 @@ async function handleApi(req, res, url, seg, method) {
 
   // M0.6: export bundle (owner/admin) and hard purge (owner only).
   if (seg.length === 4 && seg[1] === 'workspaces' && seg[3] === 'export') {
-    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-    await handleWorkspaceExport(req, res, url, seg, auth, meta, method);
+    // SEC-04: POST-only with JSON + CSRF/same-origin; GET/HEAD never writes an
+    // export record or audit row.
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed', undefined, 'method_not_allowed');
+    requireJsonContentType(req);
+    await readJsonBody(req);
+    await handleWorkspaceExport(req, res, url, seg, auth, meta);
     return;
   }
   if (seg.length === 3 && seg[1] === 'workspaces' && method === 'DELETE') {

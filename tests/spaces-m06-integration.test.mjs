@@ -9,7 +9,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { signSpacesServiceToken } from '../lib/spaces-sso.mjs';
+import { signSpacesServiceToken, signSpacesToTenonToken } from '../lib/spaces-sso.mjs';
+import { signSpacesToWorkforceOpToken } from '../lib/workforce-sso.mjs';
+import { generateApiKey } from '../lib/auth.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spaces-m06-int-'));
 const SSO_KEY = 'test-spaces-m06-int-sso-key-0123456789abcdef0123456789';
@@ -233,8 +235,61 @@ await wfStore.forWorkspace('wf_default').seedDefaultOrg({ reset: true });
 
 const ownerLogin = await ssoLogin('sub_int_owner', 'int-owner@example.com');
 
+test('SEC-07: service purge fails closed when the workspace exists and actor is not owner', async () => {
+  const tenonToken = signSpacesToTenonToken({
+    op: 'purge', actor_user_id: 'usr_nobody', actor_email: 'nobody@example.com',
+    workspace_id: 'ws_purge', purge_id: 'purge_sec07',
+  }, SSO_KEY);
+  const t = await req('POST', '/api/service/workspaces/ws_purge/purge', {
+    base: tenonBase,
+    headers: { authorization: `Bearer ${tenonToken}` },
+    body: { purge_id: 'purge_sec07' },
+  });
+  assert.equal(t.status, 403, t.text);
+  assert.equal(t.json.code, 'forbidden');
+
+  const wfToken = signSpacesToWorkforceOpToken({
+    op: 'purge', actor_user_id: 'usr_nobody', actor_email: 'nobody@example.com',
+    workspace_id: 'ws_purge', purge_id: 'purge_sec07',
+  }, SERVICE_KEY);
+  const w = await req('POST', '/api/org/purge', {
+    base: wfBase,
+    headers: { authorization: `Bearer ${wfToken}` },
+    body: { purge_id: 'purge_sec07' },
+  });
+  assert.equal(w.status, 403, w.text);
+  assert.equal(w.json.code, 'forbidden');
+});
+
+test('SEC-02: Workforce API key auth rejects a workspace marked purging', async () => {
+  await wfStore.createWorkspace({
+    id: 'ws_keyauth_wf', name: 'Key Auth WF', slug: 'key-auth-wf', ownerUserId: owner.id, createdBy: 'seed',
+  });
+  const generated = generateApiKey();
+  await wfStore.createApiKey({
+    id: 'key_purge_auth_wf', workspaceId: 'ws_keyauth_wf', keyHash: generated.keyHash,
+    prefix: generated.prefix, label: 'k', createdBy: 'seed', now: at,
+  });
+  const ok = await req('GET', '/api/sync/org', {
+    base: wfBase, headers: { authorization: `Bearer ${generated.key}` },
+  });
+  assert.ok(ok.status !== 401 && ok.status !== 403, `key accepted before purge: ${ok.status} ${ok.text}`);
+  wfStore.db.prepare('UPDATE workspaces SET purging_at = ? WHERE id = ?')
+    .run(new Date().toISOString(), 'ws_keyauth_wf');
+  const denied = await req('GET', '/api/sync/org', {
+    base: wfBase, headers: { authorization: `Bearer ${generated.key}` },
+  });
+  assert.equal(denied.status, 401, denied.text);
+});
+
 test('export bundle contains real tasks + Workforce data and Context4 pointers', async () => {
-  const res = await req('GET', '/api/workspaces/ws_purge/export', { cookie: ownerLogin.cookie });
+  const getRes = await req('GET', '/api/workspaces/ws_purge/export', { cookie: ownerLogin.cookie });
+  assert.equal(getRes.status, 405, getRes.text);
+  const res = await req('POST', '/api/workspaces/ws_purge/export', {
+    cookie: ownerLogin.cookie,
+    headers: { 'x-csrf-token': ownerLogin.csrf },
+    body: {},
+  });
   assert.equal(res.status, 200, res.text);
   assert.equal(res.headers.get('cache-control'), 'no-store');
   assert.equal(res.json.tasks.goals.length, 2, 'seed goal + Misc');
@@ -268,10 +323,12 @@ test('purge through real tenon and Workforce deletes data, registry and slug; to
   const res = await req('DELETE', '/api/workspaces/ws_purge?confirm=purge-int', {
     cookie: ownerLogin.cookie,
     headers: { 'x-csrf-token': ownerLogin.csrf },
-    body: { purge_id: 'purge_int_1' },
+    body: {},
   });
   assert.equal(res.status, 200, res.text);
   assert.equal(res.json.purged, true);
+  const purgeId = res.json.purge_id;
+  assert.ok(purgeId && purgeId.startsWith('purge_'));
   assert.equal(res.json.counts.tasks.goals, 2);
   assert.equal(res.json.counts.tasks.tasks, 1);
   assert.equal(res.json.counts.workforce.employees, 7);
@@ -303,7 +360,7 @@ test('purge through real tenon and Workforce deletes data, registry and slug; to
   const sharedPurge = wfStore.db.prepare('SELECT * FROM shared_agents WHERE id = ?').get('sha_purge');
   assert.ok(sharedPurge, 'shared agent definition is kept');
   assert.equal(sharedPurge.listed, 0);
-  assert.equal(sharedPurge.unlisted_by_purge_id, 'purge_int_1');
+  assert.equal(sharedPurge.unlisted_by_purge_id, purgeId);
   const sharedDefault = wfStore.db.prepare('SELECT * FROM shared_agents WHERE id = ?').get('sha_default');
   assert.equal(sharedDefault.listed, 1);
 });

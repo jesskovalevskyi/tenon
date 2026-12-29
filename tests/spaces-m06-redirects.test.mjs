@@ -119,8 +119,19 @@ test('settings redirects to Spaces and POST is frozen (no dual write)', async ()
   const ws = await store.resolveWorkspace('acme');
   assert.equal(ws.name, 'Acme', 'tenon did not write the rename');
 
+  // SEC-05: the keys page and key create/revoke routes are frozen too.
   const keys = await req('GET', '/w/acme/settings/keys', { cookie: ownerCookie });
-  assert.equal(keys.status, 200, keys.text);
+  assert.equal(keys.status, 303, keys.text);
+  assert.equal(keys.location, `${SPACES_URL}/w/acme/settings/keys`);
+  const keysHead = await req('HEAD', '/w/acme/settings/keys', { cookie: ownerCookie });
+  assert.equal(keysHead.status, 303, keysHead.text);
+  const keysPost = await req('POST', '/w/acme/settings/keys', {
+    cookie: ownerCookie,
+    form: { _csrf: 'ignored', label: 'should-not-create' },
+  });
+  assert.equal(keysPost.status, 409, keysPost.text);
+  assert.equal(keysPost.headers.get('location'), `${SPACES_URL}/w/acme/settings/keys`);
+  assert.equal((await store.listApiKeys('ws_acme')).length, 0, 'no key created in tenon');
 });
 
 test('signup with zero memberships goes to Spaces /new and creates no tenon workspace', async () => {

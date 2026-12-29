@@ -5,6 +5,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFirestoreSpacesStore } from '../lib/spaces-store-firestore.mjs';
 import { createFirestoreWorkforceStore } from '../lib/workforce-store-firestore.mjs';
+import { createSqliteSpacesStore } from '../lib/spaces-store-sqlite.mjs';
+import { createSqliteWorkforceStore } from '../lib/workforce-store-sqlite.mjs';
 import { FakeFirestore } from './helpers/fake-firestore.mjs';
 
 test('Spaces Firestore: export record, tombstone survives completePurge, registry removed', async () => {
@@ -119,4 +121,123 @@ test('Workforce Firestore: purge deletes tenant data, unlists shared agents, is 
   assert.equal(second.already_gone, true);
   assert.equal(second.remaining, 0);
   assert.equal(second.shared_agents_unlisted, 0);
+});
+
+test('SEC-01: a purge_id reused for a different workspace is a 409 conflict and leaves data intact', async () => {
+  const fake = new FakeFirestore();
+  const store = await createFirestoreWorkforceStore({ client: fake });
+  await store.init();
+  await store.createWorkspace({ id: 'ws_a', name: 'A', slug: 'a', createdBy: 'test', ownerUserId: 'u1' });
+  await store.createWorkspace({ id: 'ws_b', name: 'B', slug: 'b', createdBy: 'test', ownerUserId: 'u2' });
+  fake.__set('workspaces/ws_a/employees/e1', { id: 'e1', display_name: 'A1' });
+  fake.__set('workspaces/ws_b/employees/e2', { id: 'e2', display_name: 'B1' });
+
+  const first = await store.purgeWorkspace('ws_a', { purgeId: 'shared_purge_id' });
+  assert.equal(first.already_gone, false);
+  assert.equal(first.deleted.employees, 1);
+  assert.equal(fake.__get('workspaces/ws_a/employees/e1'), undefined);
+
+  await assert.rejects(
+    () => store.purgeWorkspace('ws_b', { purgeId: 'shared_purge_id' }),
+    (err) => err.status === 409 && err.code === 'purge_id_conflict',
+  );
+  assert.ok(fake.__get('workspaces/ws_b/employees/e2'), 'workspace B data is untouched');
+  assert.equal(fake.__get('workforce_purge_audit/shared_purge_id').workspace_id, 'ws_a');
+});
+
+test('SEC-06: completePurge handles more than 500 audit rows via batched delete', async () => {
+  const fake = new FakeFirestore();
+  const store = await createFirestoreSpacesStore({ client: fake });
+  await store.init();
+  const owner = await store.upsertUser({ googleSub: 'sub_big', email: 'big@example.com', name: 'Big' });
+  await store.createWorkspace({ id: 'ws_big', name: 'Big', slug: 'big', ownerUserId: owner.id });
+  await store.addMember('ws_big', 'usr_other', 'admin');
+  for (let i = 0; i < 501; i += 1) {
+    await store.appendAuditEvent({
+      id: `aud_big_${i}`,
+      workspaceId: 'ws_big',
+      actor: owner.email,
+      action: 'task.create',
+      target: `task_${i}`,
+      now: '2026-12-28T00:00:00.000Z',
+    });
+  }
+  await store.createExportRecord('ws_big', {
+    id: 'exp_big', actorUserId: owner.id, actor: owner.email,
+    contentHash: 'hash_big', counts: { tasks: { tasks: 1 } },
+    now: '2026-12-28T00:01:00.000Z',
+  });
+  const result = await store.completePurge('ws_big', { now: '2026-12-28T00:02:00.000Z' });
+  assert.equal(result.workspace_deleted, true);
+  assert.ok(result.deleted.audit_rows >= 501);
+  assert.equal(result.deleted.exports, 1);
+  assert.equal(result.deleted.members, 2);
+  assert.equal(await store.resolveWorkspace('ws_big'), null);
+  assert.equal((await store.listAuditEvents('ws_big', { limit: 1000 })).length, 0);
+  assert.equal((await store.listExportRecords('ws_big')).length, 0);
+  assert.ok(fake.__get('workspace_audit/ws_big') === undefined);
+});
+
+test('SEC-03/08: consumeSessionReauth is single-use and claimInvite rejects purging', async () => {
+  const fake = new FakeFirestore();
+  const store = await createFirestoreSpacesStore({ client: fake });
+  await store.init();
+  const owner = await store.upsertUser({ googleSub: 'sub_s', email: 's@example.com', name: 'S' });
+  await store.createWorkspace({ id: 'ws_s', name: 'S', slug: 's', ownerUserId: owner.id });
+  await store.createInvite({
+    workspaceId: 'ws_s', id: 'inv_s', email: 'invitee@example.com', role: 'member',
+    invitedBy: owner.email, now: '2026-12-28T00:00:00.000Z',
+  });
+  await store.markWorkspacePurging('ws_s', { purgeId: 'p1', actor: owner.email, now: '2026-12-28T00:01:00.000Z' });
+  await assert.rejects(
+    () => store.claimInvite('ws_s', 'inv_s', {
+      userId: 'usr_invitee', email: 'invitee@example.com', now: '2026-12-28T00:02:00.000Z',
+    }),
+    (err) => err.status === 409 && err.code === 'workspace_purging',
+  );
+
+  await store.createSession({
+    idHash: 'sess_hash', userId: owner.id, csrfToken: 'csrf',
+    createdAt: '2026-12-28T00:00:00.000Z', expiresAt: '2026-12-29T00:00:00.000Z',
+  });
+  await store.markSessionReauth('sess_hash', { now: '2026-12-28T00:03:00.000Z' });
+  const first = await store.consumeSessionReauth('sess_hash', { now: '2026-12-28T00:04:00.000Z' });
+  assert.ok(first && first.reauth_used_at);
+  const second = await store.consumeSessionReauth('sess_hash', { now: '2026-12-28T00:04:01.000Z' });
+  assert.equal(second, null);
+});
+
+test('SQLite parity: reused purge_id conflicts and claimInvite rejects purging', async () => {
+  const spaces = createSqliteSpacesStore({ dbPath: ':memory:' });
+  spaces.init();
+  const owner = await spaces.upsertUser({ googleSub: 'sub_sq', email: 'sq@example.com', name: 'Sq' });
+  await spaces.createWorkspace({ id: 'ws_sq', name: 'Sq', slug: 'sq', ownerUserId: owner.id });
+  await spaces.createInvite({
+    workspaceId: 'ws_sq', id: 'inv_sq', email: 'invitee@example.com', role: 'member',
+    invitedBy: owner.email, now: '2026-12-28T00:00:00.000Z',
+  });
+  await spaces.markWorkspacePurging('ws_sq', { purgeId: 'p_sq', actor: owner.email, now: '2026-12-28T00:01:00.000Z' });
+  assert.throws(
+    () => spaces.claimInvite('ws_sq', 'inv_sq', {
+      userId: 'usr_invitee_sq', email: 'invitee@example.com', now: '2026-12-28T00:02:00.000Z',
+    }),
+    (err) => err.status === 409 && err.code === 'workspace_purging',
+  );
+  await spaces.close();
+
+  const wf = createSqliteWorkforceStore({ dbPath: ':memory:' });
+  wf.init();
+  await wf.createWorkspace({ id: 'ws_sq_a', name: 'A', slug: 'a', createdBy: 'test', ownerUserId: 'u1' });
+  await wf.createWorkspace({ id: 'ws_sq_b', name: 'B', slug: 'b', createdBy: 'test', ownerUserId: 'u2' });
+  wf.db.prepare('INSERT INTO employee (workspace_id, id, display_name, created_at, updated_at) VALUES (?,?,?,?,?)')
+    .run('ws_sq_b', 'e_b', 'B', '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z');
+  const first = await wf.purgeWorkspace('ws_sq_a', { purgeId: 'shared_sq' });
+  assert.equal(first.ok, true);
+  assert.throws(
+    () => wf.purgeWorkspace('ws_sq_b', { purgeId: 'shared_sq' }),
+    (err) => err.status === 409 && err.code === 'purge_id_conflict',
+  );
+  const still = wf.db.prepare('SELECT COUNT(*) AS n FROM employee WHERE workspace_id = ?').get('ws_sq_b');
+  assert.equal(still.n, 1);
+  await wf.close();
 });

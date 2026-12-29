@@ -5695,6 +5695,22 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     ));
     return;
   }
+  // SEC-05: the keys page and key revoke route are frozen with the rest of the
+  // settings surface under the cutover flag (single writer = Spaces).
+  if (SPACES_MEMBERS_ON && seg[2] === 'settings' && seg[3] === 'keys') {
+    const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/settings/keys`;
+    if (method === 'GET' || method === 'HEAD') {
+      sendRedirect(res, target, 303);
+      return;
+    }
+    res.setHeader('location', target);
+    sendHtml(res, 409, renderMessagePage(
+      'API keys moved to Spaces',
+      'Workspace API keys are managed in Spaces now.',
+      { link: target, linkLabel: 'Open API keys in Spaces' },
+    ));
+    return;
+  }
 
   // /w/:slug/ and /w/:slug
   if (seg.length === 2) {
@@ -5989,6 +6005,9 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       const label = String(form.label || '').trim();
       if (!label) throw new HttpError(400, 'label is required');
       if (label.length > 100) throw new HttpError(400, 'label is too long (max 100 chars)');
+      if (workspace.purging_at) {
+        throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+      }
       const generated = generateApiKey();
       const now = nowIso();
       const keyId = newId('key');
@@ -6218,6 +6237,11 @@ async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) 
   }
   const workspace = await store.resolveWorkspace(key.workspace_id);
   if (!workspace) throw unauthorizedError();
+  // SEC-02: a workspace being purged rejects key-authenticated traffic so a
+  // concurrent writer cannot race the service purge snapshot.
+  if (workspace.purging_at) {
+    throw new HttpError(403, 'Workspace is being purged', undefined, 'workspace_purging');
+  }
   const nowMs = Date.now();
   if (!key.last_used_at || nowMs - Date.parse(key.last_used_at) >= API_KEY_TOUCH_MS) {
     await store.touchApiKey(key.id, { now: nowIso() });
@@ -6262,7 +6286,11 @@ async function authorizeTenonServiceOp(req, res, op) {
   if (!workspace) return { claims, workspace: null, member: null };
   const member = await store.getMembership(workspace.id, claims.actor_user_id);
   if (!member) {
-    if (op === 'purge') return { claims, workspace, member: null };
+    // SEC-07: fail closed whenever the workspace exists and the actor is not
+    // an owner; already_gone is only for an absent registry.
+    if (op === 'purge') {
+      throw new HttpError(403, 'Only workspace owners can purge', undefined, 'forbidden');
+    }
     throw new HttpError(404, 'Not found', undefined, 'not_found');
   }
   if (op === 'purge') {
@@ -6319,7 +6347,7 @@ async function handleTenonServicePurge(req, res, method) {
     workspace_id: workspace.id,
     purge_id: purgeId,
     already_gone: false,
-    remaining: 0,
+    remaining: result.remaining ?? 0,
     deleted: result.deleted,
     audit_event_id: result.audit_event_id ?? null,
   });

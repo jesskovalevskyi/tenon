@@ -893,6 +893,11 @@ async function authenticateKeyRequest(req) {
     await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
+  // SEC-02: reject key auth while the workspace is being purged.
+  if (workspace.purging_at) {
+    await keyFailedAuthLimiter.hit(failKey);
+    return { error: 'unauthorized' };
+  }
   const lastUsedMs = matched.last_used_at ? Date.parse(matched.last_used_at) : 0;
   if (!lastUsedMs || Date.now() - lastUsedMs >= API_KEY_TOUCH_MS) {
     await store.touchApiKey(matched.id, { now: nowIso() });
@@ -4691,8 +4696,11 @@ async function authorizeWorkforceServiceOp(req, res, op) {
   }
   const member = await store.getMembership(ws.id, claims.actor_user_id);
   if (!member) {
-    // On a retry after the registry was removed there is nothing left to purge.
-    if (op === 'purge') return { claims, ws, member: null };
+    // SEC-07: fail closed whenever the workspace exists and the actor is not
+    // an owner; already_gone is only for an absent registry.
+    if (op === 'purge') {
+      throw new HttpError(403, 'Only workspace owners can purge', undefined, 'forbidden');
+    }
     throw new HttpError(404, 'Not found', undefined, 'not_found');
   }
   if (op === 'purge') {

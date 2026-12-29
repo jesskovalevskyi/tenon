@@ -35,6 +35,8 @@ const calls = [];
 const stub = {
   tenonFail: null,
   workforceFail: null,
+  tenonRemaining: 0,
+  workforceRemaining: 0,
   tasks: {
     exported_at: '2026-12-28T00:00:00.000Z',
     version: '0.1.0-m0',
@@ -95,7 +97,7 @@ const tenonStub = http.createServer(async (req, res) => {
       workspace_id: 'ws_p',
       purge_id: verified.claims.purge_id,
       already_gone: false,
-      remaining: 0,
+      remaining: stub.tenonRemaining,
       deleted: {
         goals: 2, tasks: 1, action_items: 1, task_events: 0, goal_events: 0,
         heartbeats: 0, attachments: 0, api_keys: 1,
@@ -123,7 +125,7 @@ const workforceStub = http.createServer(async (req, res) => {
       workspace_id: 'ws_p',
       purge_id: verified.claims.purge_id,
       already_gone: false,
-      remaining: 0,
+      remaining: stub.workforceRemaining,
       deleted: {
         org: 1, teams: 1, positions: 1, employees: 1, reporting_edges: 1,
         contracts: 0, employee_events: 0, sync_changes: 0, usage: 0,
@@ -221,6 +223,14 @@ function authHeaders(login) {
   return { 'x-csrf-token': login.csrf };
 }
 
+function exportWorkspace(login, workspaceId, { headers = {} } = {}) {
+  return req('POST', `/api/workspaces/${workspaceId}/export`, {
+    cookie: login.cookie,
+    headers: { ...authHeaders(login), ...headers },
+    body: {},
+  });
+}
+
 async function markReauth(login) {
   const session = await store.getSession(
     // derive id hash from cookie via the session list is not exposed; use the login helper
@@ -235,7 +245,7 @@ async function markReauth(login) {
 
 test('export bundle: owner/admin 200 with tasks, workforce, manifest and context4 pointers only', async () => {
   calls.length = 0;
-  const res = await req('GET', '/api/workspaces/ws_p/export', { cookie: ownerLogin.cookie });
+  const res = await exportWorkspace(ownerLogin, 'ws_p');
   assert.equal(res.status, 200, res.text);
   assert.equal(res.headers.get('cache-control'), 'no-store');
   assert.match(res.headers.get('content-disposition') || '', /spaces-export-purge-me\.json/);
@@ -254,14 +264,52 @@ test('export bundle: owner/admin 200 with tasks, workforce, manifest and context
   const record = await store.getLatestExportRecord('ws_p', { actorUserId: owner.id, now: new Date().toISOString() });
   assert.ok(record && record.id === res.json.export_id);
 
-  const adminRes = await req('GET', '/api/workspaces/ws_p/export', { cookie: adminLogin.cookie });
+  const adminRes = await exportWorkspace(adminLogin, 'ws_p');
   assert.equal(adminRes.status, 200, adminRes.text);
 });
 
 test('export authz: member 403, stranger 404, unauthenticated 401', async () => {
-  assert.equal((await req('GET', '/api/workspaces/ws_p/export', { cookie: memberLogin.cookie })).status, 403);
-  assert.equal((await req('GET', '/api/workspaces/ws_p/export', { cookie: strangerLogin.cookie })).status, 404);
-  assert.equal((await req('GET', '/api/workspaces/ws_p/export')).status, 401);
+  assert.equal((await exportWorkspace(memberLogin, 'ws_p')).status, 403);
+  assert.equal((await exportWorkspace(strangerLogin, 'ws_p')).status, 404);
+  assert.equal((await req('POST', '/api/workspaces/ws_p/export', { body: {} })).status, 401);
+});
+
+test('export is POST-only with CSRF; GET/HEAD 405 and write no export record or audit', async () => {
+  await store.createWorkspace({ id: 'ws_exp', name: 'Export', slug: 'export-me', ownerUserId: owner.id });
+  const beforeAudit = (await store.listAuditEvents('ws_exp', { limit: 50 })).length;
+
+  for (const method of ['GET', 'HEAD']) {
+    const res = await req(method, '/api/workspaces/ws_exp/export', { cookie: ownerLogin.cookie });
+    assert.equal(res.status, 405, res.text);
+    if (method === 'GET') assert.equal(res.json?.code, 'method_not_allowed');
+  }
+  // POST without CSRF, cross-origin, and wrong content-type are all rejected.
+  const noCsrf = await req('POST', '/api/workspaces/ws_exp/export', {
+    cookie: ownerLogin.cookie, body: {},
+  });
+  assert.equal(noCsrf.status, 403);
+  assert.equal(noCsrf.json.code, 'csrf');
+  const crossOrigin = await req('POST', '/api/workspaces/ws_exp/export', {
+    cookie: ownerLogin.cookie,
+    headers: { ...authHeaders(ownerLogin), origin: 'https://evil.example' },
+    body: {},
+  });
+  assert.equal(crossOrigin.status, 403);
+  const wrongType = await req('POST', '/api/workspaces/ws_exp/export', {
+    cookie: ownerLogin.cookie,
+    headers: { ...authHeaders(ownerLogin), 'content-type': 'text/plain' },
+    body: '{}',
+  });
+  assert.equal(wrongType.status, 415);
+
+  assert.equal((await store.listAuditEvents('ws_exp', { limit: 50 })).length, beforeAudit);
+  assert.equal(await store.getLatestExportRecord('ws_exp', {
+    actorUserId: owner.id, now: new Date().toISOString(),
+  }), null);
+
+  const ok = await exportWorkspace(ownerLogin, 'ws_exp');
+  assert.equal(ok.status, 200, ok.text);
+  assert.ok(ok.json.export_id);
 });
 
 test('purge guards: non-owner, typed slug, re-auth, export record, delete-now, protected', async () => {
@@ -299,7 +347,7 @@ test('purge guards: non-owner, typed slug, re-auth, export record, delete-now, p
   assert.equal(r.json.code, 'export_required');
 
   // create an export record, then require delete_now on an active workspace
-  assert.equal((await req('GET', '/api/workspaces/ws_guard/export', { cookie: ownerLogin.cookie })).status, 200);
+  assert.equal((await exportWorkspace(ownerLogin, 'ws_guard')).status, 200);
   await markReauth(ownerLogin);
   r = await del(ownerLogin, '?confirm=guard-me');
   assert.equal(r.status, 409);
@@ -326,7 +374,9 @@ test('purge execution: ordered services, tombstone before delete, surviving audi
   });
   assert.equal(res.status, 200, res.text);
   assert.equal(res.json.purged, true);
-  assert.equal(res.json.purge_id, 'purge_m06_1');
+  const purgeId = res.json.purge_id;
+  assert.ok(purgeId && purgeId.startsWith('purge_'));
+  assert.notEqual(purgeId, 'purge_m06_1', 'fresh purge ignores a client-supplied purge_id');
   assert.equal(res.json.counts.tasks.goals, 2);
   assert.equal(res.json.counts.workforce.employees, 1);
   assert.equal(res.json.counts.shared_agents_unlisted, 1);
@@ -337,8 +387,8 @@ test('purge execution: ordered services, tombstone before delete, surviving audi
   // Workforce purge is called before tenon purge.
   const purgeCalls = calls.filter((c) => c.method === 'POST');
   assert.deepEqual(purgeCalls.map((c) => c.service), ['workforce', 'tenon']);
-  assert.equal(purgeCalls[0].claims.purge_id, 'purge_m06_1');
-  assert.equal(purgeCalls[1].claims.purge_id, 'purge_m06_1');
+  assert.equal(purgeCalls[0].claims.purge_id, purgeId);
+  assert.equal(purgeCalls[1].claims.purge_id, purgeId);
   assert.equal(purgeCalls[0].claims.workspace_id, 'ws_p');
 
   // Registry, members, invites, slugs gone; tombstone survives.
@@ -348,7 +398,7 @@ test('purge execution: ordered services, tombstone before delete, surviving audi
   const tombstone = await store.getWorkspaceTombstone('ws_p');
   assert.equal(tombstone.status, 'deleted');
   assert.equal(tombstone.action, 'workspace.delete');
-  assert.equal(tombstone.purge_id, 'purge_m06_1');
+  assert.equal(tombstone.purge_id, purgeId);
   assert.equal(tombstone.actor, 'm06-owner@example.com');
   assert.equal(tombstone.counts.tasks.goals, 2);
   assert.equal(tombstone.counts.workforce.employees, 1);
@@ -364,7 +414,7 @@ test('purge execution: ordered services, tombstone before delete, surviving audi
 test('purge partial failure: keeps purging, registry intact, retry completes', async () => {
   await store.createWorkspace({ id: 'ws_fail', name: 'Fail', slug: 'fail', ownerUserId: owner.id });
   await store.addMember('ws_fail', admin.id, 'admin');
-  assert.equal((await req('GET', '/api/workspaces/ws_fail/export', { cookie: ownerLogin.cookie })).status, 200);
+  assert.equal((await exportWorkspace(ownerLogin, 'ws_fail')).status, 200);
   await markReauth(ownerLogin);
   calls.length = 0;
   stub.workforceFail = { status: 502, payload: { error: 'Workforce down', code: 'workforce_unavailable' } };
@@ -384,6 +434,8 @@ test('purge partial failure: keeps purging, registry intact, retry completes', a
   const ws = await store.getWorkspaceById('ws_fail');
   assert.ok(ws.purging_at, 'workspace remains in purging state');
   assert.equal(calls.filter((c) => c.method === 'POST').length, 1, 'tenon purge not called after Workforce failed');
+  const purgeId = res.json.details.purge_id;
+  assert.ok(purgeId && purgeId.startsWith('purge_'));
   const rename = await req('PATCH', '/api/workspaces/ws_fail', {
     cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin), body: { name: 'Nope' },
   });
@@ -395,10 +447,10 @@ test('purge partial failure: keeps purging, registry intact, retry completes', a
   const retry = await req('DELETE', '/api/workspaces/ws_fail?confirm=fail', {
     cookie: ownerLogin.cookie,
     headers: authHeaders(ownerLogin),
-    body: { purge_id: 'purge_fail_1' },
+    body: { purge_id: purgeId },
   });
   assert.equal(retry.status, 200, retry.text);
-  assert.equal(retry.json.purge_id, 'purge_fail_1');
+  assert.equal(retry.json.purge_id, purgeId);
   tombstone = await store.getWorkspaceTombstone('ws_fail');
   assert.equal(tombstone.status, 'deleted');
   assert.equal(await store.resolveWorkspace('ws_fail'), null);
@@ -408,4 +460,126 @@ test('other workspaces are untouched by purge', async () => {
   assert.ok(await store.resolveWorkspace('ws_other'));
   assert.ok(await store.resolveWorkspace('ws_default'));
   assert.ok(await store.resolveWorkspace('wf_default'));
+});
+
+test('reused client purge_id across two workspaces: server generates distinct ids and purges both', async () => {
+  calls.length = 0;
+  await store.createWorkspace({ id: 'ws_reuse1', name: 'Reuse 1', slug: 'reuse-1', ownerUserId: owner.id });
+  await store.createWorkspace({ id: 'ws_reuse2', name: 'Reuse 2', slug: 'reuse-2', ownerUserId: owner.id });
+  assert.equal((await exportWorkspace(ownerLogin, 'ws_reuse1')).status, 200);
+  assert.equal((await exportWorkspace(ownerLogin, 'ws_reuse2')).status, 200);
+  const sharedKey = 'client-reused-key';
+  await markReauth(ownerLogin);
+  const r1 = await req('DELETE', '/api/workspaces/ws_reuse1?confirm=reuse-1', {
+    cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin), body: { delete_now: true, purge_id: sharedKey },
+  });
+  assert.equal(r1.status, 200, r1.text);
+  await markReauth(ownerLogin);
+  const r2 = await req('DELETE', '/api/workspaces/ws_reuse2?confirm=reuse-2', {
+    cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin), body: { delete_now: true, purge_id: sharedKey },
+  });
+  assert.equal(r2.status, 200, r2.text);
+  assert.ok(r1.json.purge_id && r2.json.purge_id);
+  assert.notEqual(r1.json.purge_id, r2.json.purge_id);
+  assert.notEqual(r1.json.purge_id, sharedKey);
+  assert.notEqual(r2.json.purge_id, sharedKey);
+  const wfCalls = calls.filter((c) => c.service === 'workforce' && c.method === 'POST');
+  assert.equal(new Set(wfCalls.map((c) => c.claims.purge_id)).size, 2);
+  assert.equal(await store.resolveWorkspace('ws_reuse1'), null);
+  assert.equal(await store.resolveWorkspace('ws_reuse2'), null);
+});
+
+test('concurrent re-auth consume: one purge succeeds, the second gets 403 reauth_required', async () => {
+  await store.createWorkspace({ id: 'ws_conc1', name: 'Conc 1', slug: 'conc-1', ownerUserId: owner.id });
+  await store.createWorkspace({ id: 'ws_conc2', name: 'Conc 2', slug: 'conc-2', ownerUserId: owner.id });
+  assert.equal((await exportWorkspace(ownerLogin, 'ws_conc1')).status, 200);
+  assert.equal((await exportWorkspace(ownerLogin, 'ws_conc2')).status, 200);
+  await markReauth(ownerLogin);
+  const [a, b] = await Promise.all([
+    req('DELETE', '/api/workspaces/ws_conc1?confirm=conc-1', {
+      cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin), body: { delete_now: true },
+    }),
+    req('DELETE', '/api/workspaces/ws_conc2?confirm=conc-2', {
+      cookie: ownerLogin.cookie, headers: authHeaders(ownerLogin), body: { delete_now: true },
+    }),
+  ]);
+  const statuses = [a.status, b.status].sort((x, y) => x - y);
+  assert.deepEqual(statuses, [200, 403]);
+  const denied = a.status === 403 ? a : b;
+  assert.equal(denied.json.code, 'reauth_required');
+  const remaining = [await store.resolveWorkspace('ws_conc1'), await store.resolveWorkspace('ws_conc2')];
+  assert.equal(remaining.filter(Boolean).length, 1, 'exactly one workspace was purged');
+});
+
+test('concurrent write during purge: remaining > 0 keeps purging and returns purge_incomplete', async () => {
+  await store.createWorkspace({ id: 'ws_incomplete', name: 'Incomplete', slug: 'incomplete', ownerUserId: owner.id });
+  assert.equal((await exportWorkspace(ownerLogin, 'ws_incomplete')).status, 200);
+  await markReauth(ownerLogin);
+  stub.tenonRemaining = 1;
+  try {
+    const res = await req('DELETE', '/api/workspaces/ws_incomplete?confirm=incomplete', {
+      cookie: ownerLogin.cookie,
+      headers: authHeaders(ownerLogin),
+      body: { delete_now: true },
+    });
+    assert.equal(res.status, 409, res.text);
+    assert.equal(res.json.code, 'purge_incomplete');
+    assert.equal(res.json.details.remaining.tenon, 1);
+    assert.equal(res.json.details.retryable, true);
+    const ws = await store.getWorkspaceById('ws_incomplete');
+    assert.ok(ws && ws.purging_at, 'workspace stays purging');
+    assert.ok(await store.resolveWorkspace('ws_incomplete'), 'registry not deleted while data remains');
+    assert.equal((await store.getWorkspaceTombstone('ws_incomplete')).status, 'incomplete');
+    // Retry with the same purge id completes once the service reports empty.
+    stub.tenonRemaining = 0;
+    const retry = await req('DELETE', '/api/workspaces/ws_incomplete?confirm=incomplete', {
+      cookie: ownerLogin.cookie,
+      headers: authHeaders(ownerLogin),
+      body: { purge_id: res.json.details.purge_id },
+    });
+    assert.equal(retry.status, 200, retry.text);
+    assert.equal(retry.json.purged, true);
+    assert.equal(await store.resolveWorkspace('ws_incomplete'), null);
+  } finally {
+    stub.tenonRemaining = 0;
+  }
+});
+
+test('retry by a different owner requires a fresh re-auth (SEC-09)', async () => {
+  const owner2 = await store.upsertUser({
+    googleSub: 'sub_m06_owner2', email: 'm06-owner2@example.com', name: 'Owner 2',
+  });
+  const owner2Login = await ssoLogin('sub_m06_owner2', 'm06-owner2@example.com');
+  await store.createWorkspace({ id: 'ws_retry', name: 'Retry', slug: 'retry-me', ownerUserId: owner.id });
+  await store.addMember('ws_retry', owner2.id, 'owner');
+  assert.equal((await exportWorkspace(ownerLogin, 'ws_retry')).status, 200);
+  await markReauth(ownerLogin);
+  stub.workforceFail = { status: 502, payload: { error: 'Workforce down', code: 'workforce_unavailable' } };
+  try {
+    const failed = await req('DELETE', '/api/workspaces/ws_retry?confirm=retry-me', {
+      cookie: ownerLogin.cookie,
+      headers: authHeaders(ownerLogin),
+      body: { delete_now: true },
+    });
+    assert.equal(failed.status, 502, failed.text);
+    const purgeId = failed.json.details.purge_id;
+    stub.workforceFail = null;
+    const noReauth = await req('DELETE', '/api/workspaces/ws_retry?confirm=retry-me', {
+      cookie: owner2Login.cookie,
+      headers: authHeaders(owner2Login),
+      body: { purge_id: purgeId },
+    });
+    assert.equal(noReauth.status, 403, noReauth.text);
+    assert.equal(noReauth.json.code, 'reauth_required');
+    await markReauth(owner2Login);
+    const retry = await req('DELETE', '/api/workspaces/ws_retry?confirm=retry-me', {
+      cookie: owner2Login.cookie,
+      headers: authHeaders(owner2Login),
+      body: { purge_id: purgeId },
+    });
+    assert.equal(retry.status, 200, retry.text);
+    assert.equal(retry.json.purged, true);
+  } finally {
+    stub.workforceFail = null;
+  }
 });
