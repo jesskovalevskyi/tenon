@@ -116,11 +116,6 @@ await ws.createGoal({
   id: 'goal_pf', title: 'Pull forward mode', outcome: 'Unblocked work starts as early as it can, not when it was first scheduled.',
   status_note: null, next_steps: null, context_ref: null, state: 'active', owner_agent: null, target_date: null, actor: 'seed', now,
 });
-store.db.prepare("UPDATE goals SET kind = 'mode', system_key = 'pull_forward', locked = 1 WHERE id = 'goal_pf'").run();
-await ws.createGoal({
-  id: 'goal_other', title: 'Ship launch', outcome: 'Ship the thing',
-  status_note: null, next_steps: null, context_ref: null, state: 'active', owner_agent: 'agent-a', target_date: '2027-01-10', actor: 'seed', now,
-});
 await ws.createTask({
   id: 'tsk_standing',
   fields: {
@@ -132,7 +127,14 @@ await ws.createTask({
   actor: 'system:pull-forward',
   now,
 });
+// Lock the goal after the standing task is seeded: Bob's backend rejects
+// creating a task under a locked mode goal (as it should).
+store.db.prepare("UPDATE goals SET kind = 'mode', system_key = 'pull_forward', locked = 1 WHERE id = 'goal_pf'").run();
 store.db.prepare("UPDATE tasks SET system_key = 'pull_forward_scan', locked = 1 WHERE id = 'tsk_standing'").run();
+await ws.createGoal({
+  id: 'goal_other', title: 'Ship launch', outcome: 'Ship the thing',
+  status_note: null, next_steps: null, context_ref: null, state: 'active', owner_agent: 'agent-a', target_date: '2027-01-10', actor: 'seed', now,
+});
 await ws.createTask({
   id: 'tsk_agent',
   fields: {
@@ -177,32 +179,55 @@ const runs = [
 ];
 
 let runsFor = () => runs;
-store.listPullForwardRuns = async (wid, { limit = 30 } = {}) => (wid === 'ws_pf' ? runsFor().slice(0, limit) : []);
 
 let enableCalls = [];
 let disableCalls = [];
-store.enablePullForward = async (wid, opts) => {
-  enableCalls.push({ wid, ...opts });
-  store.db.prepare('UPDATE workspaces SET pull_forward_mode = 1 WHERE id = ?').run(wid);
-  const at = new Date().toISOString();
-  const existing = store.db.prepare("SELECT id FROM goals WHERE workspace_id = ? AND kind = 'mode'").get(wid);
-  if (!existing) {
-    store.db.prepare(`INSERT INTO goals (
-      id, workspace_id, title, outcome, status_note, next_steps, context_ref, is_misc, state,
-      owner_agent, target_date, created_at, updated_at, kind, system_key, locked
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      `goal_pf_${wid}`, wid, 'Pull forward mode',
-      'Unblocked work starts as early as it can, not when it was first scheduled.',
-      null, null, null, 0, 'active', null, null, at, at, 'mode', 'pull_forward', 1
-    );
-  }
-  return { enabled: true };
-};
-store.disablePullForward = async (wid, opts) => {
-  disableCalls.push({ wid, ...opts });
-  store.db.prepare('UPDATE workspaces SET pull_forward_mode = 0 WHERE id = ?').run(wid);
-  return { enabled: false };
-};
+function stubEnable(target) {
+  return async (arg1, arg2) => {
+    const wid = arg2 ? arg1 : target.workspaceId;
+    const opts = arg2 || arg1 || {};
+    enableCalls.push({ wid, ...opts });
+    store.db.prepare('UPDATE workspaces SET pull_forward_mode = 1 WHERE id = ?').run(wid);
+    const at = new Date().toISOString();
+    const existing = store.db.prepare("SELECT id FROM goals WHERE workspace_id = ? AND kind = 'mode'").get(wid);
+    if (!existing) {
+      store.db.prepare(`INSERT INTO goals (
+        id, workspace_id, title, outcome, status_note, next_steps, context_ref, is_misc, state,
+        owner_agent, target_date, created_at, updated_at, kind, system_key, locked
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        `goal_pf_${wid}`, wid, 'Pull forward mode',
+        'Unblocked work starts as early as it can, not when it was first scheduled.',
+        null, null, null, 0, 'active', null, null, at, at, 'mode', 'pull_forward', 1
+      );
+    }
+    return { enabled: true };
+  };
+}
+function stubDisable(target) {
+  return async (arg1, arg2) => {
+    const wid = arg2 ? arg1 : target.workspaceId;
+    const opts = arg2 || arg1 || {};
+    disableCalls.push({ wid, ...opts });
+    store.db.prepare('UPDATE workspaces SET pull_forward_mode = 0 WHERE id = ?').run(wid);
+    return { enabled: false };
+  };
+}
+function stubRuns(target) {
+  return async ({ limit = 30 } = {}) => (target.workspaceId === 'ws_pf' ? runsFor().slice(0, limit) : []);
+}
+
+// The real backend exposes these on the workspace handle. Tests replace them
+// with contract-shaped fixtures so the UI can be exercised on both branches.
+for (const handle of [ws, wsOff]) {
+  handle.enablePullForward = stubEnable(handle);
+  handle.disablePullForward = stubDisable(handle);
+  handle.listPullForwardRuns = stubRuns(handle);
+  handle.pullForwardStatus = undefined;
+  handle.pullForwardMetrics = undefined;
+}
+store.listPullForwardRuns = async (wid, { limit = 30 } = {}) => (wid === 'ws_pf' ? runsFor().slice(0, limit) : []);
+store.enablePullForward = stubEnable(ws);
+store.disablePullForward = stubDisable(ws);
 
 const aliceCookie = await login('alice@example.com', { sub: 'sub_alice', name: 'Alice' });
 const erinCookie = await login('erin@example.com', { sub: 'sub_erin', name: 'Erin' });
@@ -374,10 +399,10 @@ test('locked goal detail: read-only, outcome, next scan, run history, moved task
   assert.match(page.text, /Dec 31 09:00 UTC/);
   assert.match(page.text, /Dec 29 03:00 UTC/);
   assert.match(page.text, /Pulled forward by Pull forward mode at 03:00, was Dec 31, now Dec 29/);
-  assert.match(page.text, /Tasks moved \(7d\)/);
-  assert.match(page.text, /Lead time recovered \(7d\)/);
-  assert.match(page.text, /Bounce rate \(7d\)/);
-  assert.match(page.text, /Goals with slack \(7d\)/);
+  assert.match(page.text, /Tasks moved/);
+  assert.match(page.text, /Lead time recovered/);
+  assert.match(page.text, /Bounce rate/);
+  assert.match(page.text, /Goals with slack/);
   assert.match(page.text, /<span class="pf-metric-n">2<\/span>/);
   assert.match(page.text, /<span class="pf-metric-n">50%<\/span>/);
   assert.match(page.text, /<span class="pf-metric-n">1<\/span><span class="pf-metric-label">Goals with slack/);

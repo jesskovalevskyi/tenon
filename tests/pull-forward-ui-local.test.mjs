@@ -74,11 +74,12 @@ const runs = [
 ];
 
 let runsFor = () => [];
-store.listPullForwardRuns = async (wid, { limit = 30 } = {}) => (wid === workspace.id ? runsFor().slice(0, limit) : []);
 
 let enableCalls = [];
 let disableCalls = [];
-store.enablePullForward = async (wid, opts) => {
+const stubEnable = async (arg1, arg2) => {
+  const wid = arg2 ? arg1 : workspace.id;
+  const opts = arg2 || arg1 || {};
   enableCalls.push({ wid, ...opts });
   store.db.prepare('UPDATE workspaces SET pull_forward_mode = 1 WHERE id = ?').run(wid);
   const at = new Date().toISOString();
@@ -95,11 +96,25 @@ store.enablePullForward = async (wid, opts) => {
   }
   return { enabled: true };
 };
-store.disablePullForward = async (wid, opts) => {
+const stubDisable = async (arg1, arg2) => {
+  const wid = arg2 ? arg1 : workspace.id;
+  const opts = arg2 || arg1 || {};
   disableCalls.push({ wid, ...opts });
   store.db.prepare('UPDATE workspaces SET pull_forward_mode = 0 WHERE id = ?').run(wid);
   return { enabled: false };
 };
+const stubRuns = async ({ limit = 30 } = {}) => runsFor().slice(0, limit);
+
+// The real backend exposes these on the workspace handle. Tests replace them
+// with contract-shaped fixtures so the UI can be exercised on both branches.
+ws.enablePullForward = stubEnable;
+ws.disablePullForward = stubDisable;
+ws.listPullForwardRuns = stubRuns;
+ws.pullForwardStatus = undefined;
+ws.pullForwardMetrics = undefined;
+store.enablePullForward = stubEnable;
+store.disablePullForward = stubDisable;
+store.listPullForwardRuns = async (wid, opts) => stubRuns(opts);
 
 test('local settings shows Experiments and disables the switch with no active agent', async () => {
   const page = await req('GET', '/settings');
@@ -183,7 +198,7 @@ test('local locked goal detail is read-only and shows run history, moved tasks a
   assert.match(page.text, /Local moved task/);
   assert.match(page.text, /pf_local_run_1/);
   assert.match(page.text, /Pulled forward by Pull forward mode at 03:00, was Dec 31, now Dec 29/);
-  assert.match(page.text, /Tasks moved \(7d\)/);
+  assert.match(page.text, /Tasks moved/);
   assert.doesNotMatch(page.text, /<h2>Add task<\/h2>/);
   assert.doesNotMatch(page.text, /class="goal-edit"/);
   assert.doesNotMatch(page.text, /class="goal-state-controls"/);

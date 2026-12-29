@@ -1267,6 +1267,14 @@ function countActiveAgents(tasks = [], hb = null) {
 
 async function loadPullForwardRuns(ws, ctx = {}) {
   const wid = pullForwardWorkspaceId(ws, ctx);
+  if (typeof ws.listPullForwardRuns === 'function') {
+    try {
+      const rows = await ws.listPullForwardRuns({ limit: 30 });
+      if (Array.isArray(rows)) return rows.slice(0, 30);
+    } catch {
+      // fall through to the store-level or workspace-row source
+    }
+  }
   if (typeof store.listPullForwardRuns === 'function') {
     try {
       const rows = await store.listPullForwardRuns(wid, { limit: 30 });
@@ -1307,6 +1315,14 @@ async function loadPullForwardState(ws, ctx = {}) {
     }
   }
   const runs = await loadPullForwardRuns(ws, ctx);
+  if (typeof ws.pullForwardStatus === 'function') {
+    try {
+      const raw = await ws.pullForwardStatus();
+      if (raw && typeof raw === 'object') return normalizePullForwardState(raw, { runs });
+    } catch {
+      // fall through to a derived view
+    }
+  }
   if (typeof store.getPullForwardState === 'function') {
     try {
       const raw = await store.getPullForwardState(wid);
@@ -1335,6 +1351,10 @@ async function loadPullForwardState(ws, ctx = {}) {
 
 async function applyPullForwardToggle(ws, ctx, action, { actor = null, now = nowIso() } = {}) {
   const wid = pullForwardWorkspaceId(ws, ctx);
+  const wsFn = action === 'enable' ? ws.enablePullForward : ws.disablePullForward;
+  if (typeof wsFn === 'function') {
+    return wsFn.call(ws, { actor, now });
+  }
   const fn = action === 'enable'
     ? (store.enablePullForward || store.enablePullForwardMode)
     : (store.disablePullForward || store.disablePullForwardMode);
@@ -1444,8 +1464,11 @@ function runHistoryHtml(runs = []) {
           </tr>`).join('')}</tbody>
         </table></div>`
       : '<div class="meta">No tasks moved in this run.</div>';
-    const deferred = Array.isArray(run.deferred_cap) && run.deferred_cap.length
-      ? `<div class="meta pf-deferred">Deferred by cap: ${esc(String(run.deferred_cap.length))}</div>`
+    const deferredCap = typeof run.deferred_cap === 'string'
+      ? parseJson(run.deferred_cap, [])
+      : run.deferred_cap;
+    const deferred = Array.isArray(deferredCap) && deferredCap.length
+      ? `<div class="meta pf-deferred">Deferred by cap: ${esc(String(deferredCap.length))}</div>`
       : '';
     const late = Number(run.late_by_minutes) > 0
       ? `<div class="meta">Late by ${esc(String(run.late_by_minutes))} min</div>`
@@ -1484,10 +1507,10 @@ function movedTasksTableHtml(runs = []) {
 function pullForwardMetricsHtml(runs, state) {
   const metrics = computeMetrics(runs, state && state.metrics);
   return `<div class="pf-metrics">
-    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.tasks_moved))}</span><span class="pf-metric-label">Tasks moved (7d)</span></div>
-    <div class="pf-metric"><span class="pf-metric-n">${esc(formatDurationCompact(metrics.lead_time_seconds))}</span><span class="pf-metric-label">Lead time recovered (7d)</span></div>
-    <div class="pf-metric"><span class="pf-metric-n">${esc(formatPercent(metrics.bounce_rate))}</span><span class="pf-metric-label">Bounce rate (7d)</span></div>
-    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.goals_with_slack))}</span><span class="pf-metric-label">Goals with slack (7d)</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.tasks_moved))}</span><span class="pf-metric-label">Tasks moved</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(formatDurationCompact(metrics.lead_time_seconds))}</span><span class="pf-metric-label">Lead time recovered</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(formatPercent(metrics.bounce_rate))}</span><span class="pf-metric-label">Bounce rate</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.goals_with_slack))}</span><span class="pf-metric-label">Goals with slack</span></div>
   </div>`;
 }
 
@@ -2820,6 +2843,13 @@ async function renderLockedGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const base = ctx.base || '';
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)) };
   const state = await loadPullForwardState(ws, ctx);
+  if (!state.metrics && typeof ws.pullForwardMetrics === 'function') {
+    try {
+      state.metrics = await ws.pullForwardMetrics();
+    } catch {
+      state.metrics = null;
+    }
+  }
   const runs = (state.runs || []).slice(0, 30);
   const lastRun = state.last_run || runs[0] || null;
   const flash = await flashHtml(ws, url);
