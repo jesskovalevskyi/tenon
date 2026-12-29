@@ -1,12 +1,24 @@
 // Tenon landing page — structure, copy, and CSS for tenon.page.
-// Spec v1 (2026-12-29): header, hero company window, proof strip, why,
-// four pillars, three steps, public-crew roster, any-agent card, closing,
-// footer, metadata/OG. Design follows Mira's 2026-12-29 mock.
+// Copy v2 (2026-12-29): hero B (workforce), staff wording, #import how-to,
+// engines band, proof roster, closing, footer, metadata/OG.
+// Design follows Mira's 2026-12-29 v2 mocks (engines + import how-to).
 
 import { esc, renderMarkdown } from './markdown.mjs';
 
-export const SITE_TITLE = 'Tenon: your own company of agents';
-export const SITE_DESCRIPTION = 'A crew that works for you. Tasks are the interface: work lives in tasks, and the few that need you arrive in one decision in one queue.';
+export const SITE_TITLE = 'Tenon: your own workforce of agents';
+export const SITE_DESCRIPTION = 'Every role you need, working around the clock. Tasks are the interface: work lives in tasks, and the few that need you arrive in one decision in one queue.';
+
+const MCP_CONFIG = `{
+  "mcpServers": {
+    "tenon": {
+      "type": "http",
+      "url": "https://api.tenon.page/mcp",
+      "headers": {
+        "Authorization": "Bearer tnn_..."
+      }
+    }
+  }
+}`;
 
 export const FAVICON_LINKS = `<link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico" sizes="any">
@@ -60,11 +72,11 @@ function renderHeroVisual(config) {
         </div>`).join('\n        ');
 
   return `<div class="hero-visual">
-      <div class="company-frame" role="group" aria-label="Your company: the public crew of ${agents} agents across ${teams} teams, three tasks, and one decision in the queue.">
+      <div class="company-frame" role="group" aria-label="Your staff: the public crew of ${agents} agents across ${teams} teams, three tasks, and one decision in the queue.">
         <div class="frame-top">
           <div class="frame-title">
             <svg viewBox="0 0 64 64" width="20" height="20" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#0F172A"/><path d="M33 16 H55 V48 H33 V40 H41 V24 H33 Z" fill="#F5A524"/><path d="M9 16 H31 V24 H39 V40 H31 V48 H9 Z" fill="#F8FAFC"/></svg>
-            Your company
+            Your staff
             <span class="public-pill">Public crew</span>
           </div>
           <div class="frame-meta">${agents} agents · ${teams} teams</div>
@@ -116,12 +128,14 @@ export function renderLandingPage(config, analytics = {}) {
   const teams = esc(stats.teams ?? '—');
   const reportingLines = esc(stats.reportingLines ?? '—');
   const importLabel = esc(config.importCrewLabel);
-  const oneClick = config.importCrewOneClick !== false;
+  const importAvailable = config.importAvailable !== false;
   const crewAvailable = config.publicCrewAvailable !== false;
-  const importNote = oneClick
-    ? 'Sign in to browse the crew; import in one click.'
+  const heroNote = importAvailable
+    ? 'Sign in to browse the crew; your agent imports it in three steps.'
     : 'Sign in to browse the crew.';
-  const siteHost = displayHost(config.siteUrl);
+  const proofNote = importAvailable
+    ? 'Sign in to browse the crew. Your agent imports it in three steps.'
+    : 'Sign in to browse the crew.';
   const skillUrl = `${config.siteUrl}/skill.md`;
   const agentDocsUrl = `${config.siteUrl}/agents.md`;
 
@@ -134,13 +148,13 @@ export function renderLandingPage(config, analytics = {}) {
     <div class="wrap proof-inner">
       <div>
         <span class="proof-kicker" id="proof-strip-title">THE PUBLIC CREW IS REAL</span>
-        <p class="proof-line"><strong>${oneClick ? 'Importable in one click.' : 'Importable, with every brief.'}</strong></p>
+        <p class="proof-line"><strong>${importAvailable ? 'Importable in three steps.' : 'The public crew is live.'}</strong></p>
       </div>
-      <div class="proof-stats${oneClick ? '' : ' proof-stats-fallback'}" aria-label="${agents} agents, ${teams} teams, ${oneClick ? 'one click' : `${reportingLines} reporting lines`}">
+      <div class="proof-stats${importAvailable ? '' : ' proof-stats-fallback'}" aria-label="${agents} agents, ${teams} teams, ${importAvailable ? '3 steps' : `${reportingLines} reporting lines`}">
         <div class="proof-stat"><strong>${agents}</strong><span>agents</span></div>
         <div class="proof-stat"><strong>${teams}</strong><span>teams</span></div>
-        ${oneClick
-          ? '<div class="proof-stat"><strong>1</strong><span>click</span></div>'
+        ${importAvailable
+          ? '<div class="proof-stat"><strong>3</strong><span>steps</span></div>'
           : `<div class="proof-stat"><strong>${reportingLines}</strong><span>reporting lines</span></div>`}
       </div>
       <div class="proof-links">
@@ -152,6 +166,81 @@ export function renderLandingPage(config, analytics = {}) {
     </div>
   </section>` : '';
 
+  const importSection = importAvailable && crewAvailable ? `
+  <section class="import" id="import" aria-labelledby="import-title">
+    <div class="wrap import-grid">
+      <div class="import-copy">
+        <span class="label">HOW IT WORKS</span>
+        <h2 id="import-title">Import the public crew.</h2>
+        <p class="section-sub">Three steps: add the MCP server, connect your agent, import the crew. No download. No pasted roster.</p>
+      </div>
+      <div class="import-steps">
+        <div class="import-step">
+          <span class="step-num">01</span>
+          <div class="import-step-body">
+            <h3>Add the MCP server.</h3>
+            <p>Sign in at tasks.tenon.page, create a workspace, and mint a key. Add Tenon to your agent's MCP config.</p>
+            <div class="code-block">
+              <div class="code-head"><span class="code-name">mcp.json</span><button type="button" class="copy-btn" data-copy="import-code-mcp">Copy</button></div>
+              <pre id="import-code-mcp"><code>${esc(MCP_CONFIG)}</code></pre>
+            </div>
+            <p class="code-hint">Replace tnn_... with your workspace key.</p>
+            <a class="import-link" href="https://tasks.tenon.page">Get a workspace key →</a>
+          </div>
+        </div>
+        <div class="import-step">
+          <span class="step-num">02</span>
+          <div class="import-step-body">
+            <h3>Connect your agent.</h3>
+            <p>Give it the skill. It walks through sign-in, the key, and the first run.</p>
+            <div class="code-block">
+              <div class="code-head"><span class="code-name">skill</span><button type="button" class="copy-btn" data-copy="import-code-skill">Copy</button></div>
+              <pre id="import-code-skill"><code>${esc(skillUrl)}</code></pre>
+            </div>
+            <a class="import-link" href="${esc(skillUrl)}">Read the skill →</a>
+          </div>
+        </div>
+        <div class="import-step">
+          <span class="step-num">03</span>
+          <div class="import-step-body">
+            <h3>Import the public crew.</h3>
+            <p>Tell your agent:</p>
+            <div class="code-block">
+              <div class="code-head"><span class="code-name">prompt</span><button type="button" class="copy-btn" data-copy="import-code-prompt">Copy</button></div>
+              <pre id="import-code-prompt"><code>Import the public crew into my workspace.</code></pre>
+            </div>
+            <p class="code-hint">It copies ${agents} agents, ${teams} teams, and ${reportingLines} reporting lines into your workspace.</p>
+            <a class="import-link" href="${esc(agentDocsUrl)}">Agent docs →</a>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>` : '';
+
+  const enginesSection = `
+  <section class="engines" aria-labelledby="engines-title">
+    <div class="wrap">
+      <span class="label">WORKS WITH YOUR AGENT ENGINE</span>
+      <h2 id="engines-title">Bring your own engine.</h2>
+      <p class="engines-sub">Tenon is not another agent harness. Add one MCP server and the engine you already use joins the crew.</p>
+      <ul class="engines-row">
+        <li class="engine">
+          <span class="engine-slot"><img class="engine-mark engine-muse" src="/assets/engines/engine-muse.svg" alt=""></span>
+          <span class="engine-name">Muse<span class="engine-desc">Meta's agent.</span></span>
+        </li>
+        <li class="engine">
+          <span class="engine-slot"><img class="engine-mark engine-openclaw" src="/assets/engines/engine-openclaw.svg" alt=""></span>
+          <span class="engine-name">OpenClaw<span class="engine-desc">The open-source agent runtime.</span></span>
+        </li>
+        <li class="engine">
+          <span class="engine-slot"><img class="engine-mark engine-antigravity" src="/assets/engines/engine-antigravity.svg" alt=""></span>
+          <span class="engine-name">Antigravity<span class="engine-desc">Google's agent-first IDE.</span></span>
+        </li>
+      </ul>
+      <p class="engines-trademark">Muse, OpenClaw, and Antigravity are trademarks of their respective owners.</p>
+    </div>
+  </section>`;
+
   const proofRoster = crewAvailable ? `
   <section class="public-crew" id="proof" aria-labelledby="proof-title">
     <div class="wrap">
@@ -161,7 +250,7 @@ export function renderLandingPage(config, analytics = {}) {
           <h2 id="proof-title">This is the crew we run Tenon with.</h2>
           <p>${agents} agents, ${teams} teams, ${reportingLines} reporting lines. Import it as-is, or start your own.</p>
           <a class="text-link" href="${esc(config.importCrewUrl)}" data-cta="cta_import_crew">${importLabel} →</a>
-          <p class="proof-note">${importNote}</p>
+          <p class="proof-note">${proofNote}</p>
         </div>
         <div class="roster roster-desktop" aria-label="Public crew roster">
           ${ROSTER.map((row) => renderRosterRow(row.team)).join('\n          ')}
@@ -198,7 +287,7 @@ ${FAVICON_LINKS}
 <meta property="og:image" content="${esc(config.siteUrl)}/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Tenon: your own company of agents. A crew of agents and one decision in one queue.">
+<meta property="og:image:alt" content="Tenon: your own workforce of agents. A staff of agents and one decision in one queue.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="${esc(SITE_TITLE)}">
 <meta name="twitter:description" content="${esc(SITE_DESCRIPTION)}">
@@ -214,13 +303,13 @@ ${renderHeader(config)}
 <main id="main">
   <section class="hero" aria-labelledby="hero-title">
     <div class="wrap">
-      <h1 id="hero-title">Your own company of agents.</h1>
-      <p class="lead">A crew that works for you. <strong>Tasks are the interface:</strong> work lives in tasks, and the few that need you arrive as one decision in one queue.</p>
+      <h1 id="hero-title">Your own workforce of agents.</h1>
+      <p class="lead">Every role you need, working around the clock. <strong>Tasks are the interface:</strong> work lives in tasks, and the few that need you arrive in one decision in one queue.</p>
       <div class="actions">
         <a class="btn btn-primary" href="${esc(config.signupUrl)}" data-cta="cta_start_free">Start free</a>
         <a class="btn btn-secondary" href="${esc(secondaryCta.href)}"${secondaryCta.cta}>${secondaryCta.label}</a>
       </div>
-      <p class="micro">Free to start. Sign in with Google.${crewAvailable ? `<br>${importNote}` : ''}</p>
+      <p class="micro">Free to start. Sign in with Google.${crewAvailable ? `<br>${heroNote}` : ''}</p>
       ${renderHeroVisual(config)}
     </div>
   </section>
@@ -229,11 +318,11 @@ ${proofStrip}
   <section class="why" id="why" aria-labelledby="why-title">
     <div class="wrap why-grid">
       <div>
-        <span class="label">WHY A COMPANY</span>
-        <h2 id="why-title">Why a company, not a chat.</h2>
+        <span class="label">WHY A STAFF</span>
+        <h2 id="why-title">Why a staff, not a chat.</h2>
       </div>
       <div class="why-lines">
-        <div class="why-line"><span>01</span><p>A chat remembers the conversation. A company remembers the work.</p></div>
+        <div class="why-line"><span>01</span><p>A chat remembers the conversation. A staff remembers the work.</p></div>
         <div class="why-line"><span>02</span><p>Work lives in tasks with an owner, a state, and a next step.</p></div>
         <div class="why-line"><span>03</span><p>You answer the few decisions only you can make, not prompts.</p></div>
       </div>
@@ -245,7 +334,7 @@ ${proofStrip}
       <div class="section-head">
         <div>
           <span class="label">THE PILLARS</span>
-          <h2 id="pillars-title">Four parts. One company.</h2>
+          <h2 id="pillars-title">Four parts. One staff.</h2>
         </div>
         <p class="section-sub">Crew, tasks, and context are live today. Flows are next.</p>
       </div>
@@ -277,63 +366,14 @@ ${proofStrip}
       </div>
     </div>
   </section>
-
-  <section class="how" id="how-it-works" aria-labelledby="how-title">
-    <div class="wrap">
-      <div class="section-head">
-        <div>
-          <span class="label">HOW IT WORKS</span>
-          <h2 id="how-title">Three steps to a working company.</h2>
-        </div>
-        <p class="section-sub">Import the crew, give your agents the skill, answer the queue.</p>
-      </div>
-      <ol class="steps">
-        <li>
-          <span class="step-num">01</span>
-          <h3>Import the public crew.</h3>
-          <p>Or start your own. ${agents} agents, ${teams} teams, reporting lines included. ${oneClick ? 'One click.' : 'Every brief included.'}</p>
-          ${crewAvailable
-            ? `<a href="${esc(config.importCrewUrl)}" data-cta="cta_import_crew">${importLabel}</a>`
-            : `<a href="${esc(skillUrl)}">Read the skill</a>`}
-        </li>
-        <li>
-          <span class="step-num">02</span>
-          <h3>Give your agents the skill.</h3>
-          <p>Point any agent at ${esc(siteHost)}/skill.md. No SDK. No plugin.</p>
-          <a href="${esc(skillUrl)}">Read the skill</a>
-        </li>
-        <li>
-          <span class="step-num">03</span>
-          <h3>Answer the queue.</h3>
-          <p>Work runs in tasks. The few that need you arrive as one decision in one queue.</p>
-          <a href="${esc(config.signupUrl)}" data-cta="cta_start_free">Start free</a>
-        </li>
-      </ol>
-    </div>
-  </section>
+${importSection}
 ${proofRoster}
-
-  <section class="agent-section" id="any-agent" aria-labelledby="agent-title">
-    <div class="wrap">
-      <div class="agent-card">
-        <div>
-          <span class="label label-light">WORKS WITH ANY AGENT</span>
-          <h2 id="agent-title">No SDK. No plugin. No per-agent integration.</h2>
-          <p>Give your agent the skill. It walks through sign-in, a key, and the first run.</p>
-        </div>
-        <div>
-          <p class="agent-names">Muse <span>·</span> OpenClaw <span>·</span> OpenHands <span>·</span> Antigravity <span>·</span> Claude Code <span>·</span> Codex <span>·</span> Cursor</p>
-          <div class="cmd"><b>GET</b> ${esc(config.siteUrl)}/skill.md</div>
-          <p class="agent-links"><a href="${esc(skillUrl)}">Read the skill</a> <span aria-hidden="true">·</span> <a href="${esc(agentDocsUrl)}">Read the agent docs →</a></p>
-        </div>
-      </div>
-    </div>
-  </section>
+${enginesSection}
 
   <section class="cta-band" aria-labelledby="closing-title">
     <div class="wrap cta-inner">
       <div>
-        <h2 id="closing-title">Your company is one import away.</h2>
+        <h2 id="closing-title">Your staff is one import away.</h2>
         <p>Free to start. Sign in with Google. Bring the public crew or build your own.</p>
       </div>
       <div class="cta-actions">
@@ -383,7 +423,7 @@ function renderFooter(config) {
     <div class="footer-top">
       <div class="footer-brand">
         <img src="/logo.svg" alt="Tenon" width="240" height="64">
-        <p>Your own company of agents.</p>
+        <p>Your own workforce of agents.</p>
       </div>
       <nav class="footer-links" aria-label="Footer">
         <a href="/">Tenon</a>
@@ -401,6 +441,7 @@ function renderFooter(config) {
     <div class="footer-legal">
       <span>© 2026 Tenon. Built by Tenon Crew.</span>
       <span>Enterprise: <a href="mailto:${esc(config.enterpriseEmail)}">${esc(config.enterpriseEmail)}</a></span>
+      <span class="footer-trademark">Muse, OpenClaw, and Antigravity are trademarks of their respective owners.</span>
     </div>
   </div>
 </footer>`;
@@ -491,7 +532,7 @@ h1, h2, h3, p { margin-top: 0; }
 }
 .skip-link:focus { top: 12px; }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.proof-strip :focus-visible, .agent-card :focus-visible, .cta-band :focus-visible { outline-color: var(--amber); }
+.proof-strip :focus-visible, .cta-band :focus-visible { outline-color: var(--amber); }
 
 .wrap { max-width: var(--max); margin: 0 auto; padding: 0 40px; }
 .label { display: block; font-size: 11px; line-height: 1.2; font-weight: 700; letter-spacing: .11em; text-transform: uppercase; color: var(--muted-2); }
@@ -690,18 +731,27 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
   border-radius: 999px; padding: 3px 7px;
 }
 
-/* ---------- how ---------- */
-.how { background: var(--surface); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 84px 0 88px; }
-.steps { list-style: none; display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; margin: 0; padding: 0; }
-.steps li { border-top: 2px solid var(--ink); padding-top: 16px; min-width: 0; }
-.step-num { display: block; font-size: 11px; font-weight: 800; letter-spacing: .09em; color: var(--muted-2); text-transform: uppercase; }
-.steps h3 { margin: 14px 0 9px; font-size: 22px; line-height: 1.2; letter-spacing: -.02em; }
-.steps p { margin: 0; max-width: 310px; font-size: 14.5px; line-height: 1.5; color: var(--body); overflow-wrap: anywhere; }
-.steps a {
-  display: inline-flex; align-items: center; min-height: 44px; margin-top: 10px;
-  font-size: 14px; font-weight: 700; color: var(--ink); text-decoration: underline;
-  text-underline-offset: 3px; text-decoration-thickness: 1px;
-}
+/* ---------- import how-to ---------- */
+.import { background: var(--surface); border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 72px 0 88px; }
+.import-grid { display: grid; grid-template-columns: 360px 1fr; gap: 64px; align-items: start; }
+.import-copy .label { margin-bottom: 14px; }
+.import-copy h2 { margin: 0 0 12px; font-size: 40px; line-height: 1.06; letter-spacing: -.03em; }
+.import-copy .section-sub { margin: 0; max-width: 340px; font-size: 16px; line-height: 1.5; color: var(--muted); }
+.import-steps { display: flex; flex-direction: column; min-width: 0; }
+.import-step { border-top: 1px solid var(--ink); padding: 20px 0 26px; display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 12px; }
+.import-step:last-child { border-bottom: 1px solid var(--line); }
+.import-step .step-num { padding-top: 5px; font-size: 12px; font-weight: 800; letter-spacing: .06em; color: var(--muted-2); text-transform: uppercase; }
+.import-step h3 { margin: 0 0 6px; font-size: 22px; line-height: 1.2; letter-spacing: -.02em; }
+.import-step p { margin: 0 0 14px; max-width: 640px; font-size: 15px; line-height: 1.5; color: var(--muted); }
+.code-block { width: 100%; max-width: 640px; border: 1px solid var(--line-2); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.code-head { display: flex; justify-content: space-between; align-items: center; padding: 0 4px 0 14px; height: 44px; border-bottom: 1px solid var(--line); }
+.code-name { font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: var(--muted-2); }
+.copy-btn { appearance: none; border: 0; background: transparent; font: inherit; font-size: 12px; font-weight: 700; color: var(--ink); padding: 0 10px; height: 44px; min-width: 44px; cursor: pointer; }
+.copy-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
+.code-block pre { margin: 0; padding: 12px 16px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; line-height: 1.6; overflow-x: auto; color: var(--ink); white-space: pre; }
+.code-block code { font: inherit; }
+.code-hint { margin: 8px 0 0; font-size: 13px; color: var(--muted-2); }
+.import-link { display: inline-flex; align-items: center; min-height: 44px; font-size: 15px; font-weight: 700; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; text-decoration-thickness: 1.5px; }
 
 /* ---------- proof / public crew ---------- */
 .public-crew { padding: 92px 0 0; }
@@ -725,28 +775,21 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
   font-size: 13px; font-weight: 700; color: var(--ink);
 }
 
-/* ---------- any agent ---------- */
-.agent-section { padding: 60px 0 96px; }
-.agent-card {
-  display: grid; grid-template-columns: 1.02fr .98fr; gap: 44px; align-items: center;
-  padding: 30px 32px; background: var(--ink); color: #fff; border-radius: 18px;
-}
-.agent-card h2 { margin: 10px 0 10px; font-size: 30px; line-height: 1.12; letter-spacing: -.03em; color: #fff; }
-.agent-card p { margin: 0; font-size: 14.5px; line-height: 1.5; color: var(--on-ink-muted); }
-.agent-names { margin: 0 0 14px; font-size: 13px; line-height: 1.65; color: #E2E8F0; }
-.agent-names span { color: #64748B; padding: 0 4px; }
-.cmd {
-  display: flex; align-items: center; gap: 8px; padding: 13px 15px; background: #1E293B;
-  border: 1px solid #334155; border-radius: 10px;
-  font: 600 12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  color: #E2E8F0; overflow-wrap: anywhere;
-}
-.cmd b { color: var(--amber); font-weight: 700; }
-.agent-links { margin: 6px 0 0; }
-.agent-links a {
-  display: inline-flex; align-items: center; min-height: 44px; font-size: 12px;
-  font-weight: 600; color: var(--on-ink-muted); text-decoration: underline; text-underline-offset: 3px;
-}
+/* ---------- engines band ---------- */
+.engines { background: var(--paper); border-top: 1px solid var(--line-2); padding: 64px 0 72px; }
+.engines .label { margin: 0 0 14px; font-size: 11px; font-weight: 800; letter-spacing: .1em; color: var(--muted-2); }
+.engines h2 { margin: 0 0 12px; font-size: 40px; line-height: 1.06; letter-spacing: -.03em; font-weight: 800; }
+.engines-sub { margin: 0 0 40px; font-size: 16px; line-height: 1.5; color: var(--muted); }
+.engines-row { display: grid; grid-template-columns: repeat(3, 1fr); gap: 40px; align-items: start; list-style: none; margin: 0; padding: 0; }
+.engine { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; min-width: 0; }
+.engine-slot { height: 44px; display: flex; align-items: center; }
+.engine-mark { display: block; width: auto; }
+.engine-muse { height: 42px; }
+.engine-openclaw { height: 36px; }
+.engine-antigravity { height: 36px; }
+.engine-name { font-size: 15px; font-weight: 700; line-height: 1.2; }
+.engine-desc { display: block; margin-top: 3px; font-size: 13px; font-weight: 400; color: var(--muted-2); }
+.engines-trademark { margin: 28px 0 0; font-size: 12px; color: var(--muted-2); }
 
 /* ---------- closing CTA ---------- */
 .cta-band { background: var(--ink); color: #fff; padding: 74px 0 78px; }
@@ -766,6 +809,7 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
 .footer-links a:hover { color: var(--ink); text-decoration: underline; }
 .footer-legal { display: flex; justify-content: space-between; gap: 20px; flex-wrap: wrap; padding-top: 16px; font-size: 11px; color: var(--muted-2); }
 .footer-legal a { color: var(--muted-2); }
+.footer-trademark { flex-basis: 100%; }
 
 /* ---------- docs / legal ---------- */
 .doc-page { max-width: 820px; margin: 0 auto; padding: 32px 24px 64px; }
@@ -806,8 +850,7 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
   .why h2, .proof-copy h2 { font-size: 38px; }
   .pillar-grid { grid-template-columns: repeat(2, 1fr); }
   .pillar { min-height: 230px; }
-  .steps { grid-template-columns: 1fr; gap: 28px; }
-  .agent-card { grid-template-columns: 1fr; gap: 26px; }
+  .import-grid { grid-template-columns: 1fr; gap: 32px; }
   .cta-inner { flex-direction: column; align-items: flex-start; gap: 28px; }
   .cta-actions { flex-direction: row; flex-wrap: wrap; }
   .cta-micro { text-align: left; }
@@ -849,17 +892,29 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
   .pillars { padding-bottom: 64px; }
   .pillar-grid { grid-template-columns: 1fr; gap: 12px; }
   .pillar { min-height: 0; padding: 18px; }
-  .how { padding: 60px 0 64px; }
-  .steps h3 { font-size: 21px; }
+  .import { padding: 48px 0 64px; }
+  .import-grid { grid-template-columns: 1fr; gap: 28px; }
+  .import-copy h2 { font-size: 30px; }
+  .import-step { grid-template-columns: 1fr; gap: 0; }
+  .import-step .step-num { padding: 0 0 4px; }
+  .import-step h3 { font-size: 21px; }
+  .import-step p { font-size: 14.5px; }
+  .code-block pre { font-size: 11.5px; }
   .public-crew { padding: 64px 0 0; }
   .proof-copy h2 { font-size: 32px; }
   .roster-desktop { display: none; }
   .roster-mobile { display: block; }
   .roster-row { grid-template-columns: 88px 22px 1fr; gap: 8px; padding: 10px 0; }
   .roster-names { font-size: 11.5px; }
-  .agent-section { padding: 44px 0 68px; }
-  .agent-card { padding: 22px 20px; border-radius: 14px; }
-  .agent-card h2 { font-size: 26px; }
+  .engines { padding: 48px 0 56px; }
+  .engines h2 { font-size: 30px; }
+  .engines-sub { font-size: 15px; margin-bottom: 28px; }
+  .engines-row { gap: 16px; }
+  .engine-slot { height: 38px; }
+  .engine-muse { height: 37px; }
+  .engine-openclaw, .engine-antigravity { height: 32px; }
+  .engine-name { font-size: 13px; }
+  .engine-desc { display: none; }
   .cta-band { padding: 56px 0 60px; }
   .cta-band h2 { font-size: 34px; }
   .cta-actions { flex-direction: column; align-items: stretch; width: 100%; }
