@@ -120,6 +120,28 @@ import {
   WORKSPACE_NAME_MAX,
   WORKSPACE_SLUG_MAX,
 } from './lib/core.mjs';
+import {
+  PF_SWITCH_LABEL,
+  PF_BLAST_RADIUS,
+  PF_DISABLE_CONFIRM,
+  PF_GOAL_TITLE,
+  PF_GOAL_OUTCOME,
+  PF_SCAN_TIME,
+  isModeGoal,
+  isLockedGoal,
+  isSystemTask,
+  movedList,
+  startedEarlyCount,
+  lastScanText,
+  pinnedSummary,
+  runTriggerLabel,
+  formatRunWhen,
+  runSummaryLabel,
+  pulledForwardEventLabel,
+  formatDurationCompact,
+  formatPercent,
+  computeMetrics,
+} from './lib/pull-forward-ui.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
 const DB_PATH = process.env.TASKS_DB || '/data/tasks.sqlite';
@@ -1060,9 +1082,46 @@ const PAGE_CSS = `
     .att-lightbox-stage img { max-height: calc(100dvh - 150px); max-width: 96vw; }
     .att-lightbox-caption { bottom: 8px; left: 8px; right: 8px; }
   }
+  .pf-lock { width: 14px; height: 14px; vertical-align: -2px; margin-right: 4px; flex: 0 0 auto; }
+  .pf-pinned { border-left: 4px solid #7c3aed; }
+  .pf-badge { background: #ede9fe; color: #5b21b6; }
+  .pf-locked-badge { background: #f1f5f9; color: #334155; display: inline-flex; align-items: center; gap: 2px; }
+  .pf-locked-badge .pf-lock { margin-right: 0; }
+  .pf-pinned-line { font-size: .92rem; font-weight: 600; margin-top: 6px; word-break: break-word; overflow-wrap: anywhere; }
+  .pf-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
+  .pf-head { flex: 1 1 260px; min-width: 0; }
+  .pf-title { font-weight: 700; }
+  .pf-control { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .pf-form { display: flex; align-items: center; gap: 10px; margin: 0; flex-wrap: wrap; }
+  .pf-switch { position: relative; width: 52px; height: 44px; border: 0; background: transparent; padding: 0; cursor: pointer; flex: 0 0 auto; }
+  .pf-switch::before { content: ""; position: absolute; left: 0; top: 50%; transform: translateY(-50%); width: 52px; height: 30px; border-radius: 999px; background: #e2e8f0; border: 1px solid #cbd5e1; box-sizing: border-box; }
+  .pf-switch .pf-knob { position: absolute; left: 3px; top: 50%; transform: translateY(-50%); width: 24px; height: 24px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.2); }
+  .pf-switch.is-on::before, .pf-switch[aria-checked="true"]::before { background: #1d4ed8; border-color: #1d4ed8; }
+  .pf-switch.is-on .pf-knob, .pf-switch[aria-checked="true"] .pf-knob { left: 25px; }
+  .pf-switch:disabled { opacity: .55; cursor: not-allowed; }
+  .pf-switch:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
+  .pf-switch-label { font-weight: 600; }
+  .pf-no-agent { color: #92400e; font-size: .82rem; font-weight: 600; }
+  .pf-dialog[open] { position: static; margin: 14px 0 0; max-width: 100%; border: 1px solid #f59e0b; border-radius: 12px; padding: 16px; background: #fffbeb; }
+  .pf-blast { margin: 6px 0 12px; }
+  .pf-confirm-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .pf-confirm-actions .btn { min-height: 44px; }
+  .pf-run { margin-top: 10px; }
+  .pf-run > summary { font-size: .9rem; }
+  .pf-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-top: 8px; }
+  .pf-metric { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 12px; }
+  .pf-metric-n { display: block; font-size: 1.4rem; font-weight: 700; }
+  .pf-metric-label { color: #6b7280; font-size: .78rem; }
+  .pf-brief { background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 10px; padding: 8px 12px; margin: 8px 0; font-size: .9rem; }
+  .pf-excluded { margin-top: 6px; }
+  .pf-next-scan { margin-top: 10px; }
+  .pf-detail-actions { margin-top: 12px; }
+  .pf-detail-actions .btn { min-height: 44px; }
+  .pf-standing { margin-top: 12px; }
+  .pf-card .meta a, .pf-detail .meta a { color: #1d4ed8; }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'goal_updated', 'goal_done', 'goal_dropped', 'goal_paused', 'goal_resumed', 'priority_updated', 'crew_imported']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'goal_updated', 'goal_done', 'goal_dropped', 'goal_paused', 'goal_resumed', 'priority_updated', 'crew_imported', 'pull_forward_enabled', 'pull_forward_disabled']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -1151,6 +1210,10 @@ async function flashHtml(ws, url) {
     message = 'Context4 context saved.';
   } else if (code === 'context_removed') {
     message = 'Context4 context removed.';
+  } else if (code === 'pull_forward_enabled') {
+    message = 'Pull forward mode enabled. The locked goal and nightly scan are ready.';
+  } else if (code === 'pull_forward_disabled') {
+    message = 'Pull forward mode disabled. The goal and scan are archived; history stays.';
   } else if (code === 'goal_created') {
     message = 'Goal created';
   } else if (code === 'goal_updated') {
@@ -1177,6 +1240,288 @@ async function flashHtml(ws, url) {
 
 function hiddenCsrf(ctx) {
   return ctx && ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : '';
+}
+
+function lockIconSvg() {
+  return `<svg class="pf-lock" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" focusable="false"><path fill="currentColor" d="M4.5 7V5.5a3.5 3.5 0 0 1 7 0V7h.5a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h.5Zm1.5 0h4V5.5a2 2 0 0 0-4 0V7Z"/></svg>`;
+}
+
+function pullForwardWorkspaceId(ws, ctx = {}) {
+  return (ctx.workspace && ctx.workspace.id) || ws.workspaceId || DEFAULT_WORKSPACE;
+}
+
+function nextPullForwardScanAt(nowIsoStr = nowIso()) {
+  const d = new Date(nowIsoStr);
+  const next = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 3, 0, 0, 0));
+  if (next.getTime() <= d.getTime()) next.setUTCDate(next.getUTCDate() + 1);
+  return next.toISOString();
+}
+
+function countActiveAgents(tasks = [], hb = null) {
+  const owners = new Set();
+  for (const task of tasks || []) {
+    if (task && task.owner_agent && !TERMINAL_STATES.has(task.state)) {
+      owners.add(String(task.owner_agent));
+    }
+  }
+  const source = hb && hb.last_heartbeat && hb.last_heartbeat.source;
+  if (source) owners.add(String(source));
+  return owners.size;
+}
+
+async function loadPullForwardRuns(ws, ctx = {}) {
+  const wid = pullForwardWorkspaceId(ws, ctx);
+  if (typeof store.listPullForwardRuns === 'function') {
+    try {
+      const rows = await store.listPullForwardRuns(wid, { limit: 30 });
+      if (Array.isArray(rows)) return rows.slice(0, 30);
+    } catch {
+      // fall through to whatever the workspace row carries
+    }
+  }
+  const carried = ctx.workspace && ctx.workspace.pull_forward_runs;
+  return Array.isArray(carried) ? carried.slice(0, 30) : [];
+}
+
+function normalizePullForwardState(raw, { runs = [] } = {}) {
+  const state = raw && typeof raw === 'object' ? raw : {};
+  const active = Number.isFinite(Number(state.active_agent_count)) ? Number(state.active_agent_count) : 0;
+  return {
+    enabled: Boolean(state.enabled),
+    active_agent_count: active,
+    can_enable: state.can_enable === undefined ? active > 0 : Boolean(state.can_enable),
+    mode_goal: state.mode_goal || null,
+    standing_task: state.standing_task || null,
+    next_scan_at: state.next_scan_at || null,
+    last_run: state.last_run || runs[0] || null,
+    runs: Array.isArray(state.runs) ? state.runs : runs,
+    brief_line: state.brief_line || null,
+    metrics: state.metrics || null,
+  };
+}
+
+async function loadPullForwardState(ws, ctx = {}) {
+  const wid = pullForwardWorkspaceId(ws, ctx);
+  let workspace = ctx.workspace;
+  if (!workspace && typeof store.resolveWorkspace === 'function') {
+    try {
+      workspace = await store.resolveWorkspace(wid);
+    } catch {
+      workspace = null;
+    }
+  }
+  const runs = await loadPullForwardRuns(ws, ctx);
+  if (typeof store.getPullForwardState === 'function') {
+    try {
+      const raw = await store.getPullForwardState(wid);
+      if (raw && typeof raw === 'object') return normalizePullForwardState(raw, { runs });
+    } catch {
+      // fall through to a derived view
+    }
+  }
+  const goals = await ws.listGoals();
+  const modeGoal = goals.find((goal) => isModeGoal(goal)) || null;
+  const tasks = await ws.listAllTasksOrdered();
+  const hb = await ws.heartbeatStatus();
+  const activeAgentCount = countActiveAgents(tasks, hb);
+  const standingTask = tasks.find((task) => task && task.system_key === 'pull_forward_scan') || null;
+  return normalizePullForwardState({
+    enabled: Boolean((workspace && workspace.pull_forward_mode) || modeGoal),
+    active_agent_count: activeAgentCount,
+    can_enable: activeAgentCount > 0,
+    mode_goal: modeGoal,
+    standing_task: standingTask,
+    next_scan_at: nextPullForwardScanAt(),
+    last_run: runs[0] || null,
+    brief_line: workspace && workspace.pull_forward_brief_line,
+  }, { runs });
+}
+
+async function applyPullForwardToggle(ws, ctx, action, { actor = null, now = nowIso() } = {}) {
+  const wid = pullForwardWorkspaceId(ws, ctx);
+  const fn = action === 'enable'
+    ? (store.enablePullForward || store.enablePullForwardMode)
+    : (store.disablePullForward || store.disablePullForwardMode);
+  if (typeof fn !== 'function') {
+    throw new HttpError(503, 'Pull forward mode is not available on this server yet.', undefined, 'pull_forward_unavailable');
+  }
+  return fn.call(store, wid, { actor, now });
+}
+
+function renderPullForwardConfirm(ctx, action) {
+  const base = ctx.base || '';
+  const isEnable = action === 'enable';
+  const title = isEnable ? 'Enable Pull forward mode?' : 'Disable Pull forward mode?';
+  const text = isEnable ? PF_BLAST_RADIUS : PF_DISABLE_CONFIRM;
+  const button = isEnable ? 'Enable Pull forward mode' : 'Disable Pull forward mode';
+  return `<dialog open class="pf-dialog" aria-labelledby="pf-confirm-title">
+    <h3 id="pf-confirm-title">${esc(title)}</h3>
+    <p class="pf-blast">${esc(text)}</p>
+    <form method="post" action="${base}/settings/pull-forward/${action}" class="pf-confirm-actions">
+      ${hiddenCsrf(ctx)}
+      <input type="hidden" name="confirm" value="1">
+      <button type="submit" class="btn primary" autofocus>${esc(button)}</button>
+      <a class="btn" href="${base}/settings#pull-forward">Cancel</a>
+    </form>
+  </dialog>`;
+}
+
+function renderPullForwardSettingsCard(pf, ctx, confirm = null) {
+  const base = ctx.base || '';
+  const enabled = Boolean(pf.enabled);
+  const canEnable = pf.can_enable !== false && Number(pf.active_agent_count || 0) > 0;
+  const action = enabled ? 'disable' : 'enable';
+  const lastRun = pf.last_run || (pf.runs && pf.runs[0]) || null;
+  const goalId = pf.mode_goal && pf.mode_goal.id;
+  const goalLink = enabled && goalId
+    ? ` · <a href="${base}/goals/${encodeURIComponent(goalId)}">Open locked goal</a>`
+    : '';
+  const detail = enabled
+    ? `Nightly scan at ${PF_SCAN_TIME} UTC · ${esc(lastScanText(lastRun))}${goalLink}`
+    : 'When on, creates one locked goal and one nightly scan. Off by default.';
+  const status = enabled ? '<span class="badge pf-on">On</span>' : '<span class="badge">Off</span>';
+
+  let control;
+  if (!canEnable && !enabled) {
+    control = `<div class="pf-form">
+      <button type="button" class="pf-switch" role="switch" aria-checked="false" aria-labelledby="pf-switch-label" aria-describedby="pf-no-agent" disabled><span class="pf-knob" aria-hidden="true"></span></button>
+      <div>
+        <div id="pf-switch-label" class="pf-switch-label">${esc(PF_SWITCH_LABEL)}</div>
+        <div id="pf-no-agent" class="pf-no-agent">Add an agent first</div>
+      </div>
+    </div>`;
+  } else {
+    control = `<form method="post" action="${base}/settings/pull-forward/${action}" class="pf-form">
+      ${hiddenCsrf(ctx)}
+      <button type="submit" class="pf-switch${enabled ? ' is-on' : ''}" role="switch" aria-checked="${enabled}" aria-labelledby="pf-switch-label"><span class="pf-knob" aria-hidden="true"></span></button>
+      <span id="pf-switch-label" class="pf-switch-label">${esc(PF_SWITCH_LABEL)}</span>
+    </form>`;
+  }
+
+  return `<h2 id="experiments">Experiments</h2>
+  <div class="card pf-card" id="pull-forward">
+    <div class="pf-row">
+      <div class="pf-head">
+        <div class="pf-title">Pull forward mode</div>
+        <div class="meta">${detail}</div>
+      </div>
+      <div class="pf-control">${status}${control}</div>
+    </div>
+    ${confirm ? renderPullForwardConfirm(ctx, confirm) : ''}
+  </div>`;
+}
+
+function pinnedGoalRowHtml(goalRow, state, base = '') {
+  const lastRun = state && (state.last_run || (state.runs && state.runs[0])) || null;
+  return `<div class="card goal-card pf-pinned" id="goal-${esc(goalRow.id)}">
+    <div class="row">
+      <a class="goal-title" href="${base}/goals/${encodeURIComponent(goalRow.id)}">${lockIconSvg()}<span class="sr-only">Locked goal: </span>${esc(goalRow.title || PF_GOAL_TITLE)}</a>
+      <span class="badge pf-badge">Experimental</span>
+    </div>
+    <div class="pf-pinned-line">${esc(pinnedSummary(lastRun))}</div>
+    <div class="meta">Locked by the workspace switch · <a href="${base}/settings#pull-forward">Change in Settings</a></div>
+  </div>`;
+}
+
+function skippedSummaryHtml(run) {
+  const skipped = run && run.skipped;
+  const obj = typeof skipped === 'string' ? parseJson(skipped, {}) : (skipped || {});
+  const entries = Object.entries(obj || {}).filter(([, n]) => Number(n) > 0);
+  if (!entries.length) return '';
+  const parts = entries.map(([reason, n]) => `${esc(reason)}: ${esc(String(n))}`).join(' · ');
+  return `<div class="meta pf-skipped">Skipped — ${parts}</div>`;
+}
+
+function runHistoryHtml(runs = []) {
+  if (!runs.length) return '<div class="empty">No scans have run yet.</div>';
+  return runs.slice(0, 30).map((run) => {
+    const moves = movedList(run);
+    const runId = run.run_id || run.id || '—';
+    const body = moves.length
+      ? `<div class="table-wrap"><table class="task-table pf-moves">
+          <thead><tr><th>Task</th><th>From</th><th>To</th><th>Run id</th></tr></thead>
+          <tbody>${moves.map((move) => `<tr>
+            <td data-label="Task">${esc(move.title || move.task_title || move.task_id || '')}</td>
+            <td data-label="From">${esc(fmtHumanTime(move.from || move.from_next_check_at))}</td>
+            <td data-label="To">${esc(fmtHumanTime(move.to || move.to_next_check_at))}</td>
+            <td data-label="Run id"><code>${esc(move.run_id || runId)}</code></td>
+          </tr>`).join('')}</tbody>
+        </table></div>`
+      : '<div class="meta">No tasks moved in this run.</div>';
+    const deferred = Array.isArray(run.deferred_cap) && run.deferred_cap.length
+      ? `<div class="meta pf-deferred">Deferred by cap: ${esc(String(run.deferred_cap.length))}</div>`
+      : '';
+    const late = Number(run.late_by_minutes) > 0
+      ? `<div class="meta">Late by ${esc(String(run.late_by_minutes))} min</div>`
+      : '';
+    return `<details class="pf-run">
+      <summary>${esc(runSummaryLabel(run))} · run <code>${esc(runId)}</code></summary>
+      ${body}
+      ${skippedSummaryHtml(run)}
+      ${deferred}
+      ${late}
+    </details>`;
+  }).join('');
+}
+
+function movedTasksTableHtml(runs = []) {
+  const rows = [];
+  for (const run of runs) {
+    const runId = run.run_id || run.id || '';
+    for (const move of movedList(run)) {
+      rows.push({ ...move, run_id: move.run_id || runId, at: run.started_at || run.created_at, trigger: run.trigger });
+    }
+  }
+  if (!rows.length) return '<div class="empty">No tasks have been moved yet.</div>';
+  return `<div class="table-wrap"><table class="task-table pf-moved-tasks">
+    <thead><tr><th>Task</th><th>Was</th><th>Now</th><th>Run id</th><th>History</th></tr></thead>
+    <tbody>${rows.map((move) => `<tr>
+      <td data-label="Task">${esc(move.title || move.task_title || move.task_id || '')}</td>
+      <td data-label="Was">${esc(fmtHumanTime(move.from || move.from_next_check_at))}</td>
+      <td data-label="Now">${esc(fmtHumanTime(move.to || move.to_next_check_at))}</td>
+      <td data-label="Run id"><code>${esc(move.run_id)}</code></td>
+      <td data-label="History">${esc(pulledForwardEventLabel(move))}</td>
+    </tr>`).join('')}</tbody>
+  </table></div>`;
+}
+
+function pullForwardMetricsHtml(runs, state) {
+  const metrics = computeMetrics(runs, state && state.metrics);
+  return `<div class="pf-metrics">
+    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.tasks_moved))}</span><span class="pf-metric-label">Tasks moved (7d)</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(formatDurationCompact(metrics.lead_time_seconds))}</span><span class="pf-metric-label">Lead time recovered (7d)</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(formatPercent(metrics.bounce_rate))}</span><span class="pf-metric-label">Bounce rate (7d)</span></div>
+    <div class="pf-metric"><span class="pf-metric-n">${esc(String(metrics.goals_with_slack))}</span><span class="pf-metric-label">Goals with slack (7d)</span></div>
+  </div>`;
+}
+
+async function handlePullForwardToggleForm(res, { ws, workspace, ctx, action, form, actor = null }) {
+  const state = await loadPullForwardState(ws, ctx);
+  if (action === 'enable' && (state.can_enable === false || Number(state.active_agent_count || 0) === 0)) {
+    const html = await renderSettingsPage(workspace, ctx, { error: 'Add an agent first', pullForward: state });
+    sendHtml(res, 409, html);
+    return;
+  }
+  if (form.confirm !== '1') {
+    const html = await renderSettingsPage(workspace, ctx, { pullForward: state, confirm: action });
+    sendHtml(res, 200, html);
+    return;
+  }
+  try {
+    await applyPullForwardToggle(ws, ctx, action, { actor, now: nowIso() });
+  } catch (err) {
+    if (err instanceof HttpError && (err.code === 'no_active_agent' || err.code === 'pull_forward_unavailable')) {
+      const html = await renderSettingsPage(workspace, ctx, {
+        error: err.code === 'no_active_agent' ? 'Add an agent first' : err.message,
+        pullForward: state,
+      });
+      sendHtml(res, err.status, html);
+      return;
+    }
+    throw err;
+  }
+  const flash = action === 'enable' ? 'pull_forward_enabled' : 'pull_forward_disabled';
+  sendRedirect(res, `${ctx.base || ''}/settings?flash=${flash}`, 303);
 }
 
 function productSwitcherHtml(hosted = false) {
@@ -1903,15 +2248,22 @@ async function renderPage(ws, url, ctx = {}) {
   const queue = await ws.queueRows({ filter: 'all' });
   const flash = await flashHtml(ws, url);
   const allGoalRows = await ws.listGoals();
-  const goalRows = allGoalRows.filter((row) => row.state === 'active' || row.state === 'paused');
-  const closedGoalRows = allGoalRows.filter((row) => row.state === 'done' || row.state === 'dropped');
+  const modeGoalRow = allGoalRows.find((row) => isModeGoal(row) && row.state === 'active')
+    || allGoalRows.find((row) => isModeGoal(row))
+    || null;
+  const goalRows = allGoalRows.filter((row) => (row.state === 'active' || row.state === 'paused') && !isModeGoal(row));
+  const closedGoalRows = allGoalRows.filter((row) => (row.state === 'done' || row.state === 'dropped') && !isModeGoal(row));
   const goals = [];
   for (const row of goalRows) goals.push(await goalWithRollup(ws, row));
   goals.sort(compareGoalOrder);
   const closedGoals = [];
   for (const row of closedGoalRows) closedGoals.push(await goalWithRollup(ws, row));
   closedGoals.sort(compareGoalOrder);
-  const tasks = (await ws.listAllTasksOrdered()).slice().sort(compareTaskOrder);
+  const allTasks = (await ws.listAllTasksOrdered()).slice().sort(compareTaskOrder);
+  const tasks = allTasks.filter((task) => !isSystemTask(task));
+  const pfState = (modeGoalRow || (ctx.workspace && ctx.workspace.pull_forward_mode))
+    ? await loadPullForwardState(ws, ctx)
+    : null;
   const keys = ctx.workspace ? await store.listApiKeys(ctx.workspace.id) : [];
   // Any real goal (including paused/done) means the workspace is past first run.
   // The pre-created Misc goal does not count as the agent having started work.
@@ -1920,6 +2272,9 @@ async function renderPage(ws, url, ctx = {}) {
   const agentsDocUrl = `${docOrigin}/agents.md`;
 
   const banner = heartbeatBanner(hb);
+  const briefLine = pfState && pfState.brief_line
+    ? `<div class="pf-brief" role="status">${esc(pfState.brief_line)}</div>`
+    : '';
 
   const renderGoalCard = (g) => {
     const blockedItems = g.blocked.length
@@ -1964,7 +2319,8 @@ async function renderPage(ws, url, ctx = {}) {
     : '';
   const goalsBlockHtml = isFirstRun
     ? setupHtml
-    : `<h2>Active goals <span class="count">${goals.length}</span></h2>
+    : `${modeGoalRow ? pinnedGoalRowHtml(modeGoalRow, pfState, base) : ''}
+  <h2>Active goals <span class="count">${goals.length}</span></h2>
   ${goalsHtml}
   ${closedGoalsHtml}`;
 
@@ -2006,6 +2362,7 @@ ${ANALYTICS_BODY_HTML}
   <div class="sub">What your agents are working on. They create the goals; you answer the queue.</div>
   ${banner}
   ${flash}
+  ${briefLine}
 
   ${goalsBlockHtml}
 
@@ -2097,7 +2454,7 @@ function fmtDayLabel(day) {
 
 function goalFilterHtml(goals, activeGoalId, pagePath) {
   const all = `<a class="goal-chip${activeGoalId ? '' : ' active'}" href="${esc(pagePath)}">All goals</a>`;
-  const chips = goals.map((g) => {
+  const chips = goals.filter((g) => !isModeGoal(g)).map((g) => {
     const href = `${pagePath}?goal=${encodeURIComponent(g.id)}`;
     return `<a class="goal-chip${activeGoalId === g.id ? ' active' : ''}" href="${esc(href)}">${esc(g.title)}</a>`;
   }).join('');
@@ -2252,7 +2609,7 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
   const goalTitle = new Map(goals.map((g) => [g.id, g.title]));
   const activeGoalId = url.searchParams.get('goal') || null;
   const flash = await flashHtml(ws, url);
-  const rows = await nextWorkRows(ws, activeGoalId);
+  const rows = (await nextWorkRows(ws, activeGoalId)).filter((row) => !isSystemTask(row));
   const pagePath = `${base}/next-work`;
 
   const rowsHtml = rows.length
@@ -2463,7 +2820,88 @@ function contextBlockHtml(goal, ctx, opts = {}) {
     </div>`;
 }
 
+async function renderLockedGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
+  const base = ctx.base || '';
+  const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)) };
+  const state = await loadPullForwardState(ws, ctx);
+  const runs = (state.runs || []).slice(0, 30);
+  const lastRun = state.last_run || runs[0] || null;
+  const flash = await flashHtml(ws, url);
+  const errorBanner = opts.error ? `<div class="banner err" role="alert">${esc(opts.error)}</div>` : '';
+  const outcome = goal.outcome || PF_GOAL_OUTCOME;
+  const nextScan = state.next_scan_at ? fmtHumanTime(state.next_scan_at) : `${PF_SCAN_TIME} UTC`;
+  const standingTask = state.standing_task;
+  const switchHref = `${base}/settings#pull-forward`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
+<title>${esc(goal.title)} — Tenon</title>
+<style>${PAGE_CSS}</style>
+${ANALYTICS_HEAD_HTML}
+</head>
+<body>
+${ANALYTICS_BODY_HTML}
+<main>
+  ${hostedNavHtml(ctx, 'goals')}
+  <a class="back" href="${base}/">← All goals</a>
+  <h1>${lockIconSvg()}${esc(goal.title)}</h1>
+  <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span> · <span class="badge pf-badge">Experimental</span> · <span class="badge pf-locked-badge">${lockIconSvg()}Locked</span></div>
+  ${flash}
+  ${errorBanner}
+
+  <div class="card goal-detail pf-detail">
+    <div class="pf-pinned-line">${esc(pinnedSummary(lastRun))}</div>
+    <div class="meta">Target date: none · Owner: system · State: ${esc(goal.state)}</div>
+    <p class="outcome">${linkify(outcome)}</p>
+    ${goal.status_note ? `<p class="status-note">${linkify(goal.status_note)}</p>` : ''}
+    ${nextStepsHtml(goal)}
+    <div class="pf-next-scan"><strong>Next scan:</strong> ${esc(nextScan)}</div>
+    <div class="meta pf-excluded">Locked by the workspace switch. Excluded from goal totals, on-time rate, and weekly goal counts.</div>
+    <div class="pf-detail-actions"><a class="btn" href="${switchHref}">Open the switch in Settings</a></div>
+  </div>
+
+  ${standingTask ? `<div class="card pf-standing">
+    <div class="row"><span class="title">${lockIconSvg()}${esc(standingTask.title || 'Nightly pull-forward scan')}</span><span class="badge">Locked</span></div>
+    <div class="meta">Runs nightly at ${PF_SCAN_TIME} UTC. The service advances it; it cannot be edited, completed, or dropped here.</div>
+  </div>` : ''}
+
+  <h2>Last run</h2>
+  <div class="card pf-last-run">
+    <div class="pf-pinned-line">${esc(pinnedSummary(lastRun))}</div>
+    ${lastRun ? `<div class="meta">Run <code>${esc(lastRun.run_id || lastRun.id || '—')}</code> · ${esc(runTriggerLabel(lastRun.trigger))} · ${esc(formatRunWhen(lastRun.started_at || lastRun.created_at))} UTC</div>` : '<div class="meta">The nightly scan has not run yet.</div>'}
+  </div>
+
+  <h2>Metrics <span class="meta">last 7 days</span></h2>
+  ${pullForwardMetricsHtml(runs, state)}
+
+  <h2>Run history <span class="count">${runs.length}</span></h2>
+  ${runHistoryHtml(runs)}
+
+  <h2>Moved tasks</h2>
+  ${movedTasksTableHtml(runs)}
+
+  <footer>
+    <a href="${base}/">goals</a>
+    ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
+    ${ctx.hosted ? '' : `<a href="/api/goals/${encodeURIComponent(goal.id)}">goal JSON</a>`}
+    <a href="/health">health</a>
+  </footer>
+</main>
+${CONSENT_BANNER_HTML}
+${attachmentLightboxHtml()}
+${REFRESH_SCRIPT}
+<script src="/assets/tenon-ui.js" defer></script>
+</body>
+</html>`;
+}
+
 async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
+  if (isLockedGoal(goalRow)) return renderLockedGoalPage(ws, goalRow, url, ctx, opts);
   const base = ctx.base || '';
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)) };
   const editValues = opts.editValues || {
@@ -5116,14 +5554,12 @@ ${CONSENT_BANNER_HTML}
 </html>`;
 }
 
-function renderSettingsPage(workspace, ctx, { error = null, values = null } = {}) {
+async function renderSettingsPage(workspace, ctx, { error = null, values = null, pullForward = null, confirm = null, flash = '' } = {}) {
   const v = values || { name: workspace.name, slug: workspace.slug };
   const errBanner = error ? `<div class="banner err">${esc(error)}</div>` : '';
-  return hostedPageShell('Workspace settings', `
-    <h1>Workspace settings</h1>
-    <div class="sub">Workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div>
-    ${errBanner}
-    <div class="card">
+  const pf = pullForward || await loadPullForwardState(store.forWorkspace(workspace.id), ctx);
+  const workspaceForm = ctx.hosted
+    ? `<div class="card">
       <form method="post" action="${ctx.base}/settings" style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
         ${hiddenCsrf(ctx)}
         <label style="display:flex;flex-direction:column;gap:4px">Workspace name
@@ -5135,7 +5571,15 @@ function renderSettingsPage(workspace, ctx, { error = null, values = null } = {}
         <button type="submit" class="btn primary">Save changes</button>
       </form>
       <p class="meta">Changing the slug changes the workspace URL. Existing links to the old slug will stop working.</p>
-    </div>
+    </div>`
+    : `<div class="card"><div class="meta">Local workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div></div>`;
+  return hostedPageShell('Workspace settings', `
+    <h1>Workspace settings</h1>
+    <div class="sub">Workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div>
+    ${errBanner}
+    ${flash}
+    ${workspaceForm}
+    ${renderPullForwardSettingsCard(pf, ctx, confirm)}
   `, ctx, { active: 'settings' });
 }
 
@@ -6071,6 +6515,11 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         sendHtml(res, 404, renderMessagePage('Not found', `No goal with id "${seg[3]}".`, { link: `${base}/`, linkLabel: 'Back' }));
         return;
       }
+      if (isLockedGoal(row)) {
+        const html = await renderGoalPage(ws, row, url, ctx, { error: 'This goal is locked. Pull forward mode is controlled by the workspace switch.' });
+        sendHtml(res, 409, html);
+        return;
+      }
       await handleGoalContextForm(res, form, row, ws, ctx, url, { actor });
       return;
     }
@@ -6149,6 +6598,11 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       sendHtml(res, 404, renderMessagePage('Not found', `No goal with id "${goalTaskGoalId}".`, { link: `${base}/`, linkLabel: 'Back' }));
       return;
     }
+    if (isLockedGoal(row)) {
+      const html = await renderGoalPage(ws, row, url, ctx, { error: 'This goal is locked. Pull forward mode is controlled by the workspace switch.' });
+      sendHtml(res, 409, html);
+      return;
+    }
     try {
       const task = await createTaskFromGoalFormWithFiles(ws, row, form, auth, { files, altTexts });
       uiRedirect(res, `${base}/goals/${encodeURIComponent(row.id)}`, 'task_created', null, task.id);
@@ -6188,6 +6642,14 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
       throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
     }
+    if (seg[3] === 'goals') {
+      const priorityRow = await ws.getGoalRow(seg[4]);
+      if (priorityRow && isLockedGoal(priorityRow)) {
+        const html = await renderGoalPage(ws, priorityRow, url, ctx, { error: 'This goal is locked. Pull forward mode is controlled by the workspace switch.' });
+        sendHtml(res, 409, html);
+        return;
+      }
+    }
     await handlePriorityForm(res, form, seg[3] === 'goals' ? 'goal' : 'task', seg[4], ws, ctx, {
       base,
       actor,
@@ -6207,6 +6669,11 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     const row = await ws.getGoalRow(seg[4]);
     if (!row) {
       sendHtml(res, 404, renderMessagePage('Not found', `No goal with id "${seg[4]}".`, { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (isLockedGoal(row)) {
+      const html = await renderGoalPage(ws, row, url, ctx, { error: 'This goal is locked. Pull forward mode is controlled by the workspace switch.' });
+      sendHtml(res, 409, html);
       return;
     }
     if (seg[5] === 'state') {
@@ -6249,6 +6716,30 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
 
+  // /w/:slug/settings/pull-forward/enable|disable (owner only)
+  if (seg[2] === 'settings' && seg[3] === 'pull-forward' && seg.length === 5
+      && (seg[4] === 'enable' || seg[4] === 'disable')) {
+    if (!isOwner) {
+      sendHtml(res, 403, renderMessagePage('Forbidden', 'Only workspace owners can change workspace settings.', { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    await handlePullForwardToggleForm(res, {
+      ws,
+      workspace,
+      ctx,
+      action: seg[4],
+      form,
+      actor,
+    });
+    return;
+  }
+
   // /w/:slug/settings (owner only)
   if (seg[2] === 'settings' && seg.length === 3) {
     if (!isOwner) {
@@ -6256,7 +6747,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       return;
     }
     if (method === 'GET' || method === 'HEAD') {
-      const html = renderSettingsPage(workspace, ctx);
+      const html = await renderSettingsPage(workspace, ctx, { flash: await flashHtml(ws, url) });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();
@@ -6278,7 +6769,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       norm = normalizeWorkspaceRename({ name: submittedName, slug: submittedSlug });
     } catch (err) {
       if (err instanceof HttpError && err.status === 400) {
-        const html = renderSettingsPage(workspace, ctx, {
+        const html = await renderSettingsPage(workspace, ctx, {
           error: err.message,
           values: { name: String(submittedName ?? ''), slug: String(submittedSlug ?? '') },
         });
@@ -6294,7 +6785,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       });
     } catch (err) {
       if (err instanceof HttpError && err.status === 409 && err.code === 'slug_taken') {
-        sendHtml(res, 409, renderSettingsPage(workspace, ctx, { error: err.message, values: norm }));
+        sendHtml(res, 409, await renderSettingsPage(workspace, ctx, { error: err.message, values: norm }));
         return;
       }
       throw err;
@@ -7455,6 +7946,34 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (seg.length === 1 && seg[0] === 'settings') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = await renderSettingsPage(workspace, { workspace, origin: requestOrigin(req) }, { flash: await flashHtml(ws, url) });
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
+
+    if (seg[0] === 'settings' && seg[1] === 'pull-forward' && seg.length === 3
+        && (seg[2] === 'enable' || seg[2] === 'disable')) {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      await handlePullForwardToggleForm(res, {
+        ws,
+        workspace,
+        ctx: { workspace, origin: requestOrigin(req) },
+        action: seg[2],
+        form,
+        actor: 'owner',
+      });
+      return;
+    }
+
     if (seg.length === 1 && (seg[0] === 'decisions' || seg[0] === 'work-log' || seg[0] === 'next-work')) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
       const html = seg[0] === 'decisions'
@@ -7495,6 +8014,11 @@ const server = http.createServer(async (req, res) => {
         const row = await ws.getGoalRow(seg[1]);
         if (!row) {
           sendHtml(res, 404, renderNotFoundPage(`No goal with id "${seg[1]}".`));
+          return;
+        }
+        if (isLockedGoal(row)) {
+          const html = await renderGoalPage(ws, row, url, {}, { error: 'This goal is locked. Pull forward mode is controlled by the workspace switch.' });
+          sendHtml(res, 409, html);
           return;
         }
         await handleGoalContextForm(res, form, row, ws, {}, url, { actor: 'owner' });
@@ -7544,6 +8068,14 @@ const server = http.createServer(async (req, res) => {
         if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
         checkSameOrigin(req);
         const form = await readFormBody(req);
+        if (seg[1] === 'goals') {
+          const priorityRow = await ws.getGoalRow(seg[2]);
+          if (priorityRow && isLockedGoal(priorityRow)) {
+            const html = await renderGoalPage(ws, priorityRow, url, {}, { error: 'This goal is locked. Pull forward mode is controlled by the workspace switch.' });
+            sendHtml(res, 409, html);
+            return;
+          }
+        }
         await handlePriorityForm(res, form, seg[1] === 'goals' ? 'goal' : 'task', seg[2], ws, {}, {
           base: '',
           actor: 'owner',
@@ -7558,6 +8090,11 @@ const server = http.createServer(async (req, res) => {
         const row = await ws.getGoalRow(seg[2]);
         if (!row) {
           sendHtml(res, 404, renderNotFoundPage(`No goal with id "${seg[2]}".`));
+          return;
+        }
+        if (isLockedGoal(row)) {
+          const html = await renderGoalPage(ws, row, url, {}, { error: 'This goal is locked. Pull forward mode is controlled by the workspace switch.' });
+          sendHtml(res, 409, html);
           return;
         }
         if (seg[3] === 'state') {
