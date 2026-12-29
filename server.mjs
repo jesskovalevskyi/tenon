@@ -68,6 +68,7 @@ import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
   pullForwardRunOut,
   briefLineForRun,
+  activeAgentsFrom,
 } from './lib/pull-forward.mjs';
 import {
   SERVICE_VERSION,
@@ -1258,22 +1259,14 @@ function nextPullForwardScanAt(nowIsoStr = nowIso()) {
 }
 
 function countActiveAgents(tasks = [], hb = null) {
-  const owners = new Set();
-  for (const task of tasks || []) {
-    if (task && task.owner_agent && !TERMINAL_STATES.has(task.state)) {
-      owners.add(String(task.owner_agent));
-    }
-  }
-  const source = hb && hb.last_heartbeat && hb.last_heartbeat.source;
-  if (source) owners.add(String(source));
-  return owners.size;
+  const heartbeats = hb && hb.last_heartbeat ? [hb.last_heartbeat] : [];
+  return activeAgentsFrom({ tasks, heartbeats }).length;
 }
 
 async function loadPullForwardRuns(ws, ctx = {}) {
-  const wid = pullForwardWorkspaceId(ws, ctx);
-  if (typeof store.listPullForwardRuns === 'function') {
+  if (ws && typeof ws.listPullForwardRuns === 'function') {
     try {
-      const rows = await store.listPullForwardRuns(wid, { limit: 30 });
+      const rows = await ws.listPullForwardRuns({ limit: 30 });
       if (Array.isArray(rows)) return rows.slice(0, 30);
     } catch {
       // fall through to whatever the workspace row carries
@@ -1311,10 +1304,22 @@ async function loadPullForwardState(ws, ctx = {}) {
     }
   }
   const runs = await loadPullForwardRuns(ws, ctx);
-  if (typeof store.getPullForwardState === 'function') {
+  if (ws && typeof ws.pullForwardStatus === 'function') {
     try {
-      const raw = await store.getPullForwardState(wid);
-      if (raw && typeof raw === 'object') return normalizePullForwardState(raw, { runs });
+      const raw = await ws.pullForwardStatus();
+      if (raw && typeof raw === 'object') {
+        const state = normalizePullForwardState(raw, { runs });
+        state.last_run = state.last_run || runs[0] || null;
+        if (!state.brief_line && state.last_run) state.brief_line = briefLineForRun(state.last_run);
+        if (typeof ws.pullForwardMetrics === 'function') {
+          try {
+            state.metrics = await ws.pullForwardMetrics({ now: nowIso() });
+          } catch {
+            state.metrics = null;
+          }
+        }
+        return state;
+      }
     } catch {
       // fall through to a derived view
     }
@@ -1338,14 +1343,13 @@ async function loadPullForwardState(ws, ctx = {}) {
 }
 
 async function applyPullForwardToggle(ws, ctx, action, { actor = null, now = nowIso() } = {}) {
-  const wid = pullForwardWorkspaceId(ws, ctx);
   const fn = action === 'enable'
-    ? (store.enablePullForward || store.enablePullForwardMode)
-    : (store.disablePullForward || store.disablePullForwardMode);
+    ? (ws && (ws.enablePullForward || ws.enablePullForwardMode))
+    : (ws && (ws.disablePullForward || ws.disablePullForwardMode));
   if (typeof fn !== 'function') {
     throw new HttpError(503, 'Pull forward mode is not available on this server yet.', undefined, 'pull_forward_unavailable');
   }
-  return fn.call(store, wid, { actor, now });
+  return fn.call(ws, { actor, now });
 }
 
 function renderPullForwardConfirm(ctx, action) {

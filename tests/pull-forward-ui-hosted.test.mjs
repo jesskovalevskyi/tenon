@@ -116,11 +116,6 @@ await ws.createGoal({
   id: 'goal_pf', title: 'Pull forward mode', outcome: 'Unblocked work starts as early as it can, not when it was first scheduled.',
   status_note: null, next_steps: null, context_ref: null, state: 'active', owner_agent: null, target_date: null, actor: 'seed', now,
 });
-store.db.prepare("UPDATE goals SET kind = 'mode', system_key = 'pull_forward', locked = 1 WHERE id = 'goal_pf'").run();
-await ws.createGoal({
-  id: 'goal_other', title: 'Ship launch', outcome: 'Ship the thing',
-  status_note: null, next_steps: null, context_ref: null, state: 'active', owner_agent: 'agent-a', target_date: '2027-01-10', actor: 'seed', now,
-});
 await ws.createTask({
   id: 'tsk_standing',
   fields: {
@@ -132,7 +127,13 @@ await ws.createTask({
   actor: 'system:pull-forward',
   now,
 });
+store.db.prepare("UPDATE goals SET kind = 'mode', system_key = 'pull_forward', locked = 1 WHERE id = 'goal_pf'").run();
 store.db.prepare("UPDATE tasks SET system_key = 'pull_forward_scan', locked = 1 WHERE id = 'tsk_standing'").run();
+store.db.prepare("UPDATE workspaces SET pull_forward_mode = 1 WHERE id = 'ws_pf'").run();
+await ws.createGoal({
+  id: 'goal_other', title: 'Ship launch', outcome: 'Ship the thing',
+  status_note: null, next_steps: null, context_ref: null, state: 'active', owner_agent: 'agent-a', target_date: '2027-01-10', actor: 'seed', now,
+});
 await ws.createTask({
   id: 'tsk_agent',
   fields: {
@@ -177,32 +178,38 @@ const runs = [
 ];
 
 let runsFor = () => runs;
-store.listPullForwardRuns = async (wid, { limit = 30 } = {}) => (wid === 'ws_pf' ? runsFor().slice(0, limit) : []);
+ws.listPullForwardRuns = async ({ limit = 30 } = {}) => runsFor().slice(0, limit);
+ws.pullForwardMetrics = async () => null;
 
 let enableCalls = [];
 let disableCalls = [];
-store.enablePullForward = async (wid, opts) => {
-  enableCalls.push({ wid, ...opts });
-  store.db.prepare('UPDATE workspaces SET pull_forward_mode = 1 WHERE id = ?').run(wid);
-  const at = new Date().toISOString();
-  const existing = store.db.prepare("SELECT id FROM goals WHERE workspace_id = ? AND kind = 'mode'").get(wid);
-  if (!existing) {
-    store.db.prepare(`INSERT INTO goals (
-      id, workspace_id, title, outcome, status_note, next_steps, context_ref, is_misc, state,
-      owner_agent, target_date, created_at, updated_at, kind, system_key, locked
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-      `goal_pf_${wid}`, wid, 'Pull forward mode',
-      'Unblocked work starts as early as it can, not when it was first scheduled.',
-      null, null, null, 0, 'active', null, null, at, at, 'mode', 'pull_forward', 1
-    );
-  }
-  return { enabled: true };
-};
-store.disablePullForward = async (wid, opts) => {
-  disableCalls.push({ wid, ...opts });
-  store.db.prepare('UPDATE workspaces SET pull_forward_mode = 0 WHERE id = ?').run(wid);
-  return { enabled: false };
-};
+function patchToggle(handle, wid) {
+  handle.enablePullForward = async (opts) => {
+    enableCalls.push({ wid, ...opts });
+    store.db.prepare('UPDATE workspaces SET pull_forward_mode = 1 WHERE id = ?').run(wid);
+    const at = new Date().toISOString();
+    const existing = store.db.prepare("SELECT id FROM goals WHERE workspace_id = ? AND kind = 'mode'").get(wid);
+    if (!existing) {
+      store.db.prepare(`INSERT INTO goals (
+        id, workspace_id, title, outcome, status_note, next_steps, context_ref, is_misc, state,
+        owner_agent, target_date, created_at, updated_at, kind, system_key, locked
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+        `goal_pf_${wid}`, wid, 'Pull forward mode',
+        'Unblocked work starts as early as it can, not when it was first scheduled.',
+        null, null, null, 0, 'active', null, null, at, at, 'mode', 'pull_forward', 1
+      );
+    }
+    return { enabled: true };
+  };
+  handle.disablePullForward = async (opts) => {
+    disableCalls.push({ wid, ...opts });
+    store.db.prepare('UPDATE workspaces SET pull_forward_mode = 0 WHERE id = ?').run(wid);
+    return { enabled: false };
+  };
+  handle.pullForwardMetrics = async () => null;
+}
+patchToggle(ws, 'ws_pf');
+patchToggle(wsOff, 'ws_pf_off');
 
 const aliceCookie = await login('alice@example.com', { sub: 'sub_alice', name: 'Alice' });
 const erinCookie = await login('erin@example.com', { sub: 'sub_erin', name: 'Erin' });
@@ -339,13 +346,19 @@ test('goals list: pinned mode goal, lock icon, Experimental badge, line, exclude
   assert.ok(page.text.indexOf('pf-pinned') < page.text.indexOf('<h2>Active goals'), 'pinned row must be above Active goals');
   assert.match(page.text, /<summary>All tasks <span class="count">1<\/span><\/summary>/);
   assert.doesNotMatch(page.text, /Nightly pull-forward scan<\/span>/, 'standing task must not appear in All tasks');
-  assert.doesNotMatch(page.text, /class="pf-brief"/);
+  assert.match(page.text, /class="pf-brief" role="status">Pull forward: started 1 task early \(Draft spec\)\.</);
 });
 
 test('morning brief line appears only when the service supplies one', async () => {
-  store.db.prepare("UPDATE workspaces SET pull_forward_brief_line = ? WHERE id = 'ws_pf'").run('Pull forward: started 2 tasks early (Draft spec, Review copy).');
+  runsFor = () => [];
+  try {
+    const none = await req('GET', '/w/pf/', { cookie: aliceCookie });
+    assert.doesNotMatch(none.text, /class="pf-brief"/);
+  } finally {
+    runsFor = () => runs;
+  }
   const page = await req('GET', '/w/pf/', { cookie: aliceCookie });
-  assert.match(page.text, /class="pf-brief" role="status">Pull forward: started 2 tasks early \(Draft spec, Review copy\)\.</);
+  assert.match(page.text, /class="pf-brief" role="status">Pull forward: started 1 task early \(Draft spec\)\.</);
 });
 
 test('goal pickers on Work log and Next work exclude the mode goal', async () => {

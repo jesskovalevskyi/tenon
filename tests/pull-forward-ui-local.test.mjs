@@ -74,11 +74,13 @@ const runs = [
 ];
 
 let runsFor = () => [];
-store.listPullForwardRuns = async (wid, { limit = 30 } = {}) => (wid === workspace.id ? runsFor().slice(0, limit) : []);
+ws.listPullForwardRuns = async ({ limit = 30 } = {}) => runsFor().slice(0, limit);
+ws.pullForwardMetrics = async () => null;
 
 let enableCalls = [];
 let disableCalls = [];
-store.enablePullForward = async (wid, opts) => {
+const wid = workspace.id;
+ws.enablePullForward = async (opts) => {
   enableCalls.push({ wid, ...opts });
   store.db.prepare('UPDATE workspaces SET pull_forward_mode = 1 WHERE id = ?').run(wid);
   const at = new Date().toISOString();
@@ -95,7 +97,7 @@ store.enablePullForward = async (wid, opts) => {
   }
   return { enabled: true };
 };
-store.disablePullForward = async (wid, opts) => {
+ws.disablePullForward = async (opts) => {
   disableCalls.push({ wid, ...opts });
   store.db.prepare('UPDATE workspaces SET pull_forward_mode = 0 WHERE id = ?').run(wid);
   return { enabled: false };
