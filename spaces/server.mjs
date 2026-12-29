@@ -90,6 +90,12 @@ import {
 } from '../spaces/ui.mjs';
 import { createSqliteSpacesStore } from '../lib/spaces-store-sqlite.mjs';
 import { createFirestoreSpacesStore } from '../lib/spaces-store-firestore.mjs';
+import {
+  buildAnalytics,
+  injectAnalytics,
+  analyticsCspAdditions,
+  CONSENT_JS,
+} from '../lib/analytics.mjs';
 
 const PORT = Number(process.env.PORT || 18820);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -119,6 +125,7 @@ const ALLOWED_EMAILS = process.env.SPACES_ALLOWED_EMAILS
   ? new Set(String(process.env.SPACES_ALLOWED_EMAILS).split(',').map((e) => e.trim().toLowerCase()).filter(Boolean))
   : null;
 const TRUST_PROXY = STORE_KIND === 'firestore';
+const ANALYTICS = buildAnalytics(process.env, { privacyUrl: 'https://tenon.page/privacy' });
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_TOUCH_MS = 60 * 60 * 1000;
@@ -153,12 +160,14 @@ const EXPORT_LIMIT_MAX = Number(process.env.SPACES_EXPORT_LIMIT || 10);
 
 // --- Small HTTP helpers -----------------------------------------------------
 
+const CSP_ADD = analyticsCspAdditions(ANALYTICS);
 const CONTENT_SECURITY_POLICY = [
   "default-src 'none'",
   "style-src 'unsafe-inline'",
-  "img-src 'self' data:",
-  `script-src 'sha256-${SPACES_UI_SCRIPT_SHA256}'`,
-  "connect-src 'self'",
+  `img-src 'self' data:${CSP_ADD.img}`,
+  `script-src ${ANALYTICS.enabled ? "'self' " : ''}'sha256-${SPACES_UI_SCRIPT_SHA256}'${CSP_ADD.script}`,
+  `connect-src 'self'${CSP_ADD.connect}`,
+  ...(CSP_ADD.frame ? [`frame-src${CSP_ADD.frame}`] : []),
   "form-action 'self'",
   "base-uri 'none'",
   "frame-ancestors 'none'",
@@ -183,12 +192,13 @@ function sendJson(res, status, payload) {
 }
 
 function sendHtml(res, status, html) {
+  const body = injectAnalytics(html, ANALYTICS);
   res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
-    'content-length': Buffer.byteLength(html),
+    'content-length': Buffer.byteLength(body),
   });
-  res.end(html);
+  res.end(body);
 }
 
 function sendRedirect(res, location, status = 303) {
@@ -3299,6 +3309,18 @@ const server = http.createServer(async (req, res) => {
       throw new HttpError(400, 'Invalid URL encoding');
     }
     const method = req.method || 'GET';
+
+    // Public consent banner script: same-origin, no auth, available on every surface.
+    if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'consent.js') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      res.writeHead(200, {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': Buffer.byteLength(CONSENT_JS),
+      });
+      res.end(method === 'HEAD' ? undefined : CONSENT_JS);
+      return;
+    }
 
     if (seg.length === 1 && loadedAssets.has(seg[0])) {
       serveAsset(req, res, seg[0]);

@@ -301,6 +301,13 @@ export const SPACES_CSS = `
     .purge-step .btn { width: 100%; }
     .purge-form { padding: 10px; }
   }
+.consent-banner { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; background: #fff; border-top: 1px solid #d1d5db; box-shadow: 0 -2px 8px rgba(0,0,0,.08); font-size: .85rem; }
+.consent-banner[hidden] { display: none; }
+.consent-banner p { margin: 0; flex: 1 1 260px; }
+.consent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.consent-banner .btn { background: #fff; border: 1px solid #D1D5DB; color: #0F172A; font-weight: 600; min-height: 44px; }
+.consent-banner .btn:hover { background: #F9FAFB; }
+.consent-banner a { display: inline-flex; align-items: center; min-height: 44px; }
 `;
 
 export const PAGE_CSS = SPACES_CSS;

@@ -626,7 +626,7 @@ const PAGE_CSS = `
   .site-tabs a[aria-current="page"] { color: #0F172A; background: #fff; border-bottom-color: #F5A524; }
   .header-actions { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-wrap: wrap; }
   .overflow-menu { position: relative; margin: 0; }
-  .overflow-toggle { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 7px 12px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #0F172A; font-size: .88rem; font-weight: 600; }
+  .overflow-toggle, .product-toggle { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 7px 12px; min-height: 44px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #0F172A; font-size: .88rem; font-weight: 600; }
   .overflow-toggle::-webkit-details-marker { display: none; }
   .overflow-toggle::after { content: "▾"; font-size: .75rem; color: #475569; }
   .overflow-menu[open] .overflow-toggle::after { content: "▴"; }
@@ -634,7 +634,6 @@ const PAGE_CSS = `
   .overflow-panel a, .overflow-panel .menu-user, .overflow-panel .menu-workspace { display: block; padding: 8px 10px; border-radius: 8px; color: #0F172A; font-size: .88rem; text-decoration: none; }
   .overflow-panel a:hover { background: #f1f5f9; }
   .product-menu { position: relative; margin: 0; }
-  .product-toggle { list-style: none; cursor: pointer; display: inline-flex; align-items: center; gap: 6px; margin: 0; padding: 7px 12px; min-height: 44px; border: 1px solid #d1d5db; border-radius: 8px; background: #fff; color: #0F172A; font-size: .88rem; font-weight: 600; }
   .product-toggle::-webkit-details-marker { display: none; }
   .product-toggle::after { content: "▾"; font-size: .75rem; color: #475569; }
   .product-menu[open] .product-toggle::after { content: "▴"; }
@@ -1180,7 +1179,7 @@ function productSwitcherHtml(hosted = false) {
   return `<details class="product-menu">
     <summary class="product-toggle">Products</summary>
     <div class="product-panel">
-      <a href="${TENON_URL}" aria-current="page">Tenon</a>
+      <a href="https://${TASKS_HOST}" aria-current="page">Tasks</a>
       <a href="${CONTEXT4_URL}">Context4</a>
       <a href="${CREW_URL}">Tenon Crew</a>
     </div>
