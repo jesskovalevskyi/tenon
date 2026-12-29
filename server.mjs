@@ -96,6 +96,13 @@ import {
   optionalNumber,
   optionalDate,
   optionalPriority,
+  parseGoalKind,
+  requiredGoalCondition,
+  requiredCadenceDays,
+  parseCheckResult,
+  parseCheckEvidence,
+  parseCheckNote,
+  parseCheckCheckedAt,
   priorityOf,
   optionalParentId,
   nonNegativeInt,
@@ -3365,14 +3372,51 @@ async function handleCreateGoal(ws, body) {
     throw new HttpError(400, `state must be one of: ${GOAL_STATES.join(', ')}`);
   }
   const ownerAgent = optionalString(body, 'owner_agent', 300);
-  const targetDate = optionalDate(body, 'target_date');
+  if (body.last_checked_at !== undefined || body.last_result !== undefined
+      || body.last_check_note !== undefined) {
+    throw new HttpError(
+      400,
+      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      undefined,
+      'check_fields_read_only',
+    );
+  }
+  const kind = parseGoalKind(body);
+  let targetDate;
+  let condition = null;
+  let cadenceDays = null;
+  if (kind === 'standing') {
+    if (body.target_date !== undefined && body.target_date !== null && body.target_date !== '') {
+      throw new HttpError(
+        400,
+        'target_date is not allowed for standing goals',
+        undefined,
+        'target_date_forbidden_for_standing',
+      );
+    }
+    condition = requiredGoalCondition(body);
+    cadenceDays = requiredCadenceDays(body);
+    targetDate = null;
+  } else {
+    if ((body.condition !== undefined && body.condition !== null && body.condition !== '')
+        || (body.cadence_days !== undefined && body.cadence_days !== null && body.cadence_days !== '')) {
+      throw new HttpError(
+        400,
+        'condition and cadence_days are only allowed for standing goals',
+        undefined,
+        'standing_fields_forbidden_for_dated',
+      );
+    }
+    targetDate = optionalDate(body, 'target_date');
+  }
   const priority = optionalPriority(body) ?? DEFAULT_PRIORITY;
   const id = newId('goal');
   const now = nowIso();
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
   const row = await ws.createGoal({
     id, title, outcome, status_note: statusNote, next_steps: nextSteps, context_ref: contextRef, state,
-    owner_agent: ownerAgent, target_date: targetDate, priority, actor, now,
+    owner_agent: ownerAgent, target_date: targetDate, kind, condition, cadence_days: cadenceDays,
+    priority, actor, now,
   });
   return { goal: await goalWithRollup(ws, row) };
 }
@@ -3400,6 +3444,22 @@ async function handlePatchGoal(ws, id, body) {
   }
   const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
+  const kind = row.kind || 'dated';
+  if (body.kind !== undefined) {
+    const nextKind = parseGoalKind(body);
+    if (nextKind !== kind) {
+      throw new HttpError(400, 'kind cannot be changed', undefined, 'kind_immutable');
+    }
+  }
+  if (body.last_checked_at !== undefined || body.last_result !== undefined
+      || body.last_check_note !== undefined) {
+    throw new HttpError(
+      400,
+      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      undefined,
+      'check_fields_read_only',
+    );
+  }
   const set = {};
   if (body.title !== undefined) set.title = requiredString(body, 'title', 300);
   if (body.outcome !== undefined) set.outcome = requiredString(body, 'outcome', 4000);
@@ -3407,7 +3467,29 @@ async function handlePatchGoal(ws, id, body) {
   if (body.next_steps !== undefined) set.next_steps = optionalNextSteps(body, 'next_steps', 240);
   if (body.context_ref !== undefined) set.context_ref = optionalContextRef(body, 'context_ref');
   if (body.owner_agent !== undefined) set.owner_agent = optionalString(body, 'owner_agent', 300);
-  if (body.target_date !== undefined) set.target_date = optionalDate(body, 'target_date');
+  if (kind === 'standing') {
+    if (body.target_date !== undefined && body.target_date !== null && body.target_date !== '') {
+      throw new HttpError(
+        400,
+        'target_date is not allowed for standing goals',
+        undefined,
+        'target_date_forbidden_for_standing',
+      );
+    }
+    if (body.condition !== undefined) set.condition = requiredGoalCondition(body);
+    if (body.cadence_days !== undefined) set.cadence_days = requiredCadenceDays(body);
+  } else {
+    if ((body.condition !== undefined && body.condition !== null && body.condition !== '')
+        || (body.cadence_days !== undefined && body.cadence_days !== null && body.cadence_days !== '')) {
+      throw new HttpError(
+        400,
+        'condition and cadence_days are only allowed for standing goals',
+        undefined,
+        'standing_fields_forbidden_for_dated',
+      );
+    }
+    if (body.target_date !== undefined) set.target_date = optionalDate(body, 'target_date');
+  }
   if (body.priority !== undefined) set.priority = optionalPriority(body);
   if (body.state !== undefined) {
     if (!GOAL_STATES.includes(body.state)) {
@@ -3425,6 +3507,29 @@ async function handlePatchGoal(ws, id, body) {
     : null;
   const updated = await ws.patchGoal(id, { set, stateChange, actor, now });
   return { goal: await goalWithRollup(ws, updated) };
+}
+
+async function handleCheckGoal(ws, id, body) {
+  const row = await ws.getGoalRow(id);
+  if (!row) throw new HttpError(404, 'Goal not found');
+  if ((row.kind || 'dated') !== 'standing') {
+    throw new HttpError(
+      400,
+      'Checks are only supported for standing goals',
+      undefined,
+      'not_standing_goal',
+    );
+  }
+  const result = parseCheckResult(body);
+  const evidence = parseCheckEvidence(body?.evidence);
+  const note = parseCheckNote(body);
+  const now = nowIso();
+  const checkedAt = parseCheckCheckedAt(body, now);
+  const actor = optionalString(body, 'actor') || 'api';
+  const { goalRow, checkRow } = await ws.recordGoalCheck({
+    goalId: id, result, note, evidence, checkedAt, actor, now,
+  });
+  return { goal: await goalWithRollup(ws, goalRow), check: goalEventOut(checkRow) };
 }
 
 async function handleListTasks(ws, url) {
@@ -6752,6 +6857,10 @@ function mcpToolHandlers(ws, actorOverride) {
       const { id, ...rest } = args;
       return handlePatchGoal(ws, id, mcpApiBody(rest, actorOverride));
     },
+    check_goal: (args) => {
+      const { id, ...rest } = args;
+      return handleCheckGoal(ws, id, mcpApiBody(rest, actorOverride));
+    },
     list_tasks: (args) => handleListTasks(ws, mcpQueryUrl({
       state: args.state,
       project: args.project,
@@ -6872,6 +6981,12 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
         return;
       }
       throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 4 && seg[3] === 'check') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 201, await handleCheckGoal(ws, seg[2], body));
+      return;
     }
   }
 
