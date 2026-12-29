@@ -59,6 +59,7 @@ import {
   buildPublicOrg,
   redactRecord,
   assertPublicPayloadClean,
+  assertPublicCrewPayloadClean,
   validatePublicSlug,
   publicOrgUrl,
   processPublicMcp,
@@ -4809,8 +4810,8 @@ async function handleOrgPublicExport(req, res, method) {
     employees: data.employees,
     edges: data.reporting_edges,
     now: nowIso(),
-  }));
-  assertPublicPayloadClean(envelope);
+  }), null, { keepPlaceholderEmail: true });
+  assertPublicCrewPayloadClean(envelope);
   sendJson(res, 200, envelope);
 }
 

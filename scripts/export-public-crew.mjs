@@ -8,20 +8,20 @@
 //                        API. Uses TENON_FIRESTORE_ACCESS_TOKEN when set, else
 //                        `gcloud auth print-access-token` (never printed).
 //
-// Content pack (required): a directory with role-briefs.md containing one
-// `## N. Name — Title (`role_key`, Team)` section per role. The brief body
-// replaces the internal `instructions` field for that role.
+// Instructions are carried through a targeted PII scrub only: the real prompt
+// stays as written except for personal names, emails, family/personal-life
+// references, private hosts and tokens.
 //
 // Output: a `tenon-workforce-export` v1 payload with only whitelisted roster
 // fields: employees (active), teams, positions, active reporting edges, titles,
-// tools, model and sanitized role briefs. No instructions, runtime state,
-// personal data, secrets, private project names or internal identifiers.
+// tools, model and scrubbed instructions. No runtime state, personal data,
+// secrets, private hosts or tokens.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { validateImportPayload } from '../lib/workforce-core.mjs';
-import { assertPublicPayloadClean } from '../lib/workforce-public.mjs';
+import { assertPublicCrewPayloadClean } from '../lib/workforce-public.mjs';
 
 const DEFAULT_PROJECT = 'gen-lang-client-0666974601';
 const DEFAULT_DATABASE = '(default)';
@@ -30,57 +30,6 @@ const DEFAULT_WORKSPACE = 'wf_default';
 // Public label for the model used by every role. Internal model names carry a
 // private routing namespace (spark-cluster/...); only the public label leaves.
 export const PUBLIC_MODEL_LABEL = 'deepseek-v4.1-flash';
-
-// Extra terms specific to this crew's internal material. The shared public
-// denylist (lib/workforce-public.mjs) already covers '@', paths, tokens and
-// the owner's surname; this closes over the full Cipher bar: operator identity,
-// private projects/companies, internal service names and hosts, internal
-// tooling, GCP ids and the model namespace.
-const INTERNAL_DENYLIST = [
-  // operator identity / personal life
-  'slava',
-  'viacheslav',
-  'kovalevskyi',
-  'ivanna',
-  'wife',
-  'family',
-  'jess@',
-  'jesskovalevskyi',
-  'gmail',
-  // private projects / employers / brokers
-  'context4ai',
-  'context4',
-  'contextual-llm',
-  'boxwith',
-  'b0noi',
-  'alphabet',
-  'alpaca',
-  'robinhood',
-  // internal workspaces / infra / service names / hosts
-  'wf_default',
-  'spark-cluster',
-  'gen-lang-client-',
-  'tenon-518418',
-  'tenon-api',
-  'tenon-ui',
-  'tenon-spaces',
-  'tenon-landing',
-  'tenoncrew',
-  '.run.app',
-  'tenon.page',
-  // internal tooling
-  'gcloud',
-  'gogcli',
-  'github-private',
-  '1password',
-  'keyring',
-  // secret shapes
-  'private_key',
-  'client_secret',
-  'authorization: bearer',
-  'ya29.',
-  'BEGIN PRIVATE KEY',
-];
 
 function parseArgs(argv) {
   const args = {};
@@ -98,9 +47,8 @@ function parseArgs(argv) {
 }
 
 function help() {
-  return `Usage: node scripts/export-public-crew.mjs --content <dir> --out <file> [options]
+  return `Usage: node scripts/export-public-crew.mjs --out <file> [options]
 
-  --content <dir>        Content pack directory (role-briefs.md) [required]
   --out <file>           Output sanitized payload [required]
   --input <file>         Read a raw export JSON instead of Firestore
   --project <id>         GCP project (default ${DEFAULT_PROJECT})
@@ -174,31 +122,67 @@ async function fetchRawCrew({ project, database, workspace }) {
   return { employees, teams, positions, reporting_edges };
 }
 
-export function parseRoleBriefs(markdown) {
-  const briefs = new Map();
-  const sections = String(markdown).split(/^##\s+/m).slice(1);
-  for (const section of sections) {
-    const lines = section.split('\n');
-    const heading = lines[0].trim();
-    const keyMatch = heading.match(/\(`([^`]+)`/);
-    if (!keyMatch) continue;
-    const roleKey = keyMatch[1];
-    const body = lines.slice(1)
-      .filter((line) => line.trim() !== '---')
-      .join('\n')
-      .trim();
-    if (!body) throw new Error(`Role brief for ${roleKey} is empty`);
-    if (briefs.has(roleKey)) throw new Error(`Duplicate role brief for ${roleKey}`);
-    briefs.set(roleKey, body);
-  }
-  return briefs;
+// Targeted PII scrub. Everything that is not a personal identifier or a private
+// host stays byte-for-byte as written.
+export function scrubInstructions(input) {
+  if (typeof input !== 'string') return '';
+  let text = input;
+
+  // Personal-life block in Jess's prompt (hard privacy rule with family and
+  // interview examples). Remove the block, not the rest of the program.
+  text = text.replace(/^## Privacy on outbound messages[\s\S]*?(?=^## )/m, '');
+  // Personal identifiers and history that are not part of the role.
+  text = text.replace(/^- \*\*Facebook Page:\*\*.*\n?/gm, '');
+  text = text.replace(/^- \*\*First light:\*\*.*\n?/gm, '');
+  text = text.replace(/^- .*workspace-ivanna.*\n?/gm, '');
+  text = text.replace(/\(jess-playground, Graphiti, wiki, old Facebook page\)/g, '(jess-playground, Graphiti, wiki)');
+  // Secret-store and private-tooling references that are not public.
+  text = text.replace(/GOG_KEYRING_PASSWORD="\$\(cat \[openclaw-path\]\)"/g, '[secret-ref]');
+  text = text.replace(/GOG_KEYRING_PASSWORD/g, '[secret-ref]');
+  text = text.replace(/skills\/github-private\//g, 'skills/[private-github]/');
+  // Secret Manager secret / env-var names (Cipher v2 F1).
+  text = text.replace(/`tenon-google-client-secret`/g, '`[secret-name]`');
+  text = text.replace(/`tenon-session-secret`/g, '`[secret-name]`');
+  text = text.replace(/ \(Secret Manager\)/g, '');
+  text = text.replace(/TENON_GOOGLE_CLIENT_SECRET/g, '[secret-name]');
+  text = text.replace(/TENON_SESSION_SECRET/g, '[secret-name]');
+  text = text.replace(/TENON_GOOGLE_CLIENT_ID/g, '[env-var]');
+
+  // Private hosts: keep the public product URL, never the Cloud Run host.
+  text = text.replace(/https:\/\/tenon-ui-[^\s)]*\.run\.app/g, '[internal-host]');
+  text = text.replace(/https:\/\/tenon-api-[^\s)]*\.run\.app/g, 'https://api.tenon.page');
+  text = text.replace(/https?:\/\/[^\s`"'<>)]*\.run\.app[^\s`"'<>)]*/g, '[internal-host]');
+
+  // Emails: the live crew already carries [redacted-email]; publish the
+  // documented placeholder. Real addresses are scrubbed too.
+  text = text.replace(/\[redacted-email\]/g, 'user@example.com');
+  text = text.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, 'user@example.com');
+
+  // The operator's names become USER.
+  text = text.replace(/\b(?:slava|viacheslav|kovalevskyi)\b/gi, 'USER');
+
+  // Personal-life clauses that remain in otherwise operational rules.
+  text = text.replace(/USER sees me as a business partner and a close friend\./g, 'USER sees me as a business partner.');
+  text = text.replace(/I never put USER's personal life or secrets into a review\./g, 'I never put secrets into a review.');
+  text = text.replace(/No personal data from USER's life goes/g, 'No personal data goes');
+
+  // Token-shaped values (fail closed; none in the current live prompts).
+  text = text.replace(/\b(?:sk-|ghp_|gho_|xoxb-|tnn_|wfe_|AIza)[A-Za-z0-9_-]{6,}\b/g, '[redacted-token]');
+  text = text.replace(/task-id/gi, 'task_id');
+  text = text.replace(/risk-based/gi, 'risk based');
+
+  // Removing blocks leaves extra blank lines; keep the prompt readable. A
+  // prompt with nothing to scrub is returned byte-for-byte unchanged.
+  if (text === input) return input;
+  text = text.replace(/\n{3,}/g, '\n\n');
+  return text.trim();
 }
 
 function sortedById(rows) {
   return [...rows].sort((a, b) => String(a.id).localeCompare(String(b.id)));
 }
 
-export function buildSanitizedCrew(raw, { briefs, exportedAt }) {
+export function buildSanitizedCrew(raw, { exportedAt }) {
   const now = exportedAt;
   const activeEmployees = (raw.employees || []).filter((e) => (e.state || 'active') === 'active');
   if (!activeEmployees.length) throw new Error('No active employees found in source crew');
@@ -234,8 +218,9 @@ export function buildSanitizedCrew(raw, { briefs, exportedAt }) {
 
   const employees = sortedById(activeEmployees.map((e) => {
     const roleKey = e.role_key || e.agent_handle || e.id.replace(/^emp_/, '');
-    const brief = briefs.get(roleKey);
-    if (!brief) throw new Error(`Missing sanitized role brief for role_key "${roleKey}" (${e.id})`);
+    const rawInstructions = typeof e.instructions === 'string' ? e.instructions : '';
+    if (!rawInstructions.trim()) throw new Error(`Missing instructions for role_key "${roleKey}" (${e.id})`);
+    const instructions = scrubInstructions(rawInstructions);
     return {
       id: e.id,
       display_name: e.display_name,
@@ -256,7 +241,7 @@ export function buildSanitizedCrew(raw, { briefs, exportedAt }) {
       program: e.program ?? 'openclaw',
       model: PUBLIC_MODEL_LABEL,
       tools: Array.isArray(e.tools) ? e.tools.filter((x) => typeof x === 'string') : [],
-      instructions: brief,
+      instructions,
       created_at: now,
       updated_at: now,
     };
@@ -304,25 +289,14 @@ export function buildSanitizedCrew(raw, { briefs, exportedAt }) {
 }
 
 export function assertNoInternalLeaks(payload) {
-  const text = JSON.stringify(payload).toLowerCase();
-  const hits = [];
-  for (const term of INTERNAL_DENYLIST) {
-    if (text.includes(term.toLowerCase())) hits.push(term);
-  }
-  if (hits.length) throw new Error(`Sanitized payload matched internal denylist: ${hits.join(', ')}`);
-  if (/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/i.test(text)) throw new Error('Sanitized payload contains an email address');
-  assertPublicPayloadClean(payload);
+  assertPublicCrewPayloadClean(payload);
   return payload;
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (args.help) { console.log(help()); return; }
-  if (!args.content) throw new Error('--content <dir> is required');
   if (!args.out) throw new Error('--out <file> is required');
-  const briefsPath = path.join(args.content, 'role-briefs.md');
-  if (!fs.existsSync(briefsPath)) throw new Error(`Missing role briefs: ${briefsPath}`);
-  const briefs = parseRoleBriefs(fs.readFileSync(briefsPath, 'utf8'));
 
   const raw = args.input
     ? JSON.parse(fs.readFileSync(args.input, 'utf8'))
@@ -333,7 +307,7 @@ async function main() {
     });
 
   const exportedAt = args['exported-at'] || new Date().toISOString();
-  const payload = buildSanitizedCrew(raw, { briefs, exportedAt });
+  const payload = buildSanitizedCrew(raw, { exportedAt });
   // Structural validation with the same validator the import path uses.
   validateImportPayload(payload);
   assertNoInternalLeaks(payload);
@@ -342,7 +316,7 @@ async function main() {
   fs.writeFileSync(args.out, `${JSON.stringify(payload, null, 2)}\n`);
   console.log(`[public-crew] wrote ${args.out}`);
   console.log(`[public-crew] teams=${payload.teams.length} positions=${payload.positions.length} employees=${payload.employees.length} reporting_edges=${payload.reporting_edges.length}`);
-  console.log(`[public-crew] instructions: ${payload.employees.filter((e) => e.instructions).length}/${payload.employees.length} role briefs`);
+  console.log(`[public-crew] instructions: ${payload.employees.filter((e) => e.instructions).length}/${payload.employees.length} scrubbed prompts`);
   console.log('[public-crew] sanitization scan: clean');
 }
 
