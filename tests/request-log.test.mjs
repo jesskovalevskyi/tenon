@@ -141,5 +141,44 @@ test('defaultErrorCode maps common statuses to stable strings', () => {
   assert.equal(defaultErrorCode(415), 'unsupported_media_type');
   assert.equal(defaultErrorCode(500), 'internal_error');
   assert.equal(defaultErrorCode(503), 'service_unavailable');
-  assert.equal(defaultErrorCode(418), 'request_failed');
+  assert.equal(defaultErrorCode(418), 'http_418');
+});
+
+test('token-bearing path segments are redacted to :token', () => {
+  const cap = captureConsole();
+  try {
+    for (const [url, expected] of [
+      ['/invite/supersecrettoken?x=1', '/invite/:token'],
+      ['/invites/supersecrettoken/accept', '/invites/:token/accept'],
+      ['/api/keys/key_secret_123/rotate', '/api/keys/:token/rotate'],
+      ['/w/acme/settings/keys/key_secret_123/revoke', '/w/acme/settings/keys/:token/revoke'],
+    ]) {
+      const req = { url, method: 'GET' };
+      const res = mockRes();
+      startRequestLog(req, res, { requestId: 'req_redact' });
+      res.statusCode = 404;
+      res.emit('finish');
+      const line = JSON.parse(cap.logs.at(-1));
+      assert.equal(line.path, expected, url);
+      assert.ok(!JSON.stringify(line).includes('supersecret'), 'no invite token');
+      assert.ok(!JSON.stringify(line).includes('key_secret'), 'no key token');
+    }
+  } finally {
+    cap.restore();
+  }
+});
+
+test('emit() never throws even if logging fails', () => {
+  const origLog = console.log;
+  console.log = () => { throw new Error('log sink failed'); };
+  try {
+    const req = { url: '/boom', method: 'GET' };
+    const res = mockRes();
+    startRequestLog(req, res, { requestId: 'req_boom' });
+    res.statusCode = 400;
+    assert.doesNotThrow(() => res.emit('finish'));
+    assert.doesNotThrow(() => res.emit('close'));
+  } finally {
+    console.log = origLog;
+  }
 });

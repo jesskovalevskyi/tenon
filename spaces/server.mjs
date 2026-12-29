@@ -2208,6 +2208,7 @@ async function handleNew(req, res, url, auth) {
     });
   } catch (err) {
     if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       sendHtml(res, err.status, renderCreateWorkspacePage({
         ctx: pageCtx(auth),
         values,
@@ -2533,6 +2534,7 @@ async function handlePublicImport(req, res, url, seg, auth) {
       errorCode: err.code || null,
       status: err.status,
     });
+    setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
     sendHtml(res, err.status, html);
   }
 }
@@ -2690,6 +2692,7 @@ async function handleWorkspaceLifecycle(req, res, url, seg, auth) {
       throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
     }
     if (isArchivedWorkspace(workspace)) {
+      setRequestErrorCode(res, 'workspace_archived');
       sendHtml(res, 409, renderSettingsPage({
         ctx: pageCtx(auth),
         workspace: workspaceWithRole,
@@ -2817,6 +2820,7 @@ async function handleSettings(req, res, url, seg, auth) {
       throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
     }
     if (isArchivedWorkspace(workspace)) {
+    setRequestErrorCode(res, 'workspace_archived');
     sendHtml(res, 409, renderSettingsPage({
       ctx: pageCtx(auth),
       workspace: workspaceWithRole,
@@ -2843,6 +2847,7 @@ async function handleSettings(req, res, url, seg, auth) {
     });
   } catch (err) {
     if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       sendHtml(res, err.status, renderSettingsPage({
         ctx: pageCtx(auth),
         workspace: workspaceWithRole,
@@ -2988,6 +2993,7 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
         errorCode: 'workspace_archived',
         status: 409,
       });
+      setRequestErrorCode(res, 'workspace_archived');
       sendHtml(res, 409, html);
       return;
     }
@@ -3030,6 +3036,7 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
       errorCode: 'workspace_archived',
       status: 409,
     });
+    setRequestErrorCode(res, 'workspace_archived');
     sendHtml(res, 409, html);
     return;
   }
@@ -3127,6 +3134,7 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
         status: err.status,
         ...extra,
       });
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       sendHtml(res, err.status, html);
       return;
     }
@@ -3209,6 +3217,7 @@ async function handleMembers(req, res, url, seg, auth) {
       errorCode: 'workspace_archived',
       status: 409,
     });
+    setRequestErrorCode(res, 'workspace_archived');
     sendHtml(res, 409, html);
     return;
   }
@@ -3238,6 +3247,7 @@ async function handleMembers(req, res, url, seg, auth) {
         errorCode: err.code || null,
         status: err.status,
       });
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       sendHtml(res, err.status, html);
       return true;
     }

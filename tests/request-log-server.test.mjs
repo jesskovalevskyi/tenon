@@ -94,6 +94,7 @@ test('4xx form POST emits one WARNING line with required fields and no PII', asy
     assert.equal(line.status, 400);
     assert.equal(line.error_code, 'form_invalid');
     assert.match(line.request_id, /^req_[a-z0-9]+$/);
+    assert.equal(line.request_id, res.headers.get('x-request-id'));
     assert.equal(line.workspace, 'default');
     assert.equal(typeof line.duration_ms, 'number');
 
@@ -118,5 +119,53 @@ test('2xx request emits no line', async () => {
     assert.equal(cap.lines.length, 0);
   } finally {
     cap.restore();
+  }
+});
+
+test('landing 404 returns x-request-id matching the logged request_id', async () => {
+  const { createLandingServer } = await import('../landing/server.mjs');
+  const { server: landing } = createLandingServer({
+    PORT: '0', HOST: '127.0.0.1', TENON_GTM_ID: '', TENON_GA_ID: '',
+    SITE_URL: 'http://127.0.0.1',
+  });
+  await new Promise((resolve) => landing.listen(0, '127.0.0.1', resolve));
+  const port = landing.address().port;
+  const cap = captureConsole();
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/definitely-not-a-page`, { redirect: 'manual' });
+    assert.equal(res.status, 404);
+    const header = res.headers.get('x-request-id');
+    assert.match(header, /^req_[a-z0-9]+$/);
+    await res.text();
+    await waitFor(() => cap.lines.length >= 1);
+    assert.equal(cap.lines.length, 1);
+    assert.equal(cap.lines[0].request_id, header);
+    assert.equal(cap.lines[0].status, 404);
+  } finally {
+    cap.restore();
+    landing.closeAllConnections?.();
+    await new Promise((resolve) => landing.close(resolve));
+  }
+});
+
+test('auth 404 returns x-request-id matching the logged request_id', async () => {
+  const { server: auth } = await import('../auth/server.mjs');
+  if (!auth.listening) await once(auth, 'listening');
+  const port = auth.address().port;
+  const cap = captureConsole();
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/definitely-not-a-page`, { redirect: 'manual' });
+    assert.equal(res.status, 404);
+    const header = res.headers.get('x-request-id');
+    assert.match(header, /^req_[a-z0-9]+$/);
+    await res.text();
+    await waitFor(() => cap.lines.length >= 1);
+    assert.equal(cap.lines.length, 1);
+    assert.equal(cap.lines[0].request_id, header);
+    assert.equal(cap.lines[0].status, 404);
+  } finally {
+    cap.restore();
+    auth.closeAllConnections?.();
+    await new Promise((resolve) => auth.close(resolve));
   }
 });
