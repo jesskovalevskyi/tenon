@@ -2256,18 +2256,23 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
         const goalHtml = gid
           ? `<a href="${base}/goals/${encodeURIComponent(gid)}">${esc(goalTitle.get(gid) || gid)}</a>`
           : 'no goal';
+        const checkMs = row.next_check_at ? Date.parse(row.next_check_at) : NaN;
+        const queued = Number.isFinite(checkMs) && checkMs <= Date.now();
+        const nextCheck = queued ? 'due now' : esc(fmtHumanTime(row.next_check_at));
         return `<div class="card next-work-item" id="next-${esc(row.id)}">
           <div class="row">
             <a class="task-link" href="${esc(nextWorkTaskHref(base, row))}">${esc(row.title)}</a>
             ${stateBadge(row.state)}
           </div>
           <div class="meta">goal: ${goalHtml} · owner: ${esc(row.owner_agent || 'unassigned')}</div>
-          <div class="meta">next check: ${esc(fmtHumanTime(row.next_check_at))} · needs by: ${esc(fmtHumanTime(row.needs_by))}</div>
-          <form method="post" action="${base}/ui/tasks/${encodeURIComponent(row.id)}/bump" class="inline-form">
+          <div class="meta">next check: ${nextCheck} · needs by: ${esc(fmtHumanTime(row.needs_by))}</div>
+          ${queued
+            ? `<div class="meta queued-note">Queued for the agent's next check-in</div>`
+            : `<form method="post" action="${base}/ui/tasks/${encodeURIComponent(row.id)}/bump" class="inline-form">
             ${hiddenCsrf(ctx)}
             ${activeGoalId ? `<input type="hidden" name="goal" value="${esc(activeGoalId)}">` : ''}
             <button type="submit" class="btn small">Do it now</button>
-          </form>
+          </form>`}
         </div>`;
       }).join('')
     : `<div class="empty">${activeGoalId ? 'Nothing scheduled or waiting for this goal.' : 'Nothing scheduled or waiting.'}</div>`;

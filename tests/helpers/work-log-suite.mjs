@@ -4,6 +4,13 @@
 
 const T0 = '2026-12-01T09:00:00.000Z';
 
+function rowHtml(assert, html, id) {
+  const start = html.indexOf(`id="next-${id}"`);
+  assert.ok(start >= 0, `expected row for ${id}`);
+  const next = html.indexOf('<div class="card next-work-item"', start + 1);
+  return html.slice(start, next === -1 ? undefined : next);
+}
+
 function taskFields(extra) {
   return {
     title: 'Task', outcome: null, acceptance: null, state: 'scheduled', project: null,
@@ -247,6 +254,29 @@ export function registerWorkLogSuite({
     const later = afterPage.text.indexOf('Next later');
     const alphaSecond = afterPage.text.indexOf('Next alpha second');
     assert.ok(later > 0 && alphaSecond > 0 && later < alphaSecond, 'bumped row moves to the top');
+
+    const queuedRow = rowHtml(assert, afterPage.text, 'tsk_next_later');
+    assert.match(queuedRow, /Queued for the agent's next check-in/);
+    assert.match(queuedRow, /next check: due now/);
+    assert.match(queuedRow, new RegExp(`goal: <a href="${base}/goals/goal_alpha">Alpha launch</a>`));
+    assert.match(queuedRow, /owner: agent-a/);
+    assert.match(queuedRow, /needs by: Jan 10 10:00 UTC/);
+    assert.match(queuedRow, new RegExp(`href="${base}/goals/goal_alpha#progress-task-tsk_next_later"`));
+    assert.doesNotMatch(queuedRow, new RegExp(`action="${base}/ui/tasks/tsk_next_later/bump"`));
+    assert.doesNotMatch(queuedRow, /Do it now/);
+
+    const futureRow = rowHtml(assert, afterPage.text, 'tsk_next_alpha_second');
+    assert.match(futureRow, /next check: Jan 4 10:00 UTC/);
+    assert.match(futureRow, /Do it now/);
+    assert.match(futureRow, new RegExp(`action="${base}/ui/tasks/tsk_next_alpha_second/bump"`));
+
+    const reload = await req('GET', `${base}/next-work?goal=goal_alpha&flash=bumped&task=tsk_next_later`, { cookie });
+    assert.equal(reload.status, 200);
+    const reloadRow = rowHtml(assert, reload.text, 'tsk_next_later');
+    assert.match(reloadRow, /Queued for the agent's next check-in/);
+    assert.match(reloadRow, /next check: due now/);
+    assert.doesNotMatch(reloadRow, new RegExp(`action="${base}/ui/tasks/tsk_next_later/bump"`));
+    assert.doesNotMatch(reloadRow, /Do it now/);
   });
 
   test('hosted decisions tab: nav order, active state, queue item fields and answer controls', async () => {

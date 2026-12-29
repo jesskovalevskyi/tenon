@@ -39,6 +39,13 @@ async function req(method, pathname, { headers = {}, form } = {}) {
 
 const T0 = '2026-12-01T09:00:00.000Z';
 
+function rowHtml(html, id) {
+  const start = html.indexOf(`id="next-${id}"`);
+  assert.ok(start >= 0, `expected row for ${id}`);
+  const next = html.indexOf('<div class="card next-work-item"', start + 1);
+  return html.slice(start, next === -1 ? undefined : next);
+}
+
 function taskFields(extra) {
   return {
     title: 'Task', outcome: null, acceptance: null, state: 'scheduled', project: null,
@@ -178,6 +185,29 @@ test('local next work: ordering, fields, filter, Do it now form and bump', async
   const alphaAfter = afterPage.text.indexOf('Next alpha');
   assert.ok(laterAfter > 0);
   assert.ok(alphaAfter > 0 && laterAfter < alphaAfter, 'bumped row moves to the top');
+
+  const queuedRow = rowHtml(afterPage.text, 'tsk_next_later');
+  assert.match(queuedRow, /Queued for the agent's next check-in/);
+  assert.match(queuedRow, /next check: due now/);
+  assert.match(queuedRow, /goal: <a href="\/goals\/goal_alpha">Alpha launch<\/a>/);
+  assert.match(queuedRow, /owner: agent-a/);
+  assert.match(queuedRow, /needs by: Jan 10 10:00 UTC/);
+  assert.match(queuedRow, /href="\/goals\/goal_alpha#progress-task-tsk_next_later"/);
+  assert.doesNotMatch(queuedRow, /action="\/ui\/tasks\/tsk_next_later\/bump"/);
+  assert.doesNotMatch(queuedRow, /Do it now/);
+
+  const futureRow = rowHtml(afterPage.text, 'tsk_next_alpha_second');
+  assert.match(futureRow, /next check: Jan 4 10:00 UTC/);
+  assert.match(futureRow, /Do it now/);
+  assert.match(futureRow, /action="\/ui\/tasks\/tsk_next_alpha_second\/bump"/);
+
+  const reload = await req('GET', '/next-work?goal=goal_alpha&flash=bumped&task=tsk_next_later');
+  assert.equal(reload.status, 200);
+  const reloadRow = rowHtml(reload.text, 'tsk_next_later');
+  assert.match(reloadRow, /Queued for the agent's next check-in/);
+  assert.match(reloadRow, /next check: due now/);
+  assert.doesNotMatch(reloadRow, /action="\/ui\/tasks\/tsk_next_later\/bump"/);
+  assert.doesNotMatch(reloadRow, /Do it now/);
 });
 
 test('local decisions: nav tab, active state, queue item fields, controls and answer redirect', async () => {
