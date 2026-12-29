@@ -163,6 +163,12 @@ const EXPORT_LIMIT_MAX = Number(process.env.SPACES_EXPORT_LIMIT || 10);
 // --- Small HTTP helpers -----------------------------------------------------
 
 const CSP_ADD = analyticsCspAdditions(ANALYTICS);
+// PC-LIVE-01: the one-click import form POSTs here and redirects to the Tasks
+// origin. Chrome enforces form-action across redirects, so allow that origin.
+const TASKS_ORIGIN = (() => {
+  try { return new URL(TASKS_URL).origin; } catch { return null; }
+})();
+const FORM_ACTION = ["'self'", TASKS_ORIGIN].filter(Boolean).join(' ');
 const CONTENT_SECURITY_POLICY = [
   "default-src 'none'",
   "style-src 'unsafe-inline'",
@@ -170,7 +176,7 @@ const CONTENT_SECURITY_POLICY = [
   `script-src ${ANALYTICS.enabled ? "'self' " : ''}'sha256-${SPACES_UI_SCRIPT_SHA256}'${CSP_ADD.script}`,
   `connect-src 'self'${CSP_ADD.connect}`,
   ...(CSP_ADD.frame ? [`frame-src${CSP_ADD.frame}`] : []),
-  "form-action 'self'",
+  `form-action ${FORM_ACTION}`,
   "base-uri 'none'",
   "frame-ancestors 'none'",
 ].join('; ');
@@ -631,9 +637,51 @@ async function handleSso(req, res, url) {
     console.error('[spaces auth] invite claim failed:', err && err.message ? err.message : String(err));
   }
   const sessionId = await createSessionForUser(user.id);
+  if (isTruthyQuery(form.reauth)) {
+    // PC-LIVE-03: tenon.page SSO handoff carried a reauth marker. Record it on
+    // the new session so the purge re-auth guard accepts this sign-in.
+    await store.markSessionReauth(hashSessionId(sessionId), { now });
+  }
   appendSetCookie(res, sessionCookieHeader(sessionId));
   const target = safeSpacesReturnPath(redirectToInput, '/');
   sendRedirect(res, target, 303);
+}
+
+async function handleReauth(req, res, url) {
+  if ((req.method || 'GET') !== 'GET') throw new HttpError(405, 'Method not allowed');
+  await rateLimitLogin(req);
+  const redirectTo = safeSpacesReturnPath(
+    url.searchParams.get('redirect_to') || url.searchParams.get('next'),
+    '/',
+  );
+  const auth = await loadSessionAuth(req);
+  if (!auth) {
+    const backParams = new URLSearchParams();
+    if (redirectTo !== '/') backParams.set('redirect_to', redirectTo);
+    const backQs = backParams.toString();
+    const back = `/auth/reauth${backQs ? `?${backQs}` : ''}`;
+    sendRedirect(res, `/login?redirect_to=${encodeURIComponent(back)}`, 303);
+    return;
+  }
+  if (AUTH_MODE === 'tenon-sso') {
+    // Google OIDC is optional in tenon-sso mode. When it is not configured
+    // (production Spaces), use the tenon.page SSO handoff instead of 500ing.
+    let googleAvailable = false;
+    try {
+      await getOidcProvider();
+      googleAvailable = true;
+    } catch {
+      googleAvailable = false;
+    }
+    if (!googleAvailable) {
+      const params = new URLSearchParams();
+      if (redirectTo !== '/') params.set('redirect_to', redirectTo);
+      params.set('reauth', '1');
+      sendRedirect(res, `${TENON_URL}/auth/spaces?${params.toString()}`, 303);
+      return;
+    }
+  }
+  await handleGoogleStart(req, res, url);
 }
 
 async function handleGoogleStart(req, res, url) {
@@ -2230,11 +2278,38 @@ async function resolvePublicWorkspace() {
   return workspace;
 }
 
+// PC-LIVE-02: a user doc can lose its email while the user_emails mapping still
+// points at it. Resolve the address from the store before calling a service that
+// requires an email actor; if it cannot be resolved, fail with a clean sign-in
+// prompt instead of forwarding the user id and leaking a service-auth error.
+async function resolveActorEmail(auth) {
+  const direct = auth && auth.user && typeof auth.user.email === 'string'
+    ? auth.user.email.trim().toLowerCase()
+    : '';
+  if (direct) return direct;
+  const userId = auth && auth.user ? auth.user.id : null;
+  if (!userId || typeof store.getUserEmail !== 'function') return '';
+  try {
+    const resolved = await store.getUserEmail(userId);
+    if (resolved && String(resolved).includes('@')) return String(resolved).trim().toLowerCase();
+  } catch { /* fall through to the sign-in error */ }
+  return '';
+}
+
+async function requireActorEmail(auth) {
+  const email = await resolveActorEmail(auth);
+  if (!email) {
+    throw new HttpError(401, 'Sign in again to continue', undefined, 'sign_in_again');
+  }
+  return email;
+}
+
 async function loadPublicCrew({ workspace, auth, requestId }) {
+  const actorEmail = await requireActorEmail(auth);
   return callWorkforcePublicExport({
     workspaceId: workspace.id,
     actorUserId: auth.user.id,
-    actorEmail: auth.user.email || auth.user.id,
+    actorEmail,
     requestId,
   });
 }
@@ -2256,7 +2331,7 @@ async function importPublicCrew({
   if (key.length > 200) {
     throw new HttpError(400, 'Idempotency key is too long', undefined, 'invalid_request');
   }
-  const actor = auth.user.email || auth.user.id;
+  const actor = await requireActorEmail(auth);
 
   let target = null;
   let created = false;
@@ -2334,7 +2409,7 @@ async function importPublicCrew({
   payload.target_workspace_slug = target.slug || target.id;
   const result = await callWorkforceTransfer({
     actorUserId: auth.user.id,
-    actorEmail: auth.user.email || auth.user.id,
+    actorEmail: actor,
     fromWorkspaceId: publicWs.id,
     toWorkspaceId: target.id,
     payload,
@@ -3396,7 +3471,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (seg.length === 2 && seg[0] === 'auth' && seg[1] === 'reauth') {
-      await handleGoogleStart(req, res, url);
+      await handleReauth(req, res, url);
       return;
     }
     if (seg.length === 3 && seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'start') {

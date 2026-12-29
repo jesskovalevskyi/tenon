@@ -35,7 +35,7 @@ after(async () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function req(method, pathname, { cookie, headers = {}, form, json } = {}) {
+async function req(method, pathname, { cookie, headers = {}, form, json, multipart } = {}) {
   const h = { ...headers };
   if (cookie) h.cookie = cookie;
   let body;
@@ -45,6 +45,8 @@ async function req(method, pathname, { cookie, headers = {}, form, json } = {}) 
   } else if (form !== undefined) {
     h['content-type'] = 'application/x-www-form-urlencoded';
     body = new URLSearchParams(form).toString();
+  } else if (multipart !== undefined) {
+    body = multipart;
   }
   const res = await fetch(base + pathname, { method, headers: h, body, redirect: 'manual' });
   const text = await res.text();
@@ -368,6 +370,31 @@ test('successful add: 303 + flash, fields saved, sub-task nested under its paren
   const queue = await req('GET', '/api/queue', { headers: apiAuth });
   assert.equal(queue.status, 200, queue.text);
   assert.ok(queue.json.items.every((it) => it.task_id !== childId));
+});
+
+test('sweep-01: Add task multipart form with an empty file part creates the task', async () => {
+  const page = await req('GET', '/w/ui/goals/goal_ui', { cookie: aliceCookie });
+  const csrf = csrfFrom(page.text);
+  const fd = new FormData();
+  fd.append('_csrf', csrf);
+  fd.append('title', 'Multipart with empty attachments input');
+  fd.append('owner_agent', 'agent-one');
+  fd.append('next_check_at', new Date(Date.now() + 3600000).toISOString());
+  // Chrome sends an empty part for an untouched <input type="file">.
+  fd.append('attachments', new File([], '', { type: 'application/octet-stream' }));
+
+  const res = await req('POST', '/w/ui/goals/goal_ui/tasks', {
+    cookie: aliceCookie, multipart: fd,
+  });
+  assert.equal(res.status, 303, res.text);
+  const location = new URL(res.location, base);
+  assert.equal(location.pathname, '/w/ui/goals/goal_ui');
+  assert.equal(location.searchParams.get('flash'), 'task_created');
+  const taskId = location.searchParams.get('task');
+  assert.match(taskId, /^tsk_/);
+  const task = await ws.getTaskRow(taskId);
+  assert.equal(task.title, 'Multipart with empty attachments input');
+  assert.equal(task.created_by, 'alice@example.com');
 });
 
 test('blocked on Slava: creates the action item in the same request, task lands blocked_on_owner, queue shows it', async () => {

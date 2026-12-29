@@ -3268,6 +3268,10 @@ function readMultipartForm(req, { maxBytes = ATTACHMENT_BODY_LIMIT } = {}) {
         }
         const files = [];
         for (const f of fileEntries) {
+          // Browsers include an empty file part for an untouched <input type=file>
+          // (filename "" and 0 bytes). It is not an upload: skip it so forms
+          // with an optional image input still submit with no files.
+          if (!f.name && f.size === 0) continue;
           files.push({
             name: f.name || 'image',
             type: f.type || '',
@@ -5191,8 +5195,14 @@ async function handleSpacesAuth(req, res, url) {
   rateLimitLogin(req);
   const auth = await loadSessionAuth(req);
   const redirectTo = safeSpacesReturnPath(url.searchParams.get('redirect_to'), '/');
+  const reauthParam = String(url.searchParams.get('reauth') || '').trim().toLowerCase();
+  const reauth = ['1', 'true', 'yes'].includes(reauthParam);
   if (!auth) {
-    const back = `/auth/spaces${redirectTo !== '/' ? `?redirect_to=${encodeURIComponent(redirectTo)}` : ''}`;
+    const backParams = new URLSearchParams();
+    if (redirectTo !== '/') backParams.set('redirect_to', redirectTo);
+    if (reauth) backParams.set('reauth', '1');
+    const backQs = backParams.toString();
+    const back = `/auth/spaces${backQs ? `?${backQs}` : ''}`;
     sendRedirect(res, `/login?redirect_to=${encodeURIComponent(back)}`, 303);
     return;
   }
@@ -5230,6 +5240,7 @@ async function handleSpacesAuth(req, res, url) {
     <form id="spaces-sso-form" method="post" action="${esc(target)}">
       <input type="hidden" name="token" value="${esc(token)}">
       <input type="hidden" name="redirect_to" value="${esc(redirectTo)}">
+      ${reauth ? '<input type="hidden" name="reauth" value="1">' : ''}
       <button type="submit" class="btn primary">Continue to Spaces</button>
     </form>
     <noscript><p>JavaScript is off. Use the button above to continue.</p></noscript>
