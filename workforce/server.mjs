@@ -66,6 +66,12 @@ import {
 import { createSqliteWorkforceStore } from '../lib/workforce-store-sqlite.mjs';
 import { createFirestoreWorkforceStore } from '../lib/workforce-store-firestore.mjs';
 import {
+  buildAnalytics,
+  injectAnalytics,
+  analyticsCspAdditions,
+  CONSENT_JS,
+} from '../lib/analytics.mjs';
+import {
   WORKFORCE_KEY_RE,
   WORKFORCE_MCP_TOOLS,
   WORKFORCE_SYNC_TOOLS,
@@ -263,14 +269,18 @@ const DRIFT_INTERVAL_MS = Math.max(1000, Number(process.env.WORKFORCE_DRIFT_INTE
 const RATE_LIMIT_PRUNE_INTERVAL_MS = Math.max(1000, Number(process.env.WORKFORCE_RATE_LIMIT_PRUNE_INTERVAL_MS || 300_000));
 const OAUTH_AUDIT_WORKSPACE = 'oauth';
 let lastOidcPruneMs = 0;
+const ANALYTICS = buildAnalytics(process.env, { privacyUrl: 'https://tenon.page/privacy' });
 
 // --- Small HTTP helpers -----------------------------------------------------
 
+const CSP_ADD = analyticsCspAdditions(ANALYTICS);
 const CONTENT_SECURITY_POLICY = [
   "default-src 'none'",
-  "script-src 'self'",
+  `script-src 'self'${CSP_ADD.script}`,
   "style-src 'unsafe-inline'",
-  "img-src 'self' data:",
+  `img-src 'self' data:${CSP_ADD.img}`,
+  ...(CSP_ADD.connect ? [`connect-src 'self'${CSP_ADD.connect}`] : []),
+  ...(CSP_ADD.frame ? [`frame-src${CSP_ADD.frame}`] : []),
   "form-action 'self'",
   "base-uri 'none'",
   "frame-ancestors 'none'",
@@ -305,12 +315,13 @@ function sendPublicJson(res, status, payload, { cacheControl = 'no-store' } = {}
 }
 
 function sendHtml(res, status, html) {
+  const body = injectAnalytics(html, ANALYTICS);
   res.writeHead(status, {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'no-store',
-    'content-length': Buffer.byteLength(html),
+    'content-length': Buffer.byteLength(body),
   });
-  res.end(html);
+  res.end(body);
 }
 
 function sendRedirect(res, location, status = 303) {
@@ -2317,6 +2328,13 @@ footer { margin-top: 26px; padding-top: 10px; border-top: 1px solid #e5e7eb; col
   .site-tabs a { display: inline-flex; align-items: center; min-height: 44px; padding: 8px 10px; }
   .onboarding-callout { padding: 10px 12px; }
 }
+.consent-banner { position: fixed; left: 0; right: 0; bottom: 0; z-index: 1000; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 10px 14px; background: #fff; border-top: 1px solid #d1d5db; box-shadow: 0 -2px 8px rgba(0,0,0,.08); font-size: .85rem; }
+.consent-banner[hidden] { display: none; }
+.consent-banner p { margin: 0; flex: 1 1 260px; }
+.consent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.consent-banner .btn { background: #fff; border: 1px solid #D1D5DB; color: #0F172A; font-weight: 600; min-height: 44px; }
+.consent-banner .btn:hover { background: #F9FAFB; }
+.consent-banner a { display: inline-flex; align-items: center; min-height: 44px; }
 `;
 
 const PRODUCTS_MENU_JS = `(function () {
@@ -2339,6 +2357,15 @@ function sendProductsMenuScript(res) {
     'content-length': Buffer.byteLength(PRODUCTS_MENU_JS),
   });
   res.end(PRODUCTS_MENU_JS);
+}
+
+function sendConsentScript(res, method) {
+  res.writeHead(200, {
+    'content-type': 'application/javascript; charset=utf-8',
+    'cache-control': 'public, max-age=300',
+    'content-length': Buffer.byteLength(CONSENT_JS),
+  });
+  res.end(method === 'HEAD' ? undefined : CONSENT_JS);
 }
 
 const FLASH_MESSAGES = {
@@ -3914,6 +3941,11 @@ async function resolveLocalWorkspace(req) {
 }
 
 async function handleLocal(req, res, url, seg, method) {
+  if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'consent.js') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    sendConsentScript(res, method);
+    return;
+  }
   if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'workforce-menu.js' && method === 'GET') {
     sendProductsMenuScript(res);
     return;
@@ -4814,6 +4846,11 @@ async function handleOrgServicePurge(req, res, method) {
 }
 
 async function handleHosted(req, res, url, seg, method) {
+  if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'consent.js') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    sendConsentScript(res, method);
+    return;
+  }
   if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'workforce-menu.js' && method === 'GET') {
     sendProductsMenuScript(res);
     return;
