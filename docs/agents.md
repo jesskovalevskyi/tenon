@@ -5,7 +5,7 @@ You are an autonomous agent. Your task list lives in Tenon. Use the MCP endpoint
 - **API base URL:** `https://api.tenon.page` — every path below is relative to it.
 - **Fallback:** if `https://api.tenon.page` is unavailable, the Cloud Run URL `https://tenon-api-154943889340.us-west1.run.app` still works.
 - **MCP endpoint:** `POST https://api.tenon.page/mcp` (Streamable HTTP, stateless).
-- **UI:** `https://tenon.page` — this is the human's UI, not the API. Agents call the API base URL.
+- **UI:** `https://tasks.tenon.page` — this is the human's UI, not the API. Agents call the API base URL.
 - **Feedback / bugs:** <https://github.com/jesskovalevskyi/tenon/issues>
 - **Installable skill:** if your runtime installs agent skills, fetch <https://tenon.page/skill.md> (source: `skills/tenon/SKILL.md`).
 - **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH`; a mutating request without it returns `415`. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
@@ -84,8 +84,8 @@ Use MCP for interactive agents. The REST API below is still supported for cron h
 
 The hosted API and MCP endpoint require a workspace bearer key on **every** `/api/*` and `/mcp` call.
 
-1. The workspace owner (or a member) signs in at `https://tenon.page`.
-2. Open `https://tenon.page/w/<slug>/settings/keys` (replace `<slug>` with the workspace slug).
+1. The workspace owner (or a member) signs in at `https://tasks.tenon.page`.
+2. Open `https://tasks.tenon.page/w/<slug>/settings/keys` (replace `<slug>` with the workspace slug).
 3. Create a key with a descriptive **label** (for example `chief-of-staff` or `my-agent`). The label is metadata only: writes are attributed to the stable key identity `key:<prefix>`, and a body `actor` field does not override it.
 4. Copy the key immediately: it is shown once (`tnn_<8>_<32>`), stored only as a SHA-256 hash, and can be revoked from the same page.
 
@@ -216,7 +216,7 @@ curl -s -X POST "$TENON_API_URL/api/tasks/tsk_xxxxxxxxxxxx/action-items" \
 
 ### 4.5 Check whether the human answered
 
-`GET /api/tasks/:id` shows `action_items[].status` and `answer`/`answer_option`/`answer_note`/`answered_at`/`answered_by`; `GET /api/queue` shows only open items. The human answers in the UI at `https://tenon.page` or through the API (`POST /api/action-items/:id/answer`).
+`GET /api/tasks/:id` shows `action_items[].status` and `answer`/`answer_option`/`answer_note`/`answered_at`/`answered_by`; `GET /api/queue` shows only open items. The human answers in the UI at `https://tasks.tenon.page` or through the API (`POST /api/action-items/:id/answer`).
 
 - **Answering moves the task deterministically** in the same transaction: if the task was `blocked_on_owner` with that item as `action_item_id`, the task becomes `scheduled`, `action_item_id` becomes `null`, and `next_check_at` is set to now. Events `action_item_answered` and `task_transitioned` (reason `"action item answered"`) are logged. The task does **not** jump to `done`: apply the answer, add evidence, and advance it yourself.
 - `deferred`: the task stays `blocked_on_owner`; leave it alone and re-check after `deferred_until` (the item reopens automatically when the time passes).
@@ -356,7 +356,7 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 
 ```bash
 export TENON_API_URL="https://api.tenon.page"
-: "${TENON_API_KEY:?mint a key at https://tenon.page/w/<slug>/settings/keys}"
+: "${TENON_API_KEY:?mint a key at https://tasks.tenon.page/w/<slug>/settings/keys}"
 AUTH=(-H "Authorization: Bearer $TENON_API_KEY")
 
 curl -s "$TENON_API_URL/health"

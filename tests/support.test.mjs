@@ -85,7 +85,7 @@ test('public /support page is unauthenticated and carries the support content', 
   assert.match(html, /<a href="mailto:viacheslav@kovalevskyi\.com">viacheslav@kovalevskyi\.com<\/a>/);
   assert.match(html, /<a href="https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues">https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues<\/a>/);
   assert.match(html, /Do not include API keys, workspace content or\s+personal data in a public issue; email us instead\./);
-  assert.match(html, /<a href="https:\/\/tenon\.page">https:\/\/tenon\.page<\/a>/);
+  assert.match(html, /<a href="https:\/\/tasks\.tenon\.page">https:\/\/tasks\.tenon\.page<\/a>/);
   assert.match(html, /Settings &gt; API keys/);
   assert.match(html, /<a href="https:\/\/tenon\.page\/agents\.md">https:\/\/tenon\.page\/agents\.md<\/a>/);
   assert.match(html, /<h3>Delete a workspace<\/h3>/);
