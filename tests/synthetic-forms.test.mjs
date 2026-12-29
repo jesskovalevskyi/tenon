@@ -17,6 +17,7 @@ import {
   formatFailure,
   hasEmptyFilePart,
   isHttpErrorStatus,
+  main,
   parseArgs,
   parseAutoSubmitForm,
   parseCookieEnv,
@@ -41,6 +42,67 @@ test('parseArgs: base/workspace/dry-run and unknown options', () => {
   assert.throws(() => parseArgs(['--base']), /needs a value/);
   assert.throws(() => parseArgs(['positional']), /unexpected argument/);
   assert.throws(() => parseArgs(['--dry-run=1']), /does not take a value/);
+});
+
+test('CLI requires an explicit smoke workspace and refuses main/jess without --allow-nonsmoke', async () => {
+  async function runCli(argv, env = {}) {
+    const logs = [];
+    const errors = [];
+    const origLog = console.log;
+    const origError = console.error;
+    console.log = (line) => logs.push(String(line));
+    console.error = (line) => errors.push(String(line));
+    try {
+      const code = await main(argv, env);
+      return { code, logs, errors };
+    } finally {
+      console.log = origLog;
+      console.error = origError;
+    }
+  }
+
+  // Missing workspace (neither flag nor env) is a configuration error.
+  const missing = await runCli(['--dry-run'], {});
+  assert.equal(missing.code, 2);
+  assert.match(missing.errors.join('\n'), /--workspace \(or TENON_SYNTHETIC_WORKSPACE\) is required/);
+
+  // main via flag or env is refused.
+  const mainFlag = await runCli(['--workspace', 'main', '--dry-run'], {});
+  assert.equal(mainFlag.code, 2);
+  assert.match(mainFlag.errors.join('\n'), /refusing to run in workspace "main"/);
+
+  const mainEnv = await runCli(['--dry-run'], { TENON_WORKSPACE: 'main' });
+  assert.equal(mainEnv.code, 2);
+  assert.match(mainEnv.errors.join('\n'), /refusing to run in workspace "main"/);
+
+  // jess is refused too.
+  const jess = await runCli(['--workspace', 'jess', '--dry-run'], {});
+  assert.equal(jess.code, 2);
+  assert.match(jess.errors.join('\n'), /refusing to run in workspace "jess"/);
+
+  // A dedicated smoke workspace is accepted (dry-run, no session needed).
+  const smoke = await runCli(['--workspace', 'smoke', '--dry-run'], {});
+  assert.equal(smoke.code, 0);
+  assert.match(smoke.logs.join('\n'), /DRY RUN .*workspace=smoke/);
+
+  // TENON_SYNTHETIC_WORKSPACE also satisfies the requirement.
+  const smokeEnv = await runCli(['--dry-run'], { TENON_SYNTHETIC_WORKSPACE: 'smoke' });
+  assert.equal(smokeEnv.code, 0);
+  assert.match(smokeEnv.logs.join('\n'), /DRY RUN .*workspace=smoke/);
+
+  // Legacy TENON_WORKSPACE still works, but main via it is refused.
+  const legacyEnv = await runCli(['--dry-run'], { TENON_WORKSPACE: 'smoke' });
+  assert.equal(legacyEnv.code, 0);
+  assert.match(legacyEnv.logs.join('\n'), /DRY RUN .*workspace=smoke/);
+
+  const syntheticMainEnv = await runCli(['--dry-run'], { TENON_SYNTHETIC_WORKSPACE: 'main' });
+  assert.equal(syntheticMainEnv.code, 2);
+  assert.match(syntheticMainEnv.errors.join('\n'), /refusing to run in workspace "main"/);
+
+  // --allow-nonsmoke is the explicit override for main.
+  const allowed = await runCli(['--workspace', 'main', '--dry-run', '--allow-nonsmoke'], {});
+  assert.equal(allowed.code, 0);
+  assert.match(allowed.logs.join('\n'), /DRY RUN .*workspace=main/);
 });
 
 test('status classification: 2xx/3xx pass, 4xx/5xx and network errors fail', () => {

@@ -25,6 +25,12 @@ Each case uses a signed-in session and a real goal in `--workspace`:
    submits the import form to create a new workspace, and asserts `303` to
    `/w/<slug>?flash=crew_imported` with the confirmation on the workspace page.
 
+The script must run against a dedicated smoke workspace. `--workspace` (or
+`TENON_SYNTHETIC_WORKSPACE`, with legacy `TENON_WORKSPACE` as a fallback) is
+required; there is no default. It refuses `main` and `jess` with exit code `2`
+unless `--allow-nonsmoke` is passed, because the add-task and answer cases create
+real objects in that workspace.
+
 Any response in a case's chain with status `>= 400` (or a network failure) fails
 the run. The failure line prints method, path, status and `x-request-id`:
 
@@ -59,20 +65,22 @@ Copying the cookie from a signed-in browser: DevTools → Application → Cookie
 # Read-only preflight + plan (no form is submitted)
 TENON_SESSION_COOKIE='__Host-tenon_session=...' \
   node scripts/synthetic-forms.mjs \
-  --base https://tasks.tenon.page --workspace main --dry-run
+  --base https://tasks.tenon.page --workspace smoke --dry-run
 
 # Production post-deploy gate
 TENON_SESSION_COOKIE='__Host-tenon_session=...' \
 TENON_API_URL=https://api.tenon.page \
 TENON_API_KEY='tnn_...' \
   node scripts/synthetic-forms.mjs \
-  --base https://tasks.tenon.page --workspace main
+  --base https://tasks.tenon.page --workspace smoke
 ```
 
-Options: `--goal <id>` picks a specific goal instead of the first goal link on
-the workspace page; `--http` forces the HTTP transport; `--browser` requires
-Chrome; `--profile <dir>`; `--chrome <path>`; `--spaces <url>`; `--keep` leaves
-smoke objects in place; `--json` prints the structured result.
+Options: `--workspace <slug>` is required (or set `TENON_SYNTHETIC_WORKSPACE`)
+and must be a dedicated smoke workspace; `--allow-nonsmoke` overrides the refusal
+for `main` and `jess`; `--goal <id>` picks a specific goal instead of the first
+goal link on the workspace page; `--http` forces the HTTP transport; `--browser`
+requires Chrome; `--profile <dir>`; `--chrome <path>`; `--spaces <url>`; `--keep`
+leaves smoke objects in place; `--json` prints the structured result.
 
 By default the script launches headless Chrome and drives it over CDP (no npm
 dependency). Chrome is auto-detected from `CHROME_PATH`, `TENON_CHROME_PATH`,

@@ -27,8 +27,8 @@
 //
 // Usage:
 //   TENON_SESSION_COOKIE=... node scripts/synthetic-forms.mjs \
-//     --base https://tasks.tenon.page --workspace main
-//   node scripts/synthetic-forms.mjs --base ... --workspace main --dry-run
+//     --base https://tasks.tenon.page --workspace smoke
+//   node scripts/synthetic-forms.mjs --base ... --workspace smoke --dry-run
 //
 // Exit codes: 0 pass / dry-run, 1 form failure, 2 configuration error.
 
@@ -47,7 +47,9 @@ const DEFAULT_SPACES = 'https://spaces.tenon.page';
 const VALUE_FLAGS = new Set([
   'base', 'workspace', 'goal', 'profile', 'chrome', 'spaces', 'apiUrl', 'apiKey',
 ]);
-const BOOLEAN_FLAGS = new Set(['dryRun', 'http', 'browser', 'json', 'keep', 'help']);
+const BOOLEAN_FLAGS = new Set([
+  'dryRun', 'http', 'browser', 'json', 'keep', 'help', 'allowNonsmoke',
+]);
 
 export function parseArgs(argv) {
   const out = {};
@@ -1290,8 +1292,11 @@ function usage() {
   return `Usage: node scripts/synthetic-forms.mjs [options]
 
   --base <url>        Tasks base URL (default ${DEFAULT_BASE}, env TENON_BASE_URL)
-  --workspace <slug>  Workspace for add-task/action-item cases (default main)
+  --workspace <slug>  Dedicated smoke workspace (required; env
+                      TENON_SYNTHETIC_WORKSPACE, fallback TENON_WORKSPACE).
+                      Refuses main/jess unless --allow-nonsmoke is passed.
   --goal <id>         Goal id to use (default: first goal link on the workspace page)
+  --allow-nonsmoke    Permit running in main or jess (not recommended)
   --dry-run           Print the plan after read-only preflight; submit nothing
   --http              Force the HTTP transport (browser-faithful multipart body)
   --browser           Require the headless Chrome/CDP transport
@@ -1305,7 +1310,8 @@ function usage() {
   --help              Show this help
 
 Env: TENON_SESSION_COOKIE, TENON_CSRF_TOKEN, TENON_CHROME_PROFILE,
-     TENON_API_KEY, TENON_API_URL, TENON_SPACES_SESSION_COOKIE`;
+     TENON_SYNTHETIC_WORKSPACE, TENON_WORKSPACE, TENON_API_KEY, TENON_API_URL,
+     TENON_SPACES_SESSION_COOKIE`;
 }
 
 export async function main(argv = process.argv.slice(2), env = process.env) {
@@ -1321,7 +1327,17 @@ export async function main(argv = process.argv.slice(2), env = process.env) {
     return 0;
   }
   const base = (args.base || env.TENON_BASE_URL || DEFAULT_BASE).replace(/\/+$/, '');
-  const workspace = args.workspace || env.TENON_WORKSPACE || 'main';
+  const workspace = args.workspace || env.TENON_SYNTHETIC_WORKSPACE || env.TENON_WORKSPACE || '';
+  if (!workspace) {
+    console.error('synthetic-forms: --workspace (or TENON_SYNTHETIC_WORKSPACE) is required; '
+      + 'pass a dedicated smoke workspace slug (e.g. --workspace smoke)');
+    return 2;
+  }
+  if (!args.allowNonsmoke && (workspace === 'main' || workspace === 'jess')) {
+    console.error(`synthetic-forms: refusing to run in workspace "${workspace}"; `
+      + 'use a dedicated smoke workspace, or pass --allow-nonsmoke to override');
+    return 2;
+  }
   const spacesUrl = (args.spaces || env.TENON_SPACES_URL || DEFAULT_SPACES).replace(/\/+$/, '');
   const cookie = env.TENON_SESSION_COOKIE || '';
   const spacesCookie = env.TENON_SPACES_SESSION_COOKIE || '';
