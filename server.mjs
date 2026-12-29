@@ -66,6 +66,10 @@ import {
 import { signSpacesServiceToken, safeSpacesReturnPath, verifySpacesToTenonToken } from './lib/spaces-sso.mjs';
 import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
+  pullForwardRunOut,
+  briefLineForRun,
+} from './lib/pull-forward.mjs';
+import {
   SERVICE_VERSION,
   STATES,
   GOAL_STATES,
@@ -3364,13 +3368,18 @@ function handleHealth(ws) {
 async function handleListGoals(ws, url = null) {
   const system = url ? url.searchParams.get('system') : null;
   const filterMisc = system === 'misc';
+  // Goal pickers exclude the locked Pull forward mode goal; list views still receive it
+  // (with kind/locked) so the pinned row can render.
+  const picker = Boolean(url && (url.searchParams.get('picker') === '1' || url.searchParams.get('exclude_mode') === '1'));
   if (typeof ws.listGoalsSummary === 'function') {
     let goals = await ws.listGoalsSummary();
     if (filterMisc) goals = goals.filter((g) => g.is_misc);
+    if (picker) goals = goals.filter((g) => g.kind !== 'mode');
     return { goals, count: goals.length };
   }
   const rows = await ws.listGoals();
-  const filtered = filterMisc ? rows.filter((row) => row.is_misc) : rows;
+  let filtered = filterMisc ? rows.filter((row) => row.is_misc) : rows;
+  if (picker) filtered = filtered.filter((row) => row.kind !== 'mode');
   const goals = [];
   for (const row of filtered) goals.push(await goalWithRollup(ws, row));
   return { goals, count: goals.length };
@@ -3422,6 +3431,9 @@ async function handlePatchGoal(ws, id, body) {
   }
   const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
+  if (row.locked || row.kind === 'mode') {
+    throw new HttpError(409, 'Pull forward mode goal is locked', undefined, 'mode_goal_locked');
+  }
   const set = {};
   if (body.title !== undefined) set.title = requiredString(body, 'title', 300);
   if (body.outcome !== undefined) set.outcome = requiredString(body, 'outcome', 4000);
@@ -3479,6 +3491,12 @@ async function handleCreateTask(ws, body) {
     throw new HttpError(400, `state must be one of: ${STATES.join(', ')}`);
   }
   const goalId = await requireGoalExists(ws, body.goal_id);
+  if (goalId) {
+    const goal = await ws.getGoalRow(goalId);
+    if (goal && (goal.locked || goal.kind === 'mode')) {
+      throw new HttpError(409, 'Cannot create a task under a locked mode goal', undefined, 'mode_goal_locked');
+    }
+  }
   const parentId = optionalParentId(body);
   const id = newId('tsk');
   const now = nowIso();
@@ -3545,6 +3563,9 @@ async function handlePatchTask(ws, id, body) {
   }
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
+  if (row.locked || row.recurring || row.system_key) {
+    throw new HttpError(409, 'System task is locked', undefined, 'system_task_locked');
+  }
   if (Object.prototype.hasOwnProperty.call(body, 'state')) {
     throw new HttpError(400, 'Use POST /api/tasks/:id/transition to change state');
   }
@@ -3558,7 +3579,16 @@ async function handlePatchTask(ws, id, body) {
   if (body.outcome !== undefined) add('outcome', optionalString(body, 'outcome'));
   if (body.acceptance !== undefined) add('acceptance', optionalString(body, 'acceptance'));
   if (body.project !== undefined) add('project', optionalString(body, 'project'));
-  if (body.goal_id !== undefined) add('goal_id', await requireGoalExists(ws, body.goal_id));
+  if (body.goal_id !== undefined) {
+    const nextGoalId = await requireGoalExists(ws, body.goal_id);
+    if (nextGoalId) {
+      const goal = await ws.getGoalRow(nextGoalId);
+      if (goal && (goal.locked || goal.kind === 'mode')) {
+        throw new HttpError(409, 'Cannot move a task under a locked mode goal', undefined, 'mode_goal_locked');
+      }
+    }
+    add('goal_id', nextGoalId);
+  }
   if (Object.prototype.hasOwnProperty.call(body, 'parent_id')) {
     add('parent_id', optionalParentId(body));
   }
@@ -3591,6 +3621,9 @@ async function handlePatchTask(ws, id, body) {
 async function handleTransition(ws, id, body) {
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
+  if (row.locked || row.recurring || row.system_key) {
+    throw new HttpError(409, 'System task is locked', undefined, 'system_task_locked');
+  }
   const target = body.state ?? body.to;
   if (!target || !STATES.includes(target)) {
     throw new HttpError(400, `state must be one of: ${STATES.join(', ')}`);
@@ -4114,6 +4147,7 @@ async function handlePostHeartbeat(ws, body) {
     tasks_checked: nonNegativeInt(body.tasks_checked, 'tasks_checked'),
     transitions: nonNegativeInt(body.transitions, 'transitions'),
     items_created: nonNegativeInt(body.items_created, 'items_created'),
+    pulled_forward: nonNegativeInt(body.pulled_forward, 'pulled_forward'),
     errors,
     detail,
     note: optionalString(body, 'note'),
@@ -4125,6 +4159,80 @@ async function handlePostHeartbeat(ws, body) {
 
 async function handleGetHeartbeat(ws) {
   return ws.heartbeatStatus();
+}
+
+function pullForwardStatusOut(status) {
+  return {
+    enabled: Boolean(status.enabled),
+    active_agent_count: Number(status.active_agent_count || 0),
+    can_enable: Boolean(status.can_enable),
+    mode_goal: goalOut(status.mode_goal),
+    standing_task: taskOut(status.standing_task),
+    next_scan_at: status.next_scan_at ?? null,
+    last_run: pullForwardRunOut(status.last_run),
+    brief_line: status.brief_line ?? briefLineForRun(status.last_run),
+  };
+}
+
+async function handleGetPullForward(ws) {
+  return pullForwardStatusOut(await ws.pullForwardStatus());
+}
+
+async function handleEnablePullForward(ws, body = {}) {
+  const actor = optionalString(body, 'actor', 300) || 'owner';
+  const status = await ws.enablePullForward({ now: nowIso(), actor });
+  return { ...pullForwardStatusOut(status), idempotent: Boolean(status.idempotent) };
+}
+
+async function handleDisablePullForward(ws, body = {}) {
+  const actor = optionalString(body, 'actor', 300) || 'owner';
+  const status = await ws.disablePullForward({ now: nowIso(), actor });
+  return { ...pullForwardStatusOut(status), idempotent: Boolean(status.idempotent) };
+}
+
+async function handleScanPullForward(ws, body = {}) {
+  const runId = optionalString(body, 'run_id', 200) || newId('pfr');
+  const trigger = optionalString(body, 'trigger', 40) || 'nightly';
+  const now = body.now ? toIso(body.now, 'now') : nowIso();
+  const mode = body.mode === 'report_only' || body.report_only === true ? 'report_only' : 'auto';
+  const agent = optionalString(body, 'agent', 300);
+  const result = await ws.scanPullForward({ runId, trigger, now, mode, agent });
+  return { run: pullForwardRunOut(result.run), idempotent: Boolean(result.idempotent) };
+}
+
+async function handleListPullForwardRuns(ws, url) {
+  const raw = Number(url.searchParams.get('limit') || 30);
+  const limit = Number.isFinite(raw) ? Math.min(Math.max(Math.floor(raw), 1), 100) : 30;
+  const rows = await ws.listPullForwardRuns({ limit });
+  return { runs: rows.map(pullForwardRunOut), count: rows.length };
+}
+
+async function handlePickupPullForward(ws, body = {}) {
+  const agent = requiredString(body, 'agent', 300);
+  const runId = optionalString(body, 'run_id', 200) || null;
+  const now = body.now ? toIso(body.now, 'now') : nowIso();
+  const result = await ws.pickupPullForward({ agent, runId, now });
+  return {
+    task: taskOut(result.task),
+    run_id: result.run_id,
+    claimed: Boolean(result.claimed),
+    cap_hit: result.cap_hit ?? null,
+  };
+}
+
+async function handleVetoPullForward(ws, body = {}) {
+  const runId = requiredString(body, 'run_id', 200);
+  const taskId = requiredString(body, 'task_id', 200);
+  const reason = requiredString(body, 'reason', 500);
+  const outcome = optionalString(body, 'outcome', 100);
+  const agent = optionalString(body, 'agent', 300);
+  const now = body.now ? toIso(body.now, 'now') : nowIso();
+  const result = await ws.vetoPullForward({ runId, taskId, reason, outcome, agent, now });
+  return { run: pullForwardRunOut(result.run), veto: result.veto };
+}
+
+async function handlePullForwardMetrics(ws) {
+  return ws.pullForwardMetrics({ now: nowIso() });
 }
 
 async function handleEvents(ws, url) {
@@ -6909,6 +7017,13 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       }
       throw new HttpError(405, 'Method not allowed');
     }
+    if (seg.length === 4 && seg[3] === 'transition') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      const state = body.state ?? body.to;
+      sendJson(res, 200, await handlePatchGoal(ws, seg[2], { ...body, state }));
+      return;
+    }
   }
 
   if (seg[1] === 'tasks') {
@@ -6956,6 +7071,59 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       }
       throw new HttpError(405, 'Method not allowed');
     }
+  }
+
+  if (seg.length === 3 && seg[1] === 'workspace' && seg[2] === 'pull-forward') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleGetPullForward(ws));
+    return;
+  }
+
+  if (seg.length === 4 && seg[1] === 'workspace' && seg[2] === 'pull-forward' && seg[3] === 'enable') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const body = await readApiBody(req, actorOverride);
+    sendJson(res, 200, await handleEnablePullForward(ws, body));
+    return;
+  }
+
+  if (seg.length === 4 && seg[1] === 'workspace' && seg[2] === 'pull-forward' && seg[3] === 'disable') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const body = await readApiBody(req, actorOverride);
+    sendJson(res, 200, await handleDisablePullForward(ws, body));
+    return;
+  }
+
+  if (seg.length === 3 && seg[1] === 'pull-forward' && seg[2] === 'scan') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const body = await readApiBody(req, actorOverride);
+    sendJson(res, 200, await handleScanPullForward(ws, body));
+    return;
+  }
+
+  if (seg.length === 3 && seg[1] === 'pull-forward' && seg[2] === 'runs') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleListPullForwardRuns(ws, url));
+    return;
+  }
+
+  if (seg.length === 3 && seg[1] === 'pull-forward' && seg[2] === 'pickup') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const body = await readApiBody(req, actorOverride);
+    sendJson(res, 200, await handlePickupPullForward(ws, body));
+    return;
+  }
+
+  if (seg.length === 3 && seg[1] === 'pull-forward' && seg[2] === 'veto') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    const body = await readApiBody(req, actorOverride);
+    sendJson(res, 200, await handleVetoPullForward(ws, body));
+    return;
+  }
+
+  if (seg.length === 3 && seg[1] === 'pull-forward' && seg[2] === 'metrics') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handlePullForwardMetrics(ws));
+    return;
   }
 
   if (seg.length === 2 && seg[1] === 'queue') {
