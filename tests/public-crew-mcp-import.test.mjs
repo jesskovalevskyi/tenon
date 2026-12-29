@@ -84,10 +84,13 @@ after(async () => {
 
 const owner = await tasksStore.upsertUser({ googleSub: 'sub_owner', email: 'owner@example.com', name: 'Owner' });
 const member = await tasksStore.upsertUser({ googleSub: 'sub_member', email: 'member@example.com', name: 'Member' });
+const admin = await tasksStore.upsertUser({ googleSub: 'sub_admin', email: 'admin@example.com', name: 'Admin' });
 await spacesStore.upsertUser({ googleSub: 'sub_owner', email: 'owner@example.com', name: 'Owner' });
 await spacesStore.upsertUser({ googleSub: 'sub_member', email: 'member@example.com', name: 'Member' });
+await spacesStore.upsertUser({ googleSub: 'sub_admin', email: 'admin@example.com', name: 'Admin' });
 await wfStore.upsertUser({ googleSub: 'sub_owner', email: 'owner@example.com', name: 'Owner' });
 await wfStore.upsertUser({ googleSub: 'sub_member', email: 'member@example.com', name: 'Member' });
+await wfStore.upsertUser({ googleSub: 'sub_admin', email: 'admin@example.com', name: 'Admin' });
 
 // Public workspace (reserved slug), owned by someone else; caller is not a member.
 await spacesStore.createWorkspace({ id: 'wf_public', name: 'Public Crew', slug: 'public', ownerUserId: owner.id });
@@ -103,6 +106,15 @@ await spacesStore.addMember('ws_target', owner.id, 'owner');
 await wfStore.createWorkspace({ id: 'ws_target', name: 'Target Co', slug: 'target-co', createdBy: 'test' });
 await wfStore.addMember('ws_target', owner.id, 'owner');
 await tasksStore.createWorkspace({ id: 'ws_target', name: 'Target Co', slug: 'target-co', ownerUserId: owner.id });
+// A second admin of the same target workspace, to prove the one-import guard is
+// workspace-wide, not just per actor.
+await spacesStore.addMember('ws_target', admin.id, 'admin');
+await wfStore.addMember('ws_target', admin.id, 'admin');
+const rawAdminDb = new DatabaseSync(process.env.TASKS_DB);
+rawAdminDb.prepare(
+  'INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?, ?, ?, ?)'
+).run('ws_target', admin.id, 'admin', new Date().toISOString());
+rawAdminDb.close();
 
 // Workspace where the key's creator is only a member.
 await spacesStore.createWorkspace({ id: 'ws_member', name: 'Member Co', slug: 'member-co', ownerUserId: owner.id });
@@ -133,6 +145,7 @@ async function keyFor(workspaceId, createdBy) {
 }
 
 const ownerKey = await keyFor('ws_target', 'owner@example.com');
+const adminKey = await keyFor('ws_target', 'admin@example.com');
 const fullKey = await keyFor('ws_full', 'owner@example.com');
 const publicKey = await keyFor('wf_public', 'owner@example.com');
 const memberKey = await keyFor('ws_member', 'member@example.com');
@@ -187,6 +200,7 @@ test('import_public_crew copies the public crew into the key workspace and retur
   assert.equal(payload.imported.employees, FIXTURE_COUNTS.employees);
   assert.equal(payload.imported.teams, FIXTURE_COUNTS.teams);
   assert.equal(payload.imported.positions, FIXTURE_COUNTS.positions);
+  assert.equal(payload.imported.reporting_lines, FIXTURE_COUNTS.edges_active);
   assert.equal(payload.imported.reporting_edges, FIXTURE_COUNTS.reporting_edges);
   assert.equal(payload.replayed, false);
   assert.ok(payload.transfer_id);
@@ -201,6 +215,16 @@ test('import_public_crew copies the public crew into the key workspace and retur
   const retryPayload = payloadOf(retry.json.result);
   assert.equal(retryPayload.replayed, true);
   assert.equal(retryPayload.transfer_id, payload.transfer_id);
+  assert.equal((await wfStore.forWorkspace('ws_target').listEmployees()).length, FIXTURE_COUNTS.employees);
+});
+
+test('import_public_crew refuses a second admin with target_has_org, not idempotency_conflict', async () => {
+  const res = await mcpCall(adminKey, 7, 'import_public_crew');
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.result.isError, true);
+  const payload = payloadOf(res.json.result);
+  assert.equal(payload.status, 409);
+  assert.equal(payload.code, 'target_has_org');
   assert.equal((await wfStore.forWorkspace('ws_target').listEmployees()).length, FIXTURE_COUNTS.employees);
 });
 

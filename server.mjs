@@ -6821,7 +6821,10 @@ async function handleMcpImportPublicCrew({ workspace, key }) {
   if (!SPACES_SSO_KEY) {
     throw new HttpError(503, 'Spaces service is not configured', undefined, 'spaces_unavailable');
   }
-  const idempotencyKey = `mcp-public-crew-${workspace.id}`;
+  // Per (workspace, actor): a retry by the same caller replays, while a second
+  // admin gets the Workforce `target_has_org` guard instead of an
+  // idempotency_conflict from a different actor digest.
+  const idempotencyKey = `mcp-public-crew-${workspace.id}-${user.id}`;
   const token = signTenonToSpacesServiceToken({
     op: 'import_public_crew',
     actor_user_id: user.id,
@@ -6865,6 +6868,7 @@ async function handleMcpImportPublicCrew({ workspace, key }) {
       teams: counts.teams ?? null,
       positions: counts.positions ?? null,
       employees: counts.employees ?? null,
+      reporting_lines: counts.edges_active ?? null,
       reporting_edges: counts.reporting_edges ?? null,
     },
     counts: data.counts ?? null,
