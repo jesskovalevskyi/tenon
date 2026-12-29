@@ -108,6 +108,9 @@ owned by `scripts/release.mjs` / devops). The release runner needs:
 
 - `TENON_SESSION_COOKIE` for a user who is a member of the smoke workspace and
   can create workspaces in Spaces (the import case creates and archives one).
+- `--synthetic-workspace <slug>` naming that dedicated smoke workspace; the
+  release runner has no default and fails pre-flight if it is missing (never
+  point it at `main`).
 - Optional `TENON_CSRF_TOKEN` if the runner prefers not to scrape it.
 - Optional `TENON_API_KEY` + `TENON_API_URL` for task cleanup.
 

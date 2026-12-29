@@ -155,7 +155,7 @@ function startSmokeServer() {
   });
 }
 
-function runRelease(fx, base, { extraArgs = [], env = {} } = {}) {
+function runRelease(fx, base, { extraArgs = [], env = {}, workspace = 'main' } = {}) {
   const envOut = {
     ...process.env,
     PATH: `${fx.bin}:${process.env.PATH}`,
@@ -169,12 +169,16 @@ function runRelease(fx, base, { extraArgs = [], env = {} } = {}) {
   delete envOut.TENON_API_KEY;
   delete envOut.TENON_API_URL;
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, [
+    const args = [
       path.join(fx.repo, 'scripts', 'release.mjs'),
       '--env', 'staging', '--sha', fx.sha, '--project', 'proj',
-      '--record-dir', fx.records, '--synthetic-workspace', 'main',
-      ...extraArgs,
-    ], { cwd: fx.repo, env: envOut, stdio: ['ignore', 'pipe', 'pipe'] });
+      '--record-dir', fx.records,
+    ];
+    if (workspace) args.push('--synthetic-workspace', workspace);
+    args.push(...extraArgs);
+    const child = spawn(process.execPath, args, {
+      cwd: fx.repo, env: envOut, stdio: ['ignore', 'pipe', 'pipe'],
+    });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -302,6 +306,24 @@ test('gate: missing session cookie fails closed before build/update', async () =
     const run = await runRelease(fx, base, { env: { TENON_SESSION_COOKIE: '' } });
     assert.equal(run.code, 1, `expected gate failure, got ${run.code}\n${run.stdout}\n${run.stderr}`);
     assert.match(run.stderr, /synthetic forms requires a session cookie/);
+    assert.equal(existsSync(fx.logFile), false, 'no gcloud call before the gate');
+    assert.deepEqual(readdirSync(fx.records), [], 'no release record written');
+  } finally {
+    server.close(); server.closeAllConnections?.();
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test('gate: missing --synthetic-workspace fails closed before build/update', async () => {
+  const { server, base } = await startSmokeServer();
+  const fx = makeRepo({ exitCode: 0, result: PASS_RESULT });
+  try {
+    const run = await runRelease(fx, base, {
+      workspace: '',
+      env: { TENON_SESSION_COOKIE: 'test-cookie' },
+    });
+    assert.equal(run.code, 1, `expected gate failure, got ${run.code}\n${run.stdout}\n${run.stderr}`);
+    assert.match(run.stderr, /--synthetic-workspace is required/);
     assert.equal(existsSync(fx.logFile), false, 'no gcloud call before the gate');
     assert.deepEqual(readdirSync(fx.records), [], 'no release record written');
   } finally {

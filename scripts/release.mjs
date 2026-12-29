@@ -3,7 +3,7 @@
 //
 //   node scripts/release.mjs --sha <merged-sha> \
 //     --qa-report <path/to/qa-report.md> --qa-verdict "SHIP" \
-//     --synthetic-session-file <path/to/session-cookie> [--synthetic-workspace main]
+//     --synthetic-session-file <path/to/session-cookie> --synthetic-workspace <slug>
 //
 //   node scripts/release.mjs --env staging --sha <sha>   # test the pipeline
 //   node scripts/release.mjs --sha <sha> --qa-report ... --dry-run
@@ -436,7 +436,7 @@ async function runSmoke(env, routes, smoke, prefix = '') {
 async function runSyntheticGate({ repoRoot, env, args, cookie, synthetic }) {
   const script = path.resolve(repoRoot, args.syntheticScript || 'scripts/synthetic-forms.mjs');
   const base = (args.syntheticBase || env.syntheticBase || env.uiBase).replace(/\/+$/, '');
-  const workspace = args.syntheticWorkspace || 'main';
+  const workspace = args.syntheticWorkspace;
   synthetic.base = base;
   synthetic.workspace = workspace;
   if (!existsSync(script)) {
@@ -589,10 +589,15 @@ async function main() {
     ? 'merged sha equals origin/main'
     : (env.requireMerged ? 'merged sha does not equal origin/main' : 'not origin/main (staging only)');
 
-  // --- gate: post-deploy synthetic credentials (fail closed outside dry-run) ---
+  // --- gate: post-deploy synthetic workspace + credentials ---
+  if (!args.syntheticWorkspace) {
+    throw new Error(
+      'gate: --synthetic-workspace is required: pass --synthetic-workspace <slug> naming the workspace the form synthetic runs in (no default; see docs/release-automation.md)',
+    );
+  }
   const synthetic = {
     base: (args.syntheticBase || env.syntheticBase || env.uiBase).replace(/\/+$/, ''),
-    workspace: args.syntheticWorkspace || 'main',
+    workspace: args.syntheticWorkspace,
     status: 'NOT RUN',
     cases: [],
     error: '',

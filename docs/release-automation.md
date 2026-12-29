@@ -14,7 +14,7 @@ node scripts/release.mjs \
   --qa-report <path/to/qa-report.md> \
   --qa-verdict "SHIP" \
   --synthetic-session-file <path/to/session-cookie> \
-  [--synthetic-workspace main] \
+  --synthetic-workspace <slug> \
   [--smoke-route /path=200]...
 ```
 
@@ -45,10 +45,11 @@ What it does:
    record lists each case result. Credentials come from `--synthetic-session-file <path>` (a
    raw `__Host-tenon_session=...` cookie or an env-style file with
    `TENON_SESSION_COOKIE=...`) or the `TENON_SESSION_COOKIE` environment variable;
-   `--synthetic-workspace <slug>` selects the workspace (default `main`) and
-   `--synthetic-base <url>` overrides the target host. A real release **fails closed** when no
-   session cookie is configured — it does not build or update anything. Only `--dry-run` warns
-   and skips the synthetic.
+   `--synthetic-workspace <slug>` is required and must name the dedicated smoke workspace (never
+   `main`; there is no default) and `--synthetic-base <url>` overrides the target host. Pre-flight
+   **fails closed** when no workspace or no session cookie is configured — it does not build or
+   update anything. Only `--dry-run` warns and skips the synthetic when the session cookie is
+   missing; a missing workspace still fails pre-flight.
 6. Checks Cloud Run logs for `severity>=ERROR` since the deploy started. A smoke check,
    synthetic failure, or log query that cannot be completed fails the release (fail closed).
 7. Writes the release record to the devops workspace (`releases/<YYYY-MM-DD>-<short-sha>.md`,
@@ -90,7 +91,8 @@ tasks in place. `TENON_CSRF_TOKEN` is optional and scraped from the page when ab
 ## Dry run
 
 ```sh
-node scripts/release.mjs --sha <sha> --qa-report <path> --qa-verdict "SHIP" --dry-run
+node scripts/release.mjs --sha <sha> --qa-report <path> --qa-verdict "SHIP" \
+  --synthetic-workspace <slug> --dry-run
 ```
 
 Dry-run performs the read-only pre-flight (gates, current revisions, rollback image) and prints
@@ -109,7 +111,7 @@ Staging (`tenon-ui-dev`, `tenon-api-dev`) skips the merged-on-main and QA-report
 script itself can be tested without a QA sign-off:
 
 ```sh
-node scripts/release.mjs --env staging --sha <sha>
+node scripts/release.mjs --env staging --sha <sha> --synthetic-workspace <slug>
 ```
 
 Staging still builds the image, updates both `-dev` services in place, runs the smoke checks
