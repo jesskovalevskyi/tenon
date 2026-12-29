@@ -30,6 +30,7 @@ process.env.SPACES_AUTH = 'tenon-sso';
 process.env.SPACES_SSO_KEY = SSO_KEY;
 process.env.SPACES_SESSION_SECRET = SESSION_SECRET;
 process.env.SPACES_PUBLIC_URL = 'http://127.0.0.1';
+process.env.SPACES_TASKS_URL = 'https://tasks.tenon.page';
 delete process.env.NODE_ENV;
 delete process.env.K_SERVICE;
 delete process.env.WORKFORCE_SERVICE_TOKEN_KEY;
@@ -280,7 +281,7 @@ test('one-click import creates a workspace and copies the crew; retry is idempot
     body,
   });
   assert.equal(first.status, 303, first.text);
-  assert.match(first.location, /^\/w\/[^/]+\?flash=crew_imported$/);
+  assert.match(first.location, /^https:\/\/tasks\.tenon\.page\/w\/[^/]+\?flash=crew_imported$/);
   const slug = decodeURIComponent(first.location.split('?')[0].split('/').pop());
   const ws = await spacesStore.resolveWorkspace(slug);
   assert.ok(ws, 'import created a workspace');
@@ -308,7 +309,7 @@ test('one-click import creates a workspace and copies the crew; retry is idempot
     body,
   });
   assert.equal(retry.status, 303, retry.text);
-  assert.equal(retry.location.split('?')[0], `/w/${encodeURIComponent(ws.slug)}`);
+  assert.equal(retry.location.split('?')[0], `https://tasks.tenon.page/w/${encodeURIComponent(ws.slug)}`);
   const workspaces = await spacesStore.listUserWorkspaces(callerAuth.user.id);
   const named = workspaces.filter((m) => m.workspace && m.workspace.slug === ws.slug);
   assert.equal(named.length, 1);
@@ -331,7 +332,7 @@ test('import into an existing owned target workspace works', async () => {
     body,
   });
   assert.equal(r.status, 303, r.text);
-  assert.equal(r.location, '/w/caller-co?flash=crew_imported');
+  assert.equal(r.location, 'https://tasks.tenon.page/w/caller-co?flash=crew_imported');
   assert.equal((await wfStore.forWorkspace('ws_caller').listEmployees()).length, FIXTURE_COUNTS.employees);
 });
 

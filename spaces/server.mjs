@@ -7,6 +7,7 @@
 //   SPACES_FIRESTORE_PROJECT, SPACES_FIRESTORE_DATABASE (must be (default)),
 //   SPACES_AUTH=tenon-sso|google (default tenon-sso),
 //   SPACES_PUBLIC_URL, SPACES_TENON_URL (default https://tenon.page),
+//   SPACES_TASKS_URL (default https://tasks.tenon.page),
 //   SPACES_WORKFORCE_URL (default https://crew.tenon.page),
 //   SPACES_WORKFORCE_SERVICE_KEY (svc1 key shared with Workforce WORKFORCE_SPACES_SERVICE_KEY),
 //   SPACES_SESSION_COOKIE (default __Host-spaces_session),
@@ -103,6 +104,7 @@ if (!['tenon-sso', 'google'].includes(AUTH_MODE)) {
 const DB_PATH = process.env.SPACES_DB || '/data/spaces.sqlite';
 const PUBLIC_URL = (process.env.SPACES_PUBLIC_URL || `http://127.0.0.1:${PORT}`).replace(/\/+$/, '');
 const TENON_URL = (process.env.SPACES_TENON_URL || 'https://tenon.page').replace(/\/+$/, '');
+const TASKS_URL = (process.env.SPACES_TASKS_URL || 'https://tasks.tenon.page').replace(/\/+$/, '');
 const WORKFORCE_URL = (process.env.SPACES_WORKFORCE_URL || 'https://crew.tenon.page').replace(/\/+$/, '');
 const CONTEXT4_URL = (process.env.SPACES_CONTEXT4_URL || 'https://context4.tenon.page').replace(/\/+$/, '');
 const WORKFORCE_SERVICE_KEY = process.env.SPACES_WORKFORCE_SERVICE_KEY || null;
@@ -2428,9 +2430,11 @@ async function handlePublicImport(req, res, url, seg, auth) {
       idempotencyKey,
       meta,
     });
+    // Land the user in the task queue, as the spec says, not the Spaces
+    // overview. The queue renders the `crew_imported` flash confirmation.
     sendRedirect(
       res,
-      `/w/${encodeURIComponent(imported.workspace.slug)}?flash=crew_imported`,
+      `${TASKS_URL}/w/${encodeURIComponent(imported.workspace.slug)}?flash=crew_imported`,
       303
     );
     return;
