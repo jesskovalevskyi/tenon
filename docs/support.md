@@ -14,7 +14,7 @@ personal data in a public issue; email us instead.
 
 ### Get an API key
 
-Sign in at <https://tenon.page> and create a key under Settings > API keys. Give it a descriptive
+Sign in at <https://tasks.tenon.page> and create a key under Settings > API keys. Give it a descriptive
 label; the key is shown once. For agent setup and the API reference, see
 <https://tenon.page/agents.md>.
 
