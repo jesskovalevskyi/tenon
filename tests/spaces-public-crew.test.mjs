@@ -165,6 +165,70 @@ test('public preview shows reporting lines, brief previews and safe import targe
   assert.doesNotMatch(r.text, /created_by|owner@example\.com|agent_handle/);
 });
 
+test('PC-LIVE-01: Spaces CSP allows form-action to tasks.tenon.page and import still redirects there', async () => {
+  const page = await req('GET', '/w/public', { cookie: callerAuth.cookie });
+  assert.equal(page.status, 200, page.text);
+  const csp = page.headers.get('content-security-policy') || '';
+  const formAction = csp.split(';').map((p) => p.trim()).find((p) => p.startsWith('form-action ')) || '';
+  assert.ok(formAction, `CSP has form-action: ${csp}`);
+  const sources = formAction.split(/\s+/).slice(1);
+  assert.ok(sources.includes("'self'"), formAction);
+  assert.ok(sources.includes('https://tasks.tenon.page'), formAction);
+
+  const body = new URLSearchParams({
+    _csrf: callerAuth.csrf,
+    _idempotency_key: 'csp-form-action-key-1',
+    name: 'CSP Import Crew',
+    target_workspace_id: '',
+  }).toString();
+  const imported = await req('POST', '/w/public/import', {
+    cookie: callerAuth.cookie,
+    headers: { origin: base, 'content-type': 'application/x-www-form-urlencoded' },
+    body,
+  });
+  assert.equal(imported.status, 303, imported.text);
+  assert.match(imported.location, /^https:\/\/tasks\.tenon\.page\/w\/[^/]+\?flash=crew_imported$/);
+});
+
+test('PC-LIVE-02: email-less user doc resolves email from user_emails for the preview', async () => {
+  const user = await spacesStore.upsertUser({
+    googleSub: 'sub_email_resolve', email: 'resolve@example.com', name: 'Resolve',
+  });
+  const auth = await ssoLogin('sub_email_resolve', 'resolve@example.com');
+  const raw = new DatabaseSync(process.env.SPACES_DB);
+  raw.prepare('UPDATE users SET email = NULL WHERE id = ?').run(user.id);
+  raw.close();
+  const doc = await spacesStore.getUser(user.id);
+  assert.equal(doc.email, null);
+
+  const r = await req('GET', '/w/public', { cookie: auth.cookie });
+  assert.equal(r.status, 200, r.text);
+  assert.match(r.text, /14 roles/);
+});
+
+test('PC-LIVE-02: unresolvable email shows a clean sign-in-again error, not the service token string', async () => {
+  const user = await spacesStore.upsertUser({
+    googleSub: 'sub_email_gone', email: 'gone@example.com', name: 'Gone',
+  });
+  const auth = await ssoLogin('sub_email_gone', 'gone@example.com');
+  const raw = new DatabaseSync(process.env.SPACES_DB);
+  raw.prepare('UPDATE users SET email = NULL WHERE id = ?').run(user.id);
+  raw.prepare('DELETE FROM user_emails WHERE user_id = ?').run(user.id);
+  raw.close();
+
+  const page = await req('GET', '/w/public', { cookie: auth.cookie });
+  assert.equal(page.status, 401, page.text);
+  assert.match(page.text, /Sign in again/i);
+  assert.doesNotMatch(page.text, /Unauthorized service token/i);
+  assert.doesNotMatch(page.text, /missing_actor_email/i);
+
+  const api = await req('GET', '/api/public/crew', { cookie: auth.cookie });
+  assert.equal(api.status, 401, api.text);
+  assert.equal(api.json.code, 'sign_in_again');
+  assert.match(api.json.error, /Sign in again/i);
+  assert.doesNotMatch(api.text, /Unauthorized service token/i);
+});
+
 test('public preview exposes only minimal workspace metadata', async () => {
   const r = await req('GET', '/api/public/crew', { cookie: callerAuth.cookie });
   assert.equal(r.status, 200, r.text);

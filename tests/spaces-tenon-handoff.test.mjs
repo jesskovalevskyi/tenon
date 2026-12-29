@@ -79,4 +79,14 @@ test('SEC-05: /auth/spaces posts the sp1 token to /auth/sso with CSP form-action
   assert.ok(script, 'auto-submit script present');
   const hash = crypto.createHash('sha256').update(script[1], 'utf8').digest('base64');
   assert.ok(csp.includes(`'sha256-${hash}'`), 'CSP allows the auto-submit script by hash');
+
+  // PC-LIVE-03: a reauth marker from Spaces is carried through the handoff.
+  const reauthRes = await fetch(`${base}/auth/spaces?redirect_to=%2Fw%2Fdemo&reauth=1`, {
+    headers: { cookie },
+    redirect: 'manual',
+  });
+  const reauthHtml = await reauthRes.text();
+  assert.equal(reauthRes.status, 200, reauthHtml);
+  assert.match(reauthHtml, /name="reauth" value="1"/);
+  assert.doesNotMatch(html, /name="reauth"/);
 });
