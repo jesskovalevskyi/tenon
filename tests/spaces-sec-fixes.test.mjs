@@ -96,7 +96,7 @@ function writeCounter(userId) {
 
 // --- SEC-05: POST-only / Origin-checked /auth/sso ---------------------------
 
-test('SEC-05: /auth/sso rejects GET and cross-origin POST, accepts tenon.page POST', async () => {
+test('SEC-05: /auth/sso rejects GET, missing/null/foreign Origin, accepts tenon.page POST', async () => {
   const token = signSpacesServiceToken({ sub: 'sub_sso', email: 'sso@example.com' }, SSO_KEY);
   const get = await req('GET', `/auth/sso?token=${encodeURIComponent(token)}`);
   assert.equal(get.status, 405);
@@ -108,6 +108,14 @@ test('SEC-05: /auth/sso rejects GET and cross-origin POST, accepts tenon.page PO
   });
   assert.equal(noOrigin.status, 403);
   assert.equal(noOrigin.json.code, 'cross_origin');
+
+  // Old handoff Referrer-Policy: no-referrer made the browser send Origin: null.
+  const nullOrigin = await req('POST', '/auth/sso', {
+    headers: { origin: 'null', 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ token }).toString(),
+  });
+  assert.equal(nullOrigin.status, 403);
+  assert.equal(nullOrigin.json.code, 'cross_origin');
 
   const evil = await req('POST', '/auth/sso', {
     headers: { origin: 'https://evil.example', 'content-type': 'application/x-www-form-urlencoded' },

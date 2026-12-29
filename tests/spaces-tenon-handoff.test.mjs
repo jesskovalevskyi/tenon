@@ -61,7 +61,13 @@ test('SEC-05: /auth/spaces posts the sp1 token to /auth/sso with CSP form-action
   assert.equal(res.status, 200, html);
   assert.match(res.headers.get('content-type') || '', /text\/html/);
   assert.equal(res.headers.get('cache-control'), 'no-store');
-  assert.equal(res.headers.get('referrer-policy'), 'no-referrer');
+  // Cross-origin form POSTs with Referrer-Policy: no-referrer send Origin: null,
+  // which Spaces /auth/sso rejects (403 cross_origin). Keep the origin-only
+  // cross-origin policy so the browser sends Origin: https://tenon.page.
+  const referrerPolicy = res.headers.get('referrer-policy');
+  assert.equal(referrerPolicy, 'strict-origin-when-cross-origin');
+  assert.notEqual(referrerPolicy, 'no-referrer');
+  assert.notEqual(referrerPolicy, 'same-origin');
   assert.match(html, /<form[^>]+method="post"[^>]+action="https:\/\/spaces\.tenon\.page\/auth\/sso"/);
   assert.match(html, /name="token" value="sp1\./);
   assert.match(html, /name="redirect_to" value="\/w\/demo"/);
