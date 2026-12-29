@@ -394,6 +394,34 @@ test('purge flow: success replaces the form with a result panel and counts', asy
   assert.equal(back.attrs.href, '/');
 });
 
+test('purge flow: retry after purge_incomplete sends the server purge_id', async () => {
+  const h = makePurgeHarness();
+  h.input.value = 'alpha';
+  h.exported.checked = true;
+  h.deleteNow.checked = true;
+  h.input.dispatch('input');
+  h.setResponse(false, 409, {
+    error: 'Purge did not finish',
+    code: 'purge_incomplete',
+    details: { purge_id: 'purge_srv_1', retryable: true, remaining: { workforce: 1, tenon: 2 } },
+  });
+  h.form.dispatch('submit', { preventDefault() {} });
+  await flush();
+  assert.equal(h.fetchCalls.length, 1);
+  assert.equal(h.button.disabled, false);
+  assert.equal(h.banner.attrs.hidden, undefined);
+
+  h.setResponse(true, 200, { ok: true, purged: true, workspace_slug: 'alpha', counts: {} });
+  h.form.dispatch('submit', { preventDefault() {} });
+  await flush();
+  assert.equal(h.fetchCalls.length, 2);
+  assert.deepEqual(JSON.parse(h.fetchCalls[1].opts.body), {
+    confirm_slug: 'alpha',
+    delete_now: true,
+    purge_id: 'purge_srv_1',
+  });
+});
+
 // --- DOM-simulated export flow ---------------------------------------------
 
 function makeExportHarness() {

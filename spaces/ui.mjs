@@ -568,6 +568,7 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
       var reauthHref = form.getAttribute('data-reauth-url') || '/auth/reauth';
       var exportHref = form.getAttribute('data-export-url') || '';
       var exportFilename = form.getAttribute('data-export-filename') || 'spaces-export.json';
+      var purgeId = '';
       var input = form.querySelector('[name="confirm_slug"]');
       var exported = form.querySelector('[name="exported"]');
       var deleteNow = form.querySelector('[name="delete_now"]');
@@ -709,6 +710,7 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
         var confirmSlug = norm(input.value);
         var payload = { confirm_slug: confirmSlug };
         if (deleteNow && deleteNow.checked) payload.delete_now = true;
+        if (purgeId) payload.purge_id = purgeId;
         var meta = document.querySelector('meta[name="csrf-token"]');
         var csrf = meta ? meta.getAttribute('content') : '';
         var headers = { 'content-type': 'application/json', 'accept': 'application/json' };
@@ -720,6 +722,8 @@ export const SPACES_UI_SCRIPT_BODY = `(function () {
           body: JSON.stringify(payload)
         }).then(function (res) {
           return res.json().catch(function () { return null; }).then(function (data) {
+            if (data && data.purge_id) purgeId = String(data.purge_id);
+            if (data && data.details && data.details.purge_id) purgeId = String(data.details.purge_id);
             if (res.ok && data && data.purged) { showResult(data); return; }
             if (res.status === 401) { window.location.assign('/login'); return; }
             var code = data && data.code;
