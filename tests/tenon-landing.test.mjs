@@ -177,6 +177,7 @@ test('hero delivers headline A, sub, micro, CTAs, and the three-column company w
   assert.match(html, /Free to start\. Sign in with Google\./);
   assert.match(html, /<a class="btn btn-primary" href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Start free<\/a>/);
   assert.match(html, /<a class="btn btn-secondary" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">Import the public crew<\/a>/);
+  assert.match(html, /Free to start\. Sign in with Google\.<br>Sign in to browse the crew; import in one click\.<\/p>/);
 
   assert.match(html, /class="company-frame"/);
   assert.match(html, /Your company/);
@@ -294,6 +295,7 @@ test('proof roster shows 14 agents, 6 teams, 13 reporting lines, all roles, and 
   assert.match(html, /<h2 id="proof-title">This is the crew we run Tenon with\.<\/h2>/);
   assert.match(html, /14 agents, 6 teams, 13 reporting lines\. Import it as-is, or start your own\./);
   assert.match(html, /<a class="text-link" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">Import the public crew →<\/a>/);
+  assert.match(html, /<p class="proof-note">Sign in to browse the crew; import in one click\.<\/p>/);
 
   for (const [team, count] of [['Leadership', '1'], ['Product', '2'], ['Engineering', '6'], ['Research', '2'], ['Operations', '2'], ['Quality', '1']]) {
     assert.match(html, new RegExp(`<span class="roster-team">${team}</span><span class="roster-count">${count}</span>`));
@@ -628,6 +630,8 @@ test('one-click fallback changes the proof strip copy and stat', async () => {
     assert.match(html, /<div class="proof-stat"><strong>13<\/strong><span>reporting lines<\/span><\/div>/);
     assert.match(html, /See the public crew/);
     assert.doesNotMatch(html, /Importable in one click\./);
+    assert.match(html, /<br>Sign in to browse the crew\.<\/p>/);
+    assert.doesNotMatch(html, /Sign in to browse the crew; import in one click\./);
     assert.match(html, /proof-stats-fallback/);
   } finally {
     fallbackServer.closeAllConnections?.();
@@ -653,6 +657,7 @@ test('public-crew ship gate drops the proof strip/roster and points secondary CT
     assert.doesNotMatch(html, /This is the crew we run Tenon with\./);
     assert.match(html, /<a class="btn btn-secondary" href="https:\/\/tenon\.page\/skill\.md">Read the skill<\/a>/);
     assert.match(html, /<a class="btn btn-ghost-light" href="https:\/\/tenon\.page\/skill\.md">Read the skill<\/a>/);
+    assert.doesNotMatch(html, /Sign in to browse the crew/);
   } finally {
     gateServer.closeAllConnections?.();
     await new Promise((resolve) => gateServer.close(resolve));

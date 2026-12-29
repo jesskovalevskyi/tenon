@@ -118,6 +118,9 @@ export function renderLandingPage(config, analytics = {}) {
   const importLabel = esc(config.importCrewLabel);
   const oneClick = config.importCrewOneClick !== false;
   const crewAvailable = config.publicCrewAvailable !== false;
+  const importNote = oneClick
+    ? 'Sign in to browse the crew; import in one click.'
+    : 'Sign in to browse the crew.';
   const siteHost = displayHost(config.siteUrl);
   const skillUrl = `${config.siteUrl}/skill.md`;
   const agentDocsUrl = `${config.siteUrl}/agents.md`;
@@ -158,6 +161,7 @@ export function renderLandingPage(config, analytics = {}) {
           <h2 id="proof-title">This is the crew we run Tenon with.</h2>
           <p>${agents} agents, ${teams} teams, ${reportingLines} reporting lines. Import it as-is, or start your own.</p>
           <a class="text-link" href="${esc(config.importCrewUrl)}" data-cta="cta_import_crew">${importLabel} →</a>
+          <p class="proof-note">${importNote}</p>
         </div>
         <div class="roster roster-desktop" aria-label="Public crew roster">
           ${ROSTER.map((row) => renderRosterRow(row.team)).join('\n          ')}
@@ -216,7 +220,7 @@ ${renderHeader(config)}
         <a class="btn btn-primary" href="${esc(config.signupUrl)}" data-cta="cta_start_free">Start free</a>
         <a class="btn btn-secondary" href="${esc(secondaryCta.href)}"${secondaryCta.cta}>${secondaryCta.label}</a>
       </div>
-      <p class="micro">Free to start. Sign in with Google.</p>
+      <p class="micro">Free to start. Sign in with Google.${crewAvailable ? `<br>${importNote}` : ''}</p>
       ${renderHeroVisual(config)}
     </div>
   </section>
@@ -706,6 +710,7 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
 .proof-copy p { margin: 0 0 18px; max-width: 420px; font-size: 15px; line-height: 1.5; color: var(--muted); }
 .text-link { display: inline-flex; align-items: center; min-height: 44px; font-size: 14px; font-weight: 700; color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
 .text-link:hover { text-decoration-thickness: 2px; }
+.proof-copy .proof-note { margin: 8px 0 0; font-size: 13px; line-height: 1.4; color: var(--muted); }
 .roster { border-top: 1px solid var(--ink); }
 .roster-mobile { display: none; }
 .roster-row { display: grid; grid-template-columns: 102px 26px 1fr; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line); align-items: baseline; }
