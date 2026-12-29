@@ -119,6 +119,36 @@ test('header menus: opening one closes the other, outside tap closes both, Escap
   assert.equal(overflowMenu.summary.focused, false);
 });
 
+function toggleDeclarations(html, className) {
+  const css = [...html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1]).join('\n');
+  const decls = {};
+  for (const match of css.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = match[1].split(',').map((s) => s.trim());
+    if (!selectors.includes(className)) continue;
+    for (const part of match[2].split(';')) {
+      const idx = part.indexOf(':');
+      if (idx === -1) continue;
+      decls[part.slice(0, idx).trim()] = part.slice(idx + 1).trim();
+    }
+  }
+  return decls;
+}
+
+test('header menu toggles share identical sizing with a 44px touch target', async () => {
+  const page = await harness.req('GET', '/');
+  assert.equal(page.status, 200);
+  const product = toggleDeclarations(page.text, '.product-toggle');
+  const overflow = toggleDeclarations(page.text, '.overflow-toggle');
+
+  assert.ok(Object.keys(product).length > 0, '.product-toggle rule present');
+  assert.ok(Object.keys(overflow).length > 0, '.overflow-toggle rule present');
+  assert.deepEqual(overflow, product, 'Products and More toggles must have identical declarations');
+  assert.equal(product['min-height'], '44px');
+  assert.equal(product['padding'], '7px 12px');
+  assert.equal(product['font-size'], '.88rem');
+  assert.equal(product['border-radius'], '8px');
+});
+
 test('tenon.page CSP allows the same-origin UI script on signed-in pages', async () => {
   const res = await harness.req('GET', '/signup');
   const csp = res.headers.get('content-security-policy') || '';
