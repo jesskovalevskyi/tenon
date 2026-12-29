@@ -1180,7 +1180,7 @@ function productSwitcherHtml(hosted = false) {
   return `<details class="product-menu">
     <summary class="product-toggle">Products</summary>
     <div class="product-panel">
-      <a href="${TENON_URL}" aria-current="page">Tenon</a>
+      <a href="https://${TASKS_HOST}" aria-current="page">Tasks</a>
       <a href="${CONTEXT4_URL}">Context4</a>
       <a href="${CREW_URL}">Tenon Crew</a>
     </div>
