@@ -32,6 +32,7 @@ import {
   csrfMatches,
   safeEqual,
   clientIp,
+  parseBearerToken,
 } from '../lib/auth.mjs';
 import { createOidcProvider, newPkce, newOidcState, newOidcNonce } from '../lib/oidc.mjs';
 import { HttpError, nowIso, newId } from '../lib/core.mjs';
@@ -64,6 +65,7 @@ import {
 } from '../lib/spaces-core.mjs';
 import {
   verifySpacesServiceToken,
+  verifyTenonToSpacesServiceToken,
   safeSpacesReturnPath,
   signSpacesToTenonToken,
 } from '../lib/spaces-sso.mjs';
@@ -2342,6 +2344,58 @@ async function importPublicCrew({
   return { result, workspace: target, created, publicWorkspace: publicWs };
 }
 
+// Service endpoint used by the Tenon MCP `import_public_crew` tool. The MCP
+// server has a workspace key, not a Spaces session; it signs a short-lived sp3
+// token naming the acting user and target workspace. The copy itself runs the
+// same importPublicCrew path as the UI: reserved-slug/same-workspace guard,
+// owner/admin membership check, one crew per target (Workforce target_has_org),
+// non-destructive copy and idempotent replay.
+async function handleServicePublicCrewImport(req, res) {
+  if ((req.method || 'GET') !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const token = parseBearerToken(req);
+  const verified = verifyTenonToSpacesServiceToken(token, SSO_KEY);
+  if (!verified.ok) {
+    res.setHeader('www-authenticate', 'Bearer');
+    throw new HttpError(401, 'Unauthorized service token', { reason: verified.error }, 'service_auth_failed');
+  }
+  requireJsonContentType(req);
+  const claims = verified.claims;
+  const body = await readJsonBody(req);
+  const targetRef = typeof body.target_workspace_id === 'string' && body.target_workspace_id.trim()
+    ? body.target_workspace_id.trim()
+    : '';
+  if (targetRef && targetRef !== claims.workspace_id) {
+    throw new HttpError(400, 'Service token does not match the target workspace', undefined, 'workspace_mismatch');
+  }
+  const headerKey = typeof req.headers['idempotency-key'] === 'string'
+    ? req.headers['idempotency-key'].trim()
+    : '';
+  const bodyKey = typeof body.idempotency_key === 'string' ? body.idempotency_key.trim() : '';
+  if (headerKey && bodyKey && headerKey !== bodyKey) {
+    throw new HttpError(400, 'Idempotency-Key header and body idempotency_key differ', undefined, 'idempotency_conflict');
+  }
+  const idempotencyKey = headerKey || bodyKey;
+  if (!idempotencyKey) {
+    throw new HttpError(400, 'idempotency_key is required', undefined, 'idempotency_key_required');
+  }
+  const meta = requestMeta(req, res);
+  const auth = { user: { id: claims.actor_user_id, email: claims.actor_email } };
+  const imported = await importPublicCrew({
+    auth,
+    targetRef: claims.workspace_id,
+    name: null,
+    idempotencyKey,
+    meta,
+  });
+  const status = imported.result.replayed ? 200 : 201;
+  sendJson(res, status, {
+    ...imported.result,
+    workspace: publicWorkspaceOut(imported.workspace),
+    created_workspace: imported.created,
+    public_workspace: publicWorkspaceOut(imported.publicWorkspace),
+  });
+}
+
 async function handlePublicOverview(req, res, url, seg, auth) {
   if (!auth) {
     if (req.method === 'GET' || req.method === 'HEAD') {
@@ -3359,6 +3413,11 @@ const server = http.createServer(async (req, res) => {
     }
     if (seg.length === 2 && seg[0] === 'api' && seg[1] === 'invite-claims') {
       await handleInviteClaims(req, res);
+      return;
+    }
+    if (seg.length === 4 && seg[0] === 'api' && seg[1] === 'service'
+        && seg[2] === 'public-crew' && seg[3] === 'import') {
+      await handleServicePublicCrewImport(req, res);
       return;
     }
     if (seg[0] === 'api') {

@@ -27,7 +27,17 @@ Skip it for a question you can ask and finish in the current conversation.
 
 ## MCP endpoint (preferred)
 
-Tenon serves MCP over Streamable HTTP at `POST /mcp` (`https://api.tenon.page/mcp` hosted). Prefer MCP for interactive work: same workspace bearer key, stateless JSON-RPC 2.0, and tools `list_goals`, `get_goal`, `create_goal`, `patch_goal`, `list_tasks`, `get_task`, `create_task`, `patch_task`, `transition_task`, `list_queue`, `create_action_item`, `answer_action_item`, `defer_action_item`, `drop_action_item`, `post_heartbeat`, `list_events`. `create_task` and `patch_task` accept `priority` (`high|medium|low`, default `medium`); `create_goal` and `patch_goal` expose goal priority too. Send `Accept: application/json, text/event-stream` and `content-type: application/json`. Full details and client config: `https://tenon.page/agents.md`. Keep the REST API below for the heartbeat cron and existing agents.
+Tenon serves MCP over Streamable HTTP at `POST /mcp` (`https://api.tenon.page/mcp` hosted). Prefer MCP for interactive work: same workspace bearer key, stateless JSON-RPC 2.0, and tools `list_goals`, `get_goal`, `create_goal`, `patch_goal`, `list_tasks`, `get_task`, `create_task`, `patch_task`, `transition_task`, `list_queue`, `create_action_item`, `answer_action_item`, `defer_action_item`, `drop_action_item`, `post_heartbeat`, `list_events`, `import_public_crew`. `create_task` and `patch_task` accept `priority` (`high|medium|low`, default `medium`); `create_goal` and `patch_goal` expose goal priority too. Send `Accept: application/json, text/event-stream` and `content-type: application/json`. Full details and client config: `https://tenon.page/agents.md`. Keep the REST API below for the heartbeat cron and existing agents.
+
+## Import the public crew
+
+When the user says **"Import the public crew into my workspace."**, call the MCP tool `import_public_crew` with no arguments:
+
+```json
+{"tool": "import_public_crew", "arguments": {}}
+```
+
+It copies the public crew (14 agents, 6 teams, 13 reporting lines) into the workspace the key belongs to and returns what was created: `workspace`, `imported` counts (`teams`, `positions`, `employees`, `reporting_edges`), `org`, `transfer_id` and `replayed`. The copy is non-destructive: the public crew stays unchanged. One import per workspace — a workspace that already has a crew returns 409 `target_has_org`; do not retry with a different key. The workspace owner or admin must have minted the key. If the tool is missing from `tools/list`, update the MCP client to the current skill or use the UI at `https://spaces.tenon.page/w/public`.
 
 ## 1. Onboard the user (once)
 
