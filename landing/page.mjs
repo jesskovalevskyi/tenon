@@ -185,7 +185,7 @@ export function renderLandingPage(config, analytics = {}) {
               <pre id="import-code-mcp"><code>${esc(MCP_CONFIG)}</code></pre>
             </div>
             <p class="code-hint">Replace tnn_... with your workspace key.</p>
-            <a class="import-link" href="https://tasks.tenon.page">Get a workspace key →</a>
+            <a class="import-link" href="${esc(config.tasksUrl)}">Get a workspace key →</a>
           </div>
         </div>
         <div class="import-step">
@@ -361,7 +361,6 @@ ${proofStrip}
           <span class="pillar-kicker">04 · HOW IT RUNS</span>
           <h3>Flows <span class="soon">Coming soon</span></h3>
           <p>Repeatable processes, run the same way every time. Not live yet.</p>
-          <span class="pillar-foot">Not live yet</span>
         </div>
       </div>
     </div>

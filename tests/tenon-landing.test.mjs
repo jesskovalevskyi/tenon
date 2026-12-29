@@ -271,6 +271,8 @@ test('four pillars match spec 4.5 and Flows is a quiet non-link card', async () 
   const flowsStart = html.indexOf('<div class="pillar pillar-quiet"');
   const flows = html.slice(flowsStart, html.indexOf('</div>', flowsStart));
   assert.doesNotMatch(flows, /<a\b/, 'Flows has no href');
+  assert.doesNotMatch(flows, /pillar-foot/, 'Flows has no duplicate Not live yet foot');
+  assert.equal((html.match(/Not live yet/g) || []).length, 1, 'Not live yet appears once');
 });
 
 test('import how-to has the #import anchor, two-column layout, three steps, code blocks, and Copy buttons', async () => {
@@ -310,6 +312,29 @@ test('import how-to has the #import anchor, two-column layout, three steps, code
   assert.match(html, /data-copy="import-code-skill"/);
   assert.match(html, /data-copy="import-code-prompt"/);
   assert.match(html, /@media \(max-width: 640px\)[\s\S]*?\.import-step \{ grid-template-columns: 1fr; gap: 0; \}/);
+});
+
+test('step 01 Get a workspace key uses config.tasksUrl', async () => {
+  const started = createLandingServer({
+    ...TEST_ENV,
+    TASKS_URL: 'https://tasks.staging.tenon.page',
+    SIGNUP_URL: 'https://tasks.staging.tenon.page/signup',
+    SIGNIN_URL: 'https://tasks.staging.tenon.page/login',
+  });
+  const stagingServer = started.server;
+  stagingServer.listen(0, '127.0.0.1');
+  await once(stagingServer, 'listening');
+  try {
+    const stagingBase = `http://127.0.0.1:${stagingServer.address().port}`;
+    const res = await fetch(`${stagingBase}/`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /<a class="import-link" href="https:\/\/tasks\.staging\.tenon\.page">Get a workspace key →<\/a>/);
+    assert.doesNotMatch(html, /<a class="import-link" href="https:\/\/tasks\.tenon\.page">Get a workspace key/);
+  } finally {
+    stagingServer.closeAllConnections?.();
+    await new Promise((resolve) => stagingServer.close(resolve));
+  }
 });
 
 test('every Import the public crew CTA points to #import', async () => {
@@ -603,6 +628,15 @@ test('assets, robots, sitemap, and 404 work', async () => {
     if (path.endsWith('.svg')) assert.match(res.text, /<svg\b/, path);
   }
 
+  for (const path of [
+    '/assets/engines/engine-muse.svg',
+    '/assets/engines/engine-openclaw.svg',
+    '/assets/engines/engine-antigravity.svg',
+  ]) {
+    const res = await req('GET', path);
+    assert.doesNotMatch(res.text, /<animate\b|<animateTransform\b|<script\b/, `${path}: no SMIL/script`);
+  }
+
   const js = await req('GET', '/assets/landing.js');
   assert.equal(js.status, 200);
   assert.match(js.headers.get('content-type'), /javascript/);
@@ -670,6 +704,12 @@ test('buildConfig defaults, fallback flags, and apex self-loop guard', () => {
   assert.equal(noMcp.importCrewUrl, 'https://tasks.tenon.page/w/public');
   const noCrew = buildConfig({ PUBLIC_CREW_AVAILABLE: 'false' });
   assert.equal(noCrew.publicCrewAvailable, false);
+  const forcedLabel = buildConfig({
+    IMPORT_CREW_ONE_CLICK: '0',
+    IMPORT_CREW_LABEL: 'Import the public crew',
+  });
+  assert.equal(forcedLabel.importAvailable, false);
+  assert.equal(forcedLabel.importCrewLabel, 'See the public crew');
 
   for (const [key, value, extra] of [
     ['SIGNUP_URL', 'https://tenon.page/signup', {}],
@@ -722,6 +762,28 @@ test('fallback flags (IMPORT_CREW_ONE_CLICK=0 or MCP_IMPORT_AVAILABLE=0) switch 
       fallbackServer.closeAllConnections?.();
       await new Promise((resolve) => fallbackServer.close(resolve));
     }
+  }
+});
+
+test('fallback mode ignores IMPORT_CREW_LABEL and always says See the public crew at /w/public', async () => {
+  const started = createLandingServer({
+    ...TEST_ENV,
+    IMPORT_CREW_ONE_CLICK: '0',
+    IMPORT_CREW_LABEL: 'Import the public crew',
+  });
+  const fallbackServer = started.server;
+  fallbackServer.listen(0, '127.0.0.1');
+  await once(fallbackServer, 'listening');
+  try {
+    const fallbackBase = `http://127.0.0.1:${fallbackServer.address().port}`;
+    const res = await fetch(`${fallbackBase}/`);
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /<a class="btn btn-secondary" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">See the public crew<\/a>/);
+    assert.doesNotMatch(html, /Import the public crew<\/a>/);
+  } finally {
+    fallbackServer.closeAllConnections?.();
+    await new Promise((resolve) => fallbackServer.close(resolve));
   }
 });
 

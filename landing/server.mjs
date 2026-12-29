@@ -81,11 +81,11 @@ export function buildConfig(env = process.env) {
   const mcpImportAvailable = !/^(0|false|no|off)$/i.test(envValue(env, 'MCP_IMPORT_AVAILABLE', '1'));
   const importAvailable = importCrewOneClick && mcpImportAvailable;
   const publicCrewAvailable = !/^(0|false|no|off)$/i.test(envValue(env, 'PUBLIC_CREW_AVAILABLE', '1'));
-  const importCrewLabel = envValue(
-    env,
-    'IMPORT_CREW_LABEL',
-    importAvailable ? 'Import the public crew' : 'See the public crew',
-  );
+  // In fallback mode the label is fixed: IMPORT_CREW_LABEL must never turn the
+  // /w/public link into an "Import the public crew" CTA (spec §4).
+  const importCrewLabel = importAvailable
+    ? envValue(env, 'IMPORT_CREW_LABEL', 'Import the public crew')
+    : 'See the public crew';
   const gtmRaw = envValue(env, 'TENON_GTM_ID', '');
   const gaRaw = envValue(env, 'TENON_GA_ID', '');
   const config = {
