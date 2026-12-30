@@ -1,5 +1,7 @@
 // Standing goals M1 UI: detail badge/line/history, result colors, list sorting,
-// paused/dropped states, and dated-goal regression.
+// paused/dropped states, escaping, and dated-goal regression.
+// Exercises the real M1 API contract (kind/condition/cadence_days on create,
+// POST /api/goals/:id/check for last_* fields and history) — no store monkey-patches.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -16,7 +18,7 @@ delete process.env.K_SERVICE;
 delete process.env.TENON_SURFACE;
 process.env.TENON_DEV_INSECURE = '1';
 
-const { server, db, store } = await import('../server.mjs');
+const { server, db } = await import('../server.mjs');
 if (!server.listening) await once(server, 'listening');
 const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -74,35 +76,28 @@ async function makeGoal(extra = {}) {
   return r.json.goal;
 }
 
-const ws = store.forWorkspace('ws_default');
-const standingById = new Map();
-
-function enrich(row) {
-  const extra = standingById.get(row.id);
-  return extra ? { ...row, ...extra } : row;
+// Create a standing goal through the real M1 create contract:
+// kind, condition and cadence_days only (no last_* fields — those are read-only on create).
+async function makeStanding(extra = {}) {
+  const {
+    condition = 'The property holds.',
+    cadence_days = 7,
+    ...rest
+  } = extra;
+  return makeGoal({ kind: 'standing', condition, cadence_days, ...rest });
 }
 
-const origGetGoalRow = ws.getGoalRow.bind(ws);
-ws.getGoalRow = async (id) => {
-  const row = await origGetGoalRow(id);
-  return row ? enrich(row) : row;
-};
-const origListGoals = ws.listGoals.bind(ws);
-ws.listGoals = async (opts) => (await origListGoals(opts)).map(enrich);
-
-async function makeStanding(extra = {}) {
-  const goal = await makeGoal({ ...extra });
-  standingById.set(goal.id, {
-    kind: 'standing',
-    condition: 'The property holds.',
-    cadence_days: 7,
-    last_checked_at: null,
-    last_result: null,
-    last_check_note: null,
-    last_check_evidence: [],
-    ...extra,
-  });
-  return goal;
+// Record a check through the real M1 check endpoint (POST /api/goals/:id/check).
+async function checkGoal(id, { result, note, evidence, checked_at } = {}) {
+  const body = {
+    result,
+    evidence: evidence === undefined ? ['https://example.com/evidence'] : evidence,
+  };
+  if (note !== undefined) body.note = note;
+  if (checked_at !== undefined) body.checked_at = checked_at;
+  const r = await api('POST', `/api/goals/${id}/check`, body);
+  assert.equal(r.status, 201, r.text);
+  return r.json;
 }
 
 test('standing goal detail: badge, condition/cadence/checked line, history newest-first, no due date/progress', async () => {
@@ -110,34 +105,18 @@ test('standing goal detail: badge, condition/cadence/checked line, history newes
     title: uniq('Standing detail'),
     condition: 'Pre-OpenClaw deployment is never more than one month behind.',
     cadence_days: 7,
-    last_checked_at: ago(2 * DAY),
-    last_result: 'ok',
-    last_check_note: 'Newest check note',
-    last_check_evidence: ['https://example.com/releases', 'v1.2.3'],
   });
-  await ws.logGoalEvent({
-    goalId: goal.id,
-    type: 'goal_checked',
-    actor: 'agent',
-    data: {
-      result: 'ok',
-      note: 'Newest check note',
-      evidence: ['https://example.com/releases', 'v1.2.3'],
-      checked_at: ago(2 * DAY),
-    },
-    at: ago(2 * DAY),
+  await checkGoal(goal.id, {
+    result: 'at_risk',
+    note: 'Older check note',
+    evidence: ['v1.1.0'],
+    checked_at: ago(5 * DAY),
   });
-  await ws.logGoalEvent({
-    goalId: goal.id,
-    type: 'goal_checked',
-    actor: 'agent',
-    data: {
-      result: 'at_risk',
-      note: 'Older check note',
-      evidence: ['v1.1.0'],
-      checked_at: ago(5 * DAY),
-    },
-    at: ago(5 * DAY),
+  await checkGoal(goal.id, {
+    result: 'ok',
+    note: 'Newest check note',
+    evidence: ['https://example.com/releases', 'v1.2.3'],
+    checked_at: ago(2 * DAY),
   });
 
   const page = await api('GET', `/goals/${goal.id}`);
@@ -164,6 +143,11 @@ test('standing goal detail: badge, condition/cadence/checked line, history newes
   assert.match(page.text, /href="https:\/\/example\.com\/releases"/);
   assert.match(page.text, />v1\.2\.3</);
   assert.match(page.text, /class="standing-history"/);
+
+  // M1 UI is read-only: no Edit goal, no state controls, no priority quick-edit form.
+  assert.doesNotMatch(page.text, /Edit goal/);
+  assert.doesNotMatch(page.text, /Mark done/);
+  assert.doesNotMatch(page.text, new RegExp(`/ui/goals/${goal.id}/priority`));
 });
 
 test('standing result colors: ok neutral, at_risk amber, broken red, never checked grey', async () => {
@@ -174,11 +158,14 @@ test('standing result colors: ok neutral, at_risk amber, broken red, never check
     { result: null, checked: null, cls: 'result-never', label: 'Never checked', color: '#6b7280' },
   ];
   for (const c of cases) {
-    const goal = await makeStanding({
-      title: uniq(`Standing ${c.cls}`),
-      last_checked_at: c.checked,
-      last_result: c.result,
-    });
+    const goal = await makeStanding({ title: uniq(`Standing ${c.cls}`) });
+    if (c.result !== null) {
+      await checkGoal(goal.id, {
+        result: c.result,
+        evidence: ['check evidence'],
+        checked_at: c.checked,
+      });
+    }
     const page = await api('GET', `/goals/${goal.id}`);
     assert.equal(page.status, 200, page.text);
     assert.match(
@@ -194,14 +181,20 @@ test('paused standing goal dims the badge and stays read-only; dropped is hidden
   const paused = await makeStanding({
     title: uniq('Paused standing'),
     state: 'paused',
-    last_checked_at: ago(4 * DAY),
-    last_result: 'ok',
+  });
+  await checkGoal(paused.id, {
+    result: 'ok',
+    evidence: ['check evidence'],
+    checked_at: ago(4 * DAY),
   });
   const dropped = await makeStanding({
     title: uniq('Dropped standing'),
     state: 'dropped',
-    last_checked_at: ago(4 * DAY),
-    last_result: 'ok',
+  });
+  await checkGoal(dropped.id, {
+    result: 'ok',
+    evidence: ['check evidence'],
+    checked_at: ago(4 * DAY),
   });
 
   const detail = await api('GET', `/goals/${paused.id}`);
@@ -210,6 +203,7 @@ test('paused standing goal dims the badge and stays read-only; dropped is hidden
   assert.match(detail.text, /class="badge state-paused">paused</);
   assert.doesNotMatch(detail.text, /Edit goal/);
   assert.doesNotMatch(detail.text, /Mark done/);
+  assert.doesNotMatch(detail.text, new RegExp(`/ui/goals/${paused.id}/priority`));
 
   const home = await api('GET', '/');
   assert.equal(home.status, 200, home.text);
@@ -217,6 +211,7 @@ test('paused standing goal dims the badge and stays read-only; dropped is hidden
   assert.match(activeHtml, new RegExp(`id="goal-${paused.id}"`));
   assert.match(activeHtml, /class="badge standing-badge is-paused"/);
   assert.doesNotMatch(activeHtml, new RegExp(`id="goal-${dropped.id}"`));
+  assert.doesNotMatch(activeHtml, new RegExp(`/ui/goals/${paused.id}/priority`));
 });
 
 test('goal list sorts dated active goals first, then standing broken > at_risk > ok > never, stalest first', async () => {
@@ -224,31 +219,31 @@ test('goal list sorts dated active goals first, then standing broken > at_risk >
   const datedLate = await makeGoal({ title: uniq('Dated late'), target_date: '2027-02-01' });
   const datedNone = await makeGoal({ title: uniq('Dated none'), target_date: null });
 
-  const broken = await makeStanding({
-    title: uniq('Standing broken'),
-    last_result: 'broken',
-    last_checked_at: ago(1 * DAY),
+  const broken = await makeStanding({ title: uniq('Standing broken') });
+  await checkGoal(broken.id, {
+    result: 'broken',
+    evidence: ['check evidence'],
+    checked_at: ago(1 * DAY),
   });
-  const atRisk = await makeStanding({
-    title: uniq('Standing at risk'),
-    last_result: 'at_risk',
-    last_checked_at: ago(3 * DAY),
+  const atRisk = await makeStanding({ title: uniq('Standing at risk') });
+  await checkGoal(atRisk.id, {
+    result: 'at_risk',
+    evidence: ['check evidence'],
+    checked_at: ago(3 * DAY),
   });
-  const okOld = await makeStanding({
-    title: uniq('Standing ok old'),
-    last_result: 'ok',
-    last_checked_at: ago(10 * DAY),
+  const okOld = await makeStanding({ title: uniq('Standing ok old') });
+  await checkGoal(okOld.id, {
+    result: 'ok',
+    evidence: ['check evidence'],
+    checked_at: ago(10 * DAY),
   });
-  const okNew = await makeStanding({
-    title: uniq('Standing ok new'),
-    last_result: 'ok',
-    last_checked_at: ago(2 * DAY),
+  const okNew = await makeStanding({ title: uniq('Standing ok new') });
+  await checkGoal(okNew.id, {
+    result: 'ok',
+    evidence: ['check evidence'],
+    checked_at: ago(2 * DAY),
   });
-  const never = await makeStanding({
-    title: uniq('Standing never'),
-    last_result: null,
-    last_checked_at: null,
-  });
+  const never = await makeStanding({ title: uniq('Standing never') });
 
   const home = await api('GET', '/');
   assert.equal(home.status, 200, home.text);
@@ -275,7 +270,7 @@ test('goal list sorts dated active goals first, then standing broken > at_risk >
     `expected order ${expected.join(' < ')}, got ${ids.join(', ')}`
   );
 
-  // Standing card shows badge + line and no progress; dated card keeps target + progress.
+  // Standing card shows badge + line and no progress, no priority quick-edit; dated card keeps target + progress.
   const standingCard = activeHtml.slice(
     activeHtml.indexOf(`id="goal-${broken.id}"`),
     activeHtml.indexOf(`id="goal-${atRisk.id}"`)
@@ -285,6 +280,7 @@ test('goal list sorts dated active goals first, then standing broken > at_risk >
   assert.match(standingCard, /every 7d/);
   assert.doesNotMatch(standingCard, /Target /);
   assert.doesNotMatch(standingCard, /class="progress"/);
+  assert.doesNotMatch(standingCard, new RegExp(`/ui/goals/${broken.id}/priority`));
 
   const datedCard = activeHtml.slice(
     activeHtml.indexOf(`id="goal-${datedEarly.id}"`),
@@ -293,6 +289,43 @@ test('goal list sorts dated active goals first, then standing broken > at_risk >
   assert.match(datedCard, /Target 2027-01-10/);
   assert.match(datedCard, /class="progress"/);
   assert.doesNotMatch(datedCard, /standing-badge/);
+  assert.match(datedCard, new RegExp(`/ui/goals/${datedEarly.id}/priority`));
+});
+
+test('escaping: condition, check note and evidence are HTML-escaped and non-http evidence is not a link', async () => {
+  const condition = '<script>alert("cond")</script> & <b>bold</b>';
+  const note = '<img src=x onerror="alert(1)">';
+  const goal = await makeStanding({
+    title: uniq('Standing xss'),
+    condition,
+  });
+  await checkGoal(goal.id, {
+    result: 'at_risk',
+    note,
+    evidence: [
+      'javascript:alert(2)',
+      '<b>bold evidence</b>',
+      'https://example.com/?q="><script>alert(3)</script>',
+    ],
+    checked_at: ago(1 * DAY),
+  });
+
+  const page = await api('GET', `/goals/${goal.id}`);
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /&lt;script&gt;alert\(&quot;cond&quot;\)&lt;\/script&gt; &amp; &lt;b&gt;bold&lt;\/b&gt;/);
+  assert.match(page.text, /&lt;img src=x onerror=&quot;alert\(1\)&quot;&gt;/);
+  assert.match(page.text, /&lt;b&gt;bold evidence&lt;\/b&gt;/);
+  assert.doesNotMatch(page.text, /<script>alert\(/);
+  assert.doesNotMatch(page.text, /<img src=x/);
+  assert.doesNotMatch(page.text, /<b>bold/);
+  assert.doesNotMatch(page.text, /href="javascript:/i);
+  assert.match(page.text, /<span>javascript:alert\(2\)<\/span>/);
+
+  // The list card escapes the condition too.
+  const home = await api('GET', '/');
+  assert.equal(home.status, 200, home.text);
+  assert.match(home.text, /&lt;script&gt;alert\(&quot;cond&quot;\)&lt;\/script&gt;/);
+  assert.doesNotMatch(home.text, /<script>alert\(/);
 });
 
 test('dated goal detail regression: target date and progress unchanged, no standing UI', async () => {

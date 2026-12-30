@@ -1975,7 +1975,7 @@ async function renderPage(ws, url, ctx = {}) {
             ? `${standingBadgeHtml(g)} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`
             : `${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`}</div>
           ${standing ? standingStatusLineHtml(g) : ''}
-          <div class="priority-line">${priorityFormHtml({ kind: 'goal', id: g.id, priority: g.priority, returnPath: `${base}/`, ctx, label: `Priority for ${g.title}` })}</div>
+          ${standing ? '' : `<div class="priority-line">${priorityFormHtml({ kind: 'goal', id: g.id, priority: g.priority, returnPath: `${base}/`, ctx, label: `Priority for ${g.title}` })}</div>`}
           ${g.context_ref ? `<div class="ctx-line ctx-card-line"><span class="ctx-label">Context4</span><code class="ctx-ref">${esc(g.context_ref)}</code><span class="badge ctx-badge">Not verified</span></div>` : ''}
           ${g.status_note ? `<p class="status-note">${linkify(g.status_note)}</p>` : ''}
           ${nextStepsHtml(g)}
@@ -2855,7 +2855,7 @@ ${ANALYTICS_BODY_HTML}
     <div class="priority-line">
       <span class="priority-label">Priority</span>
       ${priorityBadge(goal.priority)}
-      ${priorityFormHtml({ kind: 'goal', id: goal.id, priority: goal.priority, returnPath, ctx, label: `Priority for ${goal.title}` })}
+      ${standing ? '' : priorityFormHtml({ kind: 'goal', id: goal.id, priority: goal.priority, returnPath, ctx, label: `Priority for ${goal.title}` })}
     </div>
     ${goalStateHtml}
     ${goal.outcome ? `<p class="outcome">${linkify(goal.outcome)}</p>` : ''}
