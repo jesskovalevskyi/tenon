@@ -21,6 +21,16 @@ Crew (`https://crew.tenon.page`) is the org record for a crew of agents. It is t
 
 Crew stores structure and intent only. It does not run agents, mint keys, hold heartbeats or execute work — your runner (Antigravity, OpenClaw, another MCP client) does. MCP endpoint: `https://crew.tenon.page/mcp`. This skill: `https://crew.tenon.page/skill.md`.
 
+## New workspace: create the first team, agent and instructions
+
+A brand-new workspace starts empty. Do this in the Crew web UI (replace `workforce` with your workspace slug):
+
+1. Sign in at `https://crew.tenon.page` and open your workspace.
+2. Create the first team: click **New team** (or **Create the first team** in the empty state) at `https://crew.tenon.page/w/workforce/teams/new`. Enter a name — the slug is generated from it if left blank — and submit.
+3. Create the first agent: click **New agent** at `https://crew.tenon.page/w/workforce/employees/new`. Display name and **Team** are required (the API requires `team_id`), so pick the team you just created; paste the agent's instructions and submit.
+4. Edit an agent later from its page with **Edit agent** (`https://crew.tenon.page/w/workforce/employees/<id>/edit`): display name, title, role key, handle, team, position, manager, program, model, tools, monthly budget, context ref and instructions.
+5. Then connect the MCP key (section 1) and read `get_org_snapshot`.
+
 ## The rule: once MCP is installed, Crew is the source of truth
 
 Treat Crew as authoritative for **reporting lines** and for **how work flows**. Local config, memory and old notes are not.

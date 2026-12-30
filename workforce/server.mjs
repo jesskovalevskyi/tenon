@@ -2376,8 +2376,10 @@ function sendConsentScript(res, method) {
 }
 
 const FLASH_MESSAGES = {
+  team_created: 'Team created.',
   position_created: 'Position created.',
   employee_created: 'Draft agent created.',
+  employee_updated: 'Agent updated.',
   org_updated: 'Org updated.',
   imported: 'Import complete.',
   signed_out: 'Signed out.',
@@ -2417,6 +2419,7 @@ function navHtml({ base = '', active = '', ctx = {} }) {
     ${brandHtml(base)}
     <nav class="site-tabs" aria-label="Primary">
       ${link(`${base}/`, 'Org chart', 'org')}
+      ${canWrite ? link(`${base}/teams/new`, 'New team', 'team-new') : ''}
       ${canWrite ? link(`${base}/employees/new`, 'New agent', 'employee-new') : ''}
       ${canWrite ? link(`${base}/positions/new`, 'New position', 'position-new') : ''}
       ${canManageKeys ? link(`${base}/keys`, 'Keys', 'keys') : ''}
@@ -2839,7 +2842,7 @@ export function renderOrgGraph(chart, { base = '', canWrite = true } = {}) {
     return `<div class="empty graph-empty">
       <h3>No agents yet</h3>
       <p>Add an agent and set who they report to; the graph draws itself from there.</p>
-      ${canWrite ? `<a class="primary" href="${esc(basePath)}/employees/new">New agent</a>` : ''}
+      ${canWrite ? `<a class="primary" href="${esc(basePath)}/employees/new">New agent</a> <a href="${esc(basePath)}/teams/new">New team</a>` : ''}
     </div>`;
   }
   const edges = orgGraphEdges(roots);
@@ -2934,7 +2937,7 @@ async function renderOrgPage(wf, workspace, ctx, url) {
           <div class="meta" style="margin-top:8px">Roster: ${employees}</div>
         </section>`;
       }).join('')
-    : '<div class="empty">No teams yet. Create a team with the API or seed the fixture.</div>';
+    : `<div class="empty">No teams yet. ${ctx.canWrite === false ? 'Ask a workspace owner or admin to create the first team.' : `<a href="${esc(ctx.base || '')}/teams/new">Create the first team</a> to get started.`}</div>`;
 
   const unassigned = chart.unassigned_employees.length
     ? `<h2>Unassigned</h2><ul>${chart.unassigned_employees.map((e) => `<li><a href="${esc(ctx.base || '')}/employees/${encodeURIComponent(e.id)}">${esc(e.display_name)}</a> <span class="meta">${esc(e.title || '')}</span></li>`).join('')}</ul>`
@@ -3035,6 +3038,7 @@ async function renderEmployeePage(wf, workspace, employeeId, ctx, url) {
     </div>
     <div>${stateBadge(detail.state)} ${syncBadge(detail.sync_state)}</div>
   </div>
+  ${ctx.canWrite === false ? '' : `<p><a class="primary" href="${esc(ctx.base || '')}/employees/${encodeURIComponent(detail.id)}/edit">Edit agent</a></p>`}
   <div class="card">
     <dl class="facts">
       <dt>Team</dt><dd>${detail.team ? `<a href="${esc(ctx.base || '')}/teams/${encodeURIComponent(detail.team.id)}">${esc(detail.team.name)}</a>` : '—'}</dd>
@@ -3111,9 +3115,30 @@ async function renderPositionForm(wf, ctx, { values = {}, error = null } = {}) {
   return renderShell({ title: 'New position', ctx, active: 'position-new', body });
 }
 
+async function renderTeamForm(wf, ctx, { values = {}, error = null } = {}) {
+  const teams = await wf.listTeams();
+  const parentOptions = optionsHtml(teams.map((t) => ({ value: t.id, label: t.name })), values.parent_team_id, { empty: 'No parent team' });
+  const body = `
+  <a class="back" href="${esc(ctx.base || '')}/">← Org chart</a>
+  <h1>New team</h1>
+  <div class="sub">A team groups positions and agents. Create the first team before adding agents.</div>
+  ${error ? `<div class="banner err" role="alert">${esc(error)}</div>` : ''}
+  <form class="form" method="post" action="${esc(ctx.base || '')}/teams">
+    ${ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : ''}
+    <div class="field"><label for="name">Name</label><input id="name" name="name" type="text" required maxlength="120" value="${esc(values.name || '')}"></div>
+    <div class="grid-2">
+      <div class="field"><label for="slug">Slug</label><input id="slug" name="slug" type="text" maxlength="63" placeholder="research" value="${esc(values.slug || '')}"><div class="hint">Lowercase letters, digits and hyphens. Generated from the name if left blank.</div></div>
+      <div class="field"><label for="parent_team_id">Parent team</label><select id="parent_team_id" name="parent_team_id">${parentOptions}</select></div>
+    </div>
+    <div class="field"><label for="charter">Charter</label><textarea id="charter" name="charter" maxlength="400">${esc(values.charter || '')}</textarea></div>
+    <button class="primary" type="submit">Create team</button>
+  </form>`;
+  return renderShell({ title: 'New team', ctx, active: 'team-new', body });
+}
+
 async function renderEmployeeForm(wf, ctx, { values = {}, error = null } = {}) {
   const [teams, positions, employees] = await Promise.all([wf.listTeams(), wf.listPositions(), wf.listEmployees()]);
-  const teamOptions = optionsHtml(teams.map((t) => ({ value: t.id, label: t.name })), values.team_id, { empty: 'Select a team…' });
+  const teamOptions = optionsHtml(teams.map((t) => ({ value: t.id, label: t.name })), values.team_id, { empty: teams.length ? 'Select a team…' : 'No teams yet — create a team first' });
   const positionOptions = optionsHtml(
     positions.filter((p) => p.status !== 'closed').map((p) => ({
       value: p.id,
@@ -3131,6 +3156,7 @@ async function renderEmployeeForm(wf, ctx, { values = {}, error = null } = {}) {
   <a class="back" href="${esc(ctx.base || '')}/">← Org chart</a>
   <h1>New agent</h1>
   <div class="sub">Creates a <strong>draft</strong> employee record. Workforce stores metadata only: no keys, no runtime.</div>
+  ${teams.length === 0 ? `<div class="banner info" role="status">No teams yet. <a href="${esc(ctx.base || '')}/teams/new">Create the first team</a> before creating an agent.</div>` : ''}
   ${error ? `<div class="banner err" role="alert">${esc(error)}</div>` : ''}
   <form class="form" method="post" action="${esc(ctx.base || '')}/employees">
     ${ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : ''}
@@ -3143,7 +3169,7 @@ async function renderEmployeeForm(wf, ctx, { values = {}, error = null } = {}) {
       <div class="field"><label for="agent_handle">Agent handle</label><input id="agent_handle" name="agent_handle" type="text" maxlength="80" placeholder="researcher-1" value="${esc(values.agent_handle || '')}"><div class="hint">Join key the chief of staff uses; unique per workspace.</div></div>
     </div>
     <div class="grid-2">
-      <div class="field"><label for="team_id">Team</label><select id="team_id" name="team_id" required>${teamOptions}</select></div>
+      <div class="field"><label for="team_id">Team</label><select id="team_id" name="team_id" required>${teamOptions}</select><div class="hint">Required by the API: every agent belongs to a team. <a href="${esc(ctx.base || '')}/teams/new">Create a team</a> if none exists.</div></div>
       <div class="field"><label for="position_id">Position</label><select id="position_id" name="position_id">${positionOptions}</select></div>
     </div>
     <div class="field"><label for="reports_to_employee_id">Reports to</label><select id="reports_to_employee_id" name="reports_to_employee_id">${managerOptions}</select></div>
@@ -3160,6 +3186,78 @@ async function renderEmployeeForm(wf, ctx, { values = {}, error = null } = {}) {
     <button class="primary" type="submit">Create draft agent</button>
   </form>`;
   return renderShell({ title: 'New agent', ctx, active: 'employee-new', body });
+}
+
+function employeeFormValues(detail) {
+  return {
+    display_name: detail.display_name || '',
+    title: detail.title || '',
+    role_key: detail.role_key || '',
+    agent_handle: detail.agent_handle || '',
+    team_id: detail.team_id || '',
+    position_id: detail.position_id || '',
+    reports_to_employee_id: detail.reports_to_employee_id || '',
+    program: detail.program || '',
+    model: detail.model || '',
+    tools: Array.isArray(detail.tools) ? detail.tools.join(', ') : '',
+    budget_monthly_usd: detail.budget_monthly_usd ?? '',
+    context_ref: detail.context_ref || '',
+    instructions: detail.instructions || '',
+  };
+}
+
+async function renderEmployeeEditForm(wf, ctx, employeeId, { values = null, error = null } = {}) {
+  const detail = await wf.getEmployeeDetail(employeeId);
+  if (!detail) return null;
+  const v = values || employeeFormValues(detail);
+  const [teams, positions, employees] = await Promise.all([wf.listTeams(), wf.listPositions(), wf.listEmployees()]);
+  const teamOptions = optionsHtml(teams.map((t) => ({ value: t.id, label: t.name })), v.team_id, { empty: 'No team' });
+  const positionOptions = optionsHtml(
+    positions.filter((p) => p.status !== 'closed').map((p) => ({
+      value: p.id,
+      label: `${p.title} · ${teams.find((t) => t.id === p.team_id)?.name || p.team_id} (${p.status})`,
+    })),
+    v.position_id,
+    { empty: 'No position (optional)' }
+  );
+  const managerOptions = optionsHtml(
+    employees.filter((e) => e.id !== detail.id).map((e) => ({ value: e.id, label: `${e.display_name} · ${e.title || 'Agent'}` })),
+    v.reports_to_employee_id,
+    { empty: 'No manager (root)' }
+  );
+  const body = `
+  <a class="back" href="${esc(ctx.base || '')}/employees/${encodeURIComponent(detail.id)}">← ${esc(detail.display_name)}</a>
+  <h1>Edit agent</h1>
+  <div class="sub">Updates the employee record and instructions. Lifecycle and sync fields stay with their flows.</div>
+  ${error ? `<div class="banner err" role="alert">${esc(error)}</div>` : ''}
+  <form class="form" method="post" action="${esc(ctx.base || '')}/employees/${encodeURIComponent(detail.id)}">
+    ${ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : ''}
+    <div class="grid-2">
+      <div class="field"><label for="display_name">Display name</label><input id="display_name" name="display_name" type="text" required maxlength="120" value="${esc(v.display_name || '')}"></div>
+      <div class="field"><label for="title">Title</label><input id="title" name="title" type="text" maxlength="160" placeholder="Research Analyst" value="${esc(v.title || '')}"></div>
+    </div>
+    <div class="grid-2">
+      <div class="field"><label for="role_key">Role key</label><input id="role_key" name="role_key" type="text" maxlength="80" placeholder="researcher" value="${esc(v.role_key || '')}"></div>
+      <div class="field"><label for="agent_handle">Agent handle</label><input id="agent_handle" name="agent_handle" type="text" maxlength="80" placeholder="researcher-1" value="${esc(v.agent_handle || '')}"><div class="hint">Join key the chief of staff uses; unique per workspace.</div></div>
+    </div>
+    <div class="grid-2">
+      <div class="field"><label for="team_id">Team</label><select id="team_id" name="team_id">${teamOptions}</select></div>
+      <div class="field"><label for="position_id">Position</label><select id="position_id" name="position_id">${positionOptions}</select></div>
+    </div>
+    <div class="field"><label for="reports_to_employee_id">Reports to</label><select id="reports_to_employee_id" name="reports_to_employee_id">${managerOptions}</select></div>
+    <div class="grid-2">
+      <div class="field"><label for="program">Program</label><input id="program" name="program" type="text" maxlength="120" placeholder="openclaw" value="${esc(v.program || '')}"></div>
+      <div class="field"><label for="model">Model</label><input id="model" name="model" type="text" maxlength="160" placeholder="default" value="${esc(v.model || '')}"></div>
+    </div>
+    <div class="grid-2">
+      <div class="field"><label for="tools">Tools</label><input id="tools" name="tools" type="text" placeholder="tasks, web_search" value="${esc(v.tools || '')}"><div class="hint">Comma or newline separated allowlist.</div></div>
+      <div class="field"><label for="budget_monthly_usd">Monthly budget (USD)</label><input id="budget_monthly_usd" name="budget_monthly_usd" type="number" min="0" step="0.01" value="${esc(v.budget_monthly_usd ?? '')}"></div>
+    </div>
+    <div class="field"><label for="context_ref">Context ref</label><input id="context_ref" name="context_ref" type="text" maxlength="200" value="${esc(v.context_ref || '')}"></div>
+    <div class="field"><label for="instructions">Instructions</label><textarea id="instructions" name="instructions" maxlength="8000">${esc(v.instructions || '')}</textarea></div>
+    <button class="primary" type="submit">Save changes</button>
+  </form>`;
+  return renderShell({ title: `Edit ${detail.display_name}`, ctx, active: 'org', body });
 }
 
 async function renderKeysPage(workspace, ctx, url, { created = null, error = null } = {}) {
@@ -3310,6 +3408,14 @@ function positionBodyFromForm(form) {
     reports_to_position_id: form.reports_to_position_id || null,
     default_spec: defaultSpec,
   };
+}
+
+function teamBodyFromForm(form) {
+  const body = { name: form.name || '' };
+  if (form.slug && form.slug.trim()) body.slug = form.slug.trim();
+  if (form.parent_team_id) body.parent_team_id = form.parent_team_id;
+  if (form.charter && form.charter.trim()) body.charter = form.charter.trim();
+  return body;
 }
 
 function employeeBodyFromForm(form) {
@@ -3973,10 +4079,30 @@ async function handleLocal(req, res, url, seg, method) {
     sendJson(res, 200, await handleHealth(wf, { hosted: false }));
     return;
   }
+  if (seg.length === 2 && seg[0] === 'teams' && seg[1] === 'new' && method === 'GET') {
+    sendHtml(res, 200, await renderTeamForm(wf, ctx));
+    return;
+  }
   if (seg.length === 2 && seg[0] === 'teams' && method === 'GET') {
     const html = await renderTeamPage(wf, workspace, seg[1], ctx, url);
     if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That team does not exist.', { link: '/', linkLabel: 'Org chart' })); return; }
     sendHtml(res, 200, html);
+    return;
+  }
+  if (seg.length === 1 && seg[0] === 'teams' && method === 'POST') {
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    try {
+      const team = await wf.createTeam(teamBodyFromForm(form), { actor: 'local' });
+      sendRedirect(res, `/?flash=team_created#team-${encodeURIComponent(team.id)}`);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
+        sendHtml(res, 400, await renderTeamForm(wf, ctx, { values: form, error: err.message }));
+        return;
+      }
+      throw err;
+    }
     return;
   }
   if (seg.length === 2 && seg[0] === 'employees' && seg[1] === 'new' && method === 'GET') {
@@ -3984,10 +4110,34 @@ async function handleLocal(req, res, url, seg, method) {
     sendHtml(res, 200, await renderEmployeeForm(wf, ctx, { values }));
     return;
   }
+  if (seg.length === 3 && seg[0] === 'employees' && seg[2] === 'edit' && method === 'GET') {
+    const html = await renderEmployeeEditForm(wf, ctx, seg[1]);
+    if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That employee does not exist.', { link: '/', linkLabel: 'Org chart' })); return; }
+    sendHtml(res, 200, html);
+    return;
+  }
   if (seg.length === 2 && seg[0] === 'employees' && method === 'GET') {
     const html = await renderEmployeePage(wf, workspace, seg[1], ctx, url);
     if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That employee does not exist.', { link: '/', linkLabel: 'Org chart' })); return; }
     sendHtml(res, 200, html);
+    return;
+  }
+  if (seg.length === 2 && seg[0] === 'employees' && method === 'POST') {
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    try {
+      const employee = await wf.updateEmployee(seg[1], employeeBodyFromForm(form), { actor: 'local' });
+      sendRedirect(res, `/employees/${encodeURIComponent(employee.id)}?flash=employee_updated`);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
+        const html = await renderEmployeeEditForm(wf, ctx, seg[1], { values: form, error: err.message });
+        if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That employee does not exist.', { link: '/', linkLabel: 'Org chart' })); return; }
+        sendHtml(res, 400, html);
+        return;
+      }
+      throw err;
+    }
     return;
   }
   if (seg.length === 2 && seg[0] === 'positions' && seg[1] === 'new' && method === 'GET') {
@@ -4464,10 +4614,35 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
 
+  if (seg.length === 4 && seg[2] === 'teams' && seg[3] === 'new' && method === 'GET') {
+    if (!canWrite) { sendHtml(res, 403, renderMessagePage('Forbidden', 'Your role is read-only.', { link: `${base}/`, linkLabel: 'Back' })); return; }
+    sendHtml(res, 200, await renderTeamForm(wf, ctx));
+    return;
+  }
+
   if (seg.length === 4 && seg[2] === 'teams' && method === 'GET') {
     const html = await renderTeamPage(wf, workspace, seg[3], ctx, url);
     if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That team does not exist.', { link: `${base}/`, linkLabel: 'Org chart' })); return; }
     sendHtml(res, 200, html);
+    return;
+  }
+
+  if (seg.length === 3 && seg[2] === 'teams' && method === 'POST') {
+    if (!canWrite) { sendHtml(res, 403, renderMessagePage('Forbidden', 'Your role is read-only.', { link: `${base}/`, linkLabel: 'Back' })); return; }
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    try {
+      const team = await wf.createTeam(teamBodyFromForm(form), { actor: ctx.actor });
+      sendRedirect(res, `${base}/?flash=team_created#team-${encodeURIComponent(team.id)}`);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
+        sendHtml(res, 400, await renderTeamForm(wf, ctx, { values: form, error: err.message }));
+        return;
+      }
+      throw err;
+    }
     return;
   }
 
@@ -4478,10 +4653,39 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
 
+  if (seg.length === 5 && seg[2] === 'employees' && seg[4] === 'edit' && method === 'GET') {
+    if (!canWrite) { sendHtml(res, 403, renderMessagePage('Forbidden', 'Your role is read-only.', { link: `${base}/`, linkLabel: 'Back' })); return; }
+    const html = await renderEmployeeEditForm(wf, ctx, seg[3]);
+    if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That employee does not exist.', { link: `${base}/`, linkLabel: 'Org chart' })); return; }
+    sendHtml(res, 200, html);
+    return;
+  }
+
   if (seg.length === 4 && seg[2] === 'employees' && method === 'GET') {
     const html = await renderEmployeePage(wf, workspace, seg[3], ctx, url);
     if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That employee does not exist.', { link: `${base}/`, linkLabel: 'Org chart' })); return; }
     sendHtml(res, 200, html);
+    return;
+  }
+
+  if (seg.length === 4 && seg[2] === 'employees' && method === 'POST') {
+    if (!canWrite) { sendHtml(res, 403, renderMessagePage('Forbidden', 'Your role is read-only.', { link: `${base}/`, linkLabel: 'Back' })); return; }
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    try {
+      const employee = await wf.updateEmployee(seg[3], employeeBodyFromForm(form), { actor: ctx.actor });
+      sendRedirect(res, `${base}/employees/${encodeURIComponent(employee.id)}?flash=employee_updated`);
+    } catch (err) {
+      if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
+        const html = await renderEmployeeEditForm(wf, ctx, seg[3], { values: form, error: err.message });
+        if (!html) { sendHtml(res, 404, renderMessagePage('Not found', 'That employee does not exist.', { link: `${base}/`, linkLabel: 'Org chart' })); return; }
+        sendHtml(res, 400, html);
+        return;
+      }
+      throw err;
+    }
     return;
   }
 
