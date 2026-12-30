@@ -1,4 +1,4 @@
-// Pull forward mode — security regressions (PF-SEC-01/02/04/05) with SQLite/Firestore parity.
+// Pull forward mode — security regressions (PF-SEC-01/02/04/05/06/07) with SQLite/Firestore parity.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -427,4 +427,88 @@ test('PF-SEC-06: cap accounting attributes moved/veto entries to their own UTC d
   assert.equal(dailyMovesUsed(runs, '2027-01-02T01:00:00.000Z'), 2);
   assert.equal(idleCheckinCandidatesUsed(runs, 'a', '2027-01-01T23:30:00.000Z'), 1);
   assert.equal(idleCheckinCandidatesUsed(runs, 'a', '2027-01-02T01:00:00.000Z'), 3);
+});
+
+async function runIdleScanCapScenario(ws) {
+  const t0 = '2026-12-30T00:00:00.000Z';
+  await ws.createTask({
+    id: 't_scan_seed',
+    fields: taskFields({
+      title: 'Seed agent', owner_agent: 'seed-agent',
+      next_check_at: '2028-01-01T00:00:00.000Z',
+    }),
+    actor: 'seed', now: t0,
+  });
+  for (let i = 0; i < 6; i += 1) {
+    await ws.createTask({
+      id: `t_scan_${i}`,
+      fields: taskFields({
+        title: `Idle scan ${i}`, owner_agent: null,
+        next_check_at: `2027-04-${String(i + 1).padStart(2, '0')}T00:00:00.000Z`,
+      }),
+      actor: 'seed', now: t0,
+    });
+  }
+  await ws.enablePullForward({ now: t0, actor: 'owner' });
+
+  const day1 = '2027-03-01T12:00:00.000Z';
+  const perScan = [];
+  for (let i = 0; i < 5; i += 1) {
+    const res = await ws.scanPullForward({
+      runId: `idle-scan-${i}`, trigger: 'idle_checkin', agent: 'dev-agent', now: day1,
+    });
+    const run = pullForwardRunOut(res.run);
+    perScan.push({
+      moved: run.moved.length,
+      deferred: run.deferred_cap.length,
+    });
+  }
+  assert.deepEqual(perScan.map((r) => r.moved), [1, 1, 1, 0, 0],
+    'repeated idle_checkin scans stop at 3 candidates per agent per day');
+  assert.ok(perScan[3].deferred >= 1 && perScan[4].deferred >= 1);
+
+  const runsAfterDay1 = await ws.listPullForwardRuns({ limit: 30 });
+  const usedDay1 = idleCheckinCandidatesUsed(runsAfterDay1, 'dev-agent', day1);
+  assert.equal(usedDay1, 3, '3 candidates counted for dev-agent on day 1');
+
+  // Another agent has its own 3-candidate budget.
+  const other = await ws.scanPullForward({
+    runId: 'idle-scan-other', trigger: 'idle_checkin', agent: 'other-agent', now: day1,
+  });
+  const otherMoved = pullForwardRunOut(other.run).moved.length;
+  assert.equal(otherMoved, 1);
+
+  // A new UTC day resets the per-agent budget.
+  const day2 = '2027-03-02T12:00:00.000Z';
+  const nextDay = await ws.scanPullForward({
+    runId: 'idle-scan-day2', trigger: 'idle_checkin', agent: 'dev-agent', now: day2,
+  });
+  const nextDayMoved = pullForwardRunOut(nextDay.run).moved.length;
+  assert.equal(nextDayMoved, 1);
+
+  return { perScan, usedDay1, otherMoved, nextDayMoved };
+}
+
+test('PF-SEC-07: SQLite and Firestore idle_checkin scan candidate cap matches', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-pf-sec-idlescan-'));
+  try {
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    await sqlite.createWorkspace({ id: 'ws_is', name: 'Idle Scan', slug: 'is', now: '2026-12-30T00:00:00.000Z' });
+    const sqliteWs = sqlite.forWorkspace('ws_is');
+
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+    await firestore.createWorkspace({ id: 'ws_is', name: 'Idle Scan', slug: 'is', now: '2026-12-30T00:00:00.000Z' });
+    const fsWs = firestore.forWorkspace('ws_is');
+
+    const a = await runIdleScanCapScenario(sqliteWs);
+    const b = await runIdleScanCapScenario(fsWs);
+    assert.deepEqual(b, a);
+    await sqlite.close();
+    await firestore.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
