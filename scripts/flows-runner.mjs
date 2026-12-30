@@ -1,0 +1,417 @@
+#!/usr/bin/env node
+// Tenon Flows runner (agent side). PRD v1 §5.1/§5.3, plans/flows/runner-contract.md.
+// Tenon never runs or schedules a flow; this script runs one flow, reports the
+// execution snapshot to Tenon, and can register the agent-owned schedule.
+//
+// Usage:
+//   node scripts/flows-runner.mjs --flow <flow_id> [--trigger manual|schedule]
+//        [--request-task-id tsk_...] [--agent <handle>] [--schedule-id fls_...]
+//   node scripts/flows-runner.mjs --flow <flow_id> --register-schedule "<cadence text>"
+//        [--next-run-at <iso>] [--timezone <iana>] [--agent <handle>]
+//
+// Env: TENON_API_URL, TENON_API_KEY, TENON_AGENT (optional self handle).
+
+import { spawnSync } from 'node:child_process';
+import process from 'node:process';
+
+const API_URL = (process.env.TENON_API_URL || '').replace(/\/+$/, '');
+const API_KEY = process.env.TENON_API_KEY || '';
+const SELF_AGENT = process.env.TENON_AGENT || '';
+const MAX_OUTPUT = 20000;
+
+function parseArgs(argv) {
+  const out = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) continue;
+    const key = arg.slice(2);
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith('--')) {
+      out[key] = true;
+    } else {
+      out[key] = next;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+const args = parseArgs(process.argv.slice(2));
+const flowId = typeof args.flow === 'string' ? args.flow : '';
+if (!flowId) {
+  console.error('flows-runner: --flow <flow_id> is required');
+  process.exit(2);
+}
+if (!API_URL) {
+  console.error('flows-runner: TENON_API_URL is required');
+  process.exit(2);
+}
+
+async function api(method, pathname, body) {
+  const headers = { authorization: `Bearer ${API_KEY}` };
+  let payload;
+  if (body !== undefined) {
+    headers['content-type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const res = await fetch(`${API_URL}${pathname}`, { method, headers, body: payload });
+  const text = await res.text();
+  let json = null;
+  try { json = JSON.parse(text); } catch { /* not json */ }
+  return { status: res.status, json, text };
+}
+
+function fail(message) {
+  console.error(`flows-runner: ${message}`);
+  process.exit(1);
+}
+
+function selfAgent(flow) {
+  const explicit = typeof args.agent === 'string' ? args.agent : SELF_AGENT;
+  if (explicit && explicit !== flow.runner_agent) {
+    console.log(`flows-runner: ${explicit} is not the runner (${flow.runner_agent}); exiting 0`);
+    process.exit(0);
+  }
+  return flow.runner_agent;
+}
+
+function activeScheduleFor(flow, handle) {
+  const rows = Array.isArray(flow.schedules) ? flow.schedules : [];
+  return rows.find((s) => s.status === 'active' && s.agent_handle === handle) || null;
+}
+
+async function revokeSchedules(flow, handle) {
+  const rows = Array.isArray(flow.schedules) ? flow.schedules : [];
+  const active = rows.filter((s) => s.status === 'active' && s.agent_handle === handle);
+  for (const s of active) {
+    await api('DELETE', `/api/flows/${encodeURIComponent(flow.id)}/schedules/${encodeURIComponent(s.id)}`);
+  }
+  return active.length;
+}
+
+function pauseAutomation(scheduleRow) {
+  const automationId = typeof args['agent-schedule-id'] === 'string'
+    ? args['agent-schedule-id']
+    : (scheduleRow ? scheduleRow.agent_schedule_id : null);
+  if (!automationId) {
+    console.log('flows-runner: desired_schedule is off; no automation id known to pause');
+    return;
+  }
+  const res = spawnSync('openclaw', ['automations', 'pause', automationId], { encoding: 'utf8' });
+  if (res.status !== 0) {
+    console.log(`flows-runner: desired_schedule is off; pause automation ${automationId} failed: ${(res.stderr || '').trim()}`);
+  } else {
+    console.log(`flows-runner: desired_schedule is off; paused automation ${automationId}`);
+  }
+}
+
+function topoSort(definition) {
+  const steps = Array.isArray(definition?.steps) ? definition.steps : [];
+  const edges = Array.isArray(definition?.edges) ? definition.edges : [];
+  const byId = new Map(steps.map((s) => [s.id, s]));
+  const incoming = new Map();
+  const outgoing = new Map(steps.map((s) => [s.id, []]));
+  for (const e of edges) {
+    if (!byId.has(e.from_step_id) || !byId.has(e.to_step_id)) {
+      console.error(`flows-runner: edge references an unknown step: ${e.from_step_id} -> ${e.to_step_id}`);
+      process.exit(2);
+    }
+    if (incoming.has(e.to_step_id)) {
+      console.error(`flows-runner: step ${e.to_step_id} has more than one input`);
+      process.exit(2);
+    }
+    incoming.set(e.to_step_id, e.from_step_id);
+    outgoing.get(e.from_step_id).push(e.to_step_id);
+  }
+  const indeg = new Map(steps.map((s) => [s.id, incoming.has(s.id) ? 1 : 0]));
+  const queue = steps.filter((s) => indeg.get(s.id) === 0).map((s) => s.id);
+  const order = [];
+  while (queue.length) {
+    const id = queue.shift();
+    order.push(id);
+    for (const next of outgoing.get(id) || []) {
+      indeg.set(next, indeg.get(next) - 1);
+      if (indeg.get(next) === 0) queue.push(next);
+    }
+  }
+  if (order.length !== steps.length) {
+    console.error('flows-runner: flow graph is not a DAG');
+    process.exit(2);
+  }
+  return { steps: order.map((id) => byId.get(id)), incoming, byId };
+}
+
+function extractReply(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) return '';
+  try {
+    const parsed = JSON.parse(text);
+    if (typeof parsed === 'string') return parsed;
+    if (parsed && typeof parsed === 'object') {
+      for (const key of ['text', 'reply', 'result', 'output', 'message', 'content']) {
+        const v = parsed[key];
+        if (typeof v === 'string') return v;
+        if (v && typeof v === 'object') {
+          for (const k2 of ['text', 'content', 'reply']) {
+            if (typeof v[k2] === 'string') return v[k2];
+          }
+        }
+      }
+    }
+  } catch {
+    // Not JSON: use stdout as the reply text.
+  }
+  return text;
+}
+
+function runAgent(step, message) {
+  const timeoutHours = Number.isFinite(Number(step.timeout_hours)) && Number(step.timeout_hours) > 0
+    ? Number(step.timeout_hours)
+    : 24;
+  const timeoutMs = Math.min(timeoutHours * 3600 * 1000, 2147483647);
+  const res = spawnSync(
+    'openclaw',
+    ['agent', '--agent', step.agent_handle, '-m', message, '--json'],
+    { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 50 * 1024 * 1024 },
+  );
+  if (res.error) {
+    return { ok: false, error: res.error.code === 'ETIMEDOUT' ? `timed out after ${timeoutHours}h` : String(res.error.message || res.error) };
+  }
+  if (res.status !== 0) {
+    const stderr = String(res.stderr || '').trim();
+    const stdout = String(res.stdout || '').trim();
+    return { ok: false, error: `agent ${step.agent_handle} exited ${res.status}${stderr ? `: ${stderr}` : (stdout ? `: ${stdout}` : '')}` };
+  }
+  return { ok: true, output: extractReply(res.stdout) };
+}
+
+function stepSnapshot(step, state, extra = {}) {
+  const full = extra.output === undefined ? null : extra.output;
+  const output = full !== null && full.length > MAX_OUTPUT ? full.slice(0, MAX_OUTPUT) : full;
+  return {
+    step_id: step.id,
+    state,
+    started_at: extra.started_at ?? null,
+    finished_at: extra.finished_at ?? null,
+    output,
+    output_chars: full === null ? 0 : full.length,
+    error: extra.error ?? null,
+    task_id: extra.task_id ?? null,
+  };
+}
+
+let lastReportedMs = 0;
+function nextReportedAt() {
+  const now = Date.now();
+  lastReportedMs = Math.max(now, lastReportedMs + 1);
+  return new Date(lastReportedMs).toISOString();
+}
+
+async function putReport(flow, executionId, snapshot) {
+  const res = await api('PUT', `/api/flows/${encodeURIComponent(flow.id)}/executions/${encodeURIComponent(executionId)}`, {
+    ...snapshot,
+    reported_at: nextReportedAt(),
+  });
+  if (res.status === 422) {
+    console.error(`flows-runner: report rejected (422): ${res.text}`);
+    process.exit(1);
+  }
+  if (res.status !== 200) {
+    fail(`report failed (${res.status}): ${res.text}`);
+  }
+  if (res.json && res.json.applied === false) {
+    fail('Tenon returned applied:false (older reported_at); not resending');
+  }
+  return res.json;
+}
+
+// --- Schedule registration -------------------------------------------------
+
+if (args['register-schedule']) {
+  const cadenceText = typeof args['register-schedule'] === 'string' ? args['register-schedule'] : '';
+  if (!cadenceText) fail('--register-schedule requires a cadence text');
+  const flowRes = await api('GET', `/api/flows/${encodeURIComponent(flowId)}`);
+  if (flowRes.status === 404) {
+    console.log('flows-runner: flow not found (archived or deleted); nothing to register');
+    process.exit(0);
+  }
+  if (flowRes.status !== 200 || !flowRes.json?.flow) fail(`GET flow failed (${flowRes.status}): ${flowRes.text}`);
+  const flow = flowRes.json.flow;
+  if (flow.archived_at) {
+    console.log('flows-runner: flow is archived; nothing to register');
+    process.exit(0);
+  }
+  const handle = selfAgent(flow);
+  const timezone = (typeof args.timezone === 'string' && args.timezone)
+    || flow.desired_schedule?.timezone
+    || 'UTC';
+  const runnerPath = process.argv[1];
+  const addRes = spawnSync(
+    'openclaw',
+    [
+      'automations', 'add',
+      '--name', `flow:${flow.id}`,
+      '--schedule', cadenceText,
+      '--command', `node ${runnerPath} --flow ${flow.id} --trigger schedule`,
+      '--json',
+    ],
+    { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 },
+  );
+  if (addRes.error) fail(`could not create the agent-side automation: ${addRes.error.message}`);
+  if (addRes.status !== 0) fail(`automations add exited ${addRes.status}: ${(addRes.stderr || '').trim()}`);
+  let automationId = null;
+  try {
+    const parsed = JSON.parse(String(addRes.stdout || '').trim());
+    automationId = parsed.id || parsed.automation_id || parsed.schedule_id || parsed.name || null;
+  } catch {
+    automationId = String(addRes.stdout || '').trim() || null;
+  }
+  if (!automationId) fail('automations add did not return an id');
+
+  const body = {
+    agent_handle: handle,
+    agent_schedule_id: String(automationId),
+    cadence_text: cadenceText,
+    timezone,
+    next_run_at: typeof args['next-run-at'] === 'string' ? args['next-run-at'] : null,
+  };
+  const reg = await api('POST', `/api/flows/${encodeURIComponent(flow.id)}/schedules`, body);
+  if (reg.status !== 200 && reg.status !== 201) {
+    fail(`schedule registration failed (${reg.status}): ${reg.text}`);
+  }
+  console.log(JSON.stringify({ registered: true, schedule: reg.json.schedule, superseded: reg.json.superseded || [] }));
+  process.exit(0);
+}
+
+// --- Run one flow ----------------------------------------------------------
+
+const flowRes = await api('GET', `/api/flows/${encodeURIComponent(flowId)}`);
+if (flowRes.status === 404) {
+  const scheduleRowId = typeof args['schedule-id'] === 'string'
+    ? args['schedule-id']
+    : (process.env.FLOWS_SCHEDULE_ROW_ID || '');
+  if (scheduleRowId) {
+    await api('DELETE', `/api/flows/${encodeURIComponent(flowId)}/schedules/${encodeURIComponent(scheduleRowId)}`);
+  }
+  console.log('flows-runner: flow not found (archived or deleted); stopping');
+  process.exit(0);
+}
+if (flowRes.status !== 200 || !flowRes.json?.flow) fail(`GET flow failed (${flowRes.status}): ${flowRes.text}`);
+const flow = flowRes.json.flow;
+const handle = selfAgent(flow);
+const trigger = typeof args.trigger === 'string' && args.trigger ? args.trigger : 'manual';
+if (!['manual', 'schedule', 'agent'].includes(trigger)) fail(`invalid --trigger: ${trigger}`);
+
+if (flow.archived_at) {
+  const count = await revokeSchedules(flow, handle);
+  console.log(`flows-runner: flow is archived; revoked ${count} schedule registration(s); stopping`);
+  process.exit(0);
+}
+
+if (trigger === 'schedule' && flow.desired_schedule && flow.desired_schedule.enabled === false) {
+  pauseAutomation(activeScheduleFor(flow, handle));
+  process.exit(0);
+}
+
+const definition = flow.definition || { steps: [], edges: [] };
+const { steps, incoming, byId } = topoSort(definition);
+if (!steps.length) fail('flow has no steps');
+
+// No concurrent runs of the same flow: report skipped if one is already running.
+const recent = await api('GET', `/api/flows/${encodeURIComponent(flow.id)}/executions?limit=10`);
+if (recent.status === 200 && Array.isArray(recent.json?.executions)) {
+  const active = recent.json.executions.find((e) => e.state === 'running');
+  if (active) {
+    const now = new Date().toISOString();
+    const skippedId = `flw_${flow.id}_${Date.now()}`;
+    const skippedSnapshot = {
+      agent_handle: handle,
+      schedule_id: null,
+      trigger,
+      flow_version: flow.version,
+      state: 'skipped',
+      started_at: now,
+      finished_at: now,
+      error: null,
+      steps: steps.map((s) => stepSnapshot(s, 'skipped', { finished_at: now })),
+      request_task_id: trigger === 'manual' && typeof args['request-task-id'] === 'string' ? args['request-task-id'] : null,
+    };
+    await putReport(flow, skippedId, skippedSnapshot);
+    console.log(`flows-runner: run ${active.id} is already running; reported skipped`);
+    process.exit(0);
+  }
+}
+
+const startedMs = Date.now();
+const executionId = `flw_${flow.id}_${startedMs}`;
+const startedAt = new Date(startedMs).toISOString();
+const requestTaskId = trigger === 'manual' && typeof args['request-task-id'] === 'string'
+  ? args['request-task-id']
+  : null;
+const activeSchedule = activeScheduleFor(flow, handle);
+const scheduleId = trigger === 'schedule' && activeSchedule ? activeSchedule.id : null;
+
+const stepState = new Map(steps.map((s) => [s.id, { state: 'pending', started_at: null, finished_at: null, output: null, error: null }]));
+
+function snapshot(state, extra = {}) {
+  return {
+    agent_handle: handle,
+    schedule_id: scheduleId,
+    trigger,
+    flow_version: flow.version,
+    state,
+    started_at: startedAt,
+    finished_at: extra.finished_at ?? null,
+    error: extra.error ?? null,
+    steps: steps.map((s) => stepSnapshot(s, stepState.get(s.id).state, stepState.get(s.id))),
+    request_task_id: requestTaskId,
+  };
+}
+
+await putReport(flow, executionId, snapshot('running'));
+
+const outputs = new Map();
+for (const step of steps) {
+  const stepStarted = new Date().toISOString();
+  const predecessorId = incoming.get(step.id) || null;
+  let message = step.prompt || '';
+  if (predecessorId) {
+    const pred = byId.get(predecessorId);
+    const predOutput = outputs.get(predecessorId) ?? '';
+    message += `\n\nInput from ${pred.name || pred.id}:\n${predOutput}`;
+  }
+  stepState.set(step.id, { state: 'running', started_at: stepStarted, finished_at: null, output: null, error: null });
+  await putReport(flow, executionId, snapshot('running'));
+
+  const result = runAgent(step, message);
+  const finished = new Date().toISOString();
+  if (!result.ok) {
+    stepState.set(step.id, { state: 'failed', started_at: stepStarted, finished_at: finished, output: null, error: result.error });
+    // Downstream steps are skipped (not done).
+    let downstream = new Set();
+    const queue = [step.id];
+    while (queue.length) {
+      const id = queue.shift();
+      for (const e of definition.edges || []) {
+        if (e.from_step_id === id && !downstream.has(e.to_step_id)) {
+          downstream.add(e.to_step_id);
+          queue.push(e.to_step_id);
+        }
+      }
+    }
+    for (const id of downstream) {
+      stepState.set(id, { state: 'skipped', started_at: null, finished_at: finished, output: null, error: null });
+    }
+    await putReport(flow, executionId, snapshot('failed', { finished_at: finished, error: result.error }));
+    console.log(JSON.stringify({ execution_id: executionId, state: 'failed', failed_step: step.id, error: result.error }));
+    process.exit(1);
+  }
+  outputs.set(step.id, result.output ?? '');
+  stepState.set(step.id, { state: 'done', started_at: stepStarted, finished_at: finished, output: result.output ?? '', error: null });
+  await putReport(flow, executionId, snapshot('running'));
+}
+
+const finishedAt = new Date().toISOString();
+await putReport(flow, executionId, snapshot('done', { finished_at: finishedAt }));
+console.log(JSON.stringify({ execution_id: executionId, state: 'done', steps: steps.length }));
+process.exit(0);
