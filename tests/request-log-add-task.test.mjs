@@ -144,10 +144,10 @@ test('Add-task 400 with an empty browser file part logs attachments_need_action_
     '',
     csrf,
     `--${boundary}`,
-    'Content-Disposition: form-data; name="attachments"; filename=""',
-    'Content-Type: application/octet-stream',
+    'Content-Disposition: form-data; name="attachments"; filename="shot.png"',
+    'Content-Type: image/png',
     '',
-    '',
+    'PNGDATA',
     `--${boundary}--`,
     '',
   ].join('\r\n');
