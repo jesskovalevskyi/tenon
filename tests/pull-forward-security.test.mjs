@@ -7,7 +7,11 @@ import path from 'node:path';
 import { FakeFirestore } from './helpers/fake-firestore.mjs';
 import { createFirestoreStore } from '../lib/store-firestore.mjs';
 import { createSqliteStore } from '../lib/store-sqlite.mjs';
-import { pullForwardRunOut } from '../lib/pull-forward.mjs';
+import {
+  pullForwardRunOut,
+  dailyMovesUsed,
+  idleCheckinCandidatesUsed,
+} from '../lib/pull-forward.mjs';
 
 function taskFields(extra = {}) {
   return {
@@ -241,4 +245,186 @@ test('SQLite and Firestore pull forward security regressions match', async () =>
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+async function runCrossDayScenario(ws) {
+  const t0 = '2026-12-30T00:00:00.000Z';
+  await ws.createTask({
+    id: 't_cd_seed',
+    fields: taskFields({
+      title: 'Seed agent', owner_agent: 'seed-agent',
+      next_check_at: '2028-01-01T00:00:00.000Z',
+    }),
+    actor: 'seed', now: t0,
+  });
+  await ws.enablePullForward({ now: t0, actor: 'owner' });
+
+  // PF-SEC-06: 3-candidate/agent/day cap across UTC days.
+  for (let i = 0; i < 8; i += 1) {
+    await ws.createTask({
+      id: `t_cd_${i}`,
+      fields: taskFields({
+        title: `Cross day ${i}`, owner_agent: null,
+        next_check_at: `2027-01-${String(i + 5).padStart(2, '0')}T00:00:00.000Z`,
+      }),
+      actor: 'seed', now: t0,
+    });
+  }
+  const day1 = '2027-01-01T12:00:00.000Z';
+  const day2 = '2027-01-02T12:00:00.000Z';
+  let day1Claimed = 0;
+  for (let i = 0; i < 3; i += 1) {
+    const res = await ws.pickupPullForward({
+      agent: 'day-agent', runId: 'cross-day-run', now: day1,
+    });
+    if (res.task) {
+      day1Claimed += 1;
+      // One move per check-in: veto the picked candidate so the next pickup in the
+      // same run_id may return the next one.
+      await ws.vetoPullForward({
+        runId: 'cross-day-run', taskId: res.task.id, reason: 'not today',
+        outcome: 'blocked_on_owner', agent: 'day-agent', now: day1,
+      });
+    }
+  }
+  assert.equal(day1Claimed, 3, 'day 1 claims 3 candidates');
+  const day1Over = await expectHttpError(
+    () => ws.pickupPullForward({ agent: 'day-agent', runId: 'cross-day-run', now: day1 }),
+    409, 'candidate_limit_reached'
+  );
+
+  // Day 2 reusing the day-1 run_id is rejected instead of appending to the old run.
+  const day2Reuse = await expectHttpError(
+    () => ws.pickupPullForward({ agent: 'day-agent', runId: 'cross-day-run', now: day2 }),
+    409, 'run_day_mismatch'
+  );
+
+  // A fresh day-2 run gets its own 3-candidate budget, and no more.
+  let day2Claimed = 0;
+  let day2Cap = null;
+  for (let i = 0; i < 4; i += 1) {
+    try {
+      const res = await ws.pickupPullForward({
+        agent: 'day-agent', runId: `day2-run-${i}`, now: day2,
+      });
+      if (res.task) day2Claimed += 1;
+    } catch (err) {
+      day2Cap = { status: err.status, code: err.code || null };
+      break;
+    }
+  }
+  assert.equal(day2Claimed, 3, 'day 2 has its own 3-candidate budget');
+  assert.deepEqual(day2Cap, { status: 409, code: 'candidate_limit_reached' });
+
+  // PF-SEC-06: 10-move/day cap across UTC days (multiple agents share the daily cap).
+  for (let i = 0; i < 24; i += 1) {
+    await ws.createTask({
+      id: `t_cap_${i}`,
+      fields: taskFields({
+        title: `Daily cap ${i}`, owner_agent: null,
+        next_check_at: `2027-02-${String(i + 5).padStart(2, '0')}T00:00:00.000Z`,
+      }),
+      actor: 'seed', now: t0,
+    });
+  }
+  const dayA = '2027-02-01T12:00:00.000Z';
+  const dayB = '2027-02-02T12:00:00.000Z';
+  const agents = ['cap-agent-0', 'cap-agent-1', 'cap-agent-2', 'cap-agent-3'];
+  let dayAMoved = 0;
+  let dayACapHit = false;
+  for (const agent of agents) {
+    for (let i = 0; i < 3; i += 1) {
+      const res = await ws.pickupPullForward({
+        agent, runId: `dayA-${agent}-${i}`, now: dayA,
+      });
+      if (res.task) dayAMoved += 1;
+      if (res.cap_hit === 'daily') dayACapHit = true;
+    }
+  }
+  assert.equal(dayAMoved, 10, 'day 1 stops at the 10-move daily cap');
+  assert.equal(dayACapHit, true, 'day 1 reports the daily cap');
+
+  const dayBReuse = await expectHttpError(
+    () => ws.pickupPullForward({
+      agent: 'cap-agent-0', runId: 'dayA-cap-agent-0-0', now: dayB,
+    }),
+    409, 'run_day_mismatch'
+  );
+
+  let dayBMoved = 0;
+  let dayBCapHit = false;
+  for (const agent of agents) {
+    for (let i = 0; i < 3; i += 1) {
+      const res = await ws.pickupPullForward({
+        agent, runId: `dayB-${agent}-${i}`, now: dayB,
+      });
+      if (res.task) dayBMoved += 1;
+      if (res.cap_hit === 'daily') dayBCapHit = true;
+    }
+  }
+  assert.equal(dayBMoved, 10, 'day 2 stops at its own 10-move daily cap');
+  assert.equal(dayBCapHit, true, 'day 2 reports the daily cap');
+
+  return {
+    day1Claimed,
+    day1Over,
+    day2Reuse,
+    day2Claimed,
+    day2Cap,
+    dayAMoved,
+    dayACapHit,
+    dayBReuse,
+    dayBMoved,
+    dayBCapHit,
+  };
+}
+
+test('PF-SEC-06: SQLite and Firestore cross-day run_id caps match', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-pf-sec-crossday-'));
+  try {
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    await sqlite.createWorkspace({ id: 'ws_cd', name: 'Cross Day', slug: 'cd', now: '2026-12-30T00:00:00.000Z' });
+    const sqliteWs = sqlite.forWorkspace('ws_cd');
+
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+    await firestore.createWorkspace({ id: 'ws_cd', name: 'Cross Day', slug: 'cd', now: '2026-12-30T00:00:00.000Z' });
+    const fsWs = firestore.forWorkspace('ws_cd');
+
+    const a = await runCrossDayScenario(sqliteWs);
+    const b = await runCrossDayScenario(fsWs);
+    assert.deepEqual(b, a);
+    await sqlite.close();
+    await firestore.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('PF-SEC-06: cap accounting attributes moved/veto entries to their own UTC day', () => {
+  const runs = [
+    {
+      trigger: 'idle_checkin', agent: 'a',
+      started_at: '2027-01-01T23:00:00.000Z',
+      moved: [
+        { task_id: 't1', at: '2027-01-01T23:00:00.000Z' },
+        { task_id: 't2', at: '2027-01-02T00:10:00.000Z' },
+      ],
+      vetoes: [
+        { task_id: 't3', at: '2027-01-02T00:20:00.000Z' },
+      ],
+    },
+    {
+      trigger: 'idle_checkin', agent: 'a',
+      started_at: '2027-01-02T05:00:00.000Z',
+      moved: [{ task_id: 't4' }],
+      vetoes: [],
+    },
+  ];
+  assert.equal(dailyMovesUsed(runs, '2027-01-01T23:30:00.000Z'), 1);
+  assert.equal(dailyMovesUsed(runs, '2027-01-02T01:00:00.000Z'), 2);
+  assert.equal(idleCheckinCandidatesUsed(runs, 'a', '2027-01-01T23:30:00.000Z'), 1);
+  assert.equal(idleCheckinCandidatesUsed(runs, 'a', '2027-01-02T01:00:00.000Z'), 3);
 });
