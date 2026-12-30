@@ -82,6 +82,19 @@ import {
   activeAgentsFrom,
 } from './lib/pull-forward.mjs';
 import {
+  handleListFlows,
+  handleGetFlow,
+  handleCreateFlow,
+  handlePatchFlow,
+  handleArchiveFlow,
+  handleListFlowExecutions,
+  handleGetFlowExecution,
+  handleRegisterFlowSchedule,
+  handlePatchFlowSchedule,
+  handleDeleteFlowSchedule,
+  handlePutFlowExecution,
+} from './lib/flows.mjs';
+import {
   isStandingGoal,
   standingFields,
   standingBadgeHtml,
@@ -4986,6 +4999,7 @@ const TRUST_PROXY = AUTH_ON && STORE_KIND === 'firestore';
 const loginLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
 const apiRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 600 });
 const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
+const flowsRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 120 });
 // Failed bearer-auth attempts per client IP, checked before any Firestore lookup.
 const apiAuthFailureLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
@@ -5823,9 +5837,12 @@ async function renderKeysPage(workspace, ctx, { createdKey = null, prefillLabel 
   const rows = keys.map((k) => {
     const active = !k.revoked_at;
     const canRevoke = ctx.isOwner || k.created_by === ctx.user.email || k.created_by === ctx.user.id;
+    const keyScopes = parseKeyScopes(k.scopes);
+    const scopeLabel = keyScopes === null ? 'Full access' : (keyScopes.length ? keyScopes.join(', ') : 'None');
     return `<tr>
       <td><code>${esc(k.prefix || '')}</code></td>
       <td>${esc(k.label || '')}</td>
+      <td>${esc(scopeLabel)}</td>
       <td>${esc(k.created_by || '')}</td>
       <td>${esc(fmtTime(k.created_at))}</td>
       <td>${esc(fmtTime(k.last_used_at))}</td>
@@ -5838,7 +5855,7 @@ async function renderKeysPage(workspace, ctx, { createdKey = null, prefillLabel 
   }).join('');
   const table = keys.length
     ? `<div class="table-wrap"><table class="task-table">
-        <thead><tr><th>Prefix</th><th>Label</th><th>Created by</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+        <thead><tr><th>Prefix</th><th>Label</th><th>Scopes</th><th>Created by</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`
     : '<div class="empty">No API keys yet.</div>';
@@ -5850,8 +5867,11 @@ async function renderKeysPage(workspace, ctx, { createdKey = null, prefillLabel 
       <form method="post" action="${ctx.base}/settings/keys" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         ${hiddenCsrf(ctx)}
         <input type="text" name="label" required maxlength="100" placeholder="Key label (e.g. chief-of-staff)" value="${esc(prefillLabel)}"${prefillLabel ? ' autofocus' : ''}>
+        <label class="meta"><input type="checkbox" name="scope_flows_read" value="1"> flows:read</label>
+        <label class="meta"><input type="checkbox" name="scope_flows_write" value="1"> flows:write</label>
         <button type="submit" class="btn primary">Create key</button>
       </form>
+      <p class="meta">Leave both unchecked for full access (existing keys keep full access). Pick flows:read to read flows and runs; flows:write to create/edit flows, register schedules and report executions.</p>
     </div>
     ${table}
   `, ctx, { active: 'settings' });
@@ -7080,6 +7100,10 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       const label = String(form.label || '').trim();
       if (!label) throw new HttpError(400, 'label is required');
       if (label.length > 100) throw new HttpError(400, 'label is too long (max 100 chars)');
+      const selectedScopes = [];
+      if (form.scope_flows_read === '1') selectedScopes.push('flows:read');
+      if (form.scope_flows_write === '1') selectedScopes.push('flows:write');
+      const scopes = selectedScopes.length ? selectedScopes : null;
       if (workspace.purging_at) {
         throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
       }
@@ -7092,6 +7116,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         keyHash: generated.keyHash,
         prefix: generated.prefix,
         label,
+        scopes,
         createdBy: actor,
         now,
       });
@@ -7100,7 +7125,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         actor,
         action: 'key.create',
         target: keyId,
-        metadata: { prefix: generated.prefix, label },
+        metadata: { prefix: generated.prefix, label, scopes },
       });
       const html = await renderKeysPage(workspace, ctx, { createdKey: generated.key });
       sendHtml(res, 201, html);
@@ -7272,6 +7297,32 @@ async function authenticateApiKey(req) {
   return key;
 }
 
+// api_keys.scopes is nullable: null/absent = full access (back-compat). A scope list
+// restricts the key on Flows routes (flows:read / flows:write).
+function parseKeyScopes(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.map(String) : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function requireFlowsScope(key, scope) {
+  if (!key) return;
+  const scopes = parseKeyScopes(key.scopes);
+  if (scopes === null) return;
+  if (!scopes.includes(scope)) {
+    throw new HttpError(403, 'Insufficient scope', { required_scope: scope }, 'insufficient_scope');
+  }
+}
+
 async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) {
   // Per-IP failed-auth budget is checked before any Firestore read so bogus keys
   // cannot amplify reads.
@@ -7329,8 +7380,8 @@ async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) 
 }
 
 async function handleHostedApi(req, res, url, seg, method) {
-  const { ws, workspace, actorOverride } = await authorizeHostedApiRequest(req, res, method);
-  await dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride });
+  const { key, ws, workspace, actorOverride } = await authorizeHostedApiRequest(req, res, method);
+  await dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride, key });
 }
 
 async function handleHostedMcp(req, res, method) {
@@ -7829,15 +7880,98 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
   });
 }
 
-async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null }) {
+async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null, key = null }) {
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
     || (seg[1] === 'action-items' && seg.length === 5
       && seg[3] === 'attachments' && method === 'DELETE');
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     checkSameOrigin(req);
-    if (!isAttachmentUpload) requireJsonContentType(req);
+    if (!isAttachmentUpload && !(seg[1] === 'flows' && method === 'DELETE')) {
+      requireJsonContentType(req);
+    }
   }
+
+  if (seg[1] === 'flows') {
+    if (key) {
+      const flowLimit = flowsRequestLimiter.hit(`key:${key.id}`);
+      if (!flowLimit.allowed) {
+        res.setHeader('Retry-After', String(flowLimit.retryAfter));
+        throw new HttpError(429, 'Rate limit exceeded', { retry_after: flowLimit.retryAfter }, 'rate_limited');
+      }
+    }
+    const scope = ['GET', 'HEAD', 'OPTIONS'].includes(method) ? 'flows:read' : 'flows:write';
+    requireFlowsScope(key, scope);
+
+    if (seg.length === 2) {
+      if (method === 'GET') {
+        sendJson(res, 200, await handleListFlows(ws));
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readApiBody(req, actorOverride);
+        const actor = actorOverride || body.actor || 'api';
+        sendJson(res, 201, await handleCreateFlow(ws, body, { actor }));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 3) {
+      const id = seg[2];
+      if (method === 'GET') {
+        sendJson(res, 200, await handleGetFlow(ws, id));
+        return;
+      }
+      if (method === 'PATCH') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePatchFlow(ws, id, body));
+        return;
+      }
+      if (method === 'DELETE') {
+        sendJson(res, 200, await handleArchiveFlow(ws, id));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 4 && seg[3] === 'executions') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      sendJson(res, 200, await handleListFlowExecutions(ws, seg[2], url));
+      return;
+    }
+    if (seg.length === 5 && seg[3] === 'executions') {
+      if (method === 'GET') {
+        sendJson(res, 200, await handleGetFlowExecution(ws, seg[2], seg[4]));
+        return;
+      }
+      if (method === 'PUT') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePutFlowExecution(ws, seg[2], seg[4], body));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 4 && seg[3] === 'schedules') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      const result = await handleRegisterFlowSchedule(ws, seg[2], body);
+      sendJson(res, result.status, result.payload);
+      return;
+    }
+    if (seg.length === 5 && seg[3] === 'schedules') {
+      if (method === 'PATCH') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePatchFlowSchedule(ws, seg[2], seg[4], body));
+        return;
+      }
+      if (method === 'DELETE') {
+        sendJson(res, 200, await handleDeleteFlowSchedule(ws, seg[2], seg[4]));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    throw new HttpError(404, 'Not found');
+  }
+
   if (seg[1] === 'goals') {
     if (seg.length === 2) {
       if (method === 'GET') {
