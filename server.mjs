@@ -7342,8 +7342,8 @@ async function handleHostedMcp(req, res, method) {
 //
 // Spaces calls these with a sp2 token signed by SPACES_SSO_KEY. The actor is
 // re-checked against the shared members collection: owner for purge, owner/admin
-// for export. `keepRegistry` leaves workspaces/slugs/members/invites/users to
-// Spaces (the single writer) so the purge ordering stays in one place.
+// for export and keys. `keepRegistry` leaves workspaces/slugs/members/invites/users
+// to Spaces (the single writer) so the purge ordering stays in one place.
 async function authorizeTenonServiceOp(req, res, op) {
   const headerToken = parseBearerToken(req)
     || (typeof req.headers['x-spaces-service-token'] === 'string'
@@ -7375,9 +7375,90 @@ async function authorizeTenonServiceOp(req, res, op) {
       throw new HttpError(403, 'Only workspace owners can purge', undefined, 'forbidden');
     }
   } else if (!['owner', 'admin'].includes(member.role)) {
-    throw new HttpError(403, 'Only workspace owners or admins can export', undefined, 'forbidden');
+    throw new HttpError(403, 'Only workspace owners or admins can perform this operation', undefined, 'forbidden');
   }
   return { claims, workspace, member };
+}
+
+function tenonKeyRecordOut(row) {
+  return {
+    id: row.id,
+    prefix: row.prefix ?? null,
+    label: row.label ?? null,
+    created_by: row.created_by ?? null,
+    created_at: row.created_at ?? null,
+    last_used_at: row.last_used_at ?? null,
+    revoked_at: row.revoked_at ?? null,
+  };
+}
+
+function assertKeysWorkspaceMutable(workspace) {
+  if (workspace.purging_at) {
+    throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+  }
+  if (workspace.archived_at) {
+    throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+  }
+}
+
+async function handleTenonServiceKeys(req, res, method, workspaceId, keyId, action) {
+  const { claims, workspace } = await authorizeTenonServiceOp(req, res, 'keys');
+  if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+  if (!action) {
+    if (method === 'GET' || method === 'HEAD') {
+      const keys = (await store.listApiKeys(workspace.id)).map(tenonKeyRecordOut);
+      sendJson(res, 200, { keys });
+      return;
+    }
+    if (method === 'POST') {
+      assertKeysWorkspaceMutable(workspace);
+      requireJsonContentType(req);
+      const body = await readBody(req);
+      const label = typeof body.label === 'string' ? body.label.trim() : '';
+      if (!label) throw new HttpError(400, 'label is required', undefined, 'label_required');
+      if (label.length > 100) throw new HttpError(400, 'label is too long (max 100 chars)', undefined, 'label_too_long');
+      const actor = claims.actor_email || claims.actor_user_id;
+      const generated = generateApiKey();
+      const now = nowIso();
+      const created = await store.createApiKey({
+        id: newId('key'),
+        workspaceId: workspace.id,
+        keyHash: generated.keyHash,
+        prefix: generated.prefix,
+        label,
+        createdBy: actor,
+        now,
+      });
+      await auditEvent(req, {
+        workspaceId: workspace.id,
+        actor,
+        action: 'key.create',
+        target: created.id,
+        metadata: { prefix: generated.prefix, label },
+      });
+      sendJson(res, 201, { key: generated.key, key_record: tenonKeyRecordOut(created) });
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+  if (action === 'revoke') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    assertKeysWorkspaceMutable(workspace);
+    const existing = (await store.listApiKeys(workspace.id)).find((k) => k.id === keyId);
+    if (!existing) throw new HttpError(404, 'API key not found', undefined, 'not_found');
+    const actor = claims.actor_email || claims.actor_user_id;
+    const revoked = await store.revokeApiKey(workspace.id, keyId, { now: nowIso() });
+    await auditEvent(req, {
+      workspaceId: workspace.id,
+      actor,
+      action: 'key.revoke',
+      target: keyId,
+      metadata: { prefix: existing.prefix || null, label: existing.label || null },
+    });
+    sendJson(res, 200, { ok: true, key_record: tenonKeyRecordOut(revoked) });
+    return;
+  }
+  throw new HttpError(404, 'Not found');
 }
 
 async function handleTenonServiceExport(req, res, method) {
@@ -8253,7 +8334,13 @@ const server = http.createServer(async (req, res) => {
     if (seg.length === 5 && seg[0] === 'api' && seg[1] === 'service' && seg[2] === 'workspaces') {
       if (seg[4] === 'export') { await handleTenonServiceExport(req, res, method); return; }
       if (seg[4] === 'purge') { await handleTenonServicePurge(req, res, method); return; }
+      if (seg[4] === 'keys') { await handleTenonServiceKeys(req, res, method, seg[3], null, null); return; }
       throw new HttpError(404, 'Not found');
+    }
+    if (seg.length === 7 && seg[0] === 'api' && seg[1] === 'service' && seg[2] === 'workspaces'
+        && seg[4] === 'keys' && seg[6] === 'revoke') {
+      await handleTenonServiceKeys(req, res, method, seg[3], seg[5], 'revoke');
+      return;
     }
 
     if (SURFACE === 'api' && !(

@@ -88,6 +88,7 @@ import {
   renderCreateWorkspacePage,
   renderSettingsPage,
   renderMembersPage,
+  renderKeysPage,
   renderCrewCopyPage,
   renderCrewCopyResult,
   renderCrewMovePage,
@@ -990,7 +991,7 @@ async function callWorkforceTransfer({
 // --- M0.6: service calls for export/purge ----------------------------------
 
 async function callTenonService({
-  op, workspaceId, actorUserId, actorEmail, purgeId = null, method = 'GET', body = null, requestId = null,
+  op, workspaceId, actorUserId, actorEmail, purgeId = null, method = 'GET', body = null, requestId = null, subpath = '',
 }) {
   if (!SSO_KEY) {
     throw new HttpError(503, 'Tenon service is not configured', undefined, 'tenon_unavailable');
@@ -1008,7 +1009,8 @@ async function callTenonService({
   if (requestId) headers['x-request-id'] = requestId;
   let response;
   try {
-    response = await fetch(`${TENON_URL}/api/service/workspaces/${encodeURIComponent(workspaceId)}/${op}`, {
+    const extra = subpath ? `/${String(subpath).replace(/^\/+/, '')}` : '';
+    response = await fetch(`${TENON_URL}/api/service/workspaces/${encodeURIComponent(workspaceId)}/${op}${extra}`, {
       method,
       headers,
       body: body === null ? undefined : JSON.stringify(body),
@@ -3407,6 +3409,167 @@ async function handleMembers(req, res, url, seg, auth) {
   }
 }
 
+// --- M0.6: workspace API keys (owner/admin; tenon stays the key owner) ------
+//
+// Spaces renders the page but never stores keys. Every read/write is a sp2
+// `op=keys` service call to tenon, which re-checks the actor's membership from
+// the shared members collection and rejects purging/archived workspaces.
+async function handleKeys(req, res, url, seg, auth) {
+  const method = req.method || 'GET';
+  if (!auth) {
+    if (method === 'GET' || method === 'HEAD') {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+    sendHtml(res, 401, messagePage({
+      title: 'Session expired',
+      message: 'Sign in again to manage workspace API keys.',
+      link: '/login',
+      linkLabel: 'Sign in',
+    }));
+    return;
+  }
+  const workspace = await store.resolveWorkspace(seg[1]);
+  if (!workspace) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That workspace does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (!member) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That page does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  if ((method === 'GET' || method === 'HEAD') && workspace.slug !== seg[1]) {
+    sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/settings/keys${url.search || ''}`, 303);
+    return;
+  }
+  const ctx = { ...pageCtx(auth), base: `/w/${encodeURIComponent(workspace.slug)}` };
+  const wsOut = { ...workspace, role: member.role };
+  const renderPage = ({
+    keys = [], createdKey = null, prefillLabel = '', error = null, flash = flashFrom(url),
+  } = {}) => renderKeysPage({
+    ctx,
+    workspace: wsOut,
+    keys,
+    createdKey,
+    prefillLabel,
+    error,
+    flash,
+  });
+  if (!isAdminRole(member.role)) {
+    sendHtml(res, 403, messagePage({
+      title: 'Forbidden',
+      message: 'Only workspace owners or admins can manage API keys.',
+      ctx: pageCtx(auth),
+      link: `/w/${encodeURIComponent(workspace.slug)}`,
+      linkLabel: 'Back to workspace',
+    }));
+    return;
+  }
+  const meta = requestMeta(req, res);
+  const actor = auth.user.email || auth.user.id;
+  const serviceArgs = {
+    op: 'keys',
+    workspaceId: workspace.id,
+    actorUserId: auth.user.id,
+    actorEmail: actor,
+    requestId: meta.requestId,
+  };
+  const renderServiceError = (err, extra = {}) => {
+    if (!(err instanceof HttpError)) return false;
+    if (![400, 403, 404, 409, 429, 502, 503].includes(err.status)) return false;
+    const html = renderPage({ ...extra, error: err.message });
+    setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
+    sendHtml(res, err.status, html);
+    return true;
+  };
+
+  if (method === 'GET' || method === 'HEAD') {
+    try {
+      const data = await callTenonService({ ...serviceArgs, method: 'GET' });
+      const html = renderPage({ keys: Array.isArray(data.keys) ? data.keys : [] });
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+      sendHtml(res, 200, html);
+    } catch (err) {
+      if (renderServiceError(err)) return;
+      throw err;
+    }
+    return;
+  }
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  if (isPurgingWorkspace(workspace)) {
+    throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+  }
+  if (isArchivedWorkspace(workspace)) {
+    throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+  }
+  checkSameOrigin(req);
+  const form = await readFormBody(req);
+  if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+    const html = renderPage({ error: 'Invalid CSRF token' });
+    setRequestErrorCode(res, 'csrf');
+    sendHtml(res, 403, html);
+    return;
+  }
+  await rateLimitWrite(auth, res);
+
+  if (seg.length === 4) {
+    const label = String(form.label || '').trim();
+    if (!label) {
+      setRequestErrorCode(res, 'label_required');
+      sendHtml(res, 400, renderPage({ error: 'label is required' }));
+      return;
+    }
+    if (label.length > 100) {
+      setRequestErrorCode(res, 'label_too_long');
+      sendHtml(res, 400, renderPage({ error: 'label is too long (max 100 chars)', prefillLabel: label.slice(0, 100) }));
+      return;
+    }
+    try {
+      const created = await callTenonService({
+        ...serviceArgs, method: 'POST', body: { label },
+      });
+      const listed = await callTenonService({ ...serviceArgs, method: 'GET' });
+      sendHtml(res, 201, renderPage({
+        keys: Array.isArray(listed.keys) ? listed.keys : [],
+        createdKey: created.key || null,
+        prefillLabel: '',
+      }));
+    } catch (err) {
+      if (renderServiceError(err, { prefillLabel: label })) return;
+      throw err;
+    }
+    return;
+  }
+  if (seg.length === 6 && seg[4] && seg[5] === 'revoke') {
+    try {
+      await callTenonService({
+        ...serviceArgs,
+        method: 'POST',
+        subpath: `${encodeURIComponent(seg[4])}/revoke`,
+      });
+      sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/settings/keys`, 303);
+    } catch (err) {
+      if (renderServiceError(err)) return;
+      throw err;
+    }
+    return;
+  }
+  throw new HttpError(404, 'Not found');
+}
+
 // --- Static assets ----------------------------------------------------------
 
 const ASSETS = {
@@ -3535,6 +3698,10 @@ const server = http.createServer(async (req, res) => {
     if (seg.length === 4 && seg[0] === 'w' && seg[2] === 'crew'
         && (seg[3] === 'copy' || seg[3] === 'move')) {
       await handleCrewTransferPage(req, res, url, seg, auth);
+      return;
+    }
+    if (seg.length >= 4 && seg[0] === 'w' && seg[2] === 'settings' && seg[3] === 'keys') {
+      await handleKeys(req, res, url, seg, auth);
       return;
     }
     if (seg.length === 3 && seg[0] === 'w' && seg[2] === 'settings') {
