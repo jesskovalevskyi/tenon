@@ -588,6 +588,22 @@ test('copy succeeds when the target has only the default empty org created by ge
   assert.equal(after.org.copied_from_workspace_id, 'wf_default');
   assert.equal(after.teams.length, FIXTURE_COUNTS.teams);
   assert.equal(after.employees.length, FIXTURE_COUNTS.employees);
+
+  // A second import into the same workspace is still blocked, not treated as empty.
+  const second = await transfer({
+    token: serviceToken({ actorUserId: owner.id, actorEmail: owner.email, to: 'ws_empty_default' }),
+    idempotencyKey: 'empty-default-key-second',
+    body: {
+      from_workspace_id: 'wf_default',
+      to_workspace_id: 'ws_empty_default',
+      mode: 'copy',
+    },
+  });
+  assert.equal(second.status, 409, second.text);
+  assert.equal(second.json.code, 'target_has_org');
+  const still = await store.readOrgData('ws_empty_default');
+  assert.equal(still.teams.length, FIXTURE_COUNTS.teams);
+  assert.equal(still.employees.length, FIXTURE_COUNTS.employees);
 });
 
 test('a renamed org keeps its settings: copy is 409 target_has_org', async () => {

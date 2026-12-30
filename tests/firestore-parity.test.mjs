@@ -210,3 +210,121 @@ test('SQLite and Firestore round-trip string and object task conditions on every
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('SQLite and Firestore round-trip null and empty task conditions and patch transitions on every read path', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-condition-edge-'));
+  try {
+    const t0 = '2026-12-21T09:00:00.000Z';
+    const stringCondition = 'Wait for the deploy window to open';
+    const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    await sqlite.createWorkspace({ id: 'ws_edge', name: 'Edge', slug: 'edge', now: t0 });
+    const sqliteWs = sqlite.forWorkspace('ws_edge');
+
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+    await firestore.createWorkspace({ id: 'ws_edge', name: 'Edge', slug: 'edge', now: t0 });
+    const fsWs = firestore.forWorkspace('ws_edge');
+
+    for (const ws of [sqliteWs, fsWs]) {
+      await ws.createGoal({
+        id: 'g_edge', title: 'Edge', outcome: 'Conditions survive', status_note: null,
+        next_steps: null, state: 'active', owner_agent: null, target_date: null,
+        actor: 'api', now: t0,
+      });
+      await ws.createTask({
+        id: 't_null', fields: taskFields({ title: 'Null condition', goal_id: 'g_edge', condition: null }),
+        actor: 'api', now: t0,
+      });
+      await ws.createTask({
+        id: 't_empty', fields: taskFields({ title: 'Empty condition', goal_id: 'g_edge', condition: jsonText('') }),
+        actor: 'api', now: t0,
+      });
+    }
+
+    const snap = async (ws) => {
+      const listed = (await ws.listTasks({})).map((r) => taskOut(r));
+      const byGoal = (await ws.listTasksByGoal('g_edge', { mode: 'detail' })).map((r) => taskOut(r));
+      return {
+        getNull: taskOut(await ws.getTaskRow('t_null')).condition,
+        getEmpty: taskOut(await ws.getTaskRow('t_empty')).condition,
+        list: Object.fromEntries(listed.map((t) => [t.id, t.condition])),
+        byGoal: Object.fromEntries(byGoal.map((t) => [t.id, t.condition])),
+        goalCondition: goalOut(await ws.getGoalRow('g_edge')).condition,
+      };
+    };
+    const both = async (expected) => {
+      const a = await snap(sqliteWs);
+      const b = await snap(fsWs);
+      assert.deepEqual(b, a, 'Firestore must match SQLite');
+      assert.deepEqual(a, expected);
+    };
+
+    await both({
+      getNull: null,
+      getEmpty: '',
+      list: { t_null: null, t_empty: '' },
+      byGoal: { t_null: null, t_empty: '' },
+      goalCondition: null,
+    });
+
+    const patch = async (ws, id, condition) => {
+      await ws.patchTask(id, {
+        set: { condition }, changedCols: ['condition'], actor: 'api', now: t0,
+      });
+    };
+
+    for (const ws of [sqliteWs, fsWs]) await patch(ws, 't_null', jsonText(stringCondition));
+    await both({
+      getNull: stringCondition,
+      getEmpty: '',
+      list: { t_null: stringCondition, t_empty: '' },
+      byGoal: { t_null: stringCondition, t_empty: '' },
+      goalCondition: null,
+    });
+
+    for (const ws of [sqliteWs, fsWs]) await patch(ws, 't_null', jsonText(objectCondition));
+    await both({
+      getNull: objectCondition,
+      getEmpty: '',
+      list: { t_null: objectCondition, t_empty: '' },
+      byGoal: { t_null: objectCondition, t_empty: '' },
+      goalCondition: null,
+    });
+
+    for (const ws of [sqliteWs, fsWs]) await patch(ws, 't_null', jsonText(''));
+    await both({
+      getNull: '',
+      getEmpty: '',
+      list: { t_null: '', t_empty: '' },
+      byGoal: { t_null: '', t_empty: '' },
+      goalCondition: null,
+    });
+
+    for (const ws of [sqliteWs, fsWs]) await patch(ws, 't_null', null);
+    await both({
+      getNull: null,
+      getEmpty: '',
+      list: { t_null: null, t_empty: '' },
+      byGoal: { t_null: null, t_empty: '' },
+      goalCondition: null,
+    });
+
+    for (const ws of [sqliteWs, fsWs]) await patch(ws, 't_empty', jsonText(objectCondition));
+    await both({
+      getNull: null,
+      getEmpty: objectCondition,
+      list: { t_null: null, t_empty: objectCondition },
+      byGoal: { t_null: null, t_empty: objectCondition },
+      goalCondition: null,
+    });
+
+    await sqlite.close();
+    await firestore.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

@@ -3212,8 +3212,11 @@ async function renderEmployeeEditForm(wf, ctx, employeeId, { values = null, erro
   const v = values || employeeFormValues(detail);
   const [teams, positions, employees] = await Promise.all([wf.listTeams(), wf.listPositions(), wf.listEmployees()]);
   const teamOptions = optionsHtml(teams.map((t) => ({ value: t.id, label: t.name })), v.team_id, { empty: 'No team' });
+  // Keep the agent's current position selectable even if it was closed; otherwise
+  // saving any edit would silently clear position_id.
+  const selectablePositions = positions.filter((p) => p.status !== 'closed' || p.id === v.position_id);
   const positionOptions = optionsHtml(
-    positions.filter((p) => p.status !== 'closed').map((p) => ({
+    selectablePositions.map((p) => ({
       value: p.id,
       label: `${p.title} · ${teams.find((t) => t.id === p.team_id)?.name || p.team_id} (${p.status})`,
     })),

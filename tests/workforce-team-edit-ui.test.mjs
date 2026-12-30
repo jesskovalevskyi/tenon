@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'workforce-team-edit-'));
 process.env.WORKFORCE_DB = path.join(tmpDir, 'workforce.sqlite');
@@ -173,4 +174,50 @@ test('team form re-renders with an error on duplicate slug and accepts a blank s
   const teams = await req('GET', '/api/teams');
   assert.equal(teams.json.count, 2);
   assert.ok(teams.json.teams.some((t) => t.name === 'Delivery' && t.slug === 'delivery'));
+});
+
+test('edit agent form keeps a closed current position selectable instead of silently clearing it', async () => {
+  const teams = await req('GET', '/api/teams');
+  const team = teams.json.teams.find((t) => t.name === 'Delivery');
+  assert.ok(team, 'Delivery team must exist');
+
+  const posRes = await req('POST', '/api/positions', {
+    body: { team_id: team.id, title: 'Legacy Analyst', role_key: 'legacy' },
+  });
+  assert.equal(posRes.status, 201, posRes.text);
+  const position = posRes.json.position;
+
+  const created = await formPost('/employees', {
+    display_name: 'Closed Seat',
+    title: 'Legacy Analyst',
+    team_id: team.id,
+    position_id: position.id,
+    instructions: 'Original instructions.',
+  });
+  assert.equal(created.status, 303, created.text);
+  const employeeId = decodeURIComponent(created.location.match(/^\/employees\/([^?]+)/)[1]);
+
+  // Simulate a seat closed after its occupant terminated/archived: the employee
+  // still points at it. The API blocks closing a seat with an active occupant.
+  const db = new DatabaseSync(process.env.WORKFORCE_DB);
+  db.prepare("UPDATE position SET status = 'closed' WHERE id = ?").run(position.id);
+  db.close();
+  const closed = await req('GET', `/api/positions/${position.id}`);
+  assert.equal(closed.status, 200, closed.text);
+  assert.equal(closed.json.position.status, 'closed');
+
+  const form = await req('GET', `/employees/${employeeId}/edit`);
+  assert.equal(form.status, 200, form.text);
+  assert.match(form.text, new RegExp(`<option value="${position.id}" selected>`));
+
+  const updated = await formPost(`/employees/${employeeId}`, {
+    display_name: 'Closed Seat',
+    team_id: team.id,
+    position_id: position.id,
+    instructions: 'Updated instructions.',
+  });
+  assert.equal(updated.status, 303, updated.text);
+  const employee = await req('GET', `/api/employees/${employeeId}`);
+  assert.equal(employee.json.position_id, position.id);
+  assert.equal(employee.json.instructions, 'Updated instructions.');
 });

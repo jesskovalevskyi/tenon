@@ -330,3 +330,72 @@ test('Firestore emulator: string and object task conditions round-trip intact', 
   await clearEmulator(store.db);
   await store.close();
 });
+
+test('Firestore emulator: null and empty task conditions and patch transitions round-trip', { skip }, async () => {
+  const store = await createFirestoreStore({ projectId });
+  await store.init();
+  await clearEmulator(store.db);
+  const wid = `ws_cond_edge_${Date.now().toString(16)}`;
+  const now = nowIso();
+  await store.createWorkspace({
+    id: wid, name: 'Condition edge', slug: `cond-edge-${Date.now().toString(16)}`,
+    ownerEmail: `owner-${wid}@example.com`, now,
+  });
+  const ws = store.forWorkspace(wid);
+  await ws.createGoal({
+    id: 'g_edge', title: 'Edge', outcome: 'Stays true', status_note: null, next_steps: null,
+    state: 'active', owner_agent: null, target_date: null,
+    kind: 'standing', condition: 'The deployed build is never more than one month behind.',
+    cadence_days: 7, actor: 'api', now,
+  });
+  const baseFields = {
+    outcome: null, acceptance: null, state: 'scheduled', project: null, goal_id: 'g_edge',
+    owner_agent: null, next_check_at: now, timeout_at: null, needs_by: null, links: '[]',
+    last_checked_at: null, created_by: 'api',
+  };
+  await ws.createTask({
+    id: 't_null', fields: { ...baseFields, title: 'Null condition', condition: null }, actor: 'api', now,
+  });
+  await ws.createTask({
+    id: 't_empty', fields: { ...baseFields, title: 'Empty condition', condition: jsonText('') }, actor: 'api', now,
+  });
+
+  const snap = async () => {
+    const listed = (await ws.listTasks({})).map((r) => taskOut(r));
+    const byGoal = (await ws.listTasksByGoal('g_edge', { mode: 'detail' })).map((r) => taskOut(r));
+    return {
+      getNull: taskOut(await ws.getTaskRow('t_null')).condition,
+      getEmpty: taskOut(await ws.getTaskRow('t_empty')).condition,
+      list: Object.fromEntries(listed.map((t) => [t.id, t.condition])),
+      byGoal: Object.fromEntries(byGoal.map((t) => [t.id, t.condition])),
+      goalCondition: goalOut(await ws.getGoalRow('g_edge')).condition,
+    };
+  };
+
+  assert.deepEqual(await snap(), {
+    getNull: null, getEmpty: '',
+    list: { t_null: null, t_empty: '' },
+    byGoal: { t_null: null, t_empty: '' },
+    goalCondition: 'The deployed build is never more than one month behind.',
+  });
+
+  const stringCondition = 'Wait for the deploy window to open';
+  const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+  for (const [expected, condition] of [
+    [stringCondition, jsonText(stringCondition)],
+    [objectCondition, jsonText(objectCondition)],
+    ['', jsonText('')],
+    [null, null],
+  ]) {
+    await ws.patchTask('t_null', { set: { condition }, changedCols: ['condition'], actor: 'api', now });
+    assert.deepEqual(await snap(), {
+      getNull: expected, getEmpty: '',
+      list: { t_null: expected, t_empty: '' },
+      byGoal: { t_null: expected, t_empty: '' },
+      goalCondition: 'The deployed build is never more than one month behind.',
+    });
+  }
+
+  await clearEmulator(store.db);
+  await store.close();
+});
