@@ -111,6 +111,8 @@ import {
   renderNewFlowBody,
   renderFlowEditorBody,
   validateFlow,
+  validateScheduleInput,
+  requestStateText,
 } from './lib/flows-ui.mjs';
 import {
   flowsAdapter,
@@ -5800,16 +5802,30 @@ ${CONSENT_BANNER_HTML}
 </html>`;
 }
 
+const flowsListCache = new Map();
+
+function flowsCacheKey(ws) {
+  return ws?.workspaceId || ws?.id || 'default';
+}
+
 async function renderFlowsListPage(ws, url, ctx = {}) {
   const adapter = flowsAdapter(ws);
   const state = url.searchParams.get('state');
+  const cacheKey = flowsCacheKey(ws);
   let flows = [];
   let error = state === 'error';
-  if (!error && state !== 'loading') {
+  if (state === 'loading') {
+    flows = [];
+  } else if (error) {
+    // Refresh failure keeps already-loaded rows (PRD §4 list error state).
+    flows = flowsListCache.get(cacheKey) || [];
+  } else {
     try {
       flows = await adapter.listFlows();
+      flowsListCache.set(cacheKey, flows);
     } catch (err) {
       error = true;
+      flows = flowsListCache.get(cacheKey) || [];
     }
   }
   const createError = url.searchParams.get('flash') === 'create_error';
@@ -5836,7 +5852,12 @@ async function renderNewFlowPage(ws, url, ctx = {}, opts = {}) {
   return flowsShell('New flow', body, ctx);
 }
 
-async function renderFlowEditorPage(ws, id, url, ctx = {}) {
+function workspaceTimezone(ctx = {}) {
+  const w = ctx.workspace || {};
+  return w.timezone || w.time_zone || 'UTC';
+}
+
+async function renderFlowEditorPage(ws, id, url, ctx = {}, opts = {}) {
   const adapter = flowsAdapter(ws);
   let flow = null;
   try {
@@ -5857,13 +5878,24 @@ async function renderFlowEditorPage(ws, id, url, ctx = {}) {
   } catch (err) {
     crewError = true;
   }
+  const def = flow.definition || flow.definition_json || { steps: [] };
+  const hasSavedDefinition = Number(flow.version) > 1 || (Array.isArray(def.steps) && def.steps.length > 0);
+  const savedAt = hasSavedDefinition ? (flow.updated_at || null) : null;
+  const paletteLoading = url.searchParams.get('palette') === 'loading' || url.searchParams.get('state') === 'loading';
+  const scheduleFlash = opts.scheduleFlash
+    || (url.searchParams.get('flash') === 'schedule_saved' ? 'Schedule request saved.' : '');
   const body = renderFlowEditorBody({
     ctx,
     flow,
     agents,
     crewFallback,
     crewError,
-    savedAt: flow.updated_at || null,
+    savedAt,
+    paletteLoading,
+    defaultTimezone: workspaceTimezone(ctx),
+    scheduleValues: opts.scheduleValues || null,
+    scheduleErrors: opts.scheduleErrors || {},
+    scheduleFlash,
   });
   return flowsShell(flow.name || 'Flow', body, ctx, { wide: true });
 }
@@ -6877,6 +6909,133 @@ async function handleFlowsDeleteForm(req, res, url, ws, id, ctx, { hosted = fals
   sendRedirect(res, `${ctx.base || ''}/flows`);
 }
 
+function scheduleInputFromForm(form) {
+  return {
+    enabled: form.enabled === '1' || form.enabled === 'on' || form.enabled === 'true',
+    cadence: form.cadence,
+    time: form.time,
+    day_of_week: form.day_of_week === undefined || form.day_of_week === '' ? null : form.day_of_week,
+    day_of_month: form.day_of_month === undefined || form.day_of_month === '' ? null : form.day_of_month,
+    timezone: form.timezone,
+  };
+}
+
+async function handleFlowsScheduleRequest(req, res, url, ws, id, ctx, { hosted = false, csrf = '' } = {}) {
+  checkSameOrigin(req);
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  const isJson = contentType.includes('application/json');
+  let input;
+  if (isJson) {
+    let body;
+    try {
+      body = await readBody(req);
+      if (typeof body === 'string') body = JSON.parse(body);
+    } catch (err) {
+      sendJson(res, 400, { error: 'Invalid JSON body', code: 'invalid_json' });
+      return;
+    }
+    if (hosted && !csrfMatches(csrf, body?._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    input = body?.desired_schedule ?? body ?? {};
+  } else {
+    const form = await readFormBody(req);
+    if (hosted && !csrfMatches(csrf, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    input = scheduleInputFromForm(form);
+  }
+  const adapter = flowsAdapter(ws);
+  const existing = await adapter.getFlow(id);
+  if (!existing || existing.archived_at) {
+    if (isJson) sendJson(res, 404, { error: 'Flow not found', code: 'not_found' });
+    else {
+      sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${id}".`, {
+        link: `${ctx.base || ''}/flows`, linkLabel: 'Back to Flows',
+      }));
+    }
+    return;
+  }
+  const result = validateScheduleInput(input);
+  if (!result.valid) {
+    if (isJson) {
+      sendJson(res, 422, { error: 'Schedule request is not valid', code: 'invalid_schedule', errors: result.errors });
+      return;
+    }
+    const html = await renderFlowEditorPage(ws, id, url, ctx, {
+      scheduleValues: input,
+      scheduleErrors: result.errors,
+    });
+    sendHtml(res, 422, html);
+    return;
+  }
+  try {
+    const updated = await adapter.saveDesiredSchedule(id, result.value);
+    if (!updated) {
+      if (isJson) sendJson(res, 404, { error: 'Flow not found', code: 'not_found' });
+      else sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${id}".`, {
+        link: `${ctx.base || ''}/flows`, linkLabel: 'Back to Flows',
+      }));
+      return;
+    }
+    if (isJson) {
+      sendJson(res, 200, { ok: true, desired_schedule: result.value, flow: updated });
+    } else {
+      sendRedirect(res, `${ctx.base || ''}/flows/${encodeURIComponent(id)}?flash=schedule_saved`);
+    }
+  } catch (err) {
+    if (isJson) sendJson(res, 500, { error: 'Could not save the schedule request', code: 'schedule_save_failed' });
+    else throw err;
+  }
+}
+
+async function handleFlowsRequestJson(req, res, ws, id, ctx, { hosted = false, csrf = '' } = {}) {
+  checkSameOrigin(req);
+  let body;
+  try {
+    body = await readBody(req);
+    if (typeof body === 'string') body = JSON.parse(body);
+  } catch (err) {
+    sendJson(res, 400, { error: 'Invalid JSON body', code: 'invalid_json' });
+    return;
+  }
+  if (hosted && !csrfMatches(csrf, body?._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  const kind = body?.kind;
+  if (kind !== 'run' && kind !== 'stop') {
+    sendJson(res, 422, { error: 'kind must be run or stop', code: 'invalid_request' });
+    return;
+  }
+  const adapter = flowsAdapter(ws);
+  const existing = await adapter.getFlow(id);
+  if (!existing || existing.archived_at) {
+    sendJson(res, 404, { error: 'Flow not found', code: 'not_found' });
+    return;
+  }
+  try {
+    const request = await adapter.createRequest(existing, kind, {
+      actor: ctx.user?.email || ctx.user?.id || 'ui',
+      flowUrl: `${ctx.base || ''}/flows/${encodeURIComponent(id)}`,
+      executionId: body?.execution_id || null,
+      now: new Date().toISOString(),
+    });
+    const updated = await adapter.getFlow(id);
+    sendJson(res, 201, {
+      ok: true,
+      request,
+      request_text: requestStateText(updated),
+      flow: updated,
+    });
+  } catch (err) {
+    if (err instanceof HttpError) {
+      sendJson(res, err.status, { error: err.message, code: err.code, details: err.details });
+      return;
+    }
+    sendJson(res, 500, { error: 'Could not send the request', code: 'request_failed' });
+  }
+}
+
 async function handleHostedUi(req, res, url, seg, method, auth) {
   // Anonymous callers always get the login redirect (or session-expired page on POST)
   // before the workspace is resolved, so an anonymous request cannot distinguish an
@@ -7119,6 +7278,16 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     if (seg.length === 5 && seg[4] === 'delete') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
       await handleFlowsDeleteForm(req, res, url, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'schedule') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleFlowsScheduleRequest(req, res, url, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'requests') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleFlowsRequestJson(req, res, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
       return;
     }
     throw new HttpError(404, 'Not found');
@@ -8852,6 +9021,16 @@ const server = http.createServer(async (req, res) => {
       if (seg.length === 3 && seg[2] === 'delete') {
         if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
         await handleFlowsDeleteForm(req, res, url, ws, flowId, ctx);
+        return;
+      }
+      if (seg.length === 3 && seg[2] === 'schedule') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        await handleFlowsScheduleRequest(req, res, url, ws, flowId, ctx);
+        return;
+      }
+      if (seg.length === 3 && seg[2] === 'requests') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        await handleFlowsRequestJson(req, res, ws, flowId, ctx);
         return;
       }
       throw new HttpError(404, 'Not found');
