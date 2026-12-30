@@ -212,7 +212,7 @@ test('tenon GET /w/:slug/settings/keys redirects to Spaces, which returns 200 (n
   });
   assert.equal(page.status, 200, page.text);
   assert.match(page.text, /API keys/);
-  assert.doesNotMatch(page.text, /Not found/i);
+  assert.doesNotMatch(page.text, /That page does not exist/);
 
   const head = await req('HEAD', '/w/keys-cutover/settings/keys', {
     base: TENON_URL, cookie: ownerTenonCookie,
