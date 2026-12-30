@@ -52,7 +52,7 @@ test('shell: header, product switcher and host-only assets', () => {
   assert.match(html, /<span class="brand-product">Spaces<\/span>/);
   assert.match(html, /<details class="product-menu">/);
   assert.match(html, /<summary class="product-toggle">Products<\/summary>/);
-  assert.match(html, /href="https:\/\/tenon\.page">Tenon<\/a>/);
+  assert.match(html, /href="https:\/\/tasks\.tenon\.page">Tasks<\/a>/);
   assert.match(html, /href="https:\/\/context4\.tenon\.page">Context4<\/a>/);
   assert.match(html, /href="https:\/\/crew\.tenon\.page">Tenon Crew<\/a>/);
   assert.match(html, /href="https:\/\/spaces\.tenon\.page" aria-current="page">Spaces<\/a>/);

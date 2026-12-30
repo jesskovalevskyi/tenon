@@ -153,7 +153,7 @@ test('seeded org renders in the UI (chart, team roster, employee page, forms)', 
   const header = (org.text.match(/<header class="site-header">[\s\S]*?<\/header>/) || [''])[0];
   assert.match(header, /<details class="products-menu">/);
   assert.match(header, /<summary class="products-toggle">/);
-  assert.match(header, /href="https:\/\/tenon\.page"/);
+  assert.match(header, /href="https:\/\/tasks\.tenon\.page">Tasks</);
   assert.match(header, /href="https:\/\/context4\.tenon\.page"/);
   assert.match(header, /href="https:\/\/crew\.tenon\.page" aria-current="page">Crew /);
   assert.match(header, /class="products-current">Current</);
