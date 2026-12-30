@@ -2397,7 +2397,7 @@ function productsMenuHtml() {
   return `<details class="products-menu">
     <summary class="products-toggle">Products <span class="products-caret" aria-hidden="true">▾</span></summary>
     <ul class="products-list" role="list">
-      <li><a href="https://tenon.page">Tenon</a></li>
+      <li><a href="https://tasks.tenon.page">Tasks</a></li>
       <li><a href="https://context4.tenon.page">Context4</a></li>
       <li><a href="https://crew.tenon.page" aria-current="page">Crew <span class="products-current">Current</span></a></li>
     </ul>

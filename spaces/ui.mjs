@@ -30,7 +30,7 @@ import { canGrantRole, isAdminRole, isOwnerRole } from '../lib/spaces-core.mjs';
 export const TENON_LOGIN_URL = 'https://tenon.page/login';
 
 export const PRODUCT_LINKS = [
-  { label: 'Tenon', href: 'https://tenon.page' },
+  { label: 'Tasks', href: 'https://tasks.tenon.page' },
   { label: 'Context4', href: 'https://context4.tenon.page' },
   { label: 'Tenon Crew', href: 'https://crew.tenon.page' },
   { label: 'Spaces', href: 'https://spaces.tenon.page', current: true },

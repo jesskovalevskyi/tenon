@@ -87,7 +87,7 @@ test('unauthenticated sign-in page includes the product switcher', async () => {
   assert.equal(page.status, 200);
   assert.match(page.text, /Sign in to Tenon Workforce/);
   assert.match(page.text, /<details class="products-menu">/);
-  assert.match(page.text, /href="https:\/\/tenon\.page"/);
+  assert.match(page.text, /href="https:\/\/tasks\.tenon\.page">Tasks</);
   assert.match(page.text, /href="https:\/\/context4\.tenon\.page"/);
   assert.match(page.text, /href="https:\/\/crew\.tenon\.page" aria-current="page">Crew /);
   assert.match(page.text, /class="products-current">Current</);
