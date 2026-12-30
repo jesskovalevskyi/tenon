@@ -435,6 +435,35 @@ test('execution reports: validation, idempotency, stale, output cap, inconsisten
   assert.equal(cross.status, 404);
 });
 
+test('execution report: duplicate step_id in one report is 422 invalid_report and stores nothing (FLOWS-01)', async () => {
+  const flow = await createFlow();
+  const dup = await api('PUT', `/api/flows/${flow.id}/executions/flw_${flow.id}_dup`, reportBody(flow, {
+    reported_at: '2027-01-01T17:02:15Z',
+    steps: [
+      { step_id: 'stp_research', state: 'done', output: 'a' },
+      { step_id: 'stp_research', state: 'done', output: 'b' },
+    ],
+  }), fullKey);
+  assert.equal(dup.status, 422, dup.text);
+  assert.equal(dup.json.code, 'invalid_report');
+  assert.equal(dup.json.error, 'Execution report steps are invalid');
+  assert.ok(Array.isArray(dup.json.details.errors));
+  assert.ok(dup.json.details.errors.some((e) => e.includes('stp_research') && e.includes('duplicated')));
+  assert.deepEqual(dup.json.details.duplicate_step_ids, ['stp_research']);
+
+  const list = await api('GET', `/api/flows/${flow.id}/executions`, undefined, readKey);
+  assert.equal(list.status, 200, list.text);
+  assert.equal(list.json.executions.length, 0, 'nothing stored for a rejected report');
+
+  // A valid report for the same agent_execution_id still works afterwards.
+  const ok = await api('PUT', `/api/flows/${flow.id}/executions/flw_${flow.id}_dup`, reportBody(flow, {
+    reported_at: '2027-01-01T17:02:15Z',
+    steps: [{ step_id: 'stp_research', state: 'done', output: 'a' }],
+  }), fullKey);
+  assert.equal(ok.status, 200, ok.text);
+  assert.equal(ok.json.applied, true);
+});
+
 test('archive: soft-delete revokes schedules, hides from list, accepts late reports', async () => {
   const flow = await createFlow();
   const sched = await api('POST', `/api/flows/${flow.id}/schedules`, {
