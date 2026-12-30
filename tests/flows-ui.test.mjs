@@ -247,6 +247,25 @@ test('flows editor JS asset parses and carries the interaction copy', async () =
   assert.match(res.text, /Connected /);
 });
 
+test('editor exposes remove/change connection controls (FLOWS-10)', async () => {
+  const page = await req('GET', `/flows/${flowId}`);
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /data-remove-edge[^>]*hidden[^>]*>Remove connection</);
+  assert.match(page.text, /data-step-input-from/);
+  assert.match(page.text, /for="step-input-from">Input from/);
+  assert.match(page.text, /Choose the step whose output feeds this one, or None/);
+
+  const res = await req('GET', '/assets/flows-ui.js');
+  assert.equal(res.status, 200);
+  assert.match(res.text, /function removeEdge\(fromId, toId\)/);
+  assert.match(res.text, /removeEdgeBtn\.hidden = !selectedEdge/);
+  assert.match(res.text, /removeEdgeBtn\.addEventListener\('click'/);
+  assert.match(res.text, /Connection removed\./);
+  assert.match(res.text, /<option value="">None<\/option>/);
+  assert.match(res.text, /data-step-input-from/);
+  assert.match(res.text, /selectedEdge\.from_step_id === fromId && selectedEdge\.to_step_id === toId/);
+});
+
 test('delete flow soft-deletes and returns to the list', async () => {
   const del = await req('POST', `/flows/${flowId}/delete`, {
     headers: { origin: base },
