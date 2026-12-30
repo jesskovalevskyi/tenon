@@ -15,6 +15,8 @@ import {
   CONSENT_JS,
   CONSENT_CSS,
 } from '../lib/analytics.mjs';
+import { newId } from '../lib/core.mjs';
+import { startRequestLog, setRequestErrorCode } from '../lib/request-log.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -91,12 +93,16 @@ ${CONSENT_CSS}
 
 const server = http.createServer((req, res) => {
   applySecurityHeaders(res);
+  const requestId = newId('req');
+  res.setHeader('x-request-id', requestId);
+  startRequestLog(req, res, { requestId });
   const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
   const method = req.method || 'GET';
 
   if (url.pathname === '/health') {
     if (method !== 'GET' && method !== 'HEAD') {
       res.setHeader('allow', 'GET, HEAD');
+      setRequestErrorCode(res, 'method_not_allowed');
       sendJson(res, 405, { error: 'Method not allowed' });
       return;
     }
@@ -116,6 +122,7 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/assets/consent.js') {
     if (method !== 'GET' && method !== 'HEAD') {
       res.setHeader('allow', 'GET, HEAD');
+      setRequestErrorCode(res, 'method_not_allowed');
       sendJson(res, 405, { error: 'Method not allowed' });
       return;
     }
@@ -131,6 +138,7 @@ const server = http.createServer((req, res) => {
   if (url.pathname === '/') {
     if (method !== 'GET' && method !== 'HEAD') {
       res.setHeader('allow', 'GET, HEAD');
+      setRequestErrorCode(res, 'method_not_allowed');
       sendJson(res, 405, { error: 'Method not allowed' });
       return;
     }
@@ -138,6 +146,7 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  setRequestErrorCode(res, 'not_found');
   sendJson(res, 404, { error: 'Not found' });
 });
 

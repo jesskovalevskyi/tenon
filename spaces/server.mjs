@@ -37,6 +37,12 @@ import {
 import { createOidcProvider, newPkce, newOidcState, newOidcNonce } from '../lib/oidc.mjs';
 import { HttpError, nowIso, newId } from '../lib/core.mjs';
 import {
+  startRequestLog,
+  setRequestErrorCode,
+  setRequestWorkspace,
+  defaultErrorCode,
+} from '../lib/request-log.mjs';
+import {
   SPACES_SERVICE,
   SPACES_VERSION,
   PROTECTED_WORKSPACE_SLUGS,
@@ -742,6 +748,7 @@ async function handleGoogleCallback(req, res, url) {
   const stateHash = crypto.createHash('sha256').update(state).digest('hex');
   const stateRow = await store.consumeOidcState(stateHash, { now: nowIso() });
   if (!stateRow) {
+    setRequestErrorCode(res, 'signin_expired');
     sendHtml(res, 400, messagePage({
       title: 'Sign-in expired',
       message: 'That sign-in link expired or was already used. Start again.',
@@ -754,6 +761,7 @@ async function handleGoogleCallback(req, res, url) {
   const binding = cookies[OIDC_COOKIE];
   if (!binding || !stateRow.binding_hash
     || !safeEqual(crypto.createHash('sha256').update(binding).digest('hex'), String(stateRow.binding_hash))) {
+    setRequestErrorCode(res, 'signin_failed');
     sendHtml(res, 400, messagePage({
       title: 'Sign-in failed',
       message: 'This sign-in link is not bound to this browser. Start again.',
@@ -774,6 +782,7 @@ async function handleGoogleCallback(req, res, url) {
     });
   } catch (err) {
     console.error('[spaces auth] oidc callback failed:', err && err.message ? err.message : String(err));
+    setRequestErrorCode(res, 'signin_failed');
     sendHtml(res, 400, messagePage({
       title: 'Sign-in failed',
       message: 'Could not verify the Google sign-in response. Try again.',
@@ -2247,6 +2256,7 @@ async function handleNew(req, res, url, auth) {
     });
   } catch (err) {
     if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       sendHtml(res, err.status, renderCreateWorkspacePage({
         ctx: pageCtx(auth),
         values,
@@ -2599,6 +2609,7 @@ async function handlePublicImport(req, res, url, seg, auth) {
       errorCode: err.code || null,
       status: err.status,
     });
+    setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
     sendHtml(res, err.status, html);
   }
 }
@@ -2756,6 +2767,7 @@ async function handleWorkspaceLifecycle(req, res, url, seg, auth) {
       throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
     }
     if (isArchivedWorkspace(workspace)) {
+      setRequestErrorCode(res, 'workspace_archived');
       sendHtml(res, 409, renderSettingsPage({
         ctx: pageCtx(auth),
         workspace: workspaceWithRole,
@@ -2769,6 +2781,7 @@ async function handleWorkspaceLifecycle(req, res, url, seg, auth) {
       normalizeArchiveConfirm({ confirm_slug: form.confirm_slug }, workspace);
     } catch (err) {
       if (err instanceof HttpError && err.status === 400) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
         sendHtml(res, 400, renderSettingsPage({
           ctx: pageCtx(auth),
           workspace: workspaceWithRole,
@@ -2882,6 +2895,7 @@ async function handleSettings(req, res, url, seg, auth) {
       throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
     }
     if (isArchivedWorkspace(workspace)) {
+    setRequestErrorCode(res, 'workspace_archived');
     sendHtml(res, 409, renderSettingsPage({
       ctx: pageCtx(auth),
       workspace: workspaceWithRole,
@@ -2908,6 +2922,7 @@ async function handleSettings(req, res, url, seg, auth) {
     });
   } catch (err) {
     if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       sendHtml(res, err.status, renderSettingsPage({
         ctx: pageCtx(auth),
         workspace: workspaceWithRole,
@@ -3053,6 +3068,7 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
         errorCode: 'workspace_archived',
         status: 409,
       });
+      setRequestErrorCode(res, 'workspace_archived');
       sendHtml(res, 409, html);
       return;
     }
@@ -3095,6 +3111,7 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
       errorCode: 'workspace_archived',
       status: 409,
     });
+    setRequestErrorCode(res, 'workspace_archived');
     sendHtml(res, 409, html);
     return;
   }
@@ -3192,6 +3209,7 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
         status: err.status,
         ...extra,
       });
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       sendHtml(res, err.status, html);
       return;
     }
@@ -3274,6 +3292,7 @@ async function handleMembers(req, res, url, seg, auth) {
       errorCode: 'workspace_archived',
       status: 409,
     });
+    setRequestErrorCode(res, 'workspace_archived');
     sendHtml(res, 409, html);
     return;
   }
@@ -3303,6 +3322,7 @@ async function handleMembers(req, res, url, seg, auth) {
         errorCode: err.code || null,
         status: err.status,
       });
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       sendHtml(res, err.status, html);
       return true;
     }
@@ -3429,6 +3449,7 @@ const server = http.createServer(async (req, res) => {
   applySecurityHeaders(res);
   const requestId = newId('req');
   res.setHeader('x-request-id', requestId);
+  startRequestLog(req, res, { requestId });
   try {
     const url = new URL(req.url, 'http://localhost');
     let seg;
@@ -3438,6 +3459,7 @@ const server = http.createServer(async (req, res) => {
       throw new HttpError(400, 'Invalid URL encoding');
     }
     const method = req.method || 'GET';
+    if (seg[0] === 'w' && seg[1]) setRequestWorkspace(res, seg[1]);
 
     // Public consent banner script: same-origin, no auth, available on every surface.
     if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'consent.js') {
@@ -3547,6 +3569,7 @@ const server = http.createServer(async (req, res) => {
     throw new HttpError(404, 'Not found');
   } catch (err) {
     if (err instanceof HttpError) {
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       if (err.headers && typeof err.headers === 'object') {
         for (const [key, value] of Object.entries(err.headers)) res.setHeader(key, value);
       }
@@ -3563,6 +3586,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, err.status, payload);
       }
     } else {
+      setRequestErrorCode(res, 'internal_error');
       console.error('[spaces-service] unhandled error:', err);
       sendJson(res, 500, { error: 'Internal server error' });
     }

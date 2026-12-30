@@ -39,6 +39,12 @@ import {
 import { createOidcProvider, newPkce, newOidcState, newOidcNonce } from '../lib/oidc.mjs';
 import { HttpError, nowIso, newId, esc, fmtTime, sha256Hex } from '../lib/core.mjs';
 import {
+  startRequestLog,
+  setRequestErrorCode,
+  setRequestWorkspace,
+  defaultErrorCode,
+} from '../lib/request-log.mjs';
+import {
   WORKFORCE_VERSION,
   WORKFORCE_SERVICE,
   DEFAULT_WORKFORCE_WORKSPACE_ID,
@@ -3997,6 +4003,7 @@ async function handleLocal(req, res, url, seg, method) {
       sendRedirect(res, `/?flash=position_created#team-${encodeURIComponent(position.team_id)}`);
     } catch (err) {
       if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
         sendHtml(res, 400, await renderPositionForm(wf, ctx, { values: form, error: err.message }));
         return;
       }
@@ -4012,6 +4019,7 @@ async function handleLocal(req, res, url, seg, method) {
       sendRedirect(res, `/employees/${encodeURIComponent(employee.id)}?flash=employee_created`);
     } catch (err) {
       if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
         sendHtml(res, 400, await renderEmployeeForm(wf, ctx, { values: form, error: err.message }));
         return;
       }
@@ -4124,12 +4132,14 @@ async function handleGoogleCallback(req, res, url) {
   const stateHash = crypto.createHash('sha256').update(state).digest('hex');
   const stateRow = await store.consumeOidcState(stateHash, { now: nowIso() });
   if (!stateRow) {
+    setRequestErrorCode(res, 'signin_expired');
     sendHtml(res, 400, renderMessagePage('Sign-in expired', 'That sign-in link expired or was already used. Start again.', { link: '/login', linkLabel: 'Sign in' }));
     return;
   }
   const cookies = parseCookieHeader(req.headers.cookie);
   const binding = cookies[OIDC_COOKIE];
   if (!binding || !stateRow.binding_hash || !safeEqual(crypto.createHash('sha256').update(binding).digest('hex'), String(stateRow.binding_hash))) {
+    setRequestErrorCode(res, 'signin_failed');
     sendHtml(res, 400, renderMessagePage('Sign-in failed', 'This sign-in link is not bound to this browser. Start again.', { link: '/login', linkLabel: 'Sign in' }));
     return;
   }
@@ -4145,6 +4155,7 @@ async function handleGoogleCallback(req, res, url) {
     });
   } catch (err) {
     console.error('[workforce auth] oidc callback failed:', err && err.message ? err.message : String(err));
+    setRequestErrorCode(res, 'signin_failed');
     sendHtml(res, 400, renderMessagePage('Sign-in failed', 'Could not verify the Google sign-in response. Try again.', { link: '/login', linkLabel: 'Sign in' }));
     return;
   }
@@ -4203,6 +4214,7 @@ async function handleSso(req, res, url) {
   if (!workspace) {
     const slug = String(claims.workspace_slug);
     if (!WORKSPACE_SLUG_RE.test(slug)) {
+      setRequestErrorCode(res, 'sso_failed');
       sendHtml(res, 400, renderMessagePage('SSO sign-in failed', 'The workspace slug in the token is invalid.', { link: '/login', linkLabel: 'Sign in' }));
       return;
     }
@@ -4417,6 +4429,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         sendHtml(res, 201, html);
       } catch (err) {
         if (err instanceof HttpError && err.status === 400) {
+          setRequestErrorCode(res, err.code || 'form_invalid');
           sendHtml(res, 400, await renderKeysPage(workspace, ctx, url, { error: err.message }));
           return;
         }
@@ -4489,6 +4502,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       sendRedirect(res, `${base}/?flash=position_created#team-${encodeURIComponent(position.team_id)}`);
     } catch (err) {
       if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
         sendHtml(res, 400, await renderPositionForm(wf, ctx, { values: form, error: err.message }));
         return;
       }
@@ -4507,6 +4521,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       sendRedirect(res, `${base}/employees/${encodeURIComponent(employee.id)}?flash=employee_created`);
     } catch (err) {
       if (err instanceof HttpError && (err.status === 400 || err.status === 409)) {
+        setRequestErrorCode(res, err.code || 'form_invalid');
         sendHtml(res, 400, await renderEmployeeForm(wf, ctx, { values: form, error: err.message }));
         return;
       }
@@ -5006,6 +5021,7 @@ const server = http.createServer(async (req, res) => {
   applySecurityHeaders(res);
   const requestId = newId('req');
   res.setHeader('x-request-id', requestId);
+  startRequestLog(req, res, { requestId });
   try {
     const url = new URL(req.url, 'http://localhost');
     let seg;
@@ -5015,6 +5031,7 @@ const server = http.createServer(async (req, res) => {
       throw new HttpError(400, 'Invalid URL encoding');
     }
     const method = req.method || 'GET';
+    if (seg[0] === 'w' && seg[1]) setRequestWorkspace(res, seg[1]);
 
     if (seg.length === 1 && seg[0] === 'favicon.svg' && FAVICON_SVG) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -5128,6 +5145,7 @@ const server = http.createServer(async (req, res) => {
     await handleLocal(req, res, url, seg, method);
   } catch (err) {
     if (err instanceof HttpError) {
+      setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
       if (err.headers && typeof err.headers === 'object') {
         for (const [key, value] of Object.entries(err.headers)) res.setHeader(key, value);
       }
@@ -5140,6 +5158,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, err.status, payload);
       }
     } else {
+      setRequestErrorCode(res, 'internal_error');
       console.error('[workforce-service] unhandled error:', err);
       sendJson(res, 500, { error: 'Internal server error' });
     }
