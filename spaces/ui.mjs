@@ -58,6 +58,8 @@ export const FLASH_MESSAGES = {
   role_updated: 'Member role updated.',
   member_removed: 'Member removed.',
   crew_imported: 'Crew imported into your workspace.',
+  key_created: 'API key created.',
+  key_revoked: 'API key revoked.',
 };
 
 const FAVICON_LINKS = `<link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -252,6 +254,17 @@ export const SPACES_CSS = `
   .move-blocker:first-child { border-top: 0; padding-top: 0; }
   .move-blocker-name { font-weight: 700; color: #0F172A; }
   .move-confirm-field label code { font-size: .82rem; }
+  .table-wrap { overflow-x: auto; border: 1px solid #e5e7eb; border-radius: 12px; background: #fff; margin-bottom: 10px; }
+  .keys-table { width: 100%; min-width: 640px; border-collapse: collapse; font-size: .86rem; }
+  .keys-table th, .keys-table td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; vertical-align: top; overflow-wrap: anywhere; }
+  .keys-table tr:last-child td { border-bottom: 0; }
+  .keys-table th { color: #6b7280; font-size: .75rem; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; }
+  .keys-table code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .8rem; }
+  .keys-table form { margin: 0; }
+  .key-created { border: 2px solid #2e7d32; }
+  .key-created pre { white-space: pre-wrap; word-break: break-all; margin: 8px 0 0; padding: 10px; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85rem; }
+  .key-create-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+  .key-create-form .field { flex: 1 1 240px; margin-bottom: 0; min-width: 0; }
   @media (max-width: 640px) {
     body { padding: 10px; }
     .site-header { gap: 8px; }
@@ -282,6 +295,8 @@ export const SPACES_CSS = `
     .move-blocker { flex-direction: column; align-items: flex-start; }
     .purge-step { flex-direction: column; align-items: stretch; }
     .purge-step .btn { width: 100%; }
+    .key-create-form { flex-direction: column; align-items: stretch; }
+    .key-create-form .btn { width: 100%; }
   }
   @media (max-width: 360px) {
     body { padding: 8px; }
@@ -842,10 +857,9 @@ function keysLinksHtml({ ctx = {}, workspace = {} } = {}) {
   const slug = String(workspace.slug || '');
   if (!slug || !isAdminRole(workspace.role)) return '';
   const urls = ctx && typeof ctx.urls === 'object' && ctx.urls ? ctx.urls : {};
-  const tenonBase = String(urls.tenon || 'https://tenon.page').replace(/\/+$/, '');
   const workforceBase = String(urls.workforce || 'https://crew.tenon.page').replace(/\/+$/, '');
   const encodedSlug = encodeURIComponent(slug);
-  const tenonKeysHref = `${tenonBase}/w/${encodedSlug}/settings/keys`;
+  const tenonKeysHref = localHref(`/w/${encodedSlug}/settings/keys`, ctx);
   const workforceKeysHref = `${workforceBase}/w/${encodedSlug}/keys`;
   return `<section class="card" id="api-keys-section" aria-labelledby="api-keys-heading">
     <h2 id="api-keys-heading">API keys</h2>
@@ -933,6 +947,8 @@ function errorBanner(error, errorCode, status, { link = null } = {}) {
     else if (errorCode === 'invite_exists') message = 'There is already a pending invite for that email.';
     else if (errorCode === 'invalid_email') message = 'Enter a valid email address.';
     else if (errorCode === 'invalid_role') message = 'Choose owner, admin or member.';
+    else if (errorCode === 'invalid_label' || errorCode === 'label_required') message = 'Enter a key label (100 characters or fewer).';
+    else if (errorCode === 'label_too_long') message = 'Key label must be 100 characters or fewer.';
     else if (errorCode === 'workspace_archived') message = 'This workspace is archived. Restore it before making changes.';
     else if (errorCode === 'reauth_required') message = 'Confirm it is you again before purging this workspace.';
     else if (errorCode === 'export_required') message = 'Export this workspace before purging it.';
@@ -940,6 +956,7 @@ function errorBanner(error, errorCode, status, { link = null } = {}) {
     else if (errorCode === 'workspace_purging') message = 'This workspace is already being purged.';
     else if (errorCode === 'protected_workspace') message = 'This workspace is protected and cannot be purged.';
     else if (errorCode === 'purge_incomplete') message = 'The purge started but did not finish. Retry to resume.';
+    else if (errorCode === 'tenon_unavailable') message = 'Could not reach the tenon service. Try again.';
     else if (errorCode === 'slug_mismatch') message = 'That does not match the workspace slug.';
     else if (errorCode === 'confirm_slug_required') message = 'Type the workspace slug to confirm.';
     else if (errorCode === 'forbidden') message = 'You do not have permission to do that.';
@@ -1734,6 +1751,113 @@ function formatUtc(iso) {
   const d = new Date(ms);
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())} UTC`;
+}
+
+export function renderKeysPage({
+  ctx = {},
+  workspace = {},
+  keys = [],
+  createdKey = null,
+  prefillLabel = '',
+  error = null,
+  flash = '',
+} = {}) {
+  const list = asList(keys, 'keys');
+  const slug = String(workspace.slug || '');
+  const name = String(workspace.name || slug || 'Workspace');
+  const encodedSlug = encodeURIComponent(slug);
+  const base = (typeof ctx.base === 'string' && ctx.base
+    ? ctx.base
+    : localHref(`/w/${encodedSlug}`, ctx)).replace(/\/+$/, '');
+  const createAction = `${base}/settings/keys`;
+  const settingsHref = localHref(`/w/${encodedSlug}/settings`, ctx);
+  const urls = ctx && typeof ctx.urls === 'object' && ctx.urls ? ctx.urls : {};
+  const tenonBase = String(urls.tenon || 'https://tenon.page').replace(/\/+$/, '');
+  const agentsHref = `${tenonBase}/agents.md`;
+  const canManage = isAdminRole(workspace.role);
+  const archived = Boolean(workspace.archived_at);
+  const purging = Boolean(workspace.purging_at);
+  const readOnly = archived || purging || !canManage;
+  const timeOrDash = (value) => (value ? formatUtc(value) : '—');
+
+  const errorCode = error && typeof error === 'object'
+    ? (error.code || null)
+    : (typeof error === 'string' && /^[a-z0-9_]+$/.test(error) ? error : null);
+  const errorValue = typeof error === 'string' && errorCode ? null : error;
+  const errorHtml = errorBanner(
+    errorValue,
+    errorCode,
+    error && typeof error === 'object' ? error.status : null,
+  );
+
+  const archivedHtml = archivedBannerHtml(workspace, { canManage });
+  const purgingHtml = purging
+    ? '<div class="banner warn" id="keys-purging-notice" role="status">This workspace is already being purged. API keys are read-only.</div>'
+    : '';
+  const forbiddenHtml = !canManage
+    ? '<div class="banner warn" id="keys-forbidden-notice" role="status">Only workspace owners or admins can manage API keys.</div>'
+    : '';
+  const createdHtml = createdKey
+    ? `<div class="card key-created" id="new-api-key-banner" role="status">
+        <strong>New API key (shown once — copy it now):</strong>
+        <pre class="key-secret">${esc(createdKey)}</pre>
+      </div>`
+    : '';
+  const createHtml = readOnly
+    ? ''
+    : `<form method="post" action="${esc(createAction)}" class="form key-create-form" id="create-key-form">
+        ${hiddenCsrf(ctx)}
+        <div class="field">
+          <label for="key-label">Key label</label>
+          <input id="key-label" name="label" type="text" required maxlength="100" placeholder="Key label (e.g. chief-of-staff)" value="${esc(prefillLabel)}"${prefillLabel ? ' autofocus' : ''}>
+        </div>
+        <button type="submit" class="btn primary">Create key</button>
+      </form>`;
+
+  const canRevoke = !readOnly;
+  const rows = list.map((k) => {
+    const id = String(k.id || '');
+    const active = !k.revoked_at;
+    const status = active ? 'active' : `revoked ${esc(timeOrDash(k.revoked_at))}`;
+    const label = String(k.label || k.prefix || id);
+    const revokeHtml = active && canRevoke
+      ? `<form method="post" action="${esc(`${base}/settings/keys/${encodeURIComponent(id)}/revoke`)}" class="key-revoke-form">
+          ${hiddenCsrf(ctx)}
+          <button type="submit" class="btn danger" aria-label="Revoke key ${esc(label)}">Revoke</button>
+        </form>`
+      : '';
+    return `<tr>
+      <td><code>${esc(k.prefix || '')}</code></td>
+      <td>${esc(k.label || '')}</td>
+      <td>${esc(k.created_by || '')}</td>
+      <td>${esc(timeOrDash(k.created_at))}</td>
+      <td>${esc(timeOrDash(k.last_used_at))}</td>
+      <td>${status}</td>
+      <td>${revokeHtml}</td>
+    </tr>`;
+  }).join('');
+  const tableHtml = list.length
+    ? `<div class="table-wrap"><table class="keys-table">
+        <thead><tr><th scope="col">Prefix</th><th scope="col">Label</th><th scope="col">Created by</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Status</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`
+    : '<div class="empty" id="keys-empty"><p class="empty-title">No API keys yet</p><p>Create a key to let an agent call the tenon API for this workspace.</p></div>';
+
+  const body = `<a class="back" href="${esc(settingsHref)}">← Workspace settings</a>
+  <div class="page-head">
+    <div>
+      <h1>API keys</h1>
+      <div class="sub">Workspace ${esc(name)} · agents use <code>Authorization: Bearer &lt;key&gt;</code> · writes are attributed to <code>key:&lt;prefix&gt;</code>; the label is metadata · give them the onboarding doc: <a href="${esc(agentsHref)}">/agents.md</a></div>
+    </div>
+  </div>
+  ${archivedHtml}
+  ${purgingHtml}
+  ${forbiddenHtml}
+  ${errorHtml}
+  ${createdHtml}
+  ${createHtml}
+  ${tableHtml}`;
+  return shell({ title: 'API keys', ctx, active: 'settings', workspace, body, flash });
 }
 
 function roleBadgeHtml(role) {

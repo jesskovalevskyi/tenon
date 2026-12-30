@@ -1,5 +1,5 @@
-// Spaces M0.6 SP-M06-09: overview and settings link to the service-scoped
-// API-keys pages in tenon (/w/:slug/settings/keys) and Workforce (/w/:slug/keys)
+// Spaces M0.6 SP-M06-09: overview and settings link to the Spaces API-keys
+// page (/w/:slug/settings/keys) for tenon keys and Workforce (/w/:slug/keys)
 // for owner/admin roles only. Keys stay in the services; Spaces links to them.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,7 +23,7 @@ test('overview: owner sees both service-scoped keys links', () => {
   const html = renderWorkspaceOverviewPage({ ctx, workspace: ownerWs });
   assert.match(html, /id="api-keys-section"/);
   assert.match(html, /<h2 id="api-keys-heading">API keys<\/h2>/);
-  assert.match(html, /id="tenon-keys-link" href="https:\/\/tenon\.example\.test\/w\/alpha\/settings\/keys"/);
+  assert.match(html, /id="tenon-keys-link" href="\/w\/alpha\/settings\/keys"/);
   assert.match(html, /id="workforce-keys-link" href="https:\/\/crew\.example\.test\/w\/alpha\/keys"/);
 });
 
@@ -31,7 +31,7 @@ test('settings: owner and admin see both keys links; member does not', () => {
   for (const ws of [ownerWs, adminWs]) {
     const html = renderSettingsPage({ ctx, workspace: ws });
     assert.match(html, /id="api-keys-section"/);
-    assert.match(html, /id="tenon-keys-link" href="https:\/\/tenon\.example\.test\/w\/alpha\/settings\/keys"/);
+    assert.match(html, /id="tenon-keys-link" href="\/w\/alpha\/settings\/keys"/);
     assert.match(html, /id="workforce-keys-link" href="https:\/\/crew\.example\.test\/w\/alpha\/keys"/);
   }
   const memberOverview = renderWorkspaceOverviewPage({ ctx, workspace: memberWs });
@@ -42,13 +42,13 @@ test('settings: owner and admin see both keys links; member does not', () => {
   assert.doesNotMatch(memberSettings, /settings\/keys/);
 });
 
-test('keys links fall back to the service defaults and encode the slug', () => {
+test('keys links use the local Spaces keys route, encode the slug and keep the Workforce default', () => {
   const ws = { ...ownerWs, slug: 'a b/c' };
   const html = renderWorkspaceOverviewPage({
     ctx: { user: ctx.user, csrf: ctx.csrf },
     workspace: ws,
   });
-  assert.match(html, /href="https:\/\/tenon\.page\/w\/a%20b%2Fc\/settings\/keys"/);
+  assert.match(html, /href="\/w\/a%20b%2Fc\/settings\/keys"/);
   assert.match(html, /href="https:\/\/crew\.tenon\.page\/w\/a%20b%2Fc\/keys"/);
 });
 
@@ -95,7 +95,7 @@ test('server routes: overview and settings HTML carry both keys hrefs for an own
     assert.equal(res.status, 200);
     const html = await res.text();
     assert.match(html, /id="api-keys-section"/);
-    assert.match(html, /href="https:\/\/tenon\.example\.test\/w\/keys-links\/settings\/keys"/);
+    assert.match(html, /href="\/w\/keys-links\/settings\/keys"/);
     assert.match(html, /href="https:\/\/crew\.example\.test\/w\/keys-links\/keys"/);
   }
 });
