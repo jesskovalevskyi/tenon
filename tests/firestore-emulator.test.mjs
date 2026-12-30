@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createFirestoreStore } from '../lib/store-firestore.mjs';
-import { nowIso } from '../lib/core.mjs';
+import { nowIso, taskOut, goalOut, jsonText } from '../lib/core.mjs';
 import { clearEmulator, seedEmulatorWorkspace } from './helpers/firestore-emulator.mjs';
 
 const emulator = process.env.FIRESTORE_EMULATOR_HOST;
@@ -258,6 +258,143 @@ test('Firestore emulator: hierarchy parent_id query, blocked parent_title, drop 
   const counts = await ws.goalCounts(goalId);
   assert.equal(counts.tasks_done + counts.tasks_in_progress + counts.tasks_dropped, counts.tasks_total);
   assert.equal(counts.closed_tasks + counts.tasks_in_progress, counts.tasks_total);
+
+  await clearEmulator(store.db);
+  await store.close();
+});
+
+test('Firestore emulator: string and object task conditions round-trip intact', { skip }, async () => {
+  const store = await createFirestoreStore({ projectId });
+  await store.init();
+  await clearEmulator(store.db);
+  const wid = `ws_cond_${Date.now().toString(16)}`;
+  const now = nowIso();
+  await store.createWorkspace({
+    id: wid, name: 'Conditions', slug: `cond-${Date.now().toString(16)}`,
+    ownerEmail: `owner-${wid}@example.com`, now,
+  });
+  const ws = store.forWorkspace(wid);
+  const standingCondition = 'The deployed build is never more than one month behind.';
+  await ws.createGoal({
+    id: 'g_cond', title: 'Standing', outcome: 'Stays true', status_note: null, next_steps: null,
+    state: 'active', owner_agent: null, target_date: null,
+    kind: 'standing', condition: standingCondition, cadence_days: 7, actor: 'api', now,
+  });
+
+  const stringCondition = 'Wait for the deploy window to open';
+  const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+  const baseFields = {
+    outcome: null, acceptance: null, state: 'scheduled', project: null, goal_id: 'g_cond',
+    owner_agent: null, next_check_at: now, timeout_at: null, needs_by: null, links: '[]',
+    last_checked_at: null, created_by: 'api',
+  };
+  await ws.createTask({
+    id: 't_string', fields: { ...baseFields, title: 'String condition', condition: jsonText(stringCondition) },
+    actor: 'api', now,
+  });
+  await ws.createTask({
+    id: 't_object', fields: { ...baseFields, title: 'Object condition', condition: jsonText(objectCondition) },
+    actor: 'api', now,
+  });
+
+  // Firestore stores the decoded value; the adapter returns JSON text to rows.
+  const stringDoc = await store.db.doc(`workspaces/${wid}/tasks/t_string`).get();
+  assert.equal(stringDoc.data().condition, stringCondition);
+  const objectDoc = await store.db.doc(`workspaces/${wid}/tasks/t_object`).get();
+  assert.deepEqual(objectDoc.data().condition, objectCondition);
+
+  const stringRow = await ws.getTaskRow('t_string');
+  const objectRow = await ws.getTaskRow('t_object');
+  assert.equal(taskOut(stringRow).condition, stringCondition);
+  assert.deepEqual(taskOut(objectRow).condition, objectCondition);
+
+  const listed = Object.fromEntries((await ws.listTasks({})).map((r) => [r.id, taskOut(r).condition]));
+  assert.equal(listed.t_string, stringCondition);
+  assert.deepEqual(listed.t_object, objectCondition);
+
+  const byGoal = Object.fromEntries(
+    (await ws.listTasksByGoal('g_cond', { mode: 'detail' })).map((r) => [r.id, taskOut(r).condition]),
+  );
+  assert.equal(byGoal.t_string, stringCondition);
+  assert.deepEqual(byGoal.t_object, objectCondition);
+
+  assert.equal(goalOut(await ws.getGoalRow('g_cond')).condition, standingCondition);
+
+  // A legacy doc written by the old buggy path holds the bare string; reading it now
+  // must still yield the string instead of null.
+  await store.db.doc(`workspaces/${wid}/tasks/t_legacy`).set({
+    ...baseFields, title: 'Legacy string condition', condition: stringCondition,
+  });
+  assert.equal(taskOut(await ws.getTaskRow('t_legacy')).condition, stringCondition);
+
+  await clearEmulator(store.db);
+  await store.close();
+});
+
+test('Firestore emulator: null and empty task conditions and patch transitions round-trip', { skip }, async () => {
+  const store = await createFirestoreStore({ projectId });
+  await store.init();
+  await clearEmulator(store.db);
+  const wid = `ws_cond_edge_${Date.now().toString(16)}`;
+  const now = nowIso();
+  await store.createWorkspace({
+    id: wid, name: 'Condition edge', slug: `cond-edge-${Date.now().toString(16)}`,
+    ownerEmail: `owner-${wid}@example.com`, now,
+  });
+  const ws = store.forWorkspace(wid);
+  await ws.createGoal({
+    id: 'g_edge', title: 'Edge', outcome: 'Stays true', status_note: null, next_steps: null,
+    state: 'active', owner_agent: null, target_date: null,
+    kind: 'standing', condition: 'The deployed build is never more than one month behind.',
+    cadence_days: 7, actor: 'api', now,
+  });
+  const baseFields = {
+    outcome: null, acceptance: null, state: 'scheduled', project: null, goal_id: 'g_edge',
+    owner_agent: null, next_check_at: now, timeout_at: null, needs_by: null, links: '[]',
+    last_checked_at: null, created_by: 'api',
+  };
+  await ws.createTask({
+    id: 't_null', fields: { ...baseFields, title: 'Null condition', condition: null }, actor: 'api', now,
+  });
+  await ws.createTask({
+    id: 't_empty', fields: { ...baseFields, title: 'Empty condition', condition: jsonText('') }, actor: 'api', now,
+  });
+
+  const snap = async () => {
+    const listed = (await ws.listTasks({})).map((r) => taskOut(r));
+    const byGoal = (await ws.listTasksByGoal('g_edge', { mode: 'detail' })).map((r) => taskOut(r));
+    return {
+      getNull: taskOut(await ws.getTaskRow('t_null')).condition,
+      getEmpty: taskOut(await ws.getTaskRow('t_empty')).condition,
+      list: Object.fromEntries(listed.map((t) => [t.id, t.condition])),
+      byGoal: Object.fromEntries(byGoal.map((t) => [t.id, t.condition])),
+      goalCondition: goalOut(await ws.getGoalRow('g_edge')).condition,
+    };
+  };
+
+  assert.deepEqual(await snap(), {
+    getNull: null, getEmpty: '',
+    list: { t_null: null, t_empty: '' },
+    byGoal: { t_null: null, t_empty: '' },
+    goalCondition: 'The deployed build is never more than one month behind.',
+  });
+
+  const stringCondition = 'Wait for the deploy window to open';
+  const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+  for (const [expected, condition] of [
+    [stringCondition, jsonText(stringCondition)],
+    [objectCondition, jsonText(objectCondition)],
+    ['', jsonText('')],
+    [null, null],
+  ]) {
+    await ws.patchTask('t_null', { set: { condition }, changedCols: ['condition'], actor: 'api', now });
+    assert.deepEqual(await snap(), {
+      getNull: expected, getEmpty: '',
+      list: { t_null: expected, t_empty: '' },
+      byGoal: { t_null: expected, t_empty: '' },
+      goalCondition: 'The deployed build is never more than one month behind.',
+    });
+  }
 
   await clearEmulator(store.db);
   await store.close();

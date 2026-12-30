@@ -317,3 +317,120 @@ test('Firestore server: Misc goal and one-call POST /api/action-items', async ()
   assert.equal(detail.json.goal.is_misc, true);
   assert.ok(detail.json.tasks.some((t) => t.id === created.json.task.id));
 });
+
+test('Firestore: string and object task conditions round-trip on get_task, list_tasks and get_goal', async () => {
+  const standingRes = await api('POST', '/api/goals', {
+    title: uniq('ConditionGoal'),
+    outcome: 'Conditions survive Firestore',
+    kind: 'standing',
+    condition: 'The deployed build is never more than one month behind.',
+    cadence_days: 7,
+  });
+  assert.equal(standingRes.status, 201, standingRes.text);
+  const goal = standingRes.json.goal;
+  assert.equal(goal.condition, 'The deployed build is never more than one month behind.');
+
+  const stringCondition = 'Wait for the deploy window to open';
+  const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+  const stringRes = await api('POST', '/api/tasks', {
+    title: uniq('StringCondition'), goal_id: goal.id,
+    state: 'waiting_on_condition', condition: stringCondition,
+    timeout_at: new Date(Date.now() + 3600_000).toISOString(),
+    next_check_at: new Date().toISOString(),
+  });
+  assert.equal(stringRes.status, 201, stringRes.text);
+  assert.equal(stringRes.json.task.condition, stringCondition);
+  const objectRes = await api('POST', '/api/tasks', {
+    title: uniq('ObjectCondition'), goal_id: goal.id,
+    state: 'waiting_on_condition', condition: objectCondition,
+    timeout_at: new Date(Date.now() + 3600_000).toISOString(),
+    next_check_at: new Date().toISOString(),
+  });
+  assert.equal(objectRes.status, 201, objectRes.text);
+  assert.deepEqual(objectRes.json.task.condition, objectCondition);
+
+  for (const [id, expected] of [[stringRes.json.task.id, stringCondition], [objectRes.json.task.id, objectCondition]]) {
+    const detail = await api('GET', `/api/tasks/${id}`);
+    assert.equal(detail.status, 200, detail.text);
+    assert.deepEqual(detail.json.task.condition, expected);
+  }
+
+  const list = await api('GET', '/api/tasks');
+  assert.equal(list.status, 200, list.text);
+  const byId = Object.fromEntries(list.json.tasks.map((t) => [t.id, t.condition]));
+  assert.equal(byId[stringRes.json.task.id], stringCondition);
+  assert.deepEqual(byId[objectRes.json.task.id], objectCondition);
+
+  const goalDetail = await api('GET', `/api/goals/${goal.id}`);
+  assert.equal(goalDetail.status, 200, goalDetail.text);
+  assert.equal(goalDetail.json.goal.condition, 'The deployed build is never more than one month behind.');
+  const goalTasks = Object.fromEntries(goalDetail.json.tasks.map((t) => [t.id, t.condition]));
+  assert.equal(goalTasks[stringRes.json.task.id], stringCondition);
+  assert.deepEqual(goalTasks[objectRes.json.task.id], objectCondition);
+});
+
+test('Firestore: null and empty conditions and PATCH round-trip on get_task, list_tasks and get_goal', async () => {
+  const goalRes = await api('POST', '/api/goals', {
+    title: uniq('ConditionEdgeGoal'),
+    outcome: 'Null and empty conditions survive Firestore',
+    kind: 'standing',
+    condition: 'The deployed build is never more than one month behind.',
+    cadence_days: 7,
+  });
+  assert.equal(goalRes.status, 201, goalRes.text);
+  const goal = goalRes.json.goal;
+
+  const nullRes = await api('POST', '/api/tasks', {
+    title: uniq('NullCondition'), goal_id: goal.id, condition: null,
+    next_check_at: new Date().toISOString(),
+  });
+  assert.equal(nullRes.status, 201, nullRes.text);
+  assert.equal(nullRes.json.task.condition, null);
+  const emptyRes = await api('POST', '/api/tasks', {
+    title: uniq('EmptyCondition'), goal_id: goal.id, condition: '',
+    next_check_at: new Date().toISOString(),
+  });
+  assert.equal(emptyRes.status, 201, emptyRes.text);
+  assert.equal(emptyRes.json.task.condition, '');
+
+  const snap = async () => {
+    const detail = await api('GET', `/api/tasks/${nullRes.json.task.id}`);
+    assert.equal(detail.status, 200, detail.text);
+    const list = await api('GET', '/api/tasks');
+    assert.equal(list.status, 200, list.text);
+    const goalDetail = await api('GET', `/api/goals/${goal.id}`);
+    assert.equal(goalDetail.status, 200, goalDetail.text);
+    const listById = Object.fromEntries(list.json.tasks.map((t) => [t.id, t.condition]));
+    const goalById = Object.fromEntries(goalDetail.json.tasks.map((t) => [t.id, t.condition]));
+    return {
+      get: detail.json.task.condition,
+      list: listById[nullRes.json.task.id],
+      goal: goalById[nullRes.json.task.id],
+      listEmpty: listById[emptyRes.json.task.id],
+      goalEmpty: goalById[emptyRes.json.task.id],
+      goalCondition: goalDetail.json.goal.condition,
+    };
+  };
+
+  assert.deepEqual(await snap(), {
+    get: null, list: null, goal: null, listEmpty: '', goalEmpty: '',
+    goalCondition: 'The deployed build is never more than one month behind.',
+  });
+
+  const stringCondition = 'Wait for the deploy window to open';
+  const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+  for (const [expected, patch] of [
+    [stringCondition, { condition: stringCondition }],
+    [objectCondition, { condition: objectCondition }],
+    ['', { condition: '' }],
+    [null, { condition: null }],
+  ]) {
+    const res = await api('PATCH', `/api/tasks/${nullRes.json.task.id}`, patch);
+    assert.equal(res.status, 200, res.text);
+    assert.deepEqual(res.json.task.condition, expected);
+    assert.deepEqual(await snap(), {
+      get: expected, list: expected, goal: expected, listEmpty: '', goalEmpty: '',
+      goalCondition: 'The deployed build is never more than one month behind.',
+    });
+  }
+});

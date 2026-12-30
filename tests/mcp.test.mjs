@@ -277,3 +277,128 @@ test('answer_action_item writes through the core handler', async () => {
   assert.equal(payload.action_item.answer, 'Approved');
   assert.equal(payload.action_item.answered_by, `key:${aliceKeyGen.prefix}`);
 });
+
+test('string and object task conditions round-trip on get_task, list_tasks and get_goal (SQLite)', async () => {
+  const standingRes = await callTool(aliceKey, 21, 'create_goal', {
+    title: 'Condition goal via MCP',
+    outcome: 'Conditions survive the SQLite store',
+    kind: 'standing',
+    condition: 'The deployed build is never more than one month behind.',
+    cadence_days: 7,
+  });
+  assert.equal(standingRes.status, 200, standingRes.text);
+  const standing = payloadOf(standingRes.json.result).goal;
+  assert.equal(standing.condition, 'The deployed build is never more than one month behind.');
+
+  const stringCondition = 'Wait for the deploy window to open';
+  const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+  const stringRes = await callTool(aliceKey, 22, 'create_task', {
+    title: 'String condition via MCP', goal_id: standing.id,
+    state: 'waiting_on_condition', condition: stringCondition,
+    timeout_at: '2026-12-31T00:00:00.000Z', next_check_at: T0,
+  });
+  assert.equal(stringRes.status, 200, stringRes.text);
+  const stringTask = payloadOf(stringRes.json.result).task;
+  assert.equal(stringTask.condition, stringCondition);
+
+  const objectRes = await callTool(aliceKey, 23, 'create_task', {
+    title: 'Object condition via MCP', goal_id: standing.id,
+    state: 'waiting_on_condition', condition: objectCondition,
+    timeout_at: '2026-12-31T00:00:00.000Z', next_check_at: T0,
+  });
+  assert.equal(objectRes.status, 200, objectRes.text);
+  const objectTask = payloadOf(objectRes.json.result).task;
+  assert.deepEqual(objectTask.condition, objectCondition);
+
+  for (const [id, expected] of [[stringTask.id, stringCondition], [objectTask.id, objectCondition]]) {
+    const detail = await callTool(aliceKey, 24, 'get_task', { id });
+    assert.equal(detail.json.result.isError, undefined, detail.text);
+    assert.deepEqual(payloadOf(detail.json.result).task.condition, expected);
+  }
+
+  const list = await callTool(aliceKey, 25, 'list_tasks', { goal_id: standing.id });
+  assert.equal(list.json.result.isError, undefined, list.text);
+  const byId = Object.fromEntries(payloadOf(list.json.result).tasks.map((t) => [t.id, t.condition]));
+  assert.equal(byId[stringTask.id], stringCondition);
+  assert.deepEqual(byId[objectTask.id], objectCondition);
+
+  const goalDetail = await callTool(aliceKey, 26, 'get_goal', { id: standing.id });
+  assert.equal(goalDetail.json.result.isError, undefined, goalDetail.text);
+  const goalPayload = payloadOf(goalDetail.json.result);
+  assert.equal(goalPayload.goal.condition, 'The deployed build is never more than one month behind.');
+  const goalTasks = Object.fromEntries(goalPayload.tasks.map((t) => [t.id, t.condition]));
+  assert.equal(goalTasks[stringTask.id], stringCondition);
+  assert.deepEqual(goalTasks[objectTask.id], objectCondition);
+});
+
+test('null and empty task conditions and patch_task round-trip on get_task, list_tasks and get_goal (SQLite)', async () => {
+  const goalRes = await callTool(aliceKey, 27, 'create_goal', {
+    title: 'Condition edge goal via MCP',
+    outcome: 'Null and empty conditions survive',
+    kind: 'standing',
+    condition: 'The deployed build is never more than one month behind.',
+    cadence_days: 7,
+  });
+  assert.equal(goalRes.status, 200, goalRes.text);
+  const goal = payloadOf(goalRes.json.result).goal;
+
+  const nullRes = await callTool(aliceKey, 28, 'create_task', {
+    title: 'Null condition via MCP', goal_id: goal.id, state: 'scheduled',
+    condition: null, next_check_at: T0,
+  });
+  assert.equal(nullRes.status, 200, nullRes.text);
+  const nullTask = payloadOf(nullRes.json.result).task;
+  assert.equal(nullTask.condition, null);
+
+  const emptyRes = await callTool(aliceKey, 29, 'create_task', {
+    title: 'Empty condition via MCP', goal_id: goal.id, state: 'scheduled',
+    condition: '', next_check_at: T0,
+  });
+  assert.equal(emptyRes.status, 200, emptyRes.text);
+  const emptyTask = payloadOf(emptyRes.json.result).task;
+  assert.equal(emptyTask.condition, '');
+
+  const snap = async (id) => {
+    const detail = await callTool(aliceKey, id, 'get_task', { id: nullTask.id });
+    assert.equal(detail.json.result.isError, undefined, detail.text);
+    const listed = await callTool(aliceKey, id + 1, 'list_tasks', { goal_id: goal.id });
+    assert.equal(listed.json.result.isError, undefined, listed.text);
+    const goalDetail = await callTool(aliceKey, id + 2, 'get_goal', { id: goal.id });
+    assert.equal(goalDetail.json.result.isError, undefined, goalDetail.text);
+    const listById = Object.fromEntries(payloadOf(listed.json.result).tasks.map((t) => [t.id, t.condition]));
+    const goalById = Object.fromEntries(payloadOf(goalDetail.json.result).tasks.map((t) => [t.id, t.condition]));
+    return {
+      get: payloadOf(detail.json.result).task.condition,
+      list: listById[nullTask.id],
+      goal: goalById[nullTask.id],
+      listEmpty: listById[emptyTask.id],
+      goalEmpty: goalById[emptyTask.id],
+      goalCondition: payloadOf(goalDetail.json.result).goal.condition,
+    };
+  };
+
+  const initial = await snap(30);
+  assert.deepEqual(initial, {
+    get: null, list: null, goal: null, listEmpty: '', goalEmpty: '',
+    goalCondition: 'The deployed build is never more than one month behind.',
+  });
+
+  const stringCondition = 'Wait for the deploy window to open';
+  const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+
+  for (const [expected, patch] of [
+    [stringCondition, { condition: stringCondition }],
+    [objectCondition, { condition: objectCondition }],
+    ['', { condition: '' }],
+    [null, { condition: null }],
+  ]) {
+    const res = await callTool(aliceKey, 33, 'patch_task', { id: nullTask.id, ...patch });
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.json.result.isError, undefined, res.text);
+    const after = await snap(34);
+    assert.deepEqual(after, {
+      get: expected, list: expected, goal: expected, listEmpty: '', goalEmpty: '',
+      goalCondition: 'The deployed build is never more than one month behind.',
+    });
+  }
+});

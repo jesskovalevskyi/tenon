@@ -127,6 +127,15 @@ rawTasksDb.prepare("UPDATE workspace_members SET role = 'member' WHERE workspace
   .run('ws_member', member.id);
 rawTasksDb.close();
 
+// Target whose only Workforce data is the default org row getOrg() creates on first read.
+await spacesStore.createWorkspace({ id: 'ws_default_org', name: 'Default Org Co', slug: 'default-org-co', ownerUserId: owner.id });
+await spacesStore.addMember('ws_default_org', owner.id, 'owner');
+await wfStore.createWorkspace({ id: 'ws_default_org', name: 'Default Org Co', slug: 'default-org-co', createdBy: 'test' });
+await wfStore.addMember('ws_default_org', owner.id, 'owner');
+await tasksStore.createWorkspace({ id: 'ws_default_org', name: 'Default Org Co', slug: 'default-org-co', ownerUserId: owner.id });
+const defaultOrgRow = await wfStore.forWorkspace('ws_default_org').getOrg();
+assert.equal(defaultOrgRow.name, 'My company');
+
 // Target that already has a crew (one import per workspace guard).
 await spacesStore.createWorkspace({ id: 'ws_full', name: 'Full Co', slug: 'full-co', ownerUserId: owner.id });
 await spacesStore.addMember('ws_full', owner.id, 'owner');
@@ -149,6 +158,7 @@ const adminKey = await keyFor('ws_target', 'admin@example.com');
 const fullKey = await keyFor('ws_full', 'owner@example.com');
 const publicKey = await keyFor('wf_public', 'owner@example.com');
 const memberKey = await keyFor('ws_member', 'member@example.com');
+const defaultOrgKey = await keyFor('ws_default_org', 'owner@example.com');
 
 async function req(base, method, pathname, { key, headers = {}, body = undefined } = {}) {
   const h = { ...headers };
@@ -226,6 +236,21 @@ test('import_public_crew refuses a second admin with target_has_org, not idempot
   assert.equal(payload.status, 409);
   assert.equal(payload.code, 'target_has_org');
   assert.equal((await wfStore.forWorkspace('ws_target').listEmployees()).length, FIXTURE_COUNTS.employees);
+});
+
+test('import_public_crew succeeds when the target only has the default empty org', async () => {
+  const res = await mcpCall(defaultOrgKey, 12, 'import_public_crew');
+  assert.equal(res.status, 200, res.text);
+  assert.equal(res.json.result.isError, undefined, res.text);
+  const payload = payloadOf(res.json.result);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.workspace.slug, 'default-org-co');
+  assert.equal(payload.imported.employees, FIXTURE_COUNTS.employees);
+  assert.equal(payload.imported.teams, FIXTURE_COUNTS.teams);
+  const wf = wfStore.forWorkspace('ws_default_org');
+  assert.equal((await wf.listEmployees()).length, FIXTURE_COUNTS.employees);
+  assert.equal((await wf.listTeams()).length, FIXTURE_COUNTS.teams);
+  assert.equal((await wf.getOrg()).copied_from_workspace_id, 'wf_public');
 });
 
 test('import_public_crew refuses a workspace that already has a crew', async () => {
