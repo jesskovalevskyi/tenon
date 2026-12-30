@@ -127,6 +127,23 @@ import {
   WORKSPACE_NAME_MAX,
   WORKSPACE_SLUG_MAX,
 } from './lib/core.mjs';
+import {
+  WORK_LOG_CADENCES,
+  KPI_DIRECTIONS,
+  defaultReportSchedule,
+  validateScheduleInput,
+  normalizeKpiRow,
+  parseKpiNumber,
+  parseKpiDirection,
+  parseKpiAsOf,
+  parseKpiSource,
+  lastCompletedPeriod,
+  nextSendAt,
+  buildWorkLogDataPack,
+  renderWorkLog,
+  validateCadence,
+  validateTimezone,
+} from './lib/work-log.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
 const DB_PATH = process.env.TASKS_DB || '/data/tasks.sqlite';
@@ -6978,6 +6995,15 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
       return handleDropActionItem(ws, id, mcpApiBody(rest, actorOverride));
     },
     post_heartbeat: (args) => handlePostHeartbeat(ws, mcpApiBody(args, actorOverride)),
+    list_goal_kpis: (args) => handleListGoalKpis(ws, args.goal_id),
+    create_goal_kpi: (args) => {
+      const { goal_id: goalId, ...rest } = args;
+      return handleCreateGoalKpi(ws, goalId, mcpApiBody(rest, actorOverride), actorOverride);
+    },
+    record_goal_kpi_value: (args) => {
+      const { goal_id: goalId, kpi_id: kpiId, ...rest } = args;
+      return handleRecordGoalKpiValue(ws, goalId, kpiId, mcpApiBody(rest, actorOverride), actorOverride);
+    },
     list_events: (args) => handleEvents(ws, mcpQueryUrl({
       task_id: args.task_id,
       type: args.type,
@@ -7013,6 +7039,300 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
   });
 }
 
+
+// ---------------------------------------------------------------------------
+// Work-log report M0: schedules, KPIs, data pack, preview
+// ---------------------------------------------------------------------------
+
+function scheduleWithNextSend(schedule) {
+  if (!schedule) return null;
+  const next_send_at = schedule.enabled
+    ? nextSendAt(schedule.cadence, schedule.send_time, schedule.timezone, Date.now(), { strict: false })
+    : null;
+  return { ...schedule, next_send_at };
+}
+
+async function reportScheduleOwnerEmail(workspace) {
+  try {
+    const members = await store.listMembers(workspace.id);
+    const owner = (members || []).find((m) => m.role === 'owner');
+    if (!owner) return null;
+    const user = await store.getUser(owner.user_id);
+    return user?.email || null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleGetReportSchedule(ws, workspace) {
+  const schedule = await ws.getReportSchedule();
+  if (!schedule) {
+    const ownerEmail = await reportScheduleOwnerEmail(workspace);
+    return {
+      schedule: null,
+      defaults: defaultReportSchedule({ ownerEmail }),
+    };
+  }
+  return { schedule: scheduleWithNextSend(schedule) };
+}
+
+async function handlePutReportSchedule(ws, workspace, body) {
+  const existing = await ws.getReportSchedule();
+  const ownerEmail = await reportScheduleOwnerEmail(workspace);
+  const normalized = validateScheduleInput(body, { existing, replace: true, ownerEmail });
+  const now = nowIso();
+  const saved = await ws.saveReportSchedule({
+    id: existing?.id || newId('rs'),
+    ...normalized,
+    now,
+  });
+  return { schedule: scheduleWithNextSend(saved) };
+}
+
+async function handlePatchReportSchedule(ws, workspace, body) {
+  const existing = await ws.getReportSchedule();
+  const ownerEmail = await reportScheduleOwnerEmail(workspace);
+  const normalized = validateScheduleInput(body, { existing, replace: false, ownerEmail });
+  const now = nowIso();
+  const saved = await ws.saveReportSchedule({
+    id: existing?.id || newId('rs'),
+    ...normalized,
+    now,
+  });
+  return { schedule: scheduleWithNextSend(saved) };
+}
+
+async function requireGoal(ws, goalId) {
+  const goal = await ws.getGoalRow(goalId);
+  if (!goal) throw new HttpError(404, 'Goal not found');
+  return goal;
+}
+
+async function handleListGoalKpis(ws, goalId) {
+  await requireGoal(ws, goalId);
+  const kpis = (await ws.listGoalKpis(goalId)).map(normalizeKpiRow);
+  return { kpis, count: kpis.length };
+}
+
+function optionalKpiString(body, field, maxLen = 300) {
+  const v = body[field];
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'string') throw new HttpError(400, `${field} must be a string`);
+  if (v.length > maxLen) throw new HttpError(400, `${field} is too long (max ${maxLen} chars)`);
+  const trimmed = v.trim();
+  return trimmed || null;
+}
+
+async function handleCreateGoalKpi(ws, goalId, body, actor) {
+  await requireGoal(ws, goalId);
+  const name = requiredString(body, 'name', 200);
+  const unit = optionalKpiString(body, 'unit', 60);
+  const direction = parseKpiDirection(body.direction);
+  const baseline = parseKpiNumber(body.baseline, 'baseline');
+  const target = parseKpiNumber(body.target, 'target');
+  const sourceUrl = optionalKpiString(body, 'source_url', 2000);
+  let source = null;
+  if (body.source !== undefined && body.source !== null && body.source !== '') {
+    source = parseKpiSource(body.source);
+  }
+  const hasInitial = body.value !== undefined && body.value !== null && body.value !== '';
+  let initialValue = null;
+  let initialAsOf = null;
+  let initialSource = null;
+  if (hasInitial) {
+    // A value write requires value, source and as_of; validate everything before
+    // creating the KPI row so a 400 never leaves a partial record behind.
+    initialValue = parseKpiNumber(body.value, 'value', { required: true });
+    initialAsOf = parseKpiAsOf(body.as_of);
+    initialSource = parseKpiSource(body.source);
+  }
+  const now = nowIso();
+  const id = newId('kpi');
+  let kpi = await ws.createGoalKpi({
+    id,
+    goal_id: goalId,
+    name,
+    unit,
+    direction,
+    baseline,
+    target,
+    source: initialSource || source,
+    source_url: sourceUrl,
+    updated_by: actor || 'api',
+    now,
+  });
+  if (hasInitial) {
+    const result = await ws.appendGoalKpiSnapshot({
+      id: newId('ksnap'),
+      kpi_id: id,
+      goal_id: goalId,
+      value: initialValue,
+      as_of: initialAsOf,
+      source: initialSource,
+      recorded_by: actor || body.recorded_by || 'api',
+      recorded_at: now,
+    });
+    kpi = result.kpi;
+  }
+  return { kpi: normalizeKpiRow(kpi) };
+}
+
+async function handleGetGoalKpi(ws, goalId, kpiId) {
+  await requireGoal(ws, goalId);
+  const kpi = await ws.getGoalKpi(kpiId);
+  if (!kpi || kpi.goal_id !== goalId) throw new HttpError(404, 'KPI not found');
+  return { kpi };
+}
+
+async function handlePatchGoalKpi(ws, goalId, kpiId, body, actor) {
+  await requireGoal(ws, goalId);
+  const existing = await ws.getGoalKpi(kpiId);
+  if (!existing || existing.goal_id !== goalId) throw new HttpError(404, 'KPI not found');
+  if (body.value !== undefined || body.current !== undefined || body.as_of !== undefined) {
+    throw new HttpError(
+      400,
+      'KPI values are written with POST /api/goals/:id/kpis/:kpiId/values so every write appends a snapshot',
+      undefined,
+      'value_requires_snapshot',
+    );
+  }
+  const set = {};
+  if (body.name !== undefined) set.name = requiredString(body, 'name', 200);
+  if (body.unit !== undefined) set.unit = optionalKpiString(body, 'unit', 60);
+  if (body.direction !== undefined) set.direction = parseKpiDirection(body.direction);
+  if (body.baseline !== undefined) set.baseline = parseKpiNumber(body.baseline, 'baseline');
+  if (body.target !== undefined) set.target = parseKpiNumber(body.target, 'target');
+  if (body.source_url !== undefined) set.source_url = optionalKpiString(body, 'source_url', 2000);
+  if (Object.keys(set).length === 0) {
+    throw new HttpError(400, 'No updatable fields provided');
+  }
+  set.updated_by = actor || 'api';
+  const kpi = await ws.updateGoalKpi(kpiId, { set, now: nowIso() });
+  return { kpi: normalizeKpiRow(kpi) };
+}
+
+async function handleRecordGoalKpiValue(ws, goalId, kpiId, body, actor) {
+  await requireGoal(ws, goalId);
+  const existing = await ws.getGoalKpi(kpiId);
+  if (!existing || existing.goal_id !== goalId) throw new HttpError(404, 'KPI not found');
+  const value = parseKpiNumber(body.value, 'value', { required: true });
+  const asOf = parseKpiAsOf(body.as_of);
+  const source = parseKpiSource(body.source);
+  const result = await ws.appendGoalKpiSnapshot({
+    id: newId('ksnap'),
+    kpi_id: kpiId,
+    goal_id: goalId,
+    value,
+    as_of: asOf,
+    source,
+    recorded_by: actor || body.recorded_by || 'api',
+    recorded_at: nowIso(),
+  });
+  return { kpi: normalizeKpiRow(result.kpi), snapshot: result.snapshot };
+}
+
+async function handleListGoalKpiSnapshots(ws, goalId, kpiId) {
+  await requireGoal(ws, goalId);
+  const kpi = await ws.getGoalKpi(kpiId);
+  if (!kpi || kpi.goal_id !== goalId) throw new HttpError(404, 'KPI not found');
+  const snapshots = await ws.listGoalKpiSnapshots({ kpiId });
+  return { snapshots, count: snapshots.length };
+}
+
+function parseReportQueryPeriod(url, schedule, nowMs) {
+  const cadenceParam = url.searchParams.get('cadence');
+  const timezoneParam = url.searchParams.get('timezone');
+  const cadence = cadenceParam || schedule?.cadence || 'weekly';
+  const timezone = timezoneParam || schedule?.timezone || 'UTC';
+  validateCadence(cadence);
+  validateTimezone(timezone);
+  const startParam = url.searchParams.get('period_start');
+  const endParam = url.searchParams.get('period_end');
+  let periodStartMs;
+  let periodEndMs;
+  if (startParam || endParam) {
+    if (!startParam || !endParam) {
+      throw new HttpError(400, 'period_start and period_end must be provided together', undefined, 'invalid_period');
+    }
+    periodStartMs = Date.parse(startParam);
+    periodEndMs = Date.parse(endParam);
+    if (!Number.isFinite(periodStartMs) || !Number.isFinite(periodEndMs)) {
+      throw new HttpError(400, 'period_start and period_end must be ISO timestamps', undefined, 'invalid_period');
+    }
+    if (periodEndMs <= periodStartMs) {
+      throw new HttpError(400, 'period_end must be after period_start', undefined, 'invalid_period');
+    }
+  } else {
+    const last = lastCompletedPeriod(cadence, timezone, nowMs);
+    periodStartMs = last.start_ms;
+    periodEndMs = last.end_ms;
+  }
+  let goalScope = schedule?.goal_scope || { mode: 'all', goal_ids: [] };
+  const scopeParam = url.searchParams.get('scope') || url.searchParams.get('goal_scope_mode');
+  const goalIds = url.searchParams.getAll('goal_id').filter((v) => v && v.trim());
+  if (scopeParam || goalIds.length > 0) {
+    const mode = scopeParam || 'selected';
+    if (mode !== 'all' && mode !== 'selected') {
+      throw new HttpError(400, 'scope must be "all" or "selected"', undefined, 'invalid_goal_scope_mode');
+    }
+    goalScope = { mode, goal_ids: goalIds };
+  }
+  return { cadence, timezone, periodStartMs, periodEndMs, goalScope };
+}
+
+function parseReportNow(url) {
+  const raw = url.searchParams.get('now');
+  if (!raw) return Date.now();
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) {
+    throw new HttpError(400, 'now must be an ISO timestamp', undefined, 'invalid_now');
+  }
+  return ms;
+}
+
+async function buildReportForRequest(ws, workspace, url) {
+  const schedule = await ws.getReportSchedule();
+  const nowMs = parseReportNow(url);
+  const { cadence, timezone, periodStartMs, periodEndMs, goalScope } = parseReportQueryPeriod(url, schedule, nowMs);
+  const pack = await buildWorkLogDataPack({
+    ws,
+    workspace,
+    cadence,
+    timezone,
+    goalScope,
+    periodStartMs,
+    periodEndMs,
+    nowMs,
+    generatedAt: new Date(nowMs).toISOString(),
+  });
+  return { schedule, pack };
+}
+
+async function handleGetDataPack(ws, workspace, url) {
+  const { pack } = await buildReportForRequest(ws, workspace, url);
+  return { pack };
+}
+
+async function handleGetReportPreview(ws, workspace, url) {
+  const { schedule, pack } = await buildReportForRequest(ws, workspace, url);
+  const { body_md, body_html } = renderWorkLog(pack);
+  return {
+    preview: {
+      sent: false,
+      schedule_id: schedule?.id ?? null,
+      cadence: pack.cadence,
+      timezone: pack.timezone,
+      period_start: pack.period_start,
+      period_end: pack.period_end,
+      generated_at: pack.generated_at,
+      pack_hash: pack.pack_hash,
+      pack,
+      body_md,
+      body_html,
+    },
+  };
+}
+
 async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null }) {
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
@@ -7023,6 +7343,46 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     if (!isAttachmentUpload) requireJsonContentType(req);
   }
   if (seg[1] === 'goals') {
+    if (seg.length >= 4 && seg[3] === 'kpis') {
+      const goalId = seg[2];
+      if (seg.length === 4) {
+        if (method === 'GET') {
+          sendJson(res, 200, await handleListGoalKpis(ws, goalId));
+          return;
+        }
+        if (method === 'POST') {
+          const body = await readApiBody(req, actorOverride);
+          sendJson(res, 201, await handleCreateGoalKpi(ws, goalId, body, actorOverride));
+          return;
+        }
+        throw new HttpError(405, 'Method not allowed');
+      }
+      if (seg.length === 5) {
+        const kpiId = seg[4];
+        if (method === 'GET') {
+          sendJson(res, 200, await handleGetGoalKpi(ws, goalId, kpiId));
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = await readApiBody(req, actorOverride);
+          sendJson(res, 200, await handlePatchGoalKpi(ws, goalId, kpiId, body, actorOverride));
+          return;
+        }
+        throw new HttpError(405, 'Method not allowed');
+      }
+      if (seg.length === 6 && seg[5] === 'values') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 201, await handleRecordGoalKpiValue(ws, goalId, seg[4], body, actorOverride));
+        return;
+      }
+      if (seg.length === 6 && seg[5] === 'snapshots') {
+        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+        sendJson(res, 200, await handleListGoalKpiSnapshots(ws, goalId, seg[4]));
+        return;
+      }
+      throw new HttpError(404, 'Not found');
+    }
     if (seg.length === 2) {
       if (method === 'GET') {
         sendJson(res, 200, await handleListGoals(ws, url));
@@ -7048,6 +7408,45 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       }
       throw new HttpError(405, 'Method not allowed');
     }
+  }
+
+  if (seg[1] === 'report-schedules') {
+    if (seg.length !== 2) throw new HttpError(404, 'Not found');
+    if (method === 'GET') {
+      sendJson(res, 200, await handleGetReportSchedule(ws, workspace));
+      return;
+    }
+    if (method === 'PUT') {
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 200, await handlePutReportSchedule(ws, workspace, body));
+      return;
+    }
+    if (method === 'PATCH') {
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 200, await handlePatchReportSchedule(ws, workspace, body));
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+
+  if (seg[1] === 'reports') {
+    if (seg.length === 3 && seg[2] === 'data-pack') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      sendJson(res, 200, await handleGetDataPack(ws, workspace, url));
+      return;
+    }
+    if (seg.length === 3 && seg[2] === 'preview') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      const result = await handleGetReportPreview(ws, workspace, url);
+      if (url.searchParams.get('format') === 'html') {
+        const html = `<!doctype html><html><head><meta charset="utf-8"><title>Tenon work log preview</title></head><body>${result.preview.body_html}</body></html>`;
+        sendHtml(res, 200, html);
+        return;
+      }
+      sendJson(res, 200, result);
+      return;
+    }
+    throw new HttpError(404, 'Not found');
   }
 
   if (seg[1] === 'tasks') {
