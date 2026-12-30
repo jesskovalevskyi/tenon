@@ -1,0 +1,257 @@
+// Flows M1 UI (auth off, SQLite): nav tab, list states, new flow, editor,
+// palette fallback, validation and save/delete.
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import vm from 'node:vm';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-flows-ui-'));
+process.env.TASKS_DB = path.join(tmpDir, 'tasks.sqlite');
+process.env.PORT = '0';
+process.env.HOST = '127.0.0.1';
+delete process.env.NODE_ENV;
+delete process.env.K_SERVICE;
+delete process.env.TENON_SURFACE;
+process.env.TENON_DEV_INSECURE = '1';
+
+const { server, store } = await import('../server.mjs');
+if (!server.listening) await once(server, 'listening');
+const base = `http://127.0.0.1:${server.address().port}`;
+
+after(async () => {
+  server.closeAllConnections?.();
+  await new Promise((resolve) => server.close(resolve));
+  await store.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+async function req(method, pathname, { headers = {}, form, json } = {}) {
+  const h = { ...headers };
+  let body;
+  if (form !== undefined) {
+    h['content-type'] = 'application/x-www-form-urlencoded';
+    body = new URLSearchParams(form).toString();
+  } else if (json !== undefined) {
+    h['content-type'] = 'application/json';
+    body = JSON.stringify(json);
+  }
+  const res = await fetch(base + pathname, { method, headers: h, body, redirect: 'manual' });
+  const text = await res.text();
+  return { status: res.status, headers: res.headers, text, location: res.headers.get('location') };
+}
+
+const ws = store.forWorkspace('ws_default');
+await ws.createGoal({
+  id: 'goal_alpha',
+  title: 'Keep Slava informed',
+  outcome: 'Weekly brief',
+  status_note: null,
+  next_steps: null,
+  state: 'active',
+  owner_agent: 'jess',
+  target_date: null,
+  actor: 'seed',
+  now: '2026-12-01T09:00:00.000Z',
+});
+await ws.createTask({
+  id: 'tsk_seed_jess',
+  fields: {
+    title: 'Send brief', outcome: null, acceptance: null, state: 'scheduled', project: null,
+    goal_id: 'goal_alpha', owner_agent: 'jess', next_check_at: null, condition: null,
+    timeout_at: null, needs_by: null, links: '[]', last_checked_at: null, created_by: 'seed',
+  },
+  actor: 'seed',
+  now: '2026-12-01T09:00:00.000Z',
+});
+await ws.createTask({
+  id: 'tsk_seed_researcher',
+  fields: {
+    title: 'Research news', outcome: null, acceptance: null, state: 'scheduled', project: null,
+    goal_id: 'goal_alpha', owner_agent: 'researcher', next_check_at: null, condition: null,
+    timeout_at: null, needs_by: null, links: '[]', last_checked_at: null, created_by: 'seed',
+  },
+  actor: 'seed',
+  now: '2026-12-01T09:00:00.000Z',
+});
+
+let flowId = null;
+
+test('flows tab sits after Next work in the workspace nav', async () => {
+  const page = await req('GET', '/flows');
+  assert.equal(page.status, 200, page.text);
+  const navStart = page.text.indexOf('<nav class="site-tabs"');
+  const nav = page.text.slice(navStart, page.text.indexOf('</nav>', navStart));
+  const hrefs = [...nav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(hrefs.slice(0, 5), ['/', '/decisions', '/work-log', '/next-work', '/flows']);
+  assert.match(nav, /<a href="\/flows" aria-current="page">Flows<\/a>/);
+});
+
+test('flows list empty, loading and error states', async () => {
+  const empty = await req('GET', '/flows');
+  assert.equal(empty.status, 200, empty.text);
+  assert.match(empty.text, /<h1>Flows<\/h1>/);
+  assert.match(empty.text, /No flows yet\./);
+  assert.match(empty.text, /Build one from your crew: drop an agent, write what it should do, connect the steps\./);
+  assert.match(empty.text, /Build a flow to have your agents research, write and post on a schedule\./);
+  assert.match(empty.text, /href="\/flows\/new"[^>]*>\+ New flow<\/a>/);
+
+  const loading = await req('GET', '/flows?state=loading');
+  assert.equal(loading.status, 200);
+  assert.match(loading.text, /aria-busy="true"/);
+  assert.equal((loading.text.match(/class="flows-skeleton"/g) || []).length, 3);
+  assert.doesNotMatch(loading.text, /No flows yet\./);
+
+  const error = await req('GET', '/flows?state=error');
+  assert.equal(error.status, 200);
+  assert.match(error.text, /Could not load flows\./);
+  assert.match(error.text, /Couldn't load flows/);
+  assert.match(error.text, /href="\/flows">Retry<\/a>/);
+});
+
+test('new flow form validates and creates a flow that opens in the editor', async () => {
+  const form = await req('GET', '/flows/new');
+  assert.equal(form.status, 200, form.text);
+  assert.match(form.text, /<h1>New flow<\/h1>/);
+  assert.match(form.text, /name="name"/);
+  assert.match(form.text, /name="goal_id"/);
+  assert.match(form.text, /name="runner_agent"/);
+  assert.match(form.text, /Keep Slava informed/);
+  assert.match(form.text, /researcher/);
+
+  const invalid = await req('POST', '/flows/new', {
+    headers: { origin: base },
+    form: { name: '', goal_id: 'goal_alpha' },
+  });
+  assert.equal(invalid.status, 400, invalid.text);
+  assert.match(invalid.text, /Name is required\./);
+
+  const created = await req('POST', '/flows/new', {
+    headers: { origin: base },
+    form: { name: 'Weekly news analysis', goal_id: 'goal_alpha', runner_agent: 'jess', description: 'Weekly brief' },
+  });
+  assert.equal(created.status, 303, created.text);
+  assert.match(created.location, /^\/flows\/flw_/);
+  flowId = created.location.split('/').pop();
+
+  const list = await req('GET', '/flows');
+  assert.equal(list.status, 200, list.text);
+  assert.match(list.text, /Weekly news analysis/);
+  assert.match(list.text, /0 steps/);
+  assert.match(list.text, /runner: jess/);
+  assert.match(list.text, /Not registered/);
+  assert.match(list.text, /Last run: no runs reported yet/);
+  assert.match(list.text, /Next run: —/);
+  assert.match(list.text, /Manual/);
+});
+
+test('editor renders palette fallback, empty canvas, step panel and save gating', async () => {
+  const page = await req('GET', `/flows/${flowId}`);
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /data-flows-editor/);
+  assert.match(page.text, /data-state="/);
+  assert.match(page.text, /Add your first step/);
+  assert.match(page.text, /Drag an agent here to add the first step/);
+  assert.match(page.text, /Crew is not connected\. Showing agents from tasks\./);
+  assert.match(page.text, /data-agent-handle="researcher"/);
+  assert.match(page.text, /data-agent-handle="jess"/);
+  assert.match(page.text, /Connection unknown/);
+  assert.match(page.text, /Run by/);
+  assert.match(page.text, /data-step-agent/);
+  assert.match(page.text, /data-step-name/);
+  assert.match(page.text, /data-step-prompt/);
+  assert.match(page.text, /data-step-timeout/);
+  assert.match(page.text, /value="24"/);
+  assert.match(page.text, /Delete step/);
+  assert.match(page.text, /data-save-flow disabled/);
+  assert.match(page.text, /Add at least one step\./);
+});
+
+test('save accepts a valid DAG and rejects invalid graphs with reasons', async () => {
+  const bad = await req('POST', `/flows/${flowId}/save`, {
+    headers: { origin: base },
+    json: {
+      flow: {
+        name: 'Weekly news analysis',
+        goal_id: 'goal_alpha',
+        runner_agent: 'jess',
+        definition_json: {
+          steps: [
+            { id: 'stp_a', name: 'Research', agent_handle: 'researcher', prompt: 'Find news', timeout_hours: 24 },
+            { id: 'stp_b', name: 'Brief', agent_handle: 'jess', prompt: 'Write brief', timeout_hours: 24 },
+          ],
+          edges: [
+            { from_step_id: 'stp_a', to_step_id: 'stp_b' },
+            { from_step_id: 'stp_b', to_step_id: 'stp_a' },
+          ],
+        },
+      },
+    },
+  });
+  assert.equal(bad.status, 422, bad.text);
+  assert.match(bad.text, /Connections cannot form a loop\./);
+
+  const ok = await req('POST', `/flows/${flowId}/save`, {
+    headers: { origin: base },
+    json: {
+      flow: {
+        name: 'Weekly news analysis',
+        goal_id: 'goal_alpha',
+        runner_agent: 'jess',
+        definition_json: {
+          steps: [
+            { id: 'stp_research', name: 'Research', agent_handle: 'researcher', prompt: 'Find news', timeout_hours: 24 },
+            { id: 'stp_brief', name: 'Brief', agent_handle: 'jess', prompt: 'Write brief', timeout_hours: 24 },
+          ],
+          edges: [{ from_step_id: 'stp_research', to_step_id: 'stp_brief' }],
+        },
+      },
+    },
+  });
+  assert.equal(ok.status, 200, ok.text);
+  const saved = JSON.parse(ok.text);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.version, 2);
+  assert.ok(saved.saved_at);
+
+  const page = await req('GET', `/flows/${flowId}`);
+  assert.match(page.text, /data-step-id="stp_research"/);
+  assert.match(page.text, /data-step-id="stp_brief"/);
+  assert.match(page.text, /Research/);
+  assert.match(page.text, /Find news/);
+  assert.match(page.text, /Saved /);
+  assert.doesNotMatch(page.text, /data-save-flow disabled/);
+
+  const list = await req('GET', '/flows');
+  assert.match(list.text, /2 steps · Research → Brief/);
+  assert.match(list.text, /runner: jess/);
+});
+
+test('flows editor JS asset parses and carries the interaction copy', async () => {
+  const res = await req('GET', '/assets/flows-ui.js');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /application\/javascript/);
+  assert.doesNotThrow(() => new vm.Script(res.text));
+  assert.match(res.text, /This would create a loop\./);
+  assert.match(res.text, /already has an input\./);
+  assert.match(res.text, /A step cannot connect to itself\./);
+  assert.match(res.text, /That connection already exists\./);
+  assert.match(res.text, /Could not save\. Your changes are still here\./);
+  assert.match(res.text, /Unsaved changes/);
+  assert.match(res.text, /added\./);
+  assert.match(res.text, /Connected /);
+});
+
+test('delete flow soft-deletes and returns to the list', async () => {
+  const del = await req('POST', `/flows/${flowId}/delete`, {
+    headers: { origin: base },
+    form: {},
+  });
+  assert.equal(del.status, 303, del.text);
+  assert.equal(del.location, '/flows');
+  const list = await req('GET', '/flows');
+  assert.doesNotMatch(list.text, /Weekly news analysis/);
+  assert.match(list.text, /No flows yet\./);
+});
