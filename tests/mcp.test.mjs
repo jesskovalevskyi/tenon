@@ -277,3 +277,56 @@ test('answer_action_item writes through the core handler', async () => {
   assert.equal(payload.action_item.answer, 'Approved');
   assert.equal(payload.action_item.answered_by, `key:${aliceKeyGen.prefix}`);
 });
+
+test('string and object task conditions round-trip on get_task, list_tasks and get_goal (SQLite)', async () => {
+  const standingRes = await callTool(aliceKey, 21, 'create_goal', {
+    title: 'Condition goal via MCP',
+    outcome: 'Conditions survive the SQLite store',
+    kind: 'standing',
+    condition: 'The deployed build is never more than one month behind.',
+    cadence_days: 7,
+  });
+  assert.equal(standingRes.status, 200, standingRes.text);
+  const standing = payloadOf(standingRes.json.result).goal;
+  assert.equal(standing.condition, 'The deployed build is never more than one month behind.');
+
+  const stringCondition = 'Wait for the deploy window to open';
+  const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+  const stringRes = await callTool(aliceKey, 22, 'create_task', {
+    title: 'String condition via MCP', goal_id: standing.id,
+    state: 'waiting_on_condition', condition: stringCondition,
+    timeout_at: '2026-12-31T00:00:00.000Z', next_check_at: T0,
+  });
+  assert.equal(stringRes.status, 200, stringRes.text);
+  const stringTask = payloadOf(stringRes.json.result).task;
+  assert.equal(stringTask.condition, stringCondition);
+
+  const objectRes = await callTool(aliceKey, 23, 'create_task', {
+    title: 'Object condition via MCP', goal_id: standing.id,
+    state: 'waiting_on_condition', condition: objectCondition,
+    timeout_at: '2026-12-31T00:00:00.000Z', next_check_at: T0,
+  });
+  assert.equal(objectRes.status, 200, objectRes.text);
+  const objectTask = payloadOf(objectRes.json.result).task;
+  assert.deepEqual(objectTask.condition, objectCondition);
+
+  for (const [id, expected] of [[stringTask.id, stringCondition], [objectTask.id, objectCondition]]) {
+    const detail = await callTool(aliceKey, 24, 'get_task', { id });
+    assert.equal(detail.json.result.isError, undefined, detail.text);
+    assert.deepEqual(payloadOf(detail.json.result).task.condition, expected);
+  }
+
+  const list = await callTool(aliceKey, 25, 'list_tasks', { goal_id: standing.id });
+  assert.equal(list.json.result.isError, undefined, list.text);
+  const byId = Object.fromEntries(payloadOf(list.json.result).tasks.map((t) => [t.id, t.condition]));
+  assert.equal(byId[stringTask.id], stringCondition);
+  assert.deepEqual(byId[objectTask.id], objectCondition);
+
+  const goalDetail = await callTool(aliceKey, 26, 'get_goal', { id: standing.id });
+  assert.equal(goalDetail.json.result.isError, undefined, goalDetail.text);
+  const goalPayload = payloadOf(goalDetail.json.result);
+  assert.equal(goalPayload.goal.condition, 'The deployed build is never more than one month behind.');
+  const goalTasks = Object.fromEntries(goalPayload.tasks.map((t) => [t.id, t.condition]));
+  assert.equal(goalTasks[stringTask.id], stringCondition);
+  assert.deepEqual(goalTasks[objectTask.id], objectCondition);
+});

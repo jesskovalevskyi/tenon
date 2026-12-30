@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { sha256Hex } from '../lib/core.mjs';
 import { signSpacesToWorkforceToken } from '../lib/workforce-sso.mjs';
-import { planCrewCopy } from '../lib/workforce-transfer.mjs';
+import { planCrewCopy, hasOrgData } from '../lib/workforce-transfer.mjs';
 import { createFirestoreWorkforceStore } from '../lib/workforce-store-firestore.mjs';
 import { FakeFirestore } from './helpers/fake-firestore.mjs';
 import {
@@ -101,7 +101,7 @@ const member = await addUser('sub_member', 'member@example.com');
 const manager = await addUser('sub_manager', 'manager@example.com');
 const stranger = await addUser('sub_stranger', 'stranger@example.com');
 
-for (const ws of ['ws_target', 'ws_dry', 'ws_occupied', 'ws_idem', 'ws_auth']) {
+for (const ws of ['ws_target', 'ws_dry', 'ws_occupied', 'ws_idem', 'ws_auth', 'ws_empty_default', 'ws_renamed_org', 'ws_team_only']) {
   await store.createWorkspace({ id: ws, name: ws, slug: ws.replace(/_/g, '-'), createdBy: 'test' });
 }
 
@@ -115,6 +115,9 @@ await store.addMember('ws_dry', owner.id, 'owner');
 await store.addMember('ws_occupied', owner.id, 'owner');
 await store.addMember('ws_idem', owner.id, 'owner');
 await store.addMember('ws_auth', owner.id, 'owner');
+await store.addMember('ws_empty_default', owner.id, 'owner');
+await store.addMember('ws_renamed_org', owner.id, 'owner');
+await store.addMember('ws_team_only', owner.id, 'owner');
 
 // Spaces writes workspace-level `member` roles; Workforce's addMember helper only
 // accepts its legacy 4-role set, so insert that shared member doc directly.
@@ -538,4 +541,144 @@ test('transfer target auto-create refuses a reserved workspace slug (F14)', asyn
   assert.equal(res.status, 409, res.text);
   assert.equal(res.json.code, 'slug_reserved');
   assert.equal(await store.resolveWorkspace('ws_reserved_transfer'), null);
+});
+
+test('hasOrgData: untouched default org is empty; renamed, edited or populated orgs are data', () => {
+  const defaultOrg = { name: 'My company', timezone: 'UTC', currency: 'USD' };
+  const empty = { org: defaultOrg, teams: [], positions: [], employees: [], reporting_edges: [] };
+  assert.equal(hasOrgData(null), false);
+  assert.equal(hasOrgData({ org: null, teams: [], positions: [], employees: [], reporting_edges: [] }), false);
+  assert.equal(hasOrgData(empty), false);
+  assert.equal(hasOrgData({ ...empty, org: { ...defaultOrg, name: 'Acme' } }), true);
+  assert.equal(hasOrgData({ ...empty, org: { ...defaultOrg, timezone: 'America/Los_Angeles' } }), true);
+  assert.equal(hasOrgData({ ...empty, org: { ...defaultOrg, currency: 'EUR' } }), true);
+  assert.equal(hasOrgData({ ...empty, org: { ...defaultOrg, copied_from_workspace_id: 'ws_src' } }), true);
+  assert.equal(hasOrgData({ ...empty, teams: [{ id: 'team_1' }] }), true);
+  assert.equal(hasOrgData({ ...empty, positions: [{ id: 'pos_1' }] }), true);
+  assert.equal(hasOrgData({ ...empty, employees: [{ id: 'emp_1' }] }), true);
+  assert.equal(hasOrgData({ ...empty, reporting_edges: [{ id: 'edge_1' }] }), true);
+});
+
+test('copy succeeds when the target has only the default empty org created by getOrg()', async () => {
+  const target = store.forWorkspace('ws_empty_default');
+  const defaultOrg = await target.getOrg();
+  assert.equal(defaultOrg.name, 'My company');
+  const before = await store.readOrgData('ws_empty_default');
+  assert.equal(before.org.name, 'My company');
+  assert.equal(before.teams.length, 0);
+  assert.equal(before.positions.length, 0);
+  assert.equal(before.employees.length, 0);
+  assert.equal(before.reporting_edges.length, 0);
+  assert.equal(hasOrgData(before), false);
+
+  const res = await transfer({
+    token: serviceToken({ actorUserId: owner.id, actorEmail: owner.email, to: 'ws_empty_default' }),
+    idempotencyKey: 'empty-default-key',
+    body: {
+      from_workspace_id: 'wf_default',
+      to_workspace_id: 'ws_empty_default',
+      mode: 'copy',
+      name: 'Imported Into Default Org',
+    },
+  });
+  assert.equal(res.status, 201, res.text);
+  assert.equal(res.json.name, 'Imported Into Default Org');
+  const after = await store.readOrgData('ws_empty_default');
+  assert.equal(after.org.name, 'Imported Into Default Org');
+  assert.equal(after.org.copied_from_workspace_id, 'wf_default');
+  assert.equal(after.teams.length, FIXTURE_COUNTS.teams);
+  assert.equal(after.employees.length, FIXTURE_COUNTS.employees);
+});
+
+test('a renamed org keeps its settings: copy is 409 target_has_org', async () => {
+  const target = store.forWorkspace('ws_renamed_org');
+  await target.getOrg();
+  await target.updateOrg({ name: 'Renamed Co' }, { actor: owner.email });
+  const before = await store.readOrgData('ws_renamed_org');
+  assert.equal(before.org.name, 'Renamed Co');
+  assert.equal(hasOrgData(before), true);
+
+  const res = await transfer({
+    token: serviceToken({ actorUserId: owner.id, actorEmail: owner.email, to: 'ws_renamed_org' }),
+    idempotencyKey: 'renamed-org-key',
+    body: {
+      from_workspace_id: 'wf_default',
+      to_workspace_id: 'ws_renamed_org',
+      mode: 'copy',
+    },
+  });
+  assert.equal(res.status, 409, res.text);
+  assert.equal(res.json.code, 'target_has_org');
+  const after = await store.readOrgData('ws_renamed_org');
+  assert.equal(after.org.name, 'Renamed Co');
+  assert.equal(after.teams.length, 0);
+  assert.equal(after.employees.length, 0);
+});
+
+test('a team in the target still blocks copy with 409 target_has_org', async () => {
+  const target = store.forWorkspace('ws_team_only');
+  await target.getOrg();
+  await target.createTeam({ name: 'Only Team', slug: 'only-team' }, { actor: owner.email });
+  const before = await store.readOrgData('ws_team_only');
+  assert.equal(before.teams.length, 1);
+  assert.equal(hasOrgData(before), true);
+
+  const res = await transfer({
+    token: serviceToken({ actorUserId: owner.id, actorEmail: owner.email, to: 'ws_team_only' }),
+    idempotencyKey: 'team-only-key',
+    body: {
+      from_workspace_id: 'wf_default',
+      to_workspace_id: 'ws_team_only',
+      mode: 'copy',
+    },
+  });
+  assert.equal(res.status, 409, res.text);
+  assert.equal(res.json.code, 'target_has_org');
+  assert.equal((await store.readOrgData('ws_team_only')).teams.length, 1);
+});
+
+test('Firestore store: copy succeeds into a workspace with only the default empty org', async () => {
+  const fake = new FakeFirestore();
+  const fsStore = await createFirestoreWorkforceStore({ client: fake });
+  await fsStore.init();
+  await fsStore.createWorkspace({
+    id: 'wf_default', name: 'Default', slug: 'default', createdBy: 'test', allowReservedSlug: true,
+  });
+  await fsStore.createWorkspace({ id: 'ws_empty_fs', name: 'Empty FS', slug: 'empty-fs', createdBy: 'test' });
+  await fsStore.createWorkspace({ id: 'ws_renamed_fs', name: 'Renamed FS', slug: 'renamed-fs', createdBy: 'test' });
+  await seedCrewFixture(fsStore.forWorkspace('wf_default'));
+
+  await fsStore.forWorkspace('ws_empty_fs').getOrg();
+  const targetBefore = await fsStore.readOrgData('ws_empty_fs');
+  assert.equal(targetBefore.org.name, 'My company');
+  assert.equal(targetBefore.teams.length, 0);
+  assert.equal(hasOrgData(targetBefore), false);
+
+  const key = 'fs-empty-default-key';
+  const first = await fsStore.copyCrewAtomic(copyArgs({
+    toWorkspaceId: 'ws_empty_fs',
+    key,
+    digest: sha256Hex(JSON.stringify({ fsEmpty: true, key })),
+  }));
+  assert.equal(first.replayed, false);
+  assert.equal(first.counts.employees, FIXTURE_COUNTS.employees);
+  const targetAfter = await fsStore.readOrgData('ws_empty_fs');
+  assert.equal(targetAfter.org.copied_from_workspace_id, 'wf_default');
+  assert.equal(targetAfter.teams.length, FIXTURE_COUNTS.teams);
+  assert.equal(targetAfter.employees.length, FIXTURE_COUNTS.employees);
+
+  const renamed = fsStore.forWorkspace('ws_renamed_fs');
+  await renamed.getOrg();
+  await renamed.updateOrg({ name: 'Renamed Co' }, { actor: owner.email });
+  assert.equal(hasOrgData(await fsStore.readOrgData('ws_renamed_fs')), true);
+  const key2 = 'fs-renamed-org-key';
+  await assert.rejects(
+    () => fsStore.copyCrewAtomic(copyArgs({
+      toWorkspaceId: 'ws_renamed_fs',
+      key: key2,
+      digest: sha256Hex(JSON.stringify({ fsRenamed: true, key: key2 })),
+    })),
+    (err) => err.status === 409 && err.code === 'target_has_org',
+  );
+  assert.equal((await fsStore.readOrgData('ws_renamed_fs')).org.name, 'Renamed Co');
 });

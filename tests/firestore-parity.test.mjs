@@ -7,7 +7,7 @@ import { FakeFirestore } from './helpers/fake-firestore.mjs';
 import { createFirestoreStore } from '../lib/store-firestore.mjs';
 import { createSqliteStore } from '../lib/store-sqlite.mjs';
 import {
-  goalOut, taskOut, actionItemOut, goalEventOut, eventOut, heartbeatOut,
+  goalOut, taskOut, actionItemOut, goalEventOut, eventOut, heartbeatOut, jsonText,
 } from '../lib/core.mjs';
 
 function taskFields(extra = {}) {
@@ -111,6 +111,98 @@ test('SQLite and Firestore produce identical API payloads for the same fixture',
     assert.deepEqual(fsSnap.export.task_events, sqliteSnap.export.task_events);
     assert.deepEqual(fsSnap.export.goal_events, sqliteSnap.export.goal_events);
     assert.deepEqual(fsSnap.export.heartbeats, sqliteSnap.export.heartbeats);
+
+    await sqlite.close();
+    await firestore.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('SQLite and Firestore round-trip string and object task conditions on every read path', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-condition-parity-'));
+  try {
+    const t0 = '2026-12-21T09:00:00.000Z';
+    const stringCondition = 'Wait for the deploy window to open';
+    const objectCondition = { text: 'Wait for the deploy window', window: '2026-12-31T00:00:00.000Z' };
+    const standingCondition = 'The latest release is never more than one month behind.';
+
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    await sqlite.createWorkspace({ id: 'ws_cond', name: 'Cond', slug: 'cond', now: t0 });
+    const sqliteWs = sqlite.forWorkspace('ws_cond');
+
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+    await firestore.createWorkspace({ id: 'ws_cond', name: 'Cond', slug: 'cond', now: t0 });
+    const fsWs = firestore.forWorkspace('ws_cond');
+
+    for (const ws of [sqliteWs, fsWs]) {
+      await ws.createGoal({
+        id: 'g_standing', title: 'Standing', outcome: 'Stays true', status_note: null,
+        next_steps: null, state: 'active', owner_agent: null, target_date: null,
+        kind: 'standing', condition: standingCondition, cadence_days: 7, actor: 'api', now: t0,
+      });
+      await ws.createTask({
+        id: 't_string',
+        fields: taskFields({
+          title: 'String condition', goal_id: 'g_standing', next_check_at: t0,
+          condition: jsonText(stringCondition),
+        }),
+        actor: 'api', now: t0,
+      });
+      await ws.createTask({
+        id: 't_object',
+        fields: taskFields({
+          title: 'Object condition', goal_id: 'g_standing', next_check_at: t0,
+          condition: jsonText(objectCondition),
+        }),
+        actor: 'api', now: t0,
+      });
+    }
+
+    const snap = async (ws) => {
+      const stringRow = await ws.getTaskRow('t_string');
+      const objectRow = await ws.getTaskRow('t_object');
+      const listed = (await ws.listTasks({})).map((r) => taskOut(r));
+      const byGoal = (await ws.listTasksByGoal('g_standing', { mode: 'detail' })).map((r) => taskOut(r));
+      const goal = await ws.getGoalRow('g_standing');
+      const exported = await ws.exportData();
+      return {
+        rows: {
+          string: stringRow.condition,
+          object: objectRow.condition,
+        },
+        get: {
+          string: taskOut(stringRow).condition,
+          object: taskOut(objectRow).condition,
+        },
+        list: Object.fromEntries(listed.map((t) => [t.id, t.condition])),
+        byGoal: Object.fromEntries(byGoal.map((t) => [t.id, t.condition])),
+        goalCondition: goalOut(goal).condition,
+        exportConditions: Object.fromEntries(
+          exported.tasks.map((r) => [r.id, taskOut(r).condition]),
+        ),
+      };
+    };
+
+    const sqliteSnap = await snap(sqliteWs);
+    const fsSnap = await snap(fsWs);
+    for (const [label, s] of [['sqlite', sqliteSnap], ['firestore', fsSnap]]) {
+      assert.deepEqual(JSON.parse(s.rows.string), stringCondition, `${label} string row`);
+      assert.deepEqual(JSON.parse(s.rows.object), objectCondition, `${label} object row`);
+      assert.equal(s.get.string, stringCondition, `${label} get string condition`);
+      assert.deepEqual(s.get.object, objectCondition, `${label} get object condition`);
+      assert.equal(s.list.t_string, stringCondition, `${label} list string condition`);
+      assert.deepEqual(s.list.t_object, objectCondition, `${label} list object condition`);
+      assert.equal(s.byGoal.t_string, stringCondition, `${label} goal task string condition`);
+      assert.deepEqual(s.byGoal.t_object, objectCondition, `${label} goal task object condition`);
+      assert.equal(s.goalCondition, standingCondition, `${label} standing goal condition`);
+      assert.equal(s.exportConditions.t_string, stringCondition, `${label} export string condition`);
+      assert.deepEqual(s.exportConditions.t_object, objectCondition, `${label} export object condition`);
+    }
+    assert.deepEqual(fsSnap, sqliteSnap);
 
     await sqlite.close();
     await firestore.close();
