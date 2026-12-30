@@ -830,6 +830,24 @@ const PAGE_CSS = `
   .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
   .field { display: flex; flex-direction: column; gap: 4px; font-size: .85rem; font-weight: 600; color: #374151; }
   .field-wide { grid-column: 1 / -1; }
+  .work-log-form fieldset { border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px; margin: 0; min-width: 0; }
+  .work-log-form legend { font-size: .85rem; font-weight: 700; padding: 0 4px; color: #374151; }
+  .check-row { display: flex; align-items: flex-start; gap: 8px; font-size: .88rem; font-weight: 500; color: #1f2937; margin: 4px 0; }
+  .check-row input { margin-top: 3px; }
+  .goal-picker { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; max-height: 240px; overflow-y: auto; padding: 6px 8px; border: 1px solid #e5e7eb; border-radius: 8px; background: #f9fafb; }
+  .kpi-card { margin-top: 8px; }
+  .kpi-history { margin: 4px 0 0; padding-left: 18px; font-size: .82rem; color: #374151; }
+  .kpi-history li { margin-top: 2px; }
+  .kpi-add, .kpi-record { margin: 8px 0 0; }
+  .kpi-add > summary, .kpi-record > summary { font-size: .88rem; font-weight: 600; color: #374151; margin: 0; padding: 4px 0; }
+  .preview-banner { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
+  .report-section { margin-top: 18px; }
+  .report-section h2 { margin: 0 0 8px; }
+  .report-group { margin: 8px 0; }
+  .report-group h3 { font-size: .9rem; margin: 0 0 4px; color: #374151; }
+  .report-list { margin: 4px 0 0; padding-left: 20px; font-size: .88rem; color: #1f2937; }
+  .report-list li { margin-top: 3px; }
+  .report-card { margin-bottom: 0; }
   .blocked-section { border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px 12px; margin: 0; display: flex; flex-direction: column; gap: 8px; }
   .blocked-section legend { font-size: .85rem; font-weight: 700; padding: 0 4px; }
   .action-form textarea { margin-bottom: 6px; }
@@ -1068,7 +1086,7 @@ const PAGE_CSS = `
   }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'goal_updated', 'goal_done', 'goal_dropped', 'goal_paused', 'goal_resumed', 'priority_updated', 'crew_imported']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'goal_updated', 'goal_done', 'goal_dropped', 'goal_paused', 'goal_resumed', 'priority_updated', 'crew_imported', 'kpi_created', 'kpi_recorded', 'report_schedule_saved']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -1173,6 +1191,12 @@ async function flashHtml(ws, url) {
     message = 'Priority updated';
   } else if (code === 'crew_imported') {
     message = 'Crew imported into your workspace.';
+  } else if (code === 'kpi_created') {
+    message = 'KPI added';
+  } else if (code === 'kpi_recorded') {
+    message = 'KPI value recorded';
+  } else if (code === 'report_schedule_saved') {
+    message = 'Report schedule saved';
   } else {
     message = 'Could not update that item';
   }
@@ -2299,6 +2323,847 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Periodic work-log report M0 UI: settings, KPI entry, preview
+// ---------------------------------------------------------------------------
+
+const WORK_LOG_CADENCES = ['daily', 'weekly', 'monthly', 'quarterly'];
+const WORK_LOG_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const WORK_LOG_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const WORK_LOG_EMPTY = {
+  landings: 'No landings recorded in this period.',
+  kpi_none: 'No KPI defined for this goal',
+  kpi_start_missing: 'start not recorded',
+  kpi_end_missing: 'end not recorded',
+  evidence_missing: 'no evidence recorded',
+  highlights: 'No highlights recorded.',
+  lowlights: 'No lowlights recorded.',
+  plan: 'No plan recorded for this goal.',
+};
+
+function workLogDefaultSchedule(ctx = {}, workspace = {}) {
+  const email = ctx.user && ctx.user.email ? String(ctx.user.email).toLowerCase() : '';
+  return {
+    enabled: false,
+    cadence: 'weekly',
+    send_time: '09:00',
+    timezone: (ctx.user && ctx.user.timezone) || 'UTC',
+    goal_scope: { mode: 'all', goal_ids: [] },
+    channels: {
+      mail: { enabled: true, to: email ? [email] : [] },
+      chat: { enabled: false, target: null },
+    },
+  };
+}
+
+function normalizeWorkLogScheduleRow(row, ctx = {}, workspace = {}) {
+  if (!row) return workLogDefaultSchedule(ctx, workspace);
+  const goalScope = typeof row.goal_scope === 'string'
+    ? parseJson(row.goal_scope, { mode: 'all', goal_ids: [] })
+    : (row.goal_scope || { mode: 'all', goal_ids: [] });
+  const channels = typeof row.channels === 'string'
+    ? parseJson(row.channels, {})
+    : (row.channels || {});
+  const mail = channels.mail || {};
+  const chat = channels.chat || {};
+  return {
+    id: row.id || null,
+    enabled: Boolean(row.enabled),
+    cadence: row.cadence || 'weekly',
+    send_time: row.send_time || '09:00',
+    timezone: row.timezone || 'UTC',
+    goal_scope: {
+      mode: goalScope.mode === 'selected' ? 'selected' : 'all',
+      goal_ids: Array.isArray(goalScope.goal_ids) ? [...goalScope.goal_ids] : [],
+    },
+    channels: {
+      mail: {
+        enabled: Boolean(mail.enabled),
+        to: Array.isArray(mail.to) ? [...mail.to] : [],
+      },
+      chat: {
+        enabled: Boolean(chat.enabled),
+        target: chat.target ?? null,
+      },
+    },
+  };
+}
+
+async function loadWorkLogScheduleRow(ws, workspace) {
+  try {
+    if (typeof ws.getReportSchedule === 'function') return await ws.getReportSchedule();
+    if (typeof store.getReportSchedule === 'function') return await store.getReportSchedule(workspace.id);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function loadWorkLogSchedule(ws, workspace, ctx) {
+  const row = await loadWorkLogScheduleRow(ws, workspace);
+  return normalizeWorkLogScheduleRow(row, ctx, workspace);
+}
+
+async function saveWorkLogSchedule(ws, workspace, schedule) {
+  if (typeof ws.saveReportSchedule === 'function') {
+    return ws.saveReportSchedule({
+      id: schedule.id || newId('rpt'),
+      enabled: schedule.enabled,
+      cadence: schedule.cadence,
+      send_time: schedule.send_time,
+      timezone: schedule.timezone,
+      goal_scope: schedule.goal_scope,
+      channels: schedule.channels,
+      now: nowIso(),
+    });
+  }
+  if (typeof store.saveReportSchedule === 'function') {
+    return store.saveReportSchedule(workspace.id, schedule);
+  }
+  throw new HttpError(503, 'Report schedules are not available yet', undefined, 'work_log_unavailable');
+}
+
+function workLogChatBound(schedule, ctx = {}, workspace = {}) {
+  const target = schedule && schedule.channels && schedule.channels.chat
+    ? schedule.channels.chat.target
+    : null;
+  return Boolean(target)
+    || Boolean(schedule && schedule.chat_thread_bound)
+    || Boolean(workspace && workspace.chat_thread_bound)
+    || Boolean(ctx && ctx.chatThreadBound);
+}
+
+function isValidIanaTimezone(tz) {
+  if (typeof tz !== 'string' || !tz.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz.trim() }).format(new Date(0));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function splitWorkLogEmails(raw) {
+  const parts = String(raw || '').split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+  const valid = [];
+  const invalid = [];
+  for (const part of parts) {
+    if (!WORK_LOG_EMAIL_RE.test(part)) {
+      invalid.push(part);
+      continue;
+    }
+    const lower = part.toLowerCase();
+    if (!valid.includes(lower)) valid.push(lower);
+  }
+  return { valid, invalid };
+}
+
+function workLogFormValuesFromSchedule(schedule) {
+  const mail = (schedule.channels && schedule.channels.mail) || {};
+  const chat = (schedule.channels && schedule.channels.chat) || {};
+  return {
+    enabled: Boolean(schedule.enabled),
+    cadence: schedule.cadence || 'weekly',
+    send_time: schedule.send_time || '09:00',
+    timezone: schedule.timezone || 'UTC',
+    goal_scope_mode: (schedule.goal_scope && schedule.goal_scope.mode) || 'all',
+    goal_ids: (schedule.goal_scope && schedule.goal_scope.goal_ids) || [],
+    mail_enabled: Boolean(mail.enabled),
+    mail_to: Array.isArray(mail.to) ? mail.to.join('\n') : '',
+    chat_enabled: Boolean(chat.enabled),
+    chat_target: chat.target || null,
+  };
+}
+
+function workLogFormValuesFromForm(form) {
+  const goalIds = Array.isArray(form.goal_ids)
+    ? form.goal_ids
+    : (form.goal_ids ? [form.goal_ids] : []);
+  return {
+    enabled: form.enabled === '1' || form.enabled === 'on' || form.enabled === true,
+    cadence: String(form.cadence || ''),
+    send_time: String(form.send_time || ''),
+    timezone: String(form.timezone || '').trim(),
+    goal_scope_mode: form.goal_scope_mode === 'selected' ? 'selected' : 'all',
+    goal_ids: goalIds.filter(Boolean),
+    mail_enabled: form.mail_enabled === '1' || form.mail_enabled === 'on' || form.mail_enabled === true,
+    mail_to: String(form.mail_to || ''),
+    chat_enabled: form.chat_enabled === '1' || form.chat_enabled === 'on' || form.chat_enabled === true,
+    chat_target: String(form.chat_target || '').trim() || null,
+  };
+}
+
+function validateWorkLogSettingsForm(form, { existing = null, goals = [], ownerEmail = '', chatBound = false } = {}) {
+  const values = workLogFormValuesFromForm(form);
+  const errors = {};
+  if (!WORK_LOG_CADENCES.includes(values.cadence)) {
+    errors.cadence = `cadence must be one of: ${WORK_LOG_CADENCES.join(', ')}`;
+  }
+  if (!WORK_LOG_TIME_RE.test(values.send_time)) {
+    errors.send_time = 'send_time must be HH:MM (24-hour)';
+  }
+  if (!isValidIanaTimezone(values.timezone)) {
+    errors.timezone = 'timezone must be a valid IANA time zone name';
+  }
+  const emailList = splitWorkLogEmails(values.mail_to);
+  if (emailList.invalid.length) {
+    errors.mail = `channels.mail.to contains an invalid email address: ${emailList.invalid[0]}`;
+  } else if (values.mail_enabled && emailList.valid.length === 0) {
+    errors.mail = 'channels.mail.to requires at least one email address when mail is enabled';
+  }
+  const chatTarget = values.chat_enabled
+    ? (values.chat_target || (chatBound ? 'chief_of_staff_thread' : null))
+    : values.chat_target;
+  if (values.chat_enabled && (!chatBound || !chatTarget)) {
+    errors.chat = 'channels.chat.target is required when chat is enabled';
+  }
+  if (values.enabled && !values.mail_enabled && !values.chat_enabled) {
+    errors.channels = 'enabled requires at least one enabled channel';
+  }
+  if (values.enabled && values.goal_scope_mode === 'selected' && values.goal_ids.length === 0) {
+    errors.goal_scope = 'goal_scope.goal_ids requires at least one goal when mode is selected';
+  }
+  const schedule = {
+    id: existing && existing.id ? existing.id : null,
+    enabled: values.enabled,
+    cadence: values.cadence,
+    send_time: values.send_time,
+    timezone: values.timezone.trim(),
+    goal_scope: {
+      mode: values.goal_scope_mode,
+      goal_ids: values.goal_scope_mode === 'selected' ? values.goal_ids : [],
+    },
+    channels: {
+      mail: { enabled: values.mail_enabled, to: emailList.valid },
+      chat: { enabled: values.chat_enabled && chatBound, target: chatTarget },
+    },
+  };
+  return { values, errors, schedule };
+}
+
+function workLogErrorSummaryHtml(errors, title) {
+  const keys = Object.keys(errors).filter((k) => errors[k]);
+  if (!keys.length) return '';
+  const anchors = {
+    cadence: 'wl-cadence',
+    send_time: 'wl-send-time',
+    timezone: 'wl-timezone',
+    mail: 'wl-mail-to',
+    chat: 'wl-chat-enabled',
+    channels: 'wl-channels',
+    goal_scope: 'wl-goal-scope',
+  };
+  return `<div class="form-error-summary" role="alert">
+    <strong>Fix ${keys.length === 1 ? 'this field' : 'these fields'} to ${esc(title)}:</strong>
+    <ul>${keys.map((k) => {
+      const msg = esc(errors[k]);
+      return anchors[k] ? `<li><a href="#${anchors[k]}">${msg}</a></li>` : `<li>${msg}</li>`;
+    }).join('')}</ul>
+  </div>`;
+}
+
+function workLogFieldError(errors, key) {
+  return errors[key] ? `<span class="field-error">${esc(errors[key])}</span>` : '';
+}
+
+async function renderWorkLogSettingsPage(workspace, ctx, { schedule, goals, values, errors = {} } = {}) {
+  const base = ctx.base || '';
+  const chatBound = workLogChatBound(schedule, ctx, workspace);
+  const v = values || workLogFormValuesFromSchedule(schedule);
+  const err = errors || {};
+  const cadenceOptions = WORK_LOG_CADENCES.map((c) => (
+    `<option value="${c}"${v.cadence === c ? ' selected' : ''}>${c.charAt(0).toUpperCase() + c.slice(1)}</option>`
+  )).join('');
+  const goalRows = (goals || []).filter((g) => !g.is_misc).map((g) => {
+    const checked = (v.goal_ids || []).includes(g.id) ? ' checked' : '';
+    return `<label class="check-row"><input type="checkbox" name="goal_ids" value="${esc(g.id)}"${checked}> ${esc(g.title)} <span class="meta">(${esc(g.state)})</span></label>`;
+  }).join('');
+  const goalPicker = goalRows
+    ? `<div class="goal-picker" id="wl-goal-picker">${goalRows}</div>`
+    : '<div class="meta">No goals in this workspace yet.</div>';
+  const mailTo = esc(v.mail_to || '');
+  const chatDisabled = chatBound ? '' : ' disabled';
+  const chatChecked = v.chat_enabled && chatBound ? ' checked' : '';
+  return hostedPageShell('Reports / Work log', `
+    <a class="back" href="${base}/settings">← Settings</a>
+    <h1>Reports / Work log</h1>
+    <div class="sub">Workspace ${esc(workspace.name)} · one schedule per workspace · period boundaries use the schedule timezone</div>
+    ${workLogErrorSummaryHtml(err, 'save the schedule')}
+    <div class="card">
+      <form method="post" action="${base}/settings/reports" class="work-log-form">
+        ${hiddenCsrf(ctx)}
+        <div class="form-grid">
+          <label class="field field-wide check-row" for="wl-enabled">
+            <span><input type="checkbox" id="wl-enabled" name="enabled" value="1"${v.enabled ? ' checked' : ''}> Enabled</span>
+            <span class="field-hint">Off means no runs. Preview still works.</span>
+          </label>
+          <label class="field" for="wl-cadence">Cadence
+            <select id="wl-cadence" name="cadence">${cadenceOptions}</select>
+            ${workLogFieldError(err, 'cadence')}
+          </label>
+          <label class="field" for="wl-send-time">Send time (HH:MM)
+            <input type="time" id="wl-send-time" name="send_time" value="${esc(v.send_time || '')}" required>
+            <span class="field-hint">Local time in the schedule timezone.</span>
+            ${workLogFieldError(err, 'send_time')}
+          </label>
+          <label class="field field-wide" for="wl-timezone">IANA timezone
+            <input type="text" id="wl-timezone" name="timezone" value="${esc(v.timezone || '')}" list="wl-timezone-list" required>
+            <datalist id="wl-timezone-list">
+              <option value="UTC"></option>
+              <option value="America/Los_Angeles"></option>
+              <option value="America/New_York"></option>
+              <option value="Europe/London"></option>
+              <option value="Europe/Kyiv"></option>
+            </datalist>
+            ${workLogFieldError(err, 'timezone')}
+          </label>
+          <fieldset class="field field-wide" id="wl-goal-scope">
+            <legend>Goal scope</legend>
+            <label class="check-row"><input type="radio" name="goal_scope_mode" value="all"${v.goal_scope_mode !== 'selected' ? ' checked' : ''}> All goals</label>
+            <label class="check-row"><input type="radio" name="goal_scope_mode" value="selected"${v.goal_scope_mode === 'selected' ? ' checked' : ''}> Selected goals</label>
+            <span class="field-hint">Only used when Selected goals is chosen.</span>
+            ${goalPicker}
+            ${workLogFieldError(err, 'goal_scope')}
+          </fieldset>
+          <fieldset class="field field-wide" id="wl-channels">
+            <legend>Delivery channels</legend>
+            <label class="check-row"><input type="checkbox" name="mail_enabled" value="1"${v.mail_enabled ? ' checked' : ''}> Mail</label>
+            <label class="field" for="wl-mail-to">Mail recipients (one per line or comma-separated)
+              <textarea id="wl-mail-to" name="mail_to" rows="3" placeholder="owner@example.com">${mailTo}</textarea>
+              ${workLogFieldError(err, 'mail')}
+            </label>
+            <label class="check-row" for="wl-chat-enabled"><input type="checkbox" id="wl-chat-enabled" name="chat_enabled" value="1"${chatChecked}${chatDisabled}> Chat</label>
+            ${chatBound
+              ? `<input type="hidden" name="chat_target" value="${esc(v.chat_target || 'chief_of_staff_thread')}">`
+              : '<span class="field-hint" id="wl-chat-hint">Chat stays off until a chief-of-staff thread is bound.</span>'}
+            ${workLogFieldError(err, 'chat')}
+            ${workLogFieldError(err, 'channels')}
+          </fieldset>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">Save schedule</button>
+          <a class="btn" href="${base}/settings/reports/preview">Preview</a>
+        </div>
+        <p class="meta">Preview generates the last completed period and sends nothing. It works even when the schedule is off.</p>
+      </form>
+    </div>
+  `, ctx, { active: 'settings' });
+}
+
+function safeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw));
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function workLogRefsSuffix(refs) {
+  if (!Array.isArray(refs) || refs.length === 0) return '';
+  return ` <span class="meta">(refs: ${refs.map((r) => `${esc(r.type)} ${esc(r.id)}`).join(', ')})</span>`;
+}
+
+function workLogLandingsHtml(pack) {
+  if (!Array.isArray(pack.landings) || pack.landings.length === 0) {
+    return `<div class="empty">${WORK_LOG_EMPTY.landings}</div>`;
+  }
+  const groups = Array.isArray(pack.landings_by_goal) && pack.landings_by_goal.length
+    ? pack.landings_by_goal
+    : [{ goal_title: null, landings: pack.landings }];
+  return groups.map((group) => {
+    const heading = group.goal_title ? esc(group.goal_title) : 'No goal';
+    const items = (group.landings || []).map((l) => `<li>
+      <strong>${esc(l.title)}</strong>
+      <span class="meta"> · owner ${esc(l.owner_agent || 'unowned')} · done ${esc(fmtTime(l.done_at))} · evidence: ${esc(l.evidence_text || WORK_LOG_EMPTY.evidence_missing)}</span>
+    </li>`).join('');
+    return `<div class="report-group"><h3>${heading}</h3><ul class="report-list">${items}</ul></div>`;
+  }).join('');
+}
+
+function workLogKpiHtml(pack) {
+  const groups = Array.isArray(pack.kpi_progress) ? pack.kpi_progress : [];
+  if (!groups.length) return `<div class="empty">${WORK_LOG_EMPTY.kpi_none}</div>`;
+  return groups.map((group) => {
+    const rows = Array.isArray(group.kpis) ? group.kpis : [];
+    if (!rows.length) {
+      return `<div class="report-group"><h3>${esc(group.goal_title || group.goal_id || 'Goal')}</h3><div class="meta">${WORK_LOG_EMPTY.kpi_none}</div></div>`;
+    }
+    const items = rows.map((k) => {
+      const start = k.start_value === null || k.start_value === undefined ? WORK_LOG_EMPTY.kpi_start_missing : String(k.start_value);
+      const end = k.end_value === null || k.end_value === undefined ? WORK_LOG_EMPTY.kpi_end_missing : String(k.end_value);
+      const target = k.target === null || k.target === undefined ? '—' : String(k.target);
+      const change = k.change === null || k.change === undefined ? '—' : String(k.change);
+      const asOf = k.end_as_of || '—';
+      const source = k.end_source || k.start_source || '—';
+      return `<li><strong>${esc(k.name)}</strong>: start ${esc(start)}; end ${esc(end)}; target ${esc(target)}; change ${esc(change)}; as of ${esc(asOf)}; source ${esc(source)}${k.stale_label ? ` <span class="meta">(${esc(k.stale_label)})</span>` : ''}</li>`;
+    }).join('');
+    return `<div class="report-group"><h3>${esc(group.goal_title || group.goal_id || 'Goal')}</h3><ul class="report-list">${items}</ul></div>`;
+  }).join('');
+}
+
+function workLogCandidatesHtml(candidates, emptyLabel) {
+  const list = Array.isArray(candidates) ? candidates.slice(0, 3) : [];
+  if (!list.length) return `<div class="empty">${emptyLabel}</div>`;
+  return `<ul class="report-list">${list.map((c) => {
+    const text = typeof c === 'string' ? c : c.text;
+    return `<li>${esc(text)}${workLogRefsSuffix(c.refs)}</li>`;
+  }).join('')}</ul>`;
+}
+
+function workLogPlanHtml(pack) {
+  const plan = Array.isArray(pack.plan) ? pack.plan : [];
+  if (!plan.length) return `<div class="empty">${WORK_LOG_EMPTY.plan}</div>`;
+  return plan.map((goal) => {
+    const title = esc(goal.goal_title || goal.goal_id || 'Goal');
+    if (goal.empty) {
+      return `<div class="report-group"><h3>${title}</h3><div class="meta">${WORK_LOG_EMPTY.plan}</div></div>`;
+    }
+    const mentioned = new Set(Array.isArray(goal.next_steps_mentions_task_ids) ? goal.next_steps_mentions_task_ids : []);
+    const lines = [];
+    if (goal.next_steps && mentioned.size === 0) lines.push(`<li>Next steps: ${esc(goal.next_steps)}</li>`);
+    for (const t of goal.scheduled_tasks || []) {
+      lines.push(`<li>Scheduled: ${esc(t.title)} — owner ${esc(t.owner_agent || 'unowned')} — next check ${esc(fmtTime(t.next_check_at))}</li>`);
+    }
+    for (const ask of goal.open_asks || []) {
+      lines.push(`<li>Open ask: ${esc(ask.headline)} — needs by ${esc(fmtTime(ask.needs_by))}</li>`);
+    }
+    if (goal.target_date) lines.push(`<li>Target date: ${esc(goal.target_date)}</li>`);
+    return `<div class="report-group"><h3>${title}</h3><ul class="report-list">${lines.join('')}</ul></div>`;
+  }).join('');
+}
+
+function emptyWorkLogPack(workspace, schedule) {
+  return {
+    workspace: { name: workspace.name, slug: workspace.slug },
+    cadence: schedule.cadence,
+    timezone: schedule.timezone,
+    period_start: null,
+    period_end: null,
+    generated_at: null,
+    scope: { mode: schedule.goal_scope.mode, count: 0, removed_goal_ids: [] },
+    landings: [],
+    landings_by_goal: [],
+    kpi_progress: [],
+    highlights: [],
+    lowlights: [],
+    plan: [],
+  };
+}
+
+async function loadWorkLogPreviewPack(ws, workspace, schedule) {
+  try {
+    if (typeof ws.buildWorkLogPreview === 'function') return await ws.buildWorkLogPreview({ schedule });
+    if (typeof ws.buildWorkLogDataPack === 'function') return await ws.buildWorkLogDataPack({ schedule });
+    if (typeof store.buildWorkLogPreview === 'function') return await store.buildWorkLogPreview({ ws, workspace, schedule });
+    if (typeof store.buildWorkLogDataPack === 'function') return await store.buildWorkLogDataPack({ ws, workspace, schedule });
+    // Bob's M0 backend adds lib/work-log.mjs; use it when the branch is merged.
+    try {
+      const mod = await import('./lib/work-log.mjs');
+      if (mod && typeof mod.buildWorkLogDataPack === 'function') {
+        const nowMs = Date.now();
+        const cadence = schedule.cadence || 'weekly';
+        const timezone = schedule.timezone || 'UTC';
+        const last = typeof mod.lastCompletedPeriod === 'function'
+          ? mod.lastCompletedPeriod(cadence, timezone, nowMs)
+          : null;
+        if (last) {
+          return await mod.buildWorkLogDataPack({
+            ws,
+            workspace,
+            cadence,
+            timezone,
+            goalScope: schedule.goal_scope || { mode: 'all', goal_ids: [] },
+            periodStartMs: last.start_ms,
+            periodEndMs: last.end_ms,
+            nowMs,
+            generatedAt: new Date(nowMs).toISOString(),
+          });
+        }
+      }
+    } catch {
+      // Backend work-log module is not present on this branch yet.
+    }
+  } catch (err) {
+    return { __error: err && err.message ? err.message : 'Could not build the preview.' };
+  }
+  return null;
+}
+
+async function renderWorkLogPreviewPage(workspace, ctx, { schedule, pack }) {
+  const base = ctx.base || '';
+  const p = pack && !pack.__error ? pack : emptyWorkLogPack(workspace, schedule);
+  const packError = pack && pack.__error ? pack.__error : null;
+  const workspaceName = (p.workspace && p.workspace.name) || workspace.name;
+  const scope = p.scope || { mode: schedule.goal_scope.mode, count: 0, removed_goal_ids: [] };
+  const removed = Array.isArray(scope.removed_goal_ids) && scope.removed_goal_ids.length
+    ? ` · goal removed: ${scope.removed_goal_ids.join(', ')}`
+    : '';
+  return hostedPageShell('Work log preview', `
+    <a class="back" href="${base}/settings/reports">← Reports / Work log</a>
+    <h1>Work log preview</h1>
+    <div class="sub">Last completed period · ${esc(workspaceName)}</div>
+    <div class="banner preview-banner" role="status"><strong>Preview - nothing sent</strong> · This page uses the report template and sends nothing.</div>
+    ${packError ? `<div class="banner err" role="alert">${esc(packError)}</div>` : ''}
+    <section class="report-section" id="preview-header">
+      <h2>Header</h2>
+      <div class="card report-card">
+        <div class="meta">Workspace: ${esc(workspaceName)}</div>
+        <div class="meta">Cadence: ${esc(p.cadence || schedule.cadence)}</div>
+        <div class="meta">Period: ${p.period_start ? esc(fmtTime(p.period_start)) : 'not available'} to ${p.period_end ? esc(fmtTime(p.period_end)) : 'not available'} (${esc(p.timezone || schedule.timezone)})</div>
+        <div class="meta">Generated: ${p.generated_at ? esc(fmtTime(p.generated_at)) : 'not available'}</div>
+        <div class="meta">Scope: ${esc(scope.count || 0)} goals (${esc(scope.mode || schedule.goal_scope.mode)})${esc(removed)}</div>
+        ${p.first_report ? '<span class="badge">First report</span>' : ''}
+      </div>
+    </section>
+    <section class="report-section" id="preview-landings">
+      <h2>Landings</h2>
+      ${workLogLandingsHtml(p)}
+    </section>
+    <section class="report-section" id="preview-kpis">
+      <h2>KPI progress</h2>
+      ${workLogKpiHtml(p)}
+    </section>
+    <section class="report-section" id="preview-highlights">
+      <h2>Highlights</h2>
+      ${workLogCandidatesHtml(p.highlights, WORK_LOG_EMPTY.highlights)}
+    </section>
+    <section class="report-section" id="preview-lowlights">
+      <h2>Lowlights</h2>
+      ${workLogCandidatesHtml(p.lowlights, WORK_LOG_EMPTY.lowlights)}
+    </section>
+    <section class="report-section" id="preview-plan">
+      <h2>Plan for next period</h2>
+      ${workLogPlanHtml(p)}
+    </section>
+  `, ctx, { active: 'settings' });
+}
+
+function parseKpiFormNumber(raw, field, { required = false } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    if (required) return { error: `${field} is required` };
+    return { value: null };
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return { error: `${field} must be a finite number` };
+  return { value: n };
+}
+
+function validateKpiAsOf(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { error: 'as_of is required and must be an ISO date or timestamp' };
+  }
+  const value = raw.trim();
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00.000Z` : value;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return { error: 'as_of must be an ISO date or timestamp' };
+  return { value: d.toISOString() };
+}
+
+function validateKpiSource(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return { error: 'source is required and must be a non-empty string' };
+  if (value.length > 300) return { error: 'source is too long (max 300 chars)' };
+  return { value };
+}
+
+function validateGoalKpiCreateForm(form = {}) {
+  const values = {
+    name: String(form.name || '').trim(),
+    unit: String(form.unit || '').trim(),
+    direction: String(form.direction || 'increase'),
+    baseline: String(form.baseline || '').trim(),
+    target: String(form.target || '').trim(),
+    current: String(form.current || '').trim(),
+    as_of: String(form.as_of || '').trim(),
+    source: String(form.source || '').trim(),
+    source_url: String(form.source_url || '').trim(),
+  };
+  const errors = {};
+  if (!values.name) errors.name = 'name is required';
+  if (!['increase', 'decrease'].includes(values.direction)) {
+    errors.direction = 'direction must be "increase" or "decrease"';
+  }
+  const baseline = parseKpiFormNumber(values.baseline, 'baseline');
+  if (baseline.error) errors.baseline = baseline.error;
+  const target = parseKpiFormNumber(values.target, 'target');
+  if (target.error) errors.target = target.error;
+  const current = parseKpiFormNumber(values.current, 'current', { required: true });
+  if (current.error) errors.current = current.error;
+  const asOf = validateKpiAsOf(values.as_of);
+  if (asOf.error) errors.as_of = asOf.error;
+  const source = validateKpiSource(values.source);
+  if (source.error) errors.source = source.error;
+  if (values.source_url && !safeHttpUrl(values.source_url)) {
+    errors.source_url = 'source_url must be an http(s) URL';
+  }
+  return {
+    values,
+    errors,
+    data: {
+      name: values.name,
+      unit: values.unit || null,
+      direction: values.direction,
+      baseline: baseline.value,
+      target: target.value,
+      current: current.value,
+      as_of: asOf.value,
+      source: source.value,
+      source_url: values.source_url || null,
+    },
+  };
+}
+
+function validateGoalKpiSnapshotForm(form = {}) {
+  const values = {
+    value: String(form.value || '').trim(),
+    as_of: String(form.as_of || '').trim(),
+    source: String(form.source || '').trim(),
+  };
+  const errors = {};
+  const value = parseKpiFormNumber(values.value, 'value', { required: true });
+  if (value.error) errors.value = value.error;
+  const asOf = validateKpiAsOf(values.as_of);
+  if (asOf.error) errors.as_of = asOf.error;
+  const source = validateKpiSource(values.source);
+  if (source.error) errors.source = source.error;
+  return { values, errors, data: { value: value.value, as_of: asOf.value, source: source.value } };
+}
+
+async function listKpiSnapshots(ws, kpiId) {
+  if (typeof ws.listGoalKpiSnapshots !== 'function') return [];
+  try {
+    const rows = await ws.listGoalKpiSnapshots({ kpiId });
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
+}
+
+function kpiFieldError(errors, key) {
+  return errors[key] ? `<span class="field-error">${esc(errors[key])}</span>` : '';
+}
+
+async function renderGoalKpisSection(ws, goal, ctx, opts = {}) {
+  const base = ctx.base || '';
+  let kpis = [];
+  if (typeof ws.listGoalKpis === 'function') {
+    try {
+      const rows = await ws.listGoalKpis(goal.id);
+      if (Array.isArray(rows)) kpis = rows;
+    } catch {
+      kpis = [];
+    }
+  }
+  const errors = opts.kpiErrors || {};
+  const values = opts.kpiValues || {};
+  const fieldValue = (name) => esc(values[name] === undefined || values[name] === null ? '' : String(values[name]));
+  const errorKeys = Object.keys(errors).filter((k) => errors[k]);
+  const summary = errorKeys.length
+    ? `<div class="form-error-summary" role="alert"><strong>Fix ${errorKeys.length === 1 ? 'this field' : 'these fields'} to add the KPI:</strong>
+        <ul>${errorKeys.map((k) => `<li><a href="#kpi-${esc(k)}">${esc(errors[k])}</a></li>`).join('')}</ul>
+      </div>`
+    : '';
+  const cards = [];
+  for (const kpi of kpis) {
+    const snapshots = await listKpiSnapshots(ws, kpi.id);
+    const history = snapshots.length
+      ? `<ul class="kpi-history">${snapshots.slice().reverse().map((s) => `<li>
+          <strong>${esc(s.value)}</strong> · as of ${esc(String(s.as_of).slice(0, 10))} · source: ${esc(s.source)} · recorded ${esc(fmtTime(s.recorded_at))}${s.recorded_by ? ` by ${esc(s.recorded_by)}` : ''}
+        </li>`).join('')}</ul>`
+      : '<div class="meta">No values recorded yet.</div>';
+    const sourceUrl = kpi.source_url ? safeHttpUrl(kpi.source_url) : null;
+    const sourceHtml = kpi.source
+      ? (sourceUrl
+        ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(kpi.source)}</a>`
+        : esc(kpi.source))
+      : '—';
+    cards.push(`<div class="card kpi-card" id="kpi-${esc(kpi.id)}">
+      <div class="row"><strong>${esc(kpi.name)}</strong><span class="badge">${esc(kpi.direction)}</span></div>
+      <div class="meta">unit: ${esc(kpi.unit || '—')} · baseline: ${kpi.baseline === null || kpi.baseline === undefined ? '—' : esc(kpi.baseline)} · target: ${kpi.target === null || kpi.target === undefined ? '—' : esc(kpi.target)} · current: ${kpi.current === null || kpi.current === undefined ? '—' : esc(kpi.current)}${kpi.current_as_of ? ` (as of ${esc(String(kpi.current_as_of).slice(0, 10))})` : ''} · source: ${sourceHtml}</div>
+      <div class="kpi-history-wrap"><div class="meta"><strong>History</strong></div>${history}</div>
+      <details class="kpi-record"><summary>Record value</summary>
+        <form method="post" action="${base}/goals/${encodeURIComponent(goal.id)}/kpis/${encodeURIComponent(kpi.id)}/snapshots" class="add-task-form">
+          ${hiddenCsrf(ctx)}
+          <div class="form-grid">
+            <label class="field">Value
+              <input type="text" name="value" inputmode="decimal" required value="">
+            </label>
+            <label class="field">As of (date)
+              <input type="date" name="as_of" required value="">
+            </label>
+            <label class="field field-wide">Source (required)
+              <input type="text" name="source" maxlength="300" required value="">
+            </label>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn">Record value</button></div>
+        </form>
+      </details>
+    </div>`);
+  }
+  const listHtml = cards.length ? cards.join('') : '<div class="empty">No KPI defined for this goal</div>';
+  return `<section class="goal-kpis" id="goal-kpis">
+    <h2>KPIs <span class="count">${kpis.length}</span></h2>
+    ${opts.kpiError ? `<div class="banner err" role="alert">${esc(opts.kpiError)}</div>` : ''}
+    ${summary}
+    ${listHtml}
+    <details class="kpi-add"${errorKeys.length ? ' open' : ''}><summary>Add KPI</summary>
+      <form method="post" action="${base}/goals/${encodeURIComponent(goal.id)}/kpis" class="add-task-form">
+        ${hiddenCsrf(ctx)}
+        <div class="form-grid">
+          <label class="field field-wide">Name
+            <input type="text" id="kpi-name" name="name" required maxlength="200" value="${fieldValue('name')}">${kpiFieldError(errors, 'name')}
+          </label>
+          <label class="field">Unit
+            <input type="text" id="kpi-unit" name="unit" maxlength="60" placeholder="users, %, days" value="${fieldValue('unit')}">${kpiFieldError(errors, 'unit')}
+          </label>
+          <label class="field">Direction
+            <select id="kpi-direction" name="direction">
+              <option value="increase"${values.direction !== 'decrease' ? ' selected' : ''}>increase</option>
+              <option value="decrease"${values.direction === 'decrease' ? ' selected' : ''}>decrease</option>
+            </select>${kpiFieldError(errors, 'direction')}
+          </label>
+          <label class="field">Baseline
+            <input type="text" id="kpi-baseline" name="baseline" inputmode="decimal" value="${fieldValue('baseline')}">${kpiFieldError(errors, 'baseline')}
+          </label>
+          <label class="field">Target
+            <input type="text" id="kpi-target" name="target" inputmode="decimal" value="${fieldValue('target')}">${kpiFieldError(errors, 'target')}
+          </label>
+          <label class="field">Current
+            <input type="text" id="kpi-current" name="current" inputmode="decimal" required value="${fieldValue('current')}">${kpiFieldError(errors, 'current')}
+          </label>
+          <label class="field">As of (date)
+            <input type="date" id="kpi-as_of" name="as_of" required value="${fieldValue('as_of')}">${kpiFieldError(errors, 'as_of')}
+          </label>
+          <label class="field field-wide">Source (required)
+            <input type="text" id="kpi-source" name="source" maxlength="300" required placeholder="Stripe, analytics, manual count" value="${fieldValue('source')}">${kpiFieldError(errors, 'source')}
+          </label>
+          <label class="field field-wide">Source URL (optional)
+            <input type="url" id="kpi-source_url" name="source_url" maxlength="500" placeholder="https://" value="${fieldValue('source_url')}">${kpiFieldError(errors, 'source_url')}
+          </label>
+        </div>
+        <div class="form-actions"><button type="submit" class="btn primary">Add KPI</button></div>
+      </form>
+    </details>
+  </section>`;
+}
+
+async function handleWorkLogSettingsForm(req, res, ws, workspace, ctx, form, url) {
+  const base = ctx.base || '';
+  const existingRow = await loadWorkLogScheduleRow(ws, workspace);
+  const existing = normalizeWorkLogScheduleRow(existingRow, ctx, workspace);
+  const goals = await ws.listGoals();
+  const chatBound = workLogChatBound(existing, ctx, workspace);
+  const { values, errors, schedule } = validateWorkLogSettingsForm(form, {
+    existing: existingRow,
+    goals,
+    ownerEmail: ctx.user && ctx.user.email,
+    chatBound,
+  });
+  if (Object.keys(errors).length) {
+    setRequestErrorCode(res, 'form_invalid');
+    const html = await renderWorkLogSettingsPage(workspace, ctx, {
+      schedule: existing,
+      goals,
+      values,
+      errors,
+    });
+    sendHtml(res, 400, html);
+    return;
+  }
+  try {
+    await saveWorkLogSchedule(ws, workspace, schedule);
+  } catch (err) {
+    if (err instanceof HttpError) {
+      const html = await renderWorkLogSettingsPage(workspace, ctx, {
+        schedule: existing,
+        goals,
+        values,
+        errors: { _form: err.message },
+      });
+      sendHtml(res, err.status || 400, html);
+      return;
+    }
+    throw err;
+  }
+  sendRedirect(res, `${base}/settings/reports?flash=report_schedule_saved`, 303);
+}
+
+async function handleGoalKpiCreateForm(res, ws, ctx, goalRow, form, url, { actor = 'owner' } = {}) {
+  const { values, errors, data } = validateGoalKpiCreateForm(form);
+  if (Object.keys(errors).length) {
+    setRequestErrorCode(res, 'form_invalid');
+    const html = await renderGoalPage(ws, goalRow, url, ctx, { kpiValues: values, kpiErrors: errors });
+    sendHtml(res, 400, html);
+    return;
+  }
+  if (typeof ws.createGoalKpi !== 'function' || typeof ws.appendGoalKpiSnapshot !== 'function') {
+    const html = await renderGoalPage(ws, goalRow, url, ctx, {
+      kpiValues: values,
+      kpiError: 'KPI storage is not available yet.',
+    });
+    sendHtml(res, 503, html);
+    return;
+  }
+  const now = nowIso();
+  const kpiId = newId('kpi');
+  await ws.createGoalKpi({
+    id: kpiId,
+    goal_id: goalRow.id,
+    name: data.name,
+    unit: data.unit,
+    direction: data.direction,
+    baseline: data.baseline,
+    target: data.target,
+    source: data.source,
+    source_url: data.source_url,
+    updated_by: actor,
+    now,
+  });
+  await ws.appendGoalKpiSnapshot({
+    id: newId('kps'),
+    kpi_id: kpiId,
+    goal_id: goalRow.id,
+    value: data.current,
+    as_of: data.as_of,
+    source: data.source,
+    recorded_by: actor,
+    recorded_at: now,
+  });
+  sendRedirect(res, `${ctx.base || ''}/goals/${encodeURIComponent(goalRow.id)}?flash=kpi_created`, 303);
+}
+
+async function handleGoalKpiSnapshotForm(res, ws, ctx, goalRow, kpiId, form, url, { actor = 'owner' } = {}) {
+  const kpi = typeof ws.getGoalKpi === 'function' ? await ws.getGoalKpi(kpiId) : null;
+  if (!kpi || kpi.goal_id !== goalRow.id) {
+    sendHtml(res, 404, renderMessagePage('Not found', 'That KPI does not exist for this goal.', { link: `${ctx.base || ''}/goals/${encodeURIComponent(goalRow.id)}`, linkLabel: 'Back' }));
+    return;
+  }
+  const { values, errors, data } = validateGoalKpiSnapshotForm(form);
+  if (Object.keys(errors).length) {
+    setRequestErrorCode(res, 'form_invalid');
+    const html = await renderGoalPage(ws, goalRow, url, ctx, { kpiError: Object.values(errors)[0] });
+    sendHtml(res, 400, html);
+    return;
+  }
+  if (typeof ws.appendGoalKpiSnapshot !== 'function') {
+    const html = await renderGoalPage(ws, goalRow, url, ctx, { kpiError: 'KPI storage is not available yet.' });
+    sendHtml(res, 503, html);
+    return;
+  }
+  await ws.appendGoalKpiSnapshot({
+    id: newId('kps'),
+    kpi_id: kpiId,
+    goal_id: goalRow.id,
+    value: data.value,
+    as_of: data.as_of,
+    source: data.source,
+    recorded_by: actor,
+    recorded_at: nowIso(),
+  });
+  sendRedirect(res, `${ctx.base || ''}/goals/${encodeURIComponent(goalRow.id)}?flash=kpi_recorded`, 303);
+}
+
 async function renderDecisionsPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
   const hb = await ws.heartbeatStatus();
@@ -2511,6 +3376,11 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const flash = await flashHtml(ws, url);
   const errorBanner = opts.error ? `<div class="banner err">${esc(opts.error)}</div>` : '';
   const returnPath = `${base}/goals/${goal.id}`;
+  const kpiSectionHtml = await renderGoalKpisSection(ws, goal, ctx, {
+    kpiErrors: opts.kpiErrors,
+    kpiValues: opts.kpiValues,
+    kpiError: opts.kpiError,
+  });
   const taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
   const rollups = subtasksRollupsForTasks(taskRows);
   const allTasks = taskRows
@@ -2831,6 +3701,7 @@ ${ANALYTICS_BODY_HTML}
     ${contextBlockHtml(goal, ctx, opts)}
   </div>
   ${goalEditHtml}
+  ${kpiSectionHtml}
 
   ${addTaskForm}
   ${inProgressSection}
@@ -3212,6 +4083,34 @@ function readFormBody(req) {
       const out = {};
       for (const [key, value] of params) {
         if (!Object.prototype.hasOwnProperty.call(out, key)) out[key] = value;
+      }
+      resolve(out);
+    });
+    req.on('error', reject);
+  });
+}
+
+// Same parser as readFormBody but keeps repeated keys (goal picker checkboxes).
+function readFormBodyList(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 1_000_000) {
+        reject(new HttpError(413, 'Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const params = new URLSearchParams(raw);
+      const out = {};
+      for (const [key, value] of params) {
+        if (!out[key]) out[key] = [];
+        out[key].push(value);
       }
       resolve(out);
     });
@@ -5044,6 +5943,10 @@ function renderSettingsPage(workspace, ctx, { error = null, values = null } = {}
       </form>
       <p class="meta">Changing the slug changes the workspace URL. Existing links to the old slug will stop working.</p>
     </div>
+    <div class="card">
+      <a class="goal-title" href="${ctx.base}/settings/reports">Reports / Work log</a>
+      <div class="meta">Periodic work log report: schedule, delivery channels, goal scope, and preview.</div>
+    </div>
   `, ctx, { active: 'settings' });
 }
 
@@ -6017,6 +6920,27 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
 
+  // /w/:slug/goals/:id/kpis and /w/:slug/goals/:id/kpis/:kpiId/snapshots
+  if (seg[2] === 'goals' && seg[4] === 'kpis' && (seg.length === 5 || (seg.length === 7 && seg[6] === 'snapshots'))) {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const row = await ws.getGoalRow(seg[3]);
+    if (!row) {
+      sendHtml(res, 404, renderMessagePage('Not found', `No goal with id "${seg[3]}".`, { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (seg.length === 5) {
+      await handleGoalKpiCreateForm(res, ws, ctx, row, form, url, { actor });
+      return;
+    }
+    await handleGoalKpiSnapshotForm(res, ws, ctx, row, seg[5], form, url, { actor });
+    return;
+  }
+
   // /w/:slug/decisions, /w/:slug/work-log and /w/:slug/next-work
   if ((seg[2] === 'decisions' || seg[2] === 'work-log' || seg[2] === 'next-work') && seg.length === 3) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -6176,6 +7100,50 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     });
     res.end(method === 'HEAD' ? undefined : body);
     return;
+  }
+
+  // /w/:slug/settings/reports and /w/:slug/settings/reports/preview (owner only)
+  if (seg[2] === 'settings' && seg[3] === 'reports') {
+    if (!isOwner) {
+      sendHtml(res, 403, renderMessagePage('Forbidden', 'Only workspace owners can change report settings.', { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (seg.length === 4 && (method === 'GET' || method === 'HEAD')) {
+      const schedule = await loadWorkLogSchedule(ws, workspace, ctx);
+      const goals = await ws.listGoals();
+      const html = await renderWorkLogSettingsPage(workspace, ctx, { schedule, goals });
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
+    if (seg.length === 4 && method === 'POST') {
+      checkSameOrigin(req);
+      const rawForm = await readFormBodyList(req);
+      const form = {};
+      for (const [key, values] of Object.entries(rawForm)) form[key] = values.length > 1 ? values : values[0];
+      form.goal_ids = rawForm.goal_ids || [];
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      await handleWorkLogSettingsForm(req, res, ws, workspace, ctx, form, url);
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'preview' && (method === 'GET' || method === 'HEAD')) {
+      const schedule = await loadWorkLogSchedule(ws, workspace, ctx);
+      const pack = await loadWorkLogPreviewPack(ws, workspace, schedule);
+      const html = await renderWorkLogPreviewPage(workspace, ctx, { schedule, pack });
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
   }
 
   // /w/:slug/settings (owner only)
@@ -7471,6 +8439,22 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         await handleGoalContextForm(res, form, row, ws, {}, url, { actor: 'owner' });
+        return;
+      }
+      if (seg[2] === 'kpis' && (seg.length === 3 || (seg.length === 5 && seg[4] === 'snapshots'))) {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        checkSameOrigin(req);
+        const form = await readFormBody(req);
+        const row = await ws.getGoalRow(seg[1]);
+        if (!row) {
+          sendHtml(res, 404, renderNotFoundPage(`No goal with id "${seg[1]}".`));
+          return;
+        }
+        if (seg.length === 3) {
+          await handleGoalKpiCreateForm(res, ws, {}, row, form, url, { actor: 'owner' });
+          return;
+        }
+        await handleGoalKpiSnapshotForm(res, ws, {}, row, seg[3], form, url, { actor: 'owner' });
         return;
       }
       if (method !== 'GET' && method !== 'HEAD') {
