@@ -131,7 +131,7 @@ function payloadOf(result) {
 }
 
 const TOOL_NAMES = [
-  'list_goals', 'get_goal', 'create_goal', 'patch_goal', 'list_tasks', 'get_task', 'create_task', 'patch_task',
+  'list_goals', 'get_goal', 'create_goal', 'patch_goal', 'check_goal', 'list_tasks', 'get_task', 'create_task', 'patch_task',
   'transition_task', 'list_queue', 'create_action_item', 'answer_action_item',
   'defer_action_item', 'drop_action_item', 'post_heartbeat', 'list_events', 'import_public_crew',
 ];

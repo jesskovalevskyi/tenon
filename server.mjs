@@ -82,6 +82,16 @@ import {
   activeAgentsFrom,
 } from './lib/pull-forward.mjs';
 import {
+  isStandingGoal,
+  standingFields,
+  standingBadgeHtml,
+  standingStatusLineHtml,
+  standingHistoryHtml,
+  standingChecksFromGoal,
+  checksFromGoalEvents,
+  compareStandingGoals,
+} from './lib/standing-goals-ui.mjs';
+import {
   SERVICE_VERSION,
   STATES,
   GOAL_STATES,
@@ -112,6 +122,13 @@ import {
   optionalNumber,
   optionalDate,
   optionalPriority,
+  parseGoalKind,
+  requiredGoalCondition,
+  requiredCadenceDays,
+  parseCheckResult,
+  parseCheckEvidence,
+  parseCheckNote,
+  parseCheckCheckedAt,
   priorityOf,
   optionalParentId,
   nonNegativeInt,
@@ -532,6 +549,10 @@ function compareGoalOrder(a, b) {
   const am = a.is_misc ? 1 : 0;
   const bm = b.is_misc ? 1 : 0;
   if (am !== bm) return am - bm;
+  const as = isStandingGoal(a) ? 1 : 0;
+  const bs = isStandingGoal(b) ? 1 : 0;
+  if (as !== bs) return as - bs;
+  if (as) return compareStandingGoals(a, b);
   const pr = comparePriorityRank(a, b);
   if (pr) return pr;
   const ad = a.target_date || '';
@@ -728,6 +749,24 @@ const PAGE_CSS = `
   .goal-blocked-headline { font-weight: 600; }
   .goal-due { color: #6b7280; font-size: .8rem; margin-left: 6px; }
   .goal-due.overdue { color: #b91c1c; font-weight: 700; }
+  .standing-badge { background: #ede9fe; color: #5b21b6; }
+  .standing-badge.is-paused { opacity: .5; }
+  .standing-line { font-size: .88rem; color: #374151; margin-top: 4px; word-break: break-word; overflow-wrap: anywhere; }
+  .standing-condition { font-weight: 600; }
+  .standing-checked { color: #374151; }
+  .standing-result { font-weight: 600; }
+  .standing-result.result-ok { color: #374151; }
+  .standing-result.result-at_risk { color: #92400e; }
+  .standing-result.result-broken { color: #b91c1c; font-weight: 700; }
+  .standing-result.result-never { color: #6b7280; }
+  .standing-history { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e5e7eb; }
+  .standing-history-title { font-size: .88rem; margin: 0 0 6px; color: #374151; }
+  .standing-check-list { list-style: none; padding: 0; margin: 0; }
+  .standing-check { padding: 6px 0; border-bottom: 1px solid #f1f2f4; }
+  .standing-check:last-child { border-bottom: none; }
+  .standing-check-note { font-size: .85rem; color: #374151; margin-top: 2px; word-break: break-word; overflow-wrap: anywhere; }
+  .standing-evidence { font-size: .8rem; color: #4b5563; margin-top: 3px; word-break: break-word; overflow-wrap: anywhere; }
+  .standing-evidence a { color: #1d4ed8; }
   .task-due.overdue { color: #b91c1c; font-weight: 700; }
   .overdue { color: #b91c1c; font-weight: 700; }
   .owner-unassigned { color: #b45309; font-weight: 600; }
@@ -2287,10 +2326,14 @@ async function renderPage(ws, url, ctx = {}) {
   const goalRows = allGoalRows.filter((row) => (row.state === 'active' || row.state === 'paused') && !isModeGoal(row));
   const closedGoalRows = allGoalRows.filter((row) => (row.state === 'done' || row.state === 'dropped') && !isModeGoal(row));
   const goals = [];
-  for (const row of goalRows) goals.push(await goalWithRollup(ws, row));
+  for (const row of goalRows) {
+    goals.push({ ...(await goalWithRollup(ws, row)), ...standingFields(row) });
+  }
   goals.sort(compareGoalOrder);
   const closedGoals = [];
-  for (const row of closedGoalRows) closedGoals.push(await goalWithRollup(ws, row));
+  for (const row of closedGoalRows) {
+    closedGoals.push({ ...(await goalWithRollup(ws, row)), ...standingFields(row) });
+  }
   closedGoals.sort(compareGoalOrder);
   const allTasks = (await ws.listAllTasksOrdered()).slice().sort(compareTaskOrder);
   const tasks = allTasks.filter((task) => !isSystemTask(task));
@@ -2310,6 +2353,7 @@ async function renderPage(ws, url, ctx = {}) {
     : '';
 
   const renderGoalCard = (g) => {
+    const standing = isStandingGoal(g);
     const blockedItems = g.blocked.length
       ? `<ul class="goal-blocked">${g.blocked.map((item) => {
           const due = item.needs_by
@@ -2329,12 +2373,15 @@ async function renderPage(ws, url, ctx = {}) {
             ${priorityBadge(g.priority)}
             <span class="badge state-${esc(g.state)}">${esc(g.state)}</span>
           </div>
-          <div class="meta">${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}</div>
-          <div class="priority-line">${priorityFormHtml({ kind: 'goal', id: g.id, priority: g.priority, returnPath: `${base}/`, ctx, label: `Priority for ${g.title}` })}</div>
+          <div class="meta">${standing
+            ? `${standingBadgeHtml(g)} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`
+            : `${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`}</div>
+          ${standing ? standingStatusLineHtml(g) : ''}
+          ${standing ? '' : `<div class="priority-line">${priorityFormHtml({ kind: 'goal', id: g.id, priority: g.priority, returnPath: `${base}/`, ctx, label: `Priority for ${g.title}` })}</div>`}
           ${g.context_ref ? `<div class="ctx-line ctx-card-line"><span class="ctx-label">Context4</span><code class="ctx-ref">${esc(g.context_ref)}</code><span class="badge ctx-badge">Not verified</span></div>` : ''}
           ${g.status_note ? `<p class="status-note">${linkify(g.status_note)}</p>` : ''}
           ${nextStepsHtml(g)}
-          <div class="progress">${progressLine(g.counts)}</div>
+          ${standing ? '' : `<div class="progress">${progressLine(g.counts)}</div>`}
           ${blockedItems}
         </div>`;
   };
@@ -2939,7 +2986,14 @@ ${REFRESH_SCRIPT}
 async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   if (isLockedGoal(goalRow)) return renderLockedGoalPage(ws, goalRow, url, ctx, opts);
   const base = ctx.base || '';
-  const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)) };
+  const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)), ...standingFields(goalRow) };
+  const standing = isStandingGoal(goal);
+  let standingHistory = '';
+  if (standing) {
+    const events = await ws.listGoalEvents(goal.id, 200);
+    const checks = checksFromGoalEvents(events);
+    standingHistory = standingHistoryHtml(checks.length ? checks : standingChecksFromGoal(goal));
+  }
   const editValues = opts.editValues || {
     title: goal.title ?? '',
     outcome: goal.outcome ?? '',
@@ -3231,10 +3285,12 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       <button type="submit" class="btn">Resume</button>
     </form>`);
   }
-  const goalStateHtml = goalStateForms.length
-    ? `<div class="goal-state-controls">${goalStateForms.join('\n      ')}</div>`
-    : '';
-  const goalEditHtml = `<details class="goal-edit"${editErrorKeys.length ? ' open' : ''}><summary>Edit goal</summary>
+  const goalStateHtml = standing
+    ? ''
+    : (goalStateForms.length
+      ? `<div class="goal-state-controls">${goalStateForms.join('\n      ')}</div>`
+      : '');
+  const goalEditHtml = standing ? '' : `<details class="goal-edit"${editErrorKeys.length ? ' open' : ''}><summary>Edit goal</summary>
     ${editSummaryHtml}
     <form method="post" action="${base}/ui/goals/${encodeURIComponent(goal.id)}/edit" class="add-task-form">
       ${hiddenCsrf(ctx)}
@@ -3285,17 +3341,21 @@ ${ANALYTICS_BODY_HTML}
   ${errorBanner}
 
   <div class="card goal-detail">
-    <div class="meta">Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}</div>
+    <div class="meta">${standing
+      ? `${standingBadgeHtml(goal)} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`
+      : `Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`}</div>
+    ${standing ? standingStatusLineHtml(goal) : ''}
     <div class="priority-line">
       <span class="priority-label">Priority</span>
       ${priorityBadge(goal.priority)}
-      ${priorityFormHtml({ kind: 'goal', id: goal.id, priority: goal.priority, returnPath, ctx, label: `Priority for ${goal.title}` })}
+      ${standing ? '' : priorityFormHtml({ kind: 'goal', id: goal.id, priority: goal.priority, returnPath, ctx, label: `Priority for ${goal.title}` })}
     </div>
     ${goalStateHtml}
     ${goal.outcome ? `<p class="outcome">${linkify(goal.outcome)}</p>` : ''}
     ${goal.status_note ? `<p class="status-note">${linkify(goal.status_note)}</p>` : '<p class="meta">No status note yet.</p>'}
     ${nextStepsHtml(goal)}
-    <div class="progress">${progressLine(counts)}</div>
+    ${standingHistory}
+    ${standing ? '' : `<div class="progress">${progressLine(counts)}</div>`}
     ${contextBlockHtml(goal, ctx, opts)}
   </div>
   ${goalEditHtml}
@@ -3876,14 +3936,51 @@ async function handleCreateGoal(ws, body) {
     throw new HttpError(400, `state must be one of: ${GOAL_STATES.join(', ')}`);
   }
   const ownerAgent = optionalString(body, 'owner_agent', 300);
-  const targetDate = optionalDate(body, 'target_date');
+  if (body.last_checked_at !== undefined || body.last_result !== undefined
+      || body.last_check_note !== undefined) {
+    throw new HttpError(
+      400,
+      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      undefined,
+      'check_fields_read_only',
+    );
+  }
+  const kind = parseGoalKind(body);
+  let targetDate;
+  let condition = null;
+  let cadenceDays = null;
+  if (kind === 'standing') {
+    if (body.target_date !== undefined && body.target_date !== null && body.target_date !== '') {
+      throw new HttpError(
+        400,
+        'target_date is not allowed for standing goals',
+        undefined,
+        'target_date_forbidden_for_standing',
+      );
+    }
+    condition = requiredGoalCondition(body);
+    cadenceDays = requiredCadenceDays(body);
+    targetDate = null;
+  } else {
+    if ((body.condition !== undefined && body.condition !== null && body.condition !== '')
+        || (body.cadence_days !== undefined && body.cadence_days !== null && body.cadence_days !== '')) {
+      throw new HttpError(
+        400,
+        'condition and cadence_days are only allowed for standing goals',
+        undefined,
+        'standing_fields_forbidden_for_dated',
+      );
+    }
+    targetDate = optionalDate(body, 'target_date');
+  }
   const priority = optionalPriority(body) ?? DEFAULT_PRIORITY;
   const id = newId('goal');
   const now = nowIso();
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
   const row = await ws.createGoal({
     id, title, outcome, status_note: statusNote, next_steps: nextSteps, context_ref: contextRef, state,
-    owner_agent: ownerAgent, target_date: targetDate, priority, actor, now,
+    owner_agent: ownerAgent, target_date: targetDate, kind, condition, cadence_days: cadenceDays,
+    priority, actor, now,
   });
   return { goal: await goalWithRollup(ws, row) };
 }
@@ -3914,6 +4011,22 @@ async function handlePatchGoal(ws, id, body) {
   if (row.locked || row.kind === 'mode') {
     throw new HttpError(409, 'Pull forward mode goal is locked', undefined, 'mode_goal_locked');
   }
+  const kind = row.kind || 'dated';
+  if (body.kind !== undefined) {
+    const nextKind = parseGoalKind(body);
+    if (nextKind !== kind) {
+      throw new HttpError(400, 'kind cannot be changed', undefined, 'kind_immutable');
+    }
+  }
+  if (body.last_checked_at !== undefined || body.last_result !== undefined
+      || body.last_check_note !== undefined) {
+    throw new HttpError(
+      400,
+      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      undefined,
+      'check_fields_read_only',
+    );
+  }
   const set = {};
   if (body.title !== undefined) set.title = requiredString(body, 'title', 300);
   if (body.outcome !== undefined) set.outcome = requiredString(body, 'outcome', 4000);
@@ -3921,7 +4034,29 @@ async function handlePatchGoal(ws, id, body) {
   if (body.next_steps !== undefined) set.next_steps = optionalNextSteps(body, 'next_steps', 240);
   if (body.context_ref !== undefined) set.context_ref = optionalContextRef(body, 'context_ref');
   if (body.owner_agent !== undefined) set.owner_agent = optionalString(body, 'owner_agent', 300);
-  if (body.target_date !== undefined) set.target_date = optionalDate(body, 'target_date');
+  if (kind === 'standing') {
+    if (body.target_date !== undefined && body.target_date !== null && body.target_date !== '') {
+      throw new HttpError(
+        400,
+        'target_date is not allowed for standing goals',
+        undefined,
+        'target_date_forbidden_for_standing',
+      );
+    }
+    if (body.condition !== undefined) set.condition = requiredGoalCondition(body);
+    if (body.cadence_days !== undefined) set.cadence_days = requiredCadenceDays(body);
+  } else {
+    if ((body.condition !== undefined && body.condition !== null && body.condition !== '')
+        || (body.cadence_days !== undefined && body.cadence_days !== null && body.cadence_days !== '')) {
+      throw new HttpError(
+        400,
+        'condition and cadence_days are only allowed for standing goals',
+        undefined,
+        'standing_fields_forbidden_for_dated',
+      );
+    }
+    if (body.target_date !== undefined) set.target_date = optionalDate(body, 'target_date');
+  }
   if (body.priority !== undefined) set.priority = optionalPriority(body);
   if (body.state !== undefined) {
     if (!GOAL_STATES.includes(body.state)) {
@@ -3939,6 +4074,29 @@ async function handlePatchGoal(ws, id, body) {
     : null;
   const updated = await ws.patchGoal(id, { set, stateChange, actor, now });
   return { goal: await goalWithRollup(ws, updated) };
+}
+
+async function handleCheckGoal(ws, id, body) {
+  const row = await ws.getGoalRow(id);
+  if (!row) throw new HttpError(404, 'Goal not found');
+  if ((row.kind || 'dated') !== 'standing') {
+    throw new HttpError(
+      400,
+      'Checks are only supported for standing goals',
+      undefined,
+      'not_standing_goal',
+    );
+  }
+  const result = parseCheckResult(body);
+  const evidence = parseCheckEvidence(body?.evidence);
+  const note = parseCheckNote(body);
+  const now = nowIso();
+  const checkedAt = parseCheckCheckedAt(body, now);
+  const actor = optionalString(body, 'actor') || 'api';
+  const { goalRow, checkRow } = await ws.recordGoalCheck({
+    goalId: id, result, note, evidence, checkedAt, actor, now,
+  });
+  return { goal: await goalWithRollup(ws, goalRow), check: goalEventOut(checkRow) };
 }
 
 async function handleListTasks(ws, url) {
@@ -7580,6 +7738,10 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
       const { id, ...rest } = args;
       return handlePatchGoal(ws, id, mcpApiBody(rest, actorOverride));
     },
+    check_goal: (args) => {
+      const { id, ...rest } = args;
+      return handleCheckGoal(ws, id, mcpApiBody(rest, actorOverride));
+    },
     list_tasks: (args) => handleListTasks(ws, mcpQueryUrl({
       state: args.state,
       project: args.project,
@@ -7707,6 +7869,12 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       const body = await readApiBody(req, actorOverride);
       const state = body.state ?? body.to;
       sendJson(res, 200, await handlePatchGoal(ws, seg[2], { ...body, state }));
+      return;
+    }
+    if (seg.length === 4 && seg[3] === 'check') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 201, await handleCheckGoal(ws, seg[2], body));
       return;
     }
   }
