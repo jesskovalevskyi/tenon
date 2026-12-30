@@ -10,6 +10,7 @@ ENV PORT=8080
 # The landing service has no runtime npm dependencies: it uses only Node built-ins.
 COPY package.json ./
 COPY landing ./landing
+COPY lib ./lib
 COPY docs ./docs
 COPY skills/tenon ./skills/tenon
 COPY assets ./assets
