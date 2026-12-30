@@ -3474,12 +3474,6 @@ async function handleKeys(req, res, url, seg, auth) {
     }));
     return;
   }
-  if (isPurgingWorkspace(workspace)) {
-    throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
-  }
-  if (isArchivedWorkspace(workspace)) {
-    throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
-  }
   const meta = requestMeta(req, res);
   const actor = auth.user.email || auth.user.id;
   const serviceArgs = {
@@ -3515,6 +3509,12 @@ async function handleKeys(req, res, url, seg, auth) {
     return;
   }
   if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  if (isPurgingWorkspace(workspace)) {
+    throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
+  }
+  if (isArchivedWorkspace(workspace)) {
+    throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+  }
   checkSameOrigin(req);
   const form = await readFormBody(req);
   if (!csrfMatches(auth.session.csrf_token, form._csrf)) {

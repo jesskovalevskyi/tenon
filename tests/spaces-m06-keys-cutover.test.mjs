@@ -1,7 +1,7 @@
 // Spaces M0.6 keys cutover: tenon's keys page is frozen (303 to Spaces, POST
 // 409, no tenon write), Spaces serves /w/:slug/settings/keys for owner/admin
 // and proxies list/create/revoke to tenon's sp2 op=keys service endpoints.
-// tenon re-checks membership from shared members and rejects purging/archived.
+// tenon re-checks membership from shared members; purging/archived keep reads and reject writes.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -366,23 +366,50 @@ test('admin can view keys; member gets 403 and non-member 404 (Spaces and tenon 
   assert.equal(crossOrigin.status, 403, crossOrigin.text);
 });
 
-test('purging and archived workspaces reject keys on Spaces and tenon service', async () => {
+test('purging and archived workspaces keep key reads working and reject writes', async () => {
+  const existing = await tenonStore.listApiKeys('ws_keys');
+  assert.ok(existing.length >= 1, 'need an existing key for revoke checks');
+  const keyId = existing[0].id;
+  const ownerHeaders = { authorization: `Bearer ${serviceToken({ actorUserId: owner.id, actorEmail: owner.email })}` };
+
   spacesDb.prepare('UPDATE workspaces SET purging_at = ? WHERE id = ?').run(now, 'ws_keys');
   tasksDb.prepare('UPDATE workspaces SET purging_at = ? WHERE id = ?').run(now, 'ws_keys');
   const purgingPage = await req('GET', '/w/keys-cutover/settings/keys', { cookie: ownerSpaces.cookie });
-  assert.equal(purgingPage.status, 409, purgingPage.text);
+  assert.equal(purgingPage.status, 200, purgingPage.text);
+  assert.match(purgingPage.text, /keys-purging-notice/);
+  assert.doesNotMatch(purgingPage.text, /id="create-key-form"/);
   const purgingPost = await req('POST', '/w/keys-cutover/settings/keys', {
     cookie: ownerSpaces.cookie,
     headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'purging' }).toString(),
   });
   assert.equal(purgingPost.status, 409, purgingPost.text);
+  const purgingRevoke = await req('POST', `/w/keys-cutover/settings/keys/${encodeURIComponent(keyId)}/revoke`, {
+    cookie: ownerSpaces.cookie,
+    headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ _csrf: ownerSpaces.csrf }).toString(),
+  });
+  assert.equal(purgingRevoke.status, 409, purgingRevoke.text);
   const purgingSvc = await req('GET', '/api/service/workspaces/ws_keys/keys', {
     base: TENON_URL,
-    headers: { authorization: `Bearer ${serviceToken({ actorUserId: owner.id, actorEmail: owner.email })}` },
+    headers: ownerHeaders,
   });
-  assert.equal(purgingSvc.status, 409, purgingSvc.text);
-  assert.equal(purgingSvc.json.code, 'workspace_purging');
+  assert.equal(purgingSvc.status, 200, purgingSvc.text);
+  assert.ok(Array.isArray(purgingSvc.json.keys));
+  const purgingSvcCreate = await req('POST', '/api/service/workspaces/ws_keys/keys', {
+    base: TENON_URL,
+    headers: { ...ownerHeaders, 'content-type': 'application/json' },
+    body: { label: 'purging-svc' },
+  });
+  assert.equal(purgingSvcCreate.status, 409, purgingSvcCreate.text);
+  assert.equal(purgingSvcCreate.json.code, 'workspace_purging');
+  const purgingSvcRevoke = await req('POST', `/api/service/workspaces/ws_keys/keys/${encodeURIComponent(keyId)}/revoke`, {
+    base: TENON_URL,
+    headers: { ...ownerHeaders, 'content-type': 'application/json' },
+    body: {},
+  });
+  assert.equal(purgingSvcRevoke.status, 409, purgingSvcRevoke.text);
+  assert.equal(purgingSvcRevoke.json.code, 'workspace_purging');
 
   spacesDb.prepare('UPDATE workspaces SET purging_at = NULL WHERE id = ?').run('ws_keys');
   tasksDb.prepare('UPDATE workspaces SET purging_at = NULL WHERE id = ?').run('ws_keys');
@@ -390,13 +417,28 @@ test('purging and archived workspaces reject keys on Spaces and tenon service', 
   spacesDb.prepare('UPDATE workspaces SET archived_at = ? WHERE id = ?').run(now, 'ws_keys');
   tasksDb.prepare('UPDATE workspaces SET archived_at = ? WHERE id = ?').run(now, 'ws_keys');
   const archivedPage = await req('GET', '/w/keys-cutover/settings/keys', { cookie: ownerSpaces.cookie });
-  assert.equal(archivedPage.status, 409, archivedPage.text);
+  assert.equal(archivedPage.status, 200, archivedPage.text);
+  assert.match(archivedPage.text, /This workspace is archived/);
+  assert.doesNotMatch(archivedPage.text, /id="create-key-form"/);
+  const archivedPost = await req('POST', '/w/keys-cutover/settings/keys', {
+    cookie: ownerSpaces.cookie,
+    headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'archived' }).toString(),
+  });
+  assert.equal(archivedPost.status, 409, archivedPost.text);
   const archivedSvc = await req('GET', '/api/service/workspaces/ws_keys/keys', {
     base: TENON_URL,
-    headers: { authorization: `Bearer ${serviceToken({ actorUserId: owner.id, actorEmail: owner.email })}` },
+    headers: ownerHeaders,
   });
-  assert.equal(archivedSvc.status, 409, archivedSvc.text);
-  assert.equal(archivedSvc.json.code, 'workspace_archived');
+  assert.equal(archivedSvc.status, 200, archivedSvc.text);
+  assert.ok(Array.isArray(archivedSvc.json.keys));
+  const archivedSvcCreate = await req('POST', '/api/service/workspaces/ws_keys/keys', {
+    base: TENON_URL,
+    headers: { ...ownerHeaders, 'content-type': 'application/json' },
+    body: { label: 'archived-svc' },
+  });
+  assert.equal(archivedSvcCreate.status, 409, archivedSvcCreate.text);
+  assert.equal(archivedSvcCreate.json.code, 'workspace_archived');
 
   spacesDb.prepare('UPDATE workspaces SET archived_at = NULL WHERE id = ?').run('ws_keys');
   tasksDb.prepare('UPDATE workspaces SET archived_at = NULL WHERE id = ?').run('ws_keys');

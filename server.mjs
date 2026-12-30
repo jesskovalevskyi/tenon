@@ -7404,7 +7404,6 @@ function assertKeysWorkspaceMutable(workspace) {
 async function handleTenonServiceKeys(req, res, method, workspaceId, keyId, action) {
   const { claims, workspace } = await authorizeTenonServiceOp(req, res, 'keys');
   if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
-  assertKeysWorkspaceMutable(workspace);
   if (!action) {
     if (method === 'GET' || method === 'HEAD') {
       const keys = (await store.listApiKeys(workspace.id)).map(tenonKeyRecordOut);
@@ -7412,6 +7411,7 @@ async function handleTenonServiceKeys(req, res, method, workspaceId, keyId, acti
       return;
     }
     if (method === 'POST') {
+      assertKeysWorkspaceMutable(workspace);
       requireJsonContentType(req);
       const body = await readBody(req);
       const label = typeof body.label === 'string' ? body.label.trim() : '';
@@ -7443,6 +7443,7 @@ async function handleTenonServiceKeys(req, res, method, workspaceId, keyId, acti
   }
   if (action === 'revoke') {
     if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    assertKeysWorkspaceMutable(workspace);
     const existing = (await store.listApiKeys(workspace.id)).find((k) => k.id === keyId);
     if (!existing) throw new HttpError(404, 'API key not found', undefined, 'not_found');
     const actor = claims.actor_email || claims.actor_user_id;
