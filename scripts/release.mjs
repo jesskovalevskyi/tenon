@@ -2,7 +2,8 @@
 // One-command Tenon release for Cloud Run.
 //
 //   node scripts/release.mjs --sha <merged-sha> \
-//     --qa-report <path/to/qa-report.md> --qa-verdict "SHIP"
+//     --qa-report <path/to/qa-report.md> --qa-verdict "SHIP" \
+//     --synthetic-session-file <path/to/session-cookie> --synthetic-workspace <slug>
 //
 //   node scripts/release.mjs --env staging --sha <sha>   # test the pipeline
 //   node scripts/release.mjs --sha <sha> --qa-report ... --dry-run
@@ -23,8 +24,13 @@
 // Steps: pre-flight (clean worktree at the sha, rollback image exists) ->
 // build image tagged with the short sha -> update tenon-ui and tenon-api in
 // place -> wait for both revisions to be ready -> smoke checks -> write the
-// release record to the devops workspace. On any failure after the build
-// starts (build, update, readiness, smoke, logs) the record is still written;
+// release record to the devops workspace. Between the smoke checks and the
+// ERROR-log check it runs scripts/synthetic-forms.mjs against the deployed
+// environment; a non-zero exit fails the release and flows into the same
+// rollback path. The session cookie comes from --synthetic-session-file or
+// TENON_SESSION_COOKIE; a real release fails closed when neither is set.
+// On any failure after the build starts (build, update, readiness, smoke,
+// synthetic, logs) the record is still written;
 // a partial update is rolled back by default (opt out with
 // --no-rollback-on-fail) and the rolled-back revisions are verified Ready and
 // smoke-tested again.
@@ -53,6 +59,7 @@ const ENVS = {
     apiService: 'tenon-api',
     uiBase: 'https://tenon.page',
     apiBase: 'https://api.tenon.page',
+    syntheticBase: 'https://tasks.tenon.page',
     requireMerged: true,
     requireQa: true,
     recordSuffix: '',
@@ -62,6 +69,7 @@ const ENVS = {
     apiService: 'tenon-api-dev',
     uiBase: 'https://tenon-ui-dev-154943889340.us-west1.run.app',
     apiBase: 'https://tenon-api-dev-154943889340.us-west1.run.app',
+    syntheticBase: 'https://tenon-ui-dev-154943889340.us-west1.run.app',
     requireMerged: false,
     requireQa: false,
     recordSuffix: '-staging',
@@ -73,7 +81,10 @@ const QA_VERDICTS = ['SHIP', 'SHIP WITH KNOWN ISSUES'];
 const BOOLEAN_FLAGS = new Set([
   'dryRun', 'rollbackOnFail', 'noRollbackOnFail', 'forceRecord', 'help',
 ]);
-const VALUE_FLAGS = new Set(['env', 'sha', 'qaReport', 'qaVerdict', 'recordDir', 'smokeRoute', 'project']);
+const VALUE_FLAGS = new Set([
+  'env', 'sha', 'qaReport', 'qaVerdict', 'recordDir', 'smokeRoute', 'project',
+  'syntheticSessionFile', 'syntheticWorkspace', 'syntheticScript', 'syntheticBase',
+]);
 
 export function parseArgs(argv) {
   const out = { routes: [] };
@@ -153,6 +164,89 @@ export function validateRoutes(routes) {
     }
     return parsed;
   });
+}
+
+// Session files may be a raw cookie line (`__Host-tenon_session=...`) or an
+// env-style file with `TENON_SESSION_COOKIE=...`. Never log or record it.
+export function parseSessionCookieText(raw) {
+  const text = String(raw || '');
+  const lines = text.split(/\r?\n/);
+  for (const line of lines) {
+    const m = line.match(/^\s*(?:export\s+)?TENON_SESSION_COOKIE\s*=\s*(.*)$/);
+    if (!m) continue;
+    let value = m[1].trim();
+    if ((value.startsWith('"') && value.endsWith('"'))
+      || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1).trim();
+    }
+    if (value) return value;
+  }
+  const nonComment = lines.map((l) => l.trim()).filter((l) => l && !l.startsWith('#'));
+  if (nonComment.length !== 1) return '';
+  const single = nonComment[0];
+  const envLike = single.match(/^([A-Za-z_][A-Za-z0-9_]*)=/);
+  if (envLike && !/session/i.test(envLike[1])) return '';
+  return single;
+}
+
+export function resolveSyntheticCookie({ sessionFile, cwd, envCookie }) {
+  if (sessionFile) {
+    const file = path.resolve(cwd, sessionFile);
+    if (!existsSync(file)) throw new Error(`synthetic gate: session file not found: ${file}`);
+    const cookie = parseSessionCookieText(readFileSync(file, 'utf8'));
+    if (!cookie) throw new Error(`synthetic gate: session file has no session cookie: ${file}`);
+    return cookie;
+  }
+  return String(envCookie || '').trim();
+}
+
+export function parseSyntheticResult(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch { /* try the last JSON object in mixed output */ }
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    const parsed = JSON.parse(text.slice(start, end + 1));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function formatSyntheticFailure(failure) {
+  const f = failure || {};
+  const requestId = f.requestId ? ` request-id=${f.requestId}` : '';
+  const detail = f.detail ? ` — ${f.detail}` : '';
+  return `${f.method || 'POST'} ${f.path || '/'} -> ${f.status ?? 0}${requestId}${detail}`;
+}
+
+export function formatSyntheticCase(c) {
+  if (!c.ok) return formatSyntheticFailure(c.failure);
+  const parts = [];
+  if (c.status !== undefined) parts.push(`HTTP ${c.status}`);
+  if (c.taskId) parts.push(`task ${c.taskId}`);
+  if (c.actionItemId) parts.push(`item ${c.actionItemId}`);
+  if (c.slug) parts.push(`workspace ${c.slug}`);
+  return parts.length ? parts.join(', ') : 'ok';
+}
+
+export function syntheticRecordLines(synthetic) {
+  if (!synthetic) return [];
+  const where = synthetic.base
+    ? ` (${synthetic.base}, workspace ${synthetic.workspace || 'main'})`
+    : '';
+  const lines = [`Synthetic forms${where}: ${synthetic.status || 'NOT RUN'}`];
+  if (synthetic.error) lines.push(`- gate error: ${synthetic.error}`);
+  if (synthetic.reason) lines.push(`- ${synthetic.reason}`);
+  for (const c of synthetic.cases || []) {
+    lines.push(`- ${c.name || 'case'}: ${c.ok ? 'OK' : 'FAIL'} (${formatSyntheticCase(c)})`);
+  }
+  return lines;
 }
 
 function sh(cmd, args, { cwd, dryRun = false, stream = false, input } = {}) {
@@ -339,7 +433,75 @@ async function runSmoke(env, routes, smoke, prefix = '') {
   return ok;
 }
 
-function writeRecord({ recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image, digest, before, after, smoke, logErrors, rollbackImage, dryRun, status, notes, preflight }) {
+async function runSyntheticGate({ repoRoot, env, args, cookie, synthetic }) {
+  const script = path.resolve(repoRoot, args.syntheticScript || 'scripts/synthetic-forms.mjs');
+  const base = (args.syntheticBase || env.syntheticBase || env.uiBase).replace(/\/+$/, '');
+  const workspace = args.syntheticWorkspace;
+  synthetic.base = base;
+  synthetic.workspace = workspace;
+  if (!existsSync(script)) {
+    synthetic.status = 'FAIL';
+    synthetic.error = `synthetic script not found: ${script}`;
+    console.log(`FAIL synthetic forms: ${synthetic.error}`);
+    return false;
+  }
+  const nodeArgs = [script, '--base', base, '--workspace', workspace, '--json'];
+  const printable = [process.execPath, ...nodeArgs]
+    .map((a) => (/[\s"'`$]/.test(a) ? JSON.stringify(a) : a))
+    .join(' ');
+  console.log(`$ ${printable}`);
+  let stdout = '';
+  let stderr = '';
+  let exitCode = 0;
+  let timedOut = false;
+  try {
+    stdout = execFileSync(process.execPath, nodeArgs, {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        TENON_SESSION_COOKIE: cookie,
+        TENON_API_URL: process.env.TENON_API_URL || env.apiBase,
+      },
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 600000,
+    });
+  } catch (err) {
+    exitCode = typeof err.status === 'number' ? err.status : 1;
+    stdout = err.stdout ? String(err.stdout) : '';
+    stderr = err.stderr ? String(err.stderr) : '';
+    timedOut = err.code === 'ETIMEDOUT';
+  }
+  const parsed = parseSyntheticResult(stdout);
+  if (parsed && Array.isArray(parsed.cases)) synthetic.cases = parsed.cases;
+  for (const c of synthetic.cases) {
+    console.log(`${c.ok ? 'OK  ' : 'FAIL'} synthetic ${c.name}: ${formatSyntheticCase(c)}`);
+  }
+  if (exitCode !== 0) {
+    synthetic.status = 'FAIL';
+    if (parsed && parsed.error) synthetic.error = String(parsed.error);
+    const failedCases = synthetic.cases.filter((c) => !c.ok).length;
+    if (!synthetic.error && failedCases === 0) {
+      synthetic.error = timedOut
+        ? 'synthetic-forms timed out'
+        : (stderr.trim().split('\n').filter(Boolean).pop() || `synthetic-forms exited ${exitCode}`);
+    }
+    console.log(`FAIL synthetic forms: exit ${exitCode}${synthetic.error ? ` (${synthetic.error})` : ''}`);
+    if (!parsed && stderr.trim()) console.error(stderr.trim().slice(0, 2000));
+    return false;
+  }
+  if (parsed && parsed.ok === false) {
+    synthetic.status = 'FAIL';
+    synthetic.error = 'synthetic-forms reported ok=false';
+    console.log('FAIL synthetic forms: reported ok=false');
+    return false;
+  }
+  synthetic.status = 'PASS';
+  console.log(`OK   synthetic forms: ${synthetic.cases.length} case(s) passed`);
+  return true;
+}
+
+function writeRecord({ recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image, digest, before, after, smoke, synthetic, logErrors, rollbackImage, dryRun, status, notes, preflight }) {
   const file = path.join(recordDir, `${recordDate}-${shortSha}${env.recordSuffix}.md`);
   if (!dryRun && existsSync(file) && !args.forceRecord) {
     throw new Error(`release record already exists: ${file} (pass --force-record to overwrite)`);
@@ -354,6 +516,7 @@ function writeRecord({ recordDir, recordDate, envName, env, args, fullSha, short
     `Status: ${status}`,
     `Smoke (${envName}, ${now.slice(11, 16)} UTC):`,
     ...smoke.map((s) => `- ${s.name}: ${s.ok ? 'OK' : 'FAIL'} (${s.detail})`),
+    ...syntheticRecordLines(synthetic),
     `- ERROR logs since deploy: ${logErrors === null ? 'not checked' : logErrors}`,
     `Rollback: \`${rollbackImage}\` — \`${rollbackCommand(env, rollbackImage)}\``,
     `Pre-flight: ${preflight}; clean worktree at the commit; rollback image exists.`,
@@ -381,8 +544,11 @@ async function main() {
     return 0;
   }
   const envName = args.env || 'prod';
-  const env = ENVS[envName];
-  if (!env) throw new Error(`--env must be prod or staging (got ${envName})`);
+  if (!ENVS[envName]) throw new Error(`--env must be prod or staging (got ${envName})`);
+  const env = { ...ENVS[envName] };
+  if (process.env.TENON_UI_BASE) env.uiBase = process.env.TENON_UI_BASE.replace(/\/+$/, '');
+  if (process.env.TENON_API_BASE) env.apiBase = process.env.TENON_API_BASE.replace(/\/+$/, '');
+  if (process.env.TENON_SYNTHETIC_BASE) env.syntheticBase = process.env.TENON_SYNTHETIC_BASE.replace(/\/+$/, '');
   if (!args.sha) throw new Error('--sha is required');
   const dryRun = Boolean(args.dryRun);
   const repoRoot = process.cwd();
@@ -423,6 +589,61 @@ async function main() {
     ? 'merged sha equals origin/main'
     : (env.requireMerged ? 'merged sha does not equal origin/main' : 'not origin/main (staging only)');
 
+  // --- gate: post-deploy synthetic workspace + credentials ---
+  if (!args.syntheticWorkspace) {
+    throw new Error(
+      'gate: --synthetic-workspace is required: pass --synthetic-workspace <slug> naming the workspace the form synthetic runs in (no default; see docs/release-automation.md)',
+    );
+  }
+  const synthetic = {
+    base: (args.syntheticBase || env.syntheticBase || env.uiBase).replace(/\/+$/, ''),
+    workspace: args.syntheticWorkspace,
+    status: 'NOT RUN',
+    cases: [],
+    error: '',
+    reason: '',
+  };
+  let syntheticCookie = '';
+  if (dryRun) {
+    try {
+      syntheticCookie = resolveSyntheticCookie({
+        sessionFile: args.syntheticSessionFile,
+        cwd: repoRoot,
+        envCookie: process.env.TENON_SESSION_COOKIE,
+      });
+    } catch (err) {
+      synthetic.reason = `skipped (dry-run): ${err.message}`;
+    }
+    synthetic.status = 'SKIPPED';
+    if (!syntheticCookie) {
+      if (!synthetic.reason) {
+        synthetic.reason = 'skipped (dry-run): no TENON_SESSION_COOKIE or --synthetic-session-file';
+      }
+      console.log(`warning: synthetic forms ${synthetic.reason}`);
+    } else {
+      synthetic.reason = 'dry-run: not executed (session cookie configured)';
+    }
+  } else {
+    try {
+      syntheticCookie = resolveSyntheticCookie({
+        sessionFile: args.syntheticSessionFile,
+        cwd: repoRoot,
+        envCookie: process.env.TENON_SESSION_COOKIE,
+      });
+    } catch (err) {
+      throw new Error(`gate: ${err.message}`);
+    }
+    if (!syntheticCookie) {
+      throw new Error(
+        'gate: synthetic forms requires a session cookie: pass --synthetic-session-file <path> or set TENON_SESSION_COOKIE (dedicated smoke Google account session; see docs/release-automation.md)',
+      );
+    }
+    const syntheticScript = path.resolve(repoRoot, args.syntheticScript || 'scripts/synthetic-forms.mjs');
+    if (!existsSync(syntheticScript)) {
+      throw new Error(`gate: synthetic script not found: ${syntheticScript}`);
+    }
+  }
+
   const recordDir = args.recordDir || process.env.TENON_RELEASES_DIR || path.join(homedir(), '.openclaw/workspace/devops/releases');
   const recordDate = new Date().toISOString().slice(0, 10);
   const recordFile = path.join(recordDir, `${recordDate}-${shortSha}${env.recordSuffix}.md`);
@@ -461,10 +682,14 @@ async function main() {
     console.log(`[dry-run] would: gcloud run services update ${env.apiService} --image ${image} ...`);
     console.log(`[dry-run] would smoke: ${env.apiBase}/health, ${env.apiBase}/api/queue (401), ${env.uiBase}/, ${env.uiBase}/login, ${env.uiBase}/agents.md`);
     for (const r of routes) console.log(`[dry-run] would smoke route: ${r.path} -> ${r.status}`);
+    if (syntheticCookie) {
+      const syntheticScript = path.resolve(repoRoot, args.syntheticScript || 'scripts/synthetic-forms.mjs');
+      console.log(`[dry-run] would run synthetic: ${process.execPath} ${syntheticScript} --base ${synthetic.base} --workspace ${synthetic.workspace} --json`);
+    }
     writeRecord({
       recordDir, recordDate,
       envName, env, args, fullSha, shortSha, subject, image, digest: '', before, after: before,
-      smoke, logErrors, rollbackImage, dryRun: true, status: 'DRY RUN', notes: '', preflight,
+      smoke, synthetic, logErrors, rollbackImage, dryRun: true, status: 'DRY RUN', notes: '', preflight,
     });
     console.log('dry-run complete: no build, update or record written');
     return 0;
@@ -493,7 +718,7 @@ async function main() {
     const notes = `Release failed: image build failed; no service was updated. ${buildError}`.trim();
     writeRecord({
       recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image,
-      digest: '', before, after: before, smoke, logErrors, rollbackImage, dryRun: false,
+      digest: '', before, after: before, smoke, synthetic, logErrors, rollbackImage, dryRun: false,
       status: 'FAILED (build)', notes, preflight,
     });
     console.error(`release FAILED (build). no service was updated; rollback target remains ${rollbackImage}`);
@@ -541,7 +766,17 @@ async function main() {
   // --- smoke ---
   if (!failed) {
     if (!await runSmoke(env, routes, smoke)) failed = true;
+  }
 
+  // --- post-deploy form synthetic (after smoke, before the ERROR-log check) ---
+  if (!failed) {
+    if (!await runSyntheticGate({ repoRoot, env, args, cookie: syntheticCookie, synthetic })) {
+      failed = true;
+      status = 'FAILED (synthetic)';
+    }
+  }
+
+  if (!failed) {
     // Revision logs: no ERROR entries since the deploy started.
     try {
       const filter = [
@@ -640,7 +875,7 @@ async function main() {
     : 'none recorded by script — fill in what was not verified.';
   writeRecord({
     recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image, digest,
-    before, after, smoke, logErrors, rollbackImage, dryRun, status, notes, preflight,
+    before, after, smoke, synthetic, logErrors, rollbackImage, dryRun, status, notes, preflight,
   });
 
   if (failed) {
