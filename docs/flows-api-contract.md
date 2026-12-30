@@ -212,6 +212,9 @@ Body:
 - `name` required non-empty; `goal_id` required and must exist in the workspace;
   `runner_agent` optional, defaults to the first step's `agent_handle`; `steps` non-empty with valid
   DAG/one-input validation; `desired_schedule` optional/null and validated.
+  **Empty create (decision 2026-12-30 20:50 UTC, §8):** `steps: []` with `edges: []` (or omitted)
+  is accepted when `name`, `goal_id` and `runner_agent` are present; it stores version 1 with an
+  empty definition. `PATCH` still requires a full valid definition and rejects an empty one (422).
 - Creates version `1` and a `flow_versions` row.
 - Response `201`: `{ "flow": <Flow detail> }` (Flow + `versions` + `schedules` +
   `last_execution`).

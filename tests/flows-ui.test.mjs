@@ -165,6 +165,8 @@ test('editor renders palette fallback, empty canvas, step panel and save gating'
   assert.match(page.text, /data-step-timeout/);
   assert.match(page.text, /value="24"/);
   assert.match(page.text, /Delete step/);
+  assert.match(page.text, /data-connect-bar/);
+  assert.match(page.text, /Connect steps/);
   assert.match(page.text, /data-save-flow disabled/);
   assert.match(page.text, /Add at least one step\./);
 });
@@ -238,6 +240,7 @@ test('flows editor JS asset parses and carries the interaction copy', async () =
   assert.match(res.text, /already has an input\./);
   assert.match(res.text, /A step cannot connect to itself\./);
   assert.match(res.text, /That connection already exists\./);
+  assert.match(res.text, /Choose two steps to connect\./);
   assert.match(res.text, /Could not save\. Your changes are still here\./);
   assert.match(res.text, /Unsaved changes/);
   assert.match(res.text, /added\./);

@@ -517,3 +517,39 @@ test('Keys page offers flows:read/flows:write and creates a scoped key', async (
   assert.equal(write.status, 403, write.text);
   assert.equal(write.json.code, 'insufficient_scope');
 });
+
+test('empty create: POST accepts steps:[] with runner, PATCH rejects an empty definition', async () => {
+  const created = await api('POST', '/api/flows', {
+    name: uniq('Empty flow'),
+    goal_id: goalId,
+    runner_agent: 'jess',
+    steps: [],
+    edges: [],
+  }, fullKey);
+  assert.equal(created.status, 201, created.text);
+  assert.equal(created.json.flow.version, 1);
+  assert.equal(created.json.flow.step_count, 0);
+  assert.deepEqual(created.json.flow.definition, { steps: [], edges: [] });
+  assert.equal(created.json.flow.versions.length, 1);
+  assert.equal(created.json.flow.versions[0].version, 1);
+
+  const list = await api('GET', '/api/flows', undefined, fullKey);
+  assert.equal(list.status, 200, list.text);
+  assert.ok(list.json.flows.some((f) => f.id === created.json.flow.id && f.step_count === 0));
+
+  const patchEmpty = await api('PATCH', `/api/flows/${created.json.flow.id}`, { steps: [], edges: [] }, fullKey);
+  assert.equal(patchEmpty.status, 422, patchEmpty.text);
+  assert.equal(patchEmpty.json.code, 'invalid_definition');
+
+  const noRunner = await api('POST', '/api/flows', {
+    name: uniq('No runner empty flow'), goal_id: goalId, steps: [], edges: [],
+  }, fullKey);
+  assert.equal(noRunner.status, 422, noRunner.text);
+  assert.equal(noRunner.json.code, 'invalid_definition');
+
+  const badEdges = await api('POST', '/api/flows', {
+    name: uniq('Bad empty flow'), goal_id: goalId, runner_agent: 'jess',
+    steps: [], edges: [{ from_step_id: 'stp_a', to_step_id: 'stp_b' }],
+  }, fullKey);
+  assert.equal(badEdges.status, 422, badEdges.text);
+});

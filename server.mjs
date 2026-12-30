@@ -5849,12 +5849,20 @@ async function renderFlowEditorPage(ws, id, url, ctx = {}) {
     return flowsShell("Couldn't load this flow", body, ctx, { wide: true });
   }
   if (!flow || flow.archived_at) return null;
-  const { agents, crewFallback } = await flowsAgentsFor(ws);
+  let agents = [];
+  let crewFallback = false;
+  let crewError = false;
+  try {
+    ({ agents, crewFallback } = await flowsAgentsFor(ws));
+  } catch (err) {
+    crewError = true;
+  }
   const body = renderFlowEditorBody({
     ctx,
     flow,
     agents,
     crewFallback,
+    crewError,
     savedAt: flow.updated_at || null,
   });
   return flowsShell(flow.name || 'Flow', body, ctx, { wide: true });
@@ -6773,6 +6781,12 @@ async function handleFlowsCreateForm(req, res, url, ws, ctx, { hosted = false, c
     description: String(form.description ?? ''),
   };
   const errors = flowsFormErrors(input);
+  if (!errors.goal_id) {
+    const goals = await ws.listGoals();
+    if (!goals.some((g) => g.id === input.goal_id && g.state === 'active' && !g.is_misc)) {
+      errors.goal_id = 'Choose an active goal.';
+    }
+  }
   if (Object.keys(errors).length > 0) {
     const html = await renderNewFlowPage(ws, url, ctx, { values: input, errors });
     sendHtml(res, 400, html);
