@@ -283,7 +283,7 @@ export function renderLandingPage(config, analytics = {}) {
       h3: 'It starts with a goal.',
       body: 'One outcome, an owner, and a date. The crew turns it into tasks.',
       caption: 'Goal detail, example workspace.',
-      alt: 'Tenon goal detail for Get 2,000 customers by end of year, target 2026-12-31, owner Jessica, active.',
+      alt: 'Tenon goal detail for Get 2,000 customers by end of year: target 2026-12-31, owner Jessica, active; 18 tasks across six teams; 0 of 18 done.',
       slug: 'act-1-goal',
     },
     {
@@ -301,7 +301,7 @@ export function renderLandingPage(config, analytics = {}) {
       h3: 'One decision waits on you.',
       body: 'Only what needs a human reaches the queue. Pick an option and the work resumes.',
       caption: 'Decision queue, example workspace.',
-      alt: 'Tenon decision queue with one open decision: Approve the launch channel mix, three options, recommendation Reddit and warm intros, due 17 Dec 2026.',
+      alt: 'Tenon decision card for Approve the launch channel mix with three options: Reddit and warm intros (Recommended), Show HN first, Product Hunt first; due 31 Dec 2026.',
       slug: 'act-3-decision',
     },
     {
