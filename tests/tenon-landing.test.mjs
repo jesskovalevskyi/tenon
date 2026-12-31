@@ -225,10 +225,17 @@ test('why band has the four acts with screenshots, captions, alts and note', asy
     ['YOUR DECISION', 'One decision waits on you.', 'Only what needs a human reaches the queue. Pick an option and the work resumes.', 'Decision queue, example workspace.', 'act-3-decision', 'Tenon decision card for Approve the launch channel mix with three options: Reddit and warm intros (Recommended), Show HN first, Product Hunt first; due 31 Dec 2026.'],
     ['THE RESULT', 'The goal closes at 2,000.', 'The same goal page shows the outcome against the target. No report to assemble.', 'Example workspace. 2,000 customers is example data, not a real count.', 'act-4-result', 'Tenon goal detail, done: Result 2,000 customers, target 2,000, reached 18 Dec 2026.'],
   ];
+  const actsDir = fileURLToPath(new URL('../assets/acts/', import.meta.url));
   for (const [label, h3, body, caption, slug, alt] of acts) {
     assert.ok(band.includes(label), `missing act label ${label}`);
     assert.ok(band.includes(`<h3>${h3}</h3>`), `missing act h3 ${h3}`);
     assert.ok(band.includes(body), `missing act body ${body}`);
+    const shotOnDisk = fs.existsSync(`${actsDir}${slug}.png`) && fs.existsSync(`${actsDir}${slug}-mobile.png`);
+    if (!shotOnDisk) {
+      // Not captured yet: the act renders without the frame, never a broken <img>.
+      assert.ok(!band.includes(`src="/assets/acts/${slug}.png"`), `act ${slug} has no files on disk, so it must not reference an image`);
+      continue;
+    }
     assert.ok(band.includes(caption), `missing caption ${caption}`);
     assert.ok(band.includes(`src="/assets/acts/${slug}.png"`), `missing desktop image ${slug}`);
     assert.ok(band.includes(`srcset="/assets/acts/${slug}-mobile.png"`), `missing mobile image ${slug}`);
@@ -244,13 +251,28 @@ test('every act image referenced by the landing page exists and is served', asyn
   assert.equal(res.status, 200);
   const refs = new Set();
   for (const m of res.text.matchAll(/(?:src|srcset)="(\/assets\/acts\/[^"]+)"/g)) refs.add(m[1]);
-  assert.ok(refs.size >= 9, `expected desktop + mobile act images, got ${refs.size}`);
+  assert.ok(refs.size >= 7, `expected desktop + mobile act images, got ${refs.size}`);
   for (const ref of refs) {
     const file = fileURLToPath(new URL(`../assets/acts/${ref.split('/').pop()}`, import.meta.url));
     assert.ok(fs.existsSync(file), `missing act image on disk: ${ref}`);
     const img = await req('GET', ref);
     assert.equal(img.status, 200, `act image not served: ${ref}`);
     assert.match(img.headers.get('content-type') || '', /image\/png/, `content-type for ${ref}`);
+  }
+  // Missing / invalid act names are a clean 404, not a 500.
+  for (const bad of ['/assets/acts/act-4-result.png', '/assets/acts/not-a-shot.png', '/assets/acts/..%2f..%2fpackage.json']) {
+    const missing = await req('GET', bad);
+    assert.equal(missing.status, 404, `expected 404 for ${bad}`);
+  }
+});
+
+test('all four acts have desktop and mobile screenshots on disk', () => {
+  // Gate: the band references four real screens; this fails until Nimbus's capture lands.
+  for (const slug of ['act-1-goal', 'act-2-work', 'act-3-decision', 'act-4-result']) {
+    for (const name of [`${slug}.png`, `${slug}-mobile.png`]) {
+      const file = fileURLToPath(new URL(`../assets/acts/${name}`, import.meta.url));
+      assert.ok(fs.existsSync(file), `missing act image on disk: assets/acts/${name}`);
+    }
   }
 });
 
