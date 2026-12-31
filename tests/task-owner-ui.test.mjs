@@ -212,6 +212,51 @@ test('owner picker updates a task owner and action item shows For and reassign c
   assert.equal(back.status, 303, back.text);
 });
 
+test('Only mine is a list filter in the page body; the header nav has no toggle', async () => {
+  for (const pathname of ['/w/ui/', '/w/ui/work-log', '/w/ui/next-work', '/w/ui/decisions', '/w/ui/goals/goal_ui']) {
+    const res = await req('GET', pathname, { cookie: aliceCookie });
+    assert.equal(res.status, 200, `${pathname}: ${res.text}`);
+    const header = res.text.slice(res.text.indexOf('<header'), res.text.indexOf('</header>'));
+    assert.doesNotMatch(header, /Only mine|data-mine-toggle/, `${pathname}: header must not contain the Only mine toggle`);
+    const body = res.text.slice(res.text.indexOf('</header>'));
+    assert.match(body, /data-mine-toggle/, `${pathname}: body has the Only mine filter`);
+    assert.match(body, /Only mine/);
+    assert.match(body, /aria-pressed="false"/);
+  }
+
+  // Work log and Next work: the toggle sits inside the goal-filter chip row, after the goal chips.
+  for (const pathname of ['/w/ui/work-log', '/w/ui/next-work']) {
+    const res = await req('GET', pathname, { cookie: aliceCookie });
+    assert.match(res.text, /<div class="goal-filter" aria-label="Filters">[\s\S]*?<a class="goal-chip" data-mine-toggle[^>]*aria-pressed="false">[\s\S]*?<\/div>/, pathname);
+  }
+  // Decisions: chip next to the queue chips in the heading.
+  const decisions = await req('GET', '/w/ui/decisions', { cookie: aliceCookie });
+  assert.match(decisions.text, /<h2>Open queue <span class="count">\d+<\/span> <a class="chip mine-chip" data-mine-toggle[^>]*aria-pressed="false">/);
+
+  // Same behavior as before: ?mine=1 sets aria-pressed and the active chip; the href drops mine.
+  const mineOn = await req('GET', '/w/ui/work-log?mine=1', { cookie: aliceCookie });
+  assert.match(mineOn.text, /<a class="goal-chip active" data-mine-toggle[^>]*href="\/w\/ui\/work-log" aria-pressed="true">/);
+  const mineOff = await req('GET', '/w/ui/next-work?mine=1', { cookie: aliceCookie });
+  assert.match(mineOff.text, /<a class="goal-chip active" data-mine-toggle[^>]*href="\/w\/ui\/next-work" aria-pressed="true">/);
+  const mineDecisions = await req('GET', '/w/ui/decisions?mine=1', { cookie: aliceCookie });
+  assert.match(mineDecisions.text, /<a class="chip mine-chip active" data-mine-toggle[^>]*href="\/w\/ui\/decisions" aria-pressed="true">/);
+});
+
+test('hosted nav: Inbox leads the tabs; the decisions route and page heading keep their name', async () => {
+  const res = await req('GET', '/w/ui/', { cookie: aliceCookie });
+  assert.equal(res.status, 200, res.text);
+  const navStart = res.text.indexOf('<nav class="site-tabs"');
+  const nav = res.text.slice(navStart, res.text.indexOf('</nav>', navStart));
+  const hrefs = [...nav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(hrefs.slice(0, 4), ['/w/ui/decisions', '/w/ui/', '/w/ui/work-log', '/w/ui/next-work']);
+  assert.match(nav, /<a href="\/w\/ui\/decisions"[^>]*>Inbox/);
+  assert.doesNotMatch(nav, />Decisions</, 'the nav label is Inbox');
+
+  const decisions = await req('GET', '/w/ui/decisions', { cookie: aliceCookie });
+  assert.match(decisions.text, /<h1>Decisions<\/h1>/, 'page heading unchanged');
+  assert.match(decisions.text, /<a href="\/w\/ui\/decisions" aria-current="page">Inbox/);
+});
+
 test('Only mine filters task list, goal detail, next work and Decisions', async () => {
   const bobHome = await req('GET', '/w/ui/?mine=1', { cookie: bobCookie });
   assert.equal(bobHome.status, 200, bobHome.text);

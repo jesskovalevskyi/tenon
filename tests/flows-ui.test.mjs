@@ -85,7 +85,7 @@ test('flows tab sits after Next work in the workspace nav', async () => {
   const navStart = page.text.indexOf('<nav class="site-tabs"');
   const nav = page.text.slice(navStart, page.text.indexOf('</nav>', navStart));
   const hrefs = [...nav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(hrefs.slice(0, 5), ['/', '/decisions', '/work-log', '/next-work', '/flows']);
+  assert.deepEqual(hrefs.slice(0, 5), ['/decisions', '/', '/work-log', '/next-work', '/flows']);
   assert.match(nav, /<a href="\/flows" aria-current="page">Flows<\/a>/);
 });
 
