@@ -773,6 +773,7 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
 .import-copy .section-sub { margin: 0; max-width: 340px; font-size: 16px; line-height: 1.5; color: var(--muted); }
 .import-steps { display: flex; flex-direction: column; min-width: 0; }
 .import-step { border-top: 1px solid var(--ink); padding: 20px 0 26px; display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 12px; }
+.import-step-body { min-width: 0; }
 .import-step:last-child { border-bottom: 1px solid var(--line); }
 .import-step .step-num { padding-top: 5px; font-size: 12px; font-weight: 800; letter-spacing: .06em; color: var(--muted-2); text-transform: uppercase; }
 .import-step h3 { margin: 0 0 6px; font-size: 22px; line-height: 1.2; letter-spacing: -.02em; }
@@ -982,7 +983,7 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
 .act-shot picture, .act-shot img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .act-figure figcaption, .import-shot figcaption { margin-top: 10px; font-size: 12px; line-height: 1.4; color: var(--muted-2); }
 .import-shot { margin: 20px 0 0; }
-.import-shot .act-shot { max-width: 768px; }
+.import-shot .act-shot { width: 100%; height: auto; aspect-ratio: 768 / 420; }
 @media (max-width: 1100px) {
   .act { grid-template-columns: 24px minmax(0, 1fr); }
   .act-copy { grid-column: 2; }

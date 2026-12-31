@@ -243,6 +243,9 @@ test('why band has the four acts with screenshots, captions, alts and note', asy
   }
   assert.match(html, /\.why-band \{ background: var\(--paper\); border-top: 1px solid var\(--line\); padding: 88px 0 96px; \}/);
   assert.match(html, /\.act \{ display: grid; grid-template-columns: 24px 276px 768px; column-gap: 26px;/);
+  // LANDING-V3-02: the import screenshot fits its 560px column; the step body can shrink (V3-03).
+  assert.match(html, /\.import-shot \.act-shot \{ width: 100%; height: auto; aspect-ratio: 768 \/ 420; \}/);
+  assert.match(html, /\.import-step-body \{ min-width: 0; \}/);
   assert.match(html, /@media \(max-width: 767px\)[\s\S]*?\.act \{ display: block; \}/);
 });
 
