@@ -366,36 +366,26 @@ test('post-check state updates last checked/result and re-sorts the list', async
 });
 
 test('broken standing goal shows the linked open fix task and action item', async () => {
-  const goal = await makeStanding({ title: uniq('Broken standing') });
-  await checkGoal(goal.id, {
+  const title = uniq('Broken standing');
+  const goal = await makeStanding({ title });
+  const checked = await checkGoal(goal.id, {
     result: 'broken',
     note: 'Deployment is behind',
     evidence: ['release 2026-11-01'],
     checked_at: ago(60 * 1000),
   });
-  const taskRes = await api('POST', '/api/tasks', {
-    title: 'Upgrade pre-OpenClaw deployment',
-    goal_id: goal.id,
-    next_check_at: new Date().toISOString(),
-  });
-  assert.equal(taskRes.status, 201, taskRes.text);
-  const task = taskRes.json.task;
-  const itemRes = await api('POST', `/api/tasks/${task.id}/action-items`, {
-    headline: 'Approve the deployment upgrade',
-    question: 'Can we upgrade now?',
-    kind: 'info',
-  });
-  assert.equal(itemRes.status, 201, itemRes.text);
-  const item = itemRes.json.action_item;
+  const fixTaskId = checked.goal.broken_task_id;
+  const fixItemId = checked.goal.broken_action_item_id;
+  assert.ok(fixTaskId, 'broken goal exposes the linked fix task id');
+  assert.ok(fixItemId, 'broken goal exposes the linked action item id');
 
   const page = await api('GET', `/goals/${goal.id}`);
   assert.equal(page.status, 200, page.text);
   assert.match(page.text, /class="standing-result result-broken">Broken</);
   assert.match(page.text, /data-standing-broken-fix/);
   assert.match(page.text, /Broken — fix in progress:/);
-  assert.match(page.text, new RegExp(`href="/goals/${goal.id}#progress-task-${task.id}">Upgrade pre-OpenClaw deployment<`));
-  assert.match(page.text, /action item: <a href="\/goals\/[^"]+#item-[^"]+">Approve the deployment upgrade<\/a>/);
-  assert.ok(item.id, 'action item exists');
+  assert.match(page.text, new RegExp(`href="/goals/${goal.id}#progress-task-${fixTaskId}">${title}<`));
+  assert.match(page.text, new RegExp(`action item: <a href="\\/goals\\/[^"]+#item-${fixItemId}">Standing goal broken: ${title}<\\/a>`));
 });
 
 test('check error is shown without changing last checked or the result', async () => {
