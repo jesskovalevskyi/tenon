@@ -93,6 +93,7 @@ import {
   handlePatchFlowSchedule,
   handleDeleteFlowSchedule,
   handlePutFlowExecution,
+  handleCreateFlowRequest,
 } from './lib/flows.mjs';
 import {
   isStandingGoal,
@@ -8376,10 +8377,14 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     }
     const scope = ['GET', 'HEAD', 'OPTIONS'].includes(method) ? 'flows:read' : 'flows:write';
     requireFlowsScope(key, scope);
+    const flowCtx = {
+      workspaceSlug: workspace?.slug || null,
+      baseUrl: PUBLIC_URL || SITE_URL,
+    };
 
     if (seg.length === 2) {
       if (method === 'GET') {
-        sendJson(res, 200, await handleListFlows(ws));
+        sendJson(res, 200, await handleListFlows(ws, flowCtx));
         return;
       }
       if (method === 'POST') {
@@ -8393,7 +8398,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     if (seg.length === 3) {
       const id = seg[2];
       if (method === 'GET') {
-        sendJson(res, 200, await handleGetFlow(ws, id));
+        sendJson(res, 200, await handleGetFlow(ws, id, flowCtx));
         return;
       }
       if (method === 'PATCH') {
@@ -8402,7 +8407,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
         return;
       }
       if (method === 'DELETE') {
-        sendJson(res, 200, await handleArchiveFlow(ws, id));
+        sendJson(res, 200, await handleArchiveFlow(ws, id, flowCtx));
         return;
       }
       throw new HttpError(405, 'Method not allowed');
@@ -8442,6 +8447,13 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
         return;
       }
       throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 4 && seg[3] === 'requests') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      const result = await handleCreateFlowRequest(ws, seg[2], body, flowCtx);
+      sendJson(res, result.status, result.payload);
+      return;
     }
     throw new HttpError(404, 'Not found');
   }
