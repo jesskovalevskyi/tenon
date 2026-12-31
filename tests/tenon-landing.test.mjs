@@ -4,6 +4,8 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createLandingServer, buildConfig } from '../landing/server.mjs';
 
 let server;
@@ -235,6 +237,21 @@ test('why band has the four acts with screenshots, captions, alts and note', asy
   assert.match(html, /\.why-band \{ background: var\(--paper\); border-top: 1px solid var\(--line\); padding: 88px 0 96px; \}/);
   assert.match(html, /\.act \{ display: grid; grid-template-columns: 24px 276px 768px; column-gap: 26px;/);
   assert.match(html, /@media \(max-width: 767px\)[\s\S]*?\.act \{ display: block; \}/);
+});
+
+test('every act image referenced by the landing page exists and is served', async () => {
+  const res = await req('GET', '/');
+  assert.equal(res.status, 200);
+  const refs = new Set();
+  for (const m of res.text.matchAll(/(?:src|srcset)="(\/assets\/acts\/[^"]+)"/g)) refs.add(m[1]);
+  assert.ok(refs.size >= 9, `expected desktop + mobile act images, got ${refs.size}`);
+  for (const ref of refs) {
+    const file = fileURLToPath(new URL(`../assets/acts/${ref.split('/').pop()}`, import.meta.url));
+    assert.ok(fs.existsSync(file), `missing act image on disk: ${ref}`);
+    const img = await req('GET', ref);
+    assert.equal(img.status, 200, `act image not served: ${ref}`);
+    assert.match(img.headers.get('content-type') || '', /image\/png/, `content-type for ${ref}`);
+  }
 });
 
 test('import how-to has the #import anchor, two-column layout, three steps, code blocks, and Copy buttons', async () => {
