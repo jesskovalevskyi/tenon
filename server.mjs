@@ -87,6 +87,8 @@ import {
   standingBadgeHtml,
   standingStatusLineHtml,
   standingHistoryHtml,
+  standingCheckErrorHtml,
+  standingBrokenFixHtml,
   standingChecksFromGoal,
   checksFromGoalEvents,
   compareStandingGoals,
@@ -759,6 +761,11 @@ const PAGE_CSS = `
   .standing-result.result-at_risk { color: #92400e; }
   .standing-result.result-broken { color: #b91c1c; font-weight: 700; }
   .standing-result.result-never { color: #6b7280; }
+  .standing-check-error { margin-top: 6px; padding: 7px 10px; border-radius: 8px; background: #fef3c7; border: 1px solid #fde68a; color: #92400e; font-size: .84rem; }
+  .standing-check-error strong { color: #78350f; }
+  .standing-broken-fix { margin-top: 6px; padding: 7px 10px; border-radius: 8px; background: #fee2e2; border: 1px solid #fecaca; color: #991b1b; font-size: .84rem; }
+  .standing-broken-fix a { color: #7f1d1d; font-weight: 700; }
+  .standing-broken-label { font-weight: 700; }
   .standing-history { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e5e7eb; }
   .standing-history-title { font-size: .88rem; margin: 0 0 6px; color: #374151; }
   .standing-check-list { list-style: none; padding: 0; margin: 0; }
@@ -2377,6 +2384,7 @@ async function renderPage(ws, url, ctx = {}) {
             ? `${standingBadgeHtml(g)} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`
             : `${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`}</div>
           ${standing ? standingStatusLineHtml(g) : ''}
+          ${standing ? standingCheckErrorHtml(g) : ''}
           ${standing ? '' : `<div class="priority-line">${priorityFormHtml({ kind: 'goal', id: g.id, priority: g.priority, returnPath: `${base}/`, ctx, label: `Priority for ${g.title}` })}</div>`}
           ${g.context_ref ? `<div class="ctx-line ctx-card-line"><span class="ctx-label">Context4</span><code class="ctx-ref">${esc(g.context_ref)}</code><span class="badge ctx-badge">Not verified</span></div>` : ''}
           ${g.status_note ? `<p class="status-note">${linkify(g.status_note)}</p>` : ''}
@@ -2988,10 +2996,11 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const base = ctx.base || '';
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)), ...standingFields(goalRow) };
   const standing = isStandingGoal(goal);
+  let standingEvents = [];
   let standingHistory = '';
   if (standing) {
-    const events = await ws.listGoalEvents(goal.id, 200);
-    const checks = checksFromGoalEvents(events);
+    standingEvents = await ws.listGoalEvents(goal.id, 200);
+    const checks = checksFromGoalEvents(standingEvents);
     standingHistory = standingHistoryHtml(checks.length ? checks : standingChecksFromGoal(goal));
   }
   const editValues = opts.editValues || {
@@ -3038,6 +3047,10 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const allTasks = taskRows
     .map((row) => taskOut(row, rollups.get(row.id) || null))
     .sort(compareTaskOrder);
+  const standingErrorHtml = standing ? standingCheckErrorHtml(goal, standingEvents) : '';
+  const standingFixHtml = standing
+    ? standingBrokenFixHtml(goal, allTasks, inlineItems, { base })
+    : '';
 
   const taskById = new Map(allTasks.map((t) => [t.id, t]));
   const childrenByParent = new Map();
@@ -3345,6 +3358,8 @@ ${ANALYTICS_BODY_HTML}
       ? `${standingBadgeHtml(goal)} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`
       : `Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`}</div>
     ${standing ? standingStatusLineHtml(goal) : ''}
+    ${standingErrorHtml}
+    ${standingFixHtml}
     <div class="priority-line">
       <span class="priority-label">Priority</span>
       ${priorityBadge(goal.priority)}
