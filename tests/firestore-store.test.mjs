@@ -420,11 +420,13 @@ test('query shapes execute and match firestore.indexes.json', async () => {
     'tasks:COLLECTION:project ASCENDING,updated_at DESCENDING',
     'tasks:COLLECTION:goal_id ASCENDING,updated_at DESCENDING',
     'tasks:COLLECTION:state ASCENDING,next_check_at ASCENDING',
+    'tasks:COLLECTION:owner_user_id ASCENDING,state ASCENDING',
     'action_items:COLLECTION:task_id ASCENDING,created_at DESCENDING',
     'action_items:COLLECTION:task_id ASCENDING,status ASCENDING',
     'action_items:COLLECTION:goal_id ASCENDING,created_at DESCENDING',
     'action_items:COLLECTION:status ASCENDING,deferred_until ASCENDING',
     'action_items:COLLECTION:status ASCENDING,updated_at DESCENDING',
+    'action_items:COLLECTION:assignee_user_id ASCENDING,status ASCENDING',
     'task_events:COLLECTION:task_id ASCENDING,created_at DESCENDING',
     'task_events:COLLECTION:type ASCENDING,created_at DESCENDING',
     'task_events:COLLECTION:task_id ASCENDING,type ASCENDING,created_at DESCENDING',
@@ -436,7 +438,7 @@ test('query shapes execute and match firestore.indexes.json', async () => {
     'invites:COLLECTION_GROUP:email ASCENDING,status ASCENDING',
     'members:COLLECTION_GROUP:role ASCENDING',
   ];
-  assert.equal(indexes.indexes.length, 19);
+  assert.equal(indexes.indexes.length, 21);
   assert.equal(indexes.fieldOverrides.length, 3);
   assert.equal(indexes.fieldOverrides[0].collectionGroup, 'members');
   assert.equal(indexes.fieldOverrides[0].fieldPath, 'user_id');

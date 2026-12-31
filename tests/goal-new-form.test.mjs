@@ -247,7 +247,7 @@ test('valid POST creates the goal, redirects 303, and shows it in the page, list
   assert.match(goalPage.text, /Users can create goals from the Tenon UI/);
   assert.match(goalPage.text, /Goal created/);
   assert.match(goalPage.text, /Target date: 2026-12-31/);
-  assert.match(goalPage.text, /Owner: developer/);
+  assert.match(goalPage.text, /Agent: developer(?:<\/span>)?/);
   assert.match(goalPage.text, /Run the form tests/);
 
   const list = await req('GET', '/w/newgoal/', { cookie: aliceCookie });
