@@ -6,7 +6,7 @@ import path from 'node:path';
 import { FakeFirestore } from './helpers/fake-firestore.mjs';
 import { createFirestoreStore } from '../lib/store-firestore.mjs';
 import { createSqliteStore } from '../lib/store-sqlite.mjs';
-import { goalOut, goalEventOut } from '../lib/core.mjs';
+import { goalOut, goalEventOut, taskOut, actionItemOut } from '../lib/core.mjs';
 
 function sortById(rows) {
   return [...rows].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -140,6 +140,121 @@ test('SQLite and Firestore parity for standing goals and check history', async (
     assert.equal(checks.length, 2);
     assert.deepEqual(checks[0].data.evidence, ['build 2026-12-05; release 2026-12-28']);
     assert.equal(checks[1].data.note, 'Checked release list');
+
+    await sqlite.close();
+    await firestore.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('SQLite and Firestore parity for broken task/action item and check-error escalation', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-standing-m2-parity-'));
+  try {
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    await sqlite.createWorkspace({ id: 'ws_m2', name: 'M2', slug: 'm2', now: '2026-12-29T09:00:00.000Z' });
+    const sqliteWs = sqlite.forWorkspace('ws_m2');
+
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+    await firestore.createWorkspace({ id: 'ws_m2', name: 'M2', slug: 'm2', now: '2026-12-29T09:00:00.000Z' });
+    const fsWs = firestore.forWorkspace('ws_m2');
+
+    async function exercise(ws) {
+      const t0 = '2026-12-29T09:00:00.000Z';
+      await ws.createGoal({
+        id: 'g_m2',
+        title: 'Redeploy model',
+        outcome: 'Deployed model tracks main',
+        status_note: null,
+        next_steps: null,
+        state: 'active',
+        owner_agent: 'agent-a',
+        target_date: null,
+        kind: 'standing',
+        condition: 'Redeploy the model when new commits are published.',
+        cadence_days: 1,
+        actor: 'api',
+        now: t0,
+      });
+      const broken = await ws.recordGoalCheck({
+        goalId: 'g_m2',
+        result: 'broken',
+        note: 'New commit on main not yet deployed.',
+        evidence: ['head of main def456', 'deployed revision abc123'],
+        checkedAt: '2026-12-29T10:00:00.000Z',
+        actor: 'agent-a',
+        now: '2026-12-29T10:00:00.000Z',
+      });
+      await ws.recordGoalCheck({
+        goalId: 'g_m2',
+        result: 'broken',
+        note: 'Still not deployed.',
+        evidence: ['head of main ghi789'],
+        checkedAt: '2026-12-29T11:00:00.000Z',
+        actor: 'agent-a',
+        now: '2026-12-29T11:00:00.000Z',
+      });
+      for (let i = 1; i <= 3; i += 1) {
+        await ws.recordGoalCheckError({
+          goalId: 'g_m2',
+          error: `Repo unreachable ${i}`,
+          checkedAt: `2026-12-29T1${i}:30:00.000Z`,
+          actor: 'agent-a',
+          now: `2026-12-29T1${i}:30:00.000Z`,
+        });
+      }
+      const goal = await ws.getGoalRow('g_m2');
+      const tasks = await ws.listTasksByGoal('g_m2', { mode: 'detail' });
+      const items = await ws.listActionItemsByGoal('g_m2');
+      const goalEvents = await ws.listGoalEvents('g_m2', 50);
+      const brokenTask = tasks.find((t) => t.title === 'Redeploy model');
+      const taskEvents = await ws.listTaskEvents({ taskId: brokenTask.id, limit: 50 });
+      return {
+        brokenTaskId: broken.checkRow.data.broken_task_id,
+        goal: {
+          ...goalOut(goal),
+          broken_task_id: Boolean(goalOut(goal).broken_task_id),
+          broken_action_item_id: Boolean(goalOut(goal).broken_action_item_id),
+        },
+        tasks: tasks.map(taskOut).map(({ id, action_item_id, goal_id, ...rest }) => rest),
+        items: items.map(actionItemOut).map(({ id, task_id, goal_id, ...rest }) => rest),
+        goalEvents: goalEvents.map((e) => {
+          const out = goalEventOut(e);
+          return {
+            type: out.type,
+            data: out.data && out.data.broken_task_id !== undefined
+              ? { ...out.data, broken_task_id: Boolean(out.data.broken_task_id), broken_action_item_id: Boolean(out.data.broken_action_item_id) }
+              : out.data,
+          };
+        }),
+        taskEventTypes: taskEvents.map((e) => e.type).sort(),
+      };
+    }
+
+    const sqliteOut = await exercise(sqliteWs);
+    const fsOut = await exercise(fsWs);
+    assert.deepEqual(fsOut.goal, sqliteOut.goal);
+    assert.deepEqual(fsOut.tasks, sqliteOut.tasks);
+    assert.deepEqual(fsOut.items, sqliteOut.items);
+    assert.deepEqual(fsOut.goalEvents, sqliteOut.goalEvents);
+    assert.deepEqual(fsOut.taskEventTypes, sqliteOut.taskEventTypes);
+
+    assert.equal(sqliteOut.goal.last_result, 'broken');
+    assert.equal(sqliteOut.goal.consecutive_check_errors, 3);
+    assert.equal(sqliteOut.goal.last_check_error, 'Repo unreachable 3');
+    assert.ok(sqliteOut.goal.broken_task_id);
+    assert.ok(sqliteOut.goal.broken_action_item_id);
+    assert.equal(sqliteOut.tasks.length, 2, 'one broken task + one check-error task');
+    assert.equal(sqliteOut.items.length, 2, 'one broken item + one check-error item');
+    assert.ok(sqliteOut.items.some((i) => i.dedupe_key === 'standing:g_m2:broken'));
+    assert.ok(sqliteOut.items.some((i) => i.dedupe_key === 'standing:g_m2:check_errors'));
+    const brokenTask = sqliteOut.tasks.find((t) => t.title === 'Redeploy model');
+    assert.ok(brokenTask);
+    assert.equal(brokenTask.created_by, 'system:standing-goals');
+    assert.deepEqual(brokenTask.links, ['head of main def456', 'deployed revision abc123', 'head of main ghi789']);
 
     await sqlite.close();
     await firestore.close();

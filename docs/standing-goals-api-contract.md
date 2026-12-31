@@ -234,3 +234,160 @@ Derived, never stored. Editing `cadence_days` changes the due result immediately
 - Check history entries are goal events (`type: "goal_checked"`), so existing export/migration and
   workspace delete paths carry them without a new collection/table.
 - No production deploy or merge to `main` in M1.
+
+---
+
+# Standing goals M2 + M3 — API contract additions
+
+Status: written 2026-12-31 by Bob (developer) for Kit (frontend), Cipher and Vera.
+Source: `pm/initiatives/tenon/2026-12-29-standing-goals.md` (approved 2026-12-29),
+`people/plans/tsk_f771705c9e36-standing-goals-plan.md` §3-§4.
+Branch: `feat/standing-goals-m2-backend` (base `d965876`).
+
+This section is additive to the M1 contract above. M1 fields and rules are unchanged.
+
+## 10. Goal object — M2/M3 fields
+
+Every goal response (`GET /api/goals`, `GET /api/goals/:id`, `POST /api/goals`,
+`PATCH /api/goals/:id`, and the goal returned by the check endpoints) adds:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `last_check_error` | string \| null | Newest check error message; cleared by a successful check. |
+| `last_check_error_at` | ISO string \| null | Time of the newest check error; cleared by a successful check. |
+| `consecutive_check_errors` | integer | Consecutive errors since the last successful check; `0` after a successful check. |
+| `broken_task_id` | string \| null | Fix task created/used for the current `broken` result; `null` otherwise. |
+| `broken_action_item_id` | string \| null | Owner action item created/used for the current `broken` result; `null` otherwise. |
+
+These five fields are read-only through the API: sending any of them on `POST /api/goals` or
+`PATCH /api/goals/:id` returns `400 check_fields_read_only` (the same code as the M1 `last_*`
+fields).
+
+## 11. Check error — `POST /api/goals/:id/check-error`
+
+Records that the agent could not evaluate a standing goal's condition. Only valid for
+`kind: "standing"`; on a dated goal returns `400 not_standing_goal`.
+
+Request:
+
+```json
+{ "error": "Repo unreachable: connection timed out", "checked_at": "2026-12-31T06:00:00.000Z" }
+```
+
+| Field | Required | Rules |
+| --- | --- | --- |
+| `error` | yes | Non-empty string, max 2000 chars. Missing / empty / non-string → `400 error_required`; over 2000 → `400 error_too_long`. |
+| `checked_at` | no | ISO timestamp; defaults to server now. Unparseable → `400 invalid_checked_at`. |
+
+Behaviour (atomic with the history write):
+
+- Does **not** change `last_checked_at`, `last_result` or `last_check_note`.
+- Increments `consecutive_check_errors`, sets `last_check_error` and `last_check_error_at`.
+- Appends a history entry `type: "goal_check_error"` with
+  `data: { "error": "<string>", "checked_at": "<ISO>" }`.
+- After `3` consecutive errors, creates or reuses exactly one action item for the owner with
+  `dedupe_key = "standing:<goal_id>:check_errors"` on a task linked to the goal
+  (`created_by: "system:standing-goals"`, title `Fix standing goal check: <goal.title>`).
+  Further consecutive errors reuse the open item.
+- A successful check (`ok`, `at_risk` or `broken`) clears `last_check_error` and
+  `last_check_error_at` and resets `consecutive_check_errors` to `0`.
+
+Response `201`:
+
+```json
+{
+  "goal": { "...": "goal object" },
+  "event": {
+    "id": "<history entry id>",
+    "goal_id": "goal_...",
+    "type": "goal_check_error",
+    "actor": "api",
+    "data": { "error": "Repo unreachable: connection timed out", "checked_at": "2026-12-31T06:00:00.000Z" },
+    "created_at": "2026-12-31T06:00:02.000Z"
+  }
+}
+```
+
+## 12. Broken result — task + action item
+
+On `POST /api/goals/:id/check` with `result: "broken"` (same request/response shape as M1):
+
+- Ensures one open task linked to the goal (`goal_id = goal.id`,
+  `created_by = "system:standing-goals"`, `title = goal.title`, dedupe key
+  `standing:<goal_id>:broken`) and one open action item on that task
+  (`dedupe_key = "standing:<goal_id>:broken"`, `kind: "action"`,
+  `headline: "Standing goal broken: <goal.title>"`). The goal's `broken_task_id` and
+  `broken_action_item_id` point at them.
+- Idempotent: one open task per goal. A second `broken` while the task is open appends the new
+  evidence to the existing task's `links` (deduped) and logs a `standing_goal_evidence` task
+  event; it creates no second task or action item. If the task has no open action item, one is
+  created/reused on it.
+- The `goal_checked` history entry `data` gains:
+
+```json
+{
+  "result": "broken",
+  "note": "string or null",
+  "evidence": ["string", "..."],
+  "checked_at": "ISO timestamp",
+  "broken_task_id": "tsk_...",
+  "broken_action_item_id": "act_..."
+}
+```
+
+`broken_task_id` and `broken_action_item_id` are `null` when `result` is `ok` or `at_risk`.
+A non-broken check clears the goal's `broken_task_id` / `broken_action_item_id` (the open fix
+task and item are not auto-closed; a human or agent closes them).
+
+`GET /api/goals/:id` keeps its shape: the created task and action item appear in the existing
+`tasks` and `action_items` arrays because they carry `goal_id = goal.id`.
+
+## 13. Heartbeat payload — due goals alongside due tasks
+
+`GET /api/heartbeat` (and `heartbeatStatus()` in both stores) adds two deterministic arrays:
+
+```json
+{
+  "now": "ISO",
+  "last_heartbeat": { "...": "unchanged" },
+  "stale": false,
+  "stale_after_minutes": 30,
+  "age_seconds": 12,
+  "due_tasks": [ { "...": "task object" } ],
+  "due_goals": [ { "...": "goal object" } ]
+}
+```
+
+Selection rules (pure helpers in `lib/core.mjs`):
+
+- `due_tasks`: `state === "scheduled"` with `next_check_at <= now`, plus
+  `state === "waiting_on_condition"` with `timeout_at <= now`. Sorted by due time ascending,
+  then id. A task with no start/timeout is not due.
+- `due_goals`: `kind === "standing"`, `state === "active"` and `isStandingGoalDue(goal, now)`.
+  Sorted by derived due time ascending (never-checked first), then id.
+
+Hot read paths (pages, `/health`, `/api/queue`, `POST /api/heartbeat`) call
+`heartbeatStatus({ includeDue: false })` and keep the summary-only shape without the two arrays.
+`GET /api/heartbeat` includes them by default.
+
+## 14. Agent check step
+
+The agent loop reads `GET /api/heartbeat`; for each `due_goals` entry it evaluates the goal's
+`condition` using its tools and calls one endpoint:
+
+- condition holds → `POST /api/goals/:id/check` `{result:"ok", evidence, note?, checked_at?}`
+- condition true but projected to fail before the next check → `result:"at_risk"`
+- condition false → `result:"broken"` (creates/reuses the task and action item)
+- cannot evaluate → `POST /api/goals/:id/check-error` `{error, checked_at?}` (never PATCH
+  `last_*`; `last_checked_at` stays unchanged and the next heartbeat retries).
+
+Every check must carry evidence (version string, commit sha or link).
+
+## 15. Error codes (new in M2/M3)
+
+| Code | HTTP | When |
+| --- | --- | --- |
+| `error_required` | 400 | `POST /api/goals/:id/check-error` without a non-empty string `error` |
+| `error_too_long` | 400 | `error` over 2000 chars |
+| `not_standing_goal` | 400 | check-error called on a dated goal (same code as M1 check) |
+| `invalid_checked_at` | 400 | `checked_at` not parseable (same code as M1 check) |

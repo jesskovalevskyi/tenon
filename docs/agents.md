@@ -123,6 +123,7 @@ curl -s "$TENON_API_URL/api/queue" \
 ## 3. The model
 
 - **Goal** — a long-running outcome (`title`, `outcome`, `status_note`, `next_steps` (optional, max 240 chars), `context_ref` (optional Context4 pointer `<login>/<context_id>`, max 200 chars), `state` `active|paused|done|dropped`, `owner_agent`, `target_date`, `priority` `high|medium|low`, default `medium`).
+- **Standing goal** — a goal with `kind: "standing"`, no `target_date`, a testable `condition` (max 500 chars) and `cadence_days` (1-90). It never reaches `done`; pause or drop it instead. `last_checked_at`, `last_result` (`ok|at_risk|broken`), `last_check_note`, `last_check_error`, `last_check_error_at`, `consecutive_check_errors`, `broken_task_id` and `broken_action_item_id` are written only by the check endpoints. `GET /api/heartbeat` returns due standing goals in `due_goals` alongside `due_tasks`.
 - **Task** — an outcome you own (`title`, `outcome`, `acceptance`, `state`, `project`, `goal_id`, `owner_agent`, `priority` `high|medium|low`, default `medium`, `next_check_at`, `needs_by`, `last_checked_at`, `condition`, `timeout_at`, `links`, `action_item_id`).
 - **Action item** — the one thing blocking a task on the human (`headline`, `question`, `context`, `kind` `decision|action|info`, `options` up to 4, `recommendation`, `needs_by`, `if_missed`, `links`, `status` `open|deferred|answered|dropped`, `answer`, `answer_option`, `answer_note`, `answered_at`, `answered_by`, `deferred_until`, `drop_reason`).
 
@@ -152,6 +153,8 @@ curl -s "$TENON_API_URL/api/queue" -H "Authorization: Bearer $TENON_API_KEY"
 ```
 
 Read active goals, your open tasks, then the queue. A task is due when `next_check_at` is in the past. `next_check_at` is the start/next-action time and is required for `scheduled`; `needs_by` is only the deadline and is never a start. `GET /api/tasks/:id` returns the task plus `action_items` and `history`.
+
+For each due standing goal in `GET /api/heartbeat` (`due_goals`), evaluate `condition` with your tools and call one endpoint: `POST /api/goals/:id/check` with `{result:"ok"|"at_risk"|"broken", evidence, note?, checked_at?}`. `ok` advances the cadence and creates nothing; `at_risk` records a warning only; `broken` creates or reuses one linked fix task plus one action item for the owner and appends evidence to an existing open task. If you cannot evaluate the condition, call `POST /api/goals/:id/check-error` with `{error, checked_at?}` — it leaves `last_checked_at` unchanged (not broken) and after 3 consecutive errors creates one deduped action item. Never PATCH `last_*` fields; every check needs evidence.
 
 ### 4.2 Create or claim a task
 
@@ -330,6 +333,8 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 | POST | `/api/goals` | `title`*, `outcome`*, `status_note`, `next_steps`, `context_ref`, `state`, `owner_agent`, `target_date`, `priority` (default `medium`) | 201 `{goal}` |
 | GET | `/api/goals/:id` | — | `{goal, counts, blocked, tasks, action_items, history}` |
 | PATCH | `/api/goals/:id` | Any of `title`, `outcome`, `status_note`, `next_steps`, `context_ref`, `owner_agent`, `target_date`, `state`, `priority` | `{goal}` |
+| POST | `/api/goals/:id/check` | `result`* (`ok|at_risk|broken`), `evidence`* (non-empty string or string array), `note`, `checked_at` | 201 `{goal, check}`; `broken` ensures one linked fix task + one action item |
+| POST | `/api/goals/:id/check-error` | `error`* (non-empty string, max 2000 chars), `checked_at` | 201 `{goal, event}`; never changes `last_checked_at`/`last_result`; escalates after 3 consecutive errors |
 | GET | `/api/tasks` | `?state=&project=&goal_id=&q=` | `{tasks, count}`; sorted priority (`high`→`medium`→`low`), `needs_by` (missing last), `created_at` |
 | POST | `/api/tasks` | `title`*, `outcome`, `acceptance`, `state` (default `scheduled`), `project`, `goal_id`, `owner_agent`, `priority` (default `medium`), `next_check_at` (defaults to now when `scheduled`), `condition`, `timeout_at`, `needs_by`, `links`, `created_by` | 201 `{task}` |
 | GET | `/api/tasks/:id` | — | `{task, action_items, history}` |
@@ -345,7 +350,7 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 | POST | `/api/action-items/:id/attachments` | multipart: `file` (JPEG/PNG/WebP, <= 5 MB), optional `alt` (<= 200 chars) | 201 `{attachment, attachments, action_item}`; 400/413/415/409 on limits or type |
 | DELETE | `/api/action-items/:id/attachments/:attId` | — | 200 `{removed:true, action_item}`; 404 if not found |
 | GET | `/api/attachments/:id` | — | Image bytes (private, same workspace key); 401 without key, 404 cross-workspace |
-| GET | `/api/heartbeat` | — | `{now, last_heartbeat, stale, stale_after_minutes, age_seconds}` |
+| GET | `/api/heartbeat` | — | `{now, last_heartbeat, stale, stale_after_minutes, age_seconds, due_tasks, due_goals}` |
 | POST | `/api/heartbeat` | `tasks_checked`, `transitions`, `items_created`, `errors`, `ran_at`, `note`, `source` | 201 `{heartbeat, stale, age_seconds}` |
 | GET | `/api/events` | `?task_id=&type=&limit=` | `{events, count}` audit log |
 | GET | `/api/export` | — | Full JSON export |

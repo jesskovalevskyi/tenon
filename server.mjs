@@ -107,6 +107,8 @@ import {
   standingBadgeHtml,
   standingStatusLineHtml,
   standingHistoryHtml,
+  standingCheckErrorHtml,
+  standingBrokenFixHtml,
   standingChecksFromGoal,
   checksFromGoalEvents,
   compareStandingGoals,
@@ -167,6 +169,7 @@ import {
   parseCheckEvidence,
   parseCheckNote,
   parseCheckCheckedAt,
+  parseCheckError,
   priorityOf,
   optionalParentId,
   nonNegativeInt,
@@ -1214,6 +1217,11 @@ const PAGE_CSS = `
   .standing-result.result-at_risk { color: #92400e; }
   .standing-result.result-broken { color: #b91c1c; font-weight: 700; }
   .standing-result.result-never { color: #6b7280; }
+  .standing-check-error { margin-top: 6px; padding: 7px 10px; border-radius: 8px; background: #fef3c7; border: 1px solid #fde68a; color: #92400e; font-size: .84rem; }
+  .standing-check-error strong { color: #78350f; }
+  .standing-broken-fix { margin-top: 6px; padding: 7px 10px; border-radius: 8px; background: #fee2e2; border: 1px solid #fecaca; color: #991b1b; font-size: .84rem; }
+  .standing-broken-fix a { color: #7f1d1d; font-weight: 700; }
+  .standing-broken-label { font-weight: 700; }
   .standing-history { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e5e7eb; }
   .standing-history-title { font-size: .88rem; margin: 0 0 6px; color: #374151; }
   .standing-check-list { list-style: none; padding: 0; margin: 0; }
@@ -1849,7 +1857,7 @@ async function loadPullForwardState(ws, ctx = {}) {
   const goals = await ws.listGoals();
   const modeGoal = goals.find((goal) => isModeGoal(goal)) || null;
   const tasks = await ws.listAllTasksOrdered();
-  const hb = await ws.heartbeatStatus();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const activeAgentCount = countActiveAgents(tasks, hb);
   const standingTask = tasks.find((task) => task && task.system_key === 'pull_forward_scan') || null;
   return normalizePullForwardState({
@@ -2969,7 +2977,7 @@ async function renderPage(ws, url, ctx = {}) {
   const resolver = makeUserResolver(ws);
   const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const dir = await resolver.dir();
-  const hb = await ws.heartbeatStatus();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const queue = await ws.queueRows({ filter: 'all' });
   const flash = await flashHtml(ws, url);
   const allGoalRows = await ws.listGoals();
@@ -3042,6 +3050,7 @@ async function renderPage(ws, url, ctx = {}) {
             : `${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · Agent: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`}</div>
           ${AUTH_ON && Number(g.counts?.tasks_unowned || 0) > 0 ? `<div class="meta goal-unowned">${esc(String(g.counts.tasks_unowned))} unowned</div>` : ''}
           ${standing ? standingStatusLineHtml(g) : ''}
+          ${standing ? standingCheckErrorHtml(g) : ''}
           ${standing ? '' : `<div class="priority-line">${priorityFormHtml({ kind: 'goal', id: g.id, priority: g.priority, returnPath: `${base}/`, ctx, label: `Priority for ${g.title}` })}</div>`}
           ${g.context_ref ? `<div class="ctx-line ctx-card-line"><span class="ctx-label">Context4</span><code class="ctx-ref">${esc(g.context_ref)}</code><span class="badge ctx-badge">Not verified</span></div>` : ''}
           ${g.status_note ? `<p class="status-note">${linkify(g.status_note)}</p>` : ''}
@@ -3445,7 +3454,7 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
   const dir = await resolver.dir();
   const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const privileged = ctx.member && ['owner', 'admin'].includes(String(ctx.member.role || '').toLowerCase());
-  const hb = await ws.heartbeatStatus();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const allQueue = await ws.queueRows({ filter: 'all' });
   let queue = allQueue;
   const pageMine = parseMineParam(url);
@@ -3733,10 +3742,11 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)), ...standingFields(goalRow) };
   const standing = isStandingGoal(goal);
+  let standingEvents = [];
   let standingHistory = '';
   if (standing) {
-    const events = await ws.listGoalEvents(goal.id, 200);
-    const checks = checksFromGoalEvents(events);
+    standingEvents = await ws.listGoalEvents(goal.id, 200);
+    const checks = checksFromGoalEvents(standingEvents);
     standingHistory = standingHistoryHtml(checks.length ? checks : standingChecksFromGoal(goal));
   }
   const editValues = opts.editValues || {
@@ -3774,7 +3784,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const counts = await ws.goalCounts(goal.id);
   const closed = await ws.goalClosedItems(goal.id);
   const inlineItems = await decorateItems(resolver, await ws.goalInlineItems(goal.id));
-  const hb = await ws.heartbeatStatus();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const flash = await flashHtml(ws, url);
   const errorBanner = opts.error ? `<div class="banner err">${esc(opts.error)}</div>` : '';
   const returnPath = `${base}/goals/${goal.id}`;
@@ -3821,6 +3831,10 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
     )).join(', ')
     : 'none';
   const unownedCount = AUTH_ON ? countTasksUnowned(allTaskRows, dir) : 0;
+  const standingErrorHtml = standing ? standingCheckErrorHtml(goal, standingEvents) : '';
+  const standingFixHtml = standing
+    ? standingBrokenFixHtml(goal, allTasks, inlineItems, { base })
+    : '';
 
   const taskById = new Map(allTasks.map((t) => [t.id, t]));
   const childrenByParent = new Map();
@@ -4140,6 +4154,8 @@ ${ANALYTICS_BODY_HTML}
       : `Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Agent: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`}</div>
     ${standing || !AUTH_ON ? '' : `<div class="goal-human-owners">Human owners${pageMine ? ' (all)' : ''}: ${esc(humanOwnersText)}${unownedCount > 0 ? ` · <span class="warn">${unownedCount} unowned ${unownedCount === 1 ? 'task' : 'tasks'}</span>` : ''}</div>`}
     ${standing ? standingStatusLineHtml(goal) : ''}
+    ${standingErrorHtml}
+    ${standingFixHtml}
     <div class="priority-line">
       <span class="priority-label">Priority</span>
       ${priorityBadge(goal.priority)}
@@ -4685,7 +4701,7 @@ function uiRedirect(res, returnPath, flash, itemId, taskId) {
 function handleHealth(ws) {
   return (async () => {
     const summary = typeof ws.readSummary === 'function' ? await ws.readSummary() : null;
-    const hb = await ws.heartbeatStatus({ summary });
+    const hb = await ws.heartbeatStatus({ summary, includeDue: false });
     const counts = await ws.healthCounts({ summary });
     return {
       ok: true,
@@ -4734,6 +4750,12 @@ async function handleListGoals(ws, url = null, ctx = {}) {
   return { goals, count: goals.length };
 }
 
+const CHECK_READ_ONLY_FIELDS = [
+  'last_checked_at', 'last_result', 'last_check_note',
+  'last_check_error', 'last_check_error_at', 'consecutive_check_errors',
+  'broken_task_id', 'broken_action_item_id',
+];
+
 async function handleCreateGoal(ws, body) {
   const title = requiredString(body, 'title', 300);
   const outcome = requiredString(body, 'outcome', 4000);
@@ -4745,16 +4767,18 @@ async function handleCreateGoal(ws, body) {
     throw new HttpError(400, `state must be one of: ${GOAL_STATES.join(', ')}`);
   }
   const ownerAgent = optionalString(body, 'owner_agent', 300);
-  if (body.last_checked_at !== undefined || body.last_result !== undefined
-      || body.last_check_note !== undefined) {
+  if (CHECK_READ_ONLY_FIELDS.some((field) => body[field] !== undefined)) {
     throw new HttpError(
       400,
-      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      'check state fields are set by the check/check-error endpoints',
       undefined,
       'check_fields_read_only',
     );
   }
   const kind = parseGoalKind(body);
+  if (kind === 'standing' && state === 'done') {
+    throw new HttpError(400, 'A standing goal cannot be done; pause or drop it', undefined, 'standing_done_forbidden');
+  }
   let targetDate;
   let condition = null;
   let cadenceDays = null;
@@ -4860,11 +4884,10 @@ async function handlePatchGoal(ws, id, body) {
       throw new HttpError(400, 'kind cannot be changed', undefined, 'kind_immutable');
     }
   }
-  if (body.last_checked_at !== undefined || body.last_result !== undefined
-      || body.last_check_note !== undefined) {
+  if (CHECK_READ_ONLY_FIELDS.some((field) => body[field] !== undefined)) {
     throw new HttpError(
       400,
-      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      'check state fields are set by the check/check-error endpoints',
       undefined,
       'check_fields_read_only',
     );
@@ -4906,7 +4929,12 @@ async function handlePatchGoal(ws, id, body) {
     }
     set.state = body.state;
   }
+  if (kind === 'standing' && body.state === 'done') {
+    throw new HttpError(400, 'A standing goal cannot be done; pause or drop it', undefined, 'standing_done_forbidden');
+  }
   if (Object.keys(set).length === 0) {
+    // Sending only the unchanged kind is a no-op per contract.
+    if (body.kind !== undefined) return { goal: await goalWithRollup(ws, row) };
     throw new HttpError(400, 'No updatable fields provided');
   }
   const now = nowIso();
@@ -4939,6 +4967,27 @@ async function handleCheckGoal(ws, id, body) {
     goalId: id, result, note, evidence, checkedAt, actor, now,
   });
   return { goal: await goalWithRollup(ws, goalRow), check: goalEventOut(checkRow) };
+}
+
+async function handleCheckGoalError(ws, id, body) {
+  const row = await ws.getGoalRow(id);
+  if (!row) throw new HttpError(404, 'Goal not found');
+  if ((row.kind || 'dated') !== 'standing') {
+    throw new HttpError(
+      400,
+      'Check errors are only supported for standing goals',
+      undefined,
+      'not_standing_goal',
+    );
+  }
+  const error = parseCheckError(body);
+  const now = nowIso();
+  const checkedAt = parseCheckCheckedAt(body, now);
+  const actor = optionalString(body, 'actor') || 'api';
+  const { goalRow, eventRow } = await ws.recordGoalCheckError({
+    goalId: id, error, checkedAt, actor, now,
+  });
+  return { goal: await goalWithRollup(ws, goalRow), event: goalEventOut(eventRow) };
 }
 
 async function handleListTasks(ws, url, ctx = {}) {
@@ -5583,7 +5632,7 @@ async function handleQueue(ws, url, ctx = {}) {
     items = items.filter((item) => (item.assignee_user_id ?? null) === assigneeRaw);
   }
   items = await decorateItems(resolver, items);
-  const hb = await ws.heartbeatStatus({ summary });
+  const hb = await ws.heartbeatStatus({ summary, includeDue: false });
   return {
     generated_at: hb.now,
     count: items.length,
@@ -5816,7 +5865,7 @@ async function handlePostHeartbeat(ws, body) {
     note: optionalString(body, 'note'),
     source: optionalString(body, 'source') || 'openclaw-cron',
   });
-  const status = await ws.heartbeatStatus();
+  const status = await ws.heartbeatStatus({ includeDue: false });
   return { heartbeat: heartbeatOut(row), stale: status.stale, age_seconds: status.age_seconds };
 }
 
@@ -9872,6 +9921,12 @@ async function dispatchApi(req, res, url, seg, method, {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
       const body = await readApiBody(req, actorOverride);
       sendJson(res, 201, await handleCheckGoal(ws, seg[2], body));
+      return;
+    }
+    if (seg.length === 4 && seg[3] === 'check-error') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 201, await handleCheckGoalError(ws, seg[2], body));
       return;
     }
   }

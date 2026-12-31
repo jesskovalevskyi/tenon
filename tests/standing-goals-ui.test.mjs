@@ -18,7 +18,7 @@ delete process.env.K_SERVICE;
 delete process.env.TENON_SURFACE;
 process.env.TENON_DEV_INSECURE = '1';
 
-const { server, db } = await import('../server.mjs');
+const { server, db, store } = await import('../server.mjs');
 if (!server.listening) await once(server, 'listening');
 const base = `http://127.0.0.1:${server.address().port}`;
 
@@ -338,4 +338,73 @@ test('dated goal detail regression: target date and progress unchanged, no stand
   assert.doesNotMatch(page.text, /<span class="badge standing-badge/);
   assert.doesNotMatch(page.text, /class="standing-line"/);
   assert.doesNotMatch(page.text, /class="standing-history"/);
+});
+
+test('post-check state updates last checked/result and re-sorts the list', async () => {
+  const olderOk = await makeStanding({ title: uniq('Older ok') });
+  await checkGoal(olderOk.id, { result: 'ok', evidence: ['ok'], checked_at: ago(5 * DAY) });
+  const newerOk = await makeStanding({ title: uniq('Newer ok') });
+  await checkGoal(newerOk.id, { result: 'ok', evidence: ['ok'], checked_at: ago(1 * DAY) });
+
+  let home = await api('GET', '/');
+  const beforeOlder = home.text.indexOf(`id="goal-${olderOk.id}"`);
+  const beforeNewer = home.text.indexOf(`id="goal-${newerOk.id}"`);
+  assert.ok(beforeOlder > 0 && beforeNewer > beforeOlder, 'same rank: stalest first');
+
+  await checkGoal(newerOk.id, { result: 'at_risk', note: 'Projected to fail', evidence: ['metric'], checked_at: ago(60 * 1000) });
+  const detail = await api('GET', `/goals/${newerOk.id}`);
+  assert.equal(detail.status, 200, detail.text);
+  assert.match(detail.text, /class="standing-result result-at_risk">At risk</);
+  assert.match(detail.text, /Checked 1m ago/);
+  assert.match(detail.text, /Projected to fail/);
+
+  home = await api('GET', '/');
+  const afterNewer = home.text.indexOf(`id="goal-${newerOk.id}"`);
+  const afterOlder = home.text.indexOf(`id="goal-${olderOk.id}"`);
+  assert.ok(afterNewer > 0 && afterNewer < afterOlder, 'at_risk sorts before ok after the check');
+  assert.match(home.text, /class="standing-result result-at_risk">At risk</);
+});
+
+test('broken standing goal shows the linked open fix task and action item', async () => {
+  const title = uniq('Broken standing');
+  const goal = await makeStanding({ title });
+  const checked = await checkGoal(goal.id, {
+    result: 'broken',
+    note: 'Deployment is behind',
+    evidence: ['release 2026-11-01'],
+    checked_at: ago(60 * 1000),
+  });
+  const fixTaskId = checked.goal.broken_task_id;
+  const fixItemId = checked.goal.broken_action_item_id;
+  assert.ok(fixTaskId, 'broken goal exposes the linked fix task id');
+  assert.ok(fixItemId, 'broken goal exposes the linked action item id');
+
+  const page = await api('GET', `/goals/${goal.id}`);
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /class="standing-result result-broken">Broken</);
+  assert.match(page.text, /data-standing-broken-fix/);
+  assert.match(page.text, /Broken — fix in progress:/);
+  assert.match(page.text, new RegExp(`href="/goals/${goal.id}#progress-task-${fixTaskId}">${title}<`));
+  assert.match(page.text, new RegExp(`action item: <a href="\\/goals\\/[^"]+#item-${fixItemId}">Standing goal broken: ${title}<\\/a>`));
+});
+
+test('check error is shown without changing last checked or the result', async () => {
+  const goal = await makeStanding({ title: uniq('Check error standing') });
+  await checkGoal(goal.id, { result: 'ok', note: 'All good', evidence: ['ok'], checked_at: ago(2 * DAY) });
+  const ws = store.forWorkspace('ws_default');
+  await ws.logGoalEvent({
+    goalId: goal.id,
+    type: 'goal_check_error',
+    actor: 'api',
+    data: { error: 'Repo unreachable', checked_at: ago(60 * 1000) },
+    at: ago(60 * 1000),
+  });
+  const page = await api('GET', `/goals/${goal.id}`);
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /data-standing-check-error/);
+  assert.match(page.text, /Check error/);
+  assert.match(page.text, /Repo unreachable/);
+  assert.match(page.text, /Last checked 2d ago is unchanged\./);
+  assert.match(page.text, /class="standing-result result-ok">OK</);
+  assert.doesNotMatch(page.text, /class="standing-result result-broken">Broken</);
 });
