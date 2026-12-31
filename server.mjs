@@ -6905,7 +6905,12 @@ async function handleFlowsDeleteForm(req, res, url, ws, id, ctx, { hosted = fals
     throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
   }
   const adapter = flowsAdapter(ws);
-  await adapter.archiveFlow(id);
+  const deleted = await adapter.archiveFlow(id);
+  if (!deleted) {
+    const base = ctx.base || '';
+    sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${id}".`, { link: `${base}/flows`, linkLabel: 'Flows' }));
+    return;
+  }
   sendRedirect(res, `${ctx.base || ''}/flows`);
 }
 
