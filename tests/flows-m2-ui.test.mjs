@@ -283,7 +283,7 @@ test('Ask agent to run creates one request task and disables the button while op
   assert.equal(task.title, `Run flow "${name}" now`);
   assert.equal(task.owner_agent, 'jess');
   assert.equal(task.created_by, `flow:${id}`);
-  assert.equal(task.project, `flow:${id}`);
+  assert.equal(task.project, 'flow:ask-run-flow');
   assert.equal(task.goal_id, 'goal_alpha');
   assert.equal(task.state, 'scheduled');
   assert.match(task.outcome, new RegExp(`PUT /api/flows/${id}/executions/`));
@@ -357,13 +357,16 @@ test('Stop run creates a stop request task and shows the stop state until the ag
   assert.equal(task.title, `Stop flow "${name}" run ${executionId}`);
   assert.equal(task.owner_agent, 'jess');
   assert.equal(task.created_by, `flow:${id}`);
+  assert.equal(task.project, 'flow:stop-run-flow');
+  const afterStop = await ws.listFlowExecutions(id, { limit: 1 });
+  assert.ok(afterStop.rows[0].cancel_requested_at, 'stop sets cancel_requested_at on the running execution');
 
   const again = await req('POST', `/flows/${id}/requests`, {
     headers: { origin: base },
     json: { kind: 'stop', execution_id: executionId },
   });
   assert.equal(again.status, 409, again.text);
-  assert.equal(again.json.code, 'stop_requested');
+  assert.equal(again.json.code, 'request_open');
 
   page = await req('GET', `/flows/${id}`);
   assert.match(page.text, /data-stop-run disabled/);

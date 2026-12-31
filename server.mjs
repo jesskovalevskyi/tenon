@@ -7025,6 +7025,8 @@ async function handleFlowsRequestJson(req, res, ws, id, ctx, { hosted = false, c
       flowUrl: `${ctx.base || ''}/flows/${encodeURIComponent(id)}`,
       executionId: body?.execution_id || null,
       now: new Date().toISOString(),
+      baseUrl: SITE_URL,
+      workspaceSlug: ctx.workspace?.slug || ctx.workspaceSlug || null,
     });
     const updated = await adapter.getFlow(id);
     sendJson(res, 201, {
@@ -8988,7 +8990,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'flows') {
-      const ctx = { base: '' };
+      const ctx = { base: '', workspaceSlug: workspace?.slug || null };
       if (seg.length === 1) {
         if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
         const html = await renderFlowsListPage(ws, url, ctx);
