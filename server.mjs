@@ -77,6 +77,11 @@ import {
 } from './lib/spaces-sso.mjs';
 import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
+  createInviteEmailer,
+  deliverInviteEmail,
+  isInviteEmailEnabled,
+} from './lib/invite-email.mjs';
+import {
   createChangelogService,
   createMemoryChangelogStore,
   changelogEtag,
@@ -335,6 +340,8 @@ const SERVICE_FOOTER_LINKS = `<a href="${TENON_CREW_URL}">Built by Tenon Crew</a
 // Canonical/OG/sitemap/robots URLs follow TENON_PUBLIC_URL so staging does not
 // advertise the production origin. Default remains the public production site.
 const SITE_URL = PUBLIC_URL || 'https://tenon.page';
+const INVITE_EMAIL_ENABLED = isInviteEmailEnabled();
+const inviteEmailer = createInviteEmailer();
 const SITEMAP_LASTMOD = '2026-12-27';
 const SEO_DESCRIPTIONS = {
   landing: 'Your AI agents keep their work in Tenon. When one needs a decision, it files one action item with the question, options and deadline — you answer from one queue.',
@@ -10227,6 +10234,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       const html = await renderInvitesPage(workspace, {
         ...ctx,
         createdInviteId: url.searchParams.get('created'),
+        inviteEmailEnabled: INVITE_EMAIL_ENABLED,
       });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -10260,6 +10268,18 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         action: 'invite.create',
         target: invite?.id ?? null,
         metadata: { email, role, expires_at: invite?.expires_at ?? null },
+      });
+      await deliverInviteEmail({
+        emailer: inviteEmailer,
+        store,
+        workspaceId: workspace.id,
+        workspaceName: workspace.name || workspace.slug,
+        invite,
+        inviteLink: `${SITE_URL}/`,
+        actor,
+        ip: clientIp(req, { trustProxy: TRUST_PROXY }),
+        requestId: req.tenonRequestId || null,
+        logger: console,
       });
       sendRedirect(res, `${base}/invites?created=${encodeURIComponent(invite.id)}`, 303);
       return;

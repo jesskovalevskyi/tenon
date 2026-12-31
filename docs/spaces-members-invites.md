@@ -115,10 +115,44 @@ verify redirects/claim → remove the legacy tenon member/invite code in M0.6. R
 set the flag back to `off` (no data migration; Spaces and tenon read the same shared
 docs).
 
+## Invite emails (Resend)
+
+`invite.create` sends the invitee a sign-in link through the Resend HTTP API
+(`lib/invite-email.mjs`, no new npm dependencies). Wired on all three create paths:
+Spaces JSON `POST /api/workspaces/:id/invites`, Spaces HTML
+`POST /w/:slug/members/invites`, and legacy tenon `POST /w/:slug/invites`.
+
+- `RESEND_API_KEY` — Resend API key. Read at call time; when unset the send is skipped
+  (`[invite-email] skipped: RESEND_API_KEY not set`), no fetch is attempted and invite
+  creation is unchanged. The copy-link fallback stays on every page.
+- `RESEND_FROM` — optional From header; default `Tenon <invites@tenon.page>`. Only enable
+  sending after the `tenon.page` domain is verified in Resend.
+- `RESEND_WEBHOOK_SECRET` — Svix signing secret (`whsec_...`) for
+  `POST /api/webhooks/resend`. Unset => 503 (unverified events are never accepted).
+- Timeout: 5 s per send (`AbortSignal.timeout`). A send failure never fails the invite.
+- Logs: structured `[invite-email] sent/failed/skipped` lines (no API key, no provider
+  response body, no recipient email). Audit rows: `invite.email_sent` (outcome `ok`,
+  metadata `provider=resend, provider_id, invite_id`) and `invite.email_failed` (outcome
+  `error`, metadata `provider=resend, status, code, error, invite_id`).
+- Bounce webhook: verify `svix-id` / `svix-timestamp` / `svix-signature` against
+  HMAC-SHA256 of `${id}.${timestamp}.${rawBody}` with the base64-decoded secret; >5 min
+  skew rejected. `email.bounced` / `email.failed` log `[invite-email] bounce/failed ...`
+  and append `invite.email_bounced` / `invite.email_failed` when the event tags carry a
+  resolvable `workspace_id` (no recipient email in metadata). Return 200 for verified
+  events. Webhook URL to register in Resend: `https://spaces.tenon.page/api/webhooks/resend`.
+- Server flag for UI copy: `inviteEmailEnabled` (boolean from `RESEND_API_KEY` presence)
+  is exported by `spaces/server.mjs` and passed to `renderMembersPage`; legacy
+  `renderInvitesPage` receives it on its `ctx`. `spaces/ui.mjs` and the legacy invites
+  page copy are unchanged here (Kit owns that stacked branch).
+
 ## Ops prerequisites (for Quinn/Otto)
 
-- No new Spaces env vars; uses `SPACES_SSO_KEY` (already shared with tenon.page) and the
-  existing store.
+- Invite emails: set `RESEND_API_KEY` (Secret Manager) and, once `tenon.page` is verified
+  in Resend, optionally `RESEND_FROM`; set `RESEND_WEBHOOK_SECRET` and register the
+  webhook URL `https://spaces.tenon.page/api/webhooks/resend` for `email.bounced` and
+  `email.failed`. Without `RESEND_API_KEY` sending is a no-op.
+- No new Spaces env vars for members/invites otherwise; uses `SPACES_SSO_KEY` (already
+  shared with tenon.page) and the existing store.
 - tenon.page: add `TENON_SPACES_MEMBERS=on` at cutover (`SPACES_PUBLIC_URL` and
   `SPACES_SSO_KEY` already exist from M0.1).
 - Firestore: the collection-group index on `invites(email, status)` already exists in

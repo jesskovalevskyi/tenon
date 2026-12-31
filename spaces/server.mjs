@@ -105,6 +105,12 @@ import {
   analyticsCspAdditions,
   CONSENT_JS,
 } from '../lib/analytics.mjs';
+import {
+  createInviteEmailer,
+  deliverInviteEmail,
+  isInviteEmailEnabled,
+  verifyResendWebhookSignature,
+} from '../lib/invite-email.mjs';
 
 const PORT = Number(process.env.PORT || 18820);
 const HOST = process.env.HOST || '0.0.0.0';
@@ -135,6 +141,8 @@ const ALLOWED_EMAILS = process.env.SPACES_ALLOWED_EMAILS
   : null;
 const TRUST_PROXY = STORE_KIND === 'firestore';
 const ANALYTICS = buildAnalytics(process.env, { privacyUrl: 'https://tenon.page/privacy' });
+const INVITE_EMAIL_ENABLED = isInviteEmailEnabled();
+const inviteEmailer = createInviteEmailer();
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_TOUCH_MS = 60 * 60 * 1000;
@@ -240,6 +248,27 @@ function readRawBody(req) {
     });
     req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
     req.on('error', reject);
+  });
+}
+
+function readRawBodyWithLimit(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let done = false;
+    req.on('data', (chunk) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        done = true;
+        reject(new HttpError(413, 'Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => { if (!done) resolve(Buffer.concat(chunks)); });
+    req.on('error', (err) => { if (!done) reject(err); });
   });
 }
 
@@ -873,6 +902,74 @@ async function handleLogout(req, res) {
   await store.revokeSession(auth.idHash, { now: nowIso() });
   res.setHeader('Set-Cookie', clearSessionCookieHeader());
   sendRedirect(res, '/login', 303);
+}
+
+// Resend bounce/failure webhook. Verified with the Svix signature over the raw
+// body; unverified requests are rejected (503 when the secret is unset).
+async function handleResendWebhook(req, res, method) {
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const secret = process.env.RESEND_WEBHOOK_SECRET;
+  if (!secret || !String(secret).trim()) {
+    throw new HttpError(503, 'Webhook secret not configured', undefined, 'webhook_unconfigured');
+  }
+  const raw = await readRawBodyWithLimit(req, 256 * 1024);
+  const verdict = verifyResendWebhookSignature({
+    secret,
+    id: req.headers['svix-id'],
+    timestamp: req.headers['svix-timestamp'],
+    signature: req.headers['svix-signature'],
+    rawBody: raw,
+  });
+  if (!verdict.ok) {
+    const status = verdict.reason === 'timestamp_out_of_range' ? 400 : 401;
+    throw new HttpError(status, 'Invalid webhook signature', { reason: verdict.reason }, 'invalid_signature');
+  }
+  let event;
+  try {
+    event = JSON.parse(raw.toString('utf8'));
+  } catch {
+    throw new HttpError(400, 'Invalid JSON body');
+  }
+  const type = event && typeof event.type === 'string' ? event.type : '';
+  const data = event && event.data && typeof event.data === 'object' ? event.data : {};
+  if (type === 'email.bounced' || type === 'email.failed') {
+    const providerId = typeof data.email_id === 'string'
+      ? data.email_id
+      : (typeof data.id === 'string' ? data.id : null);
+    const tags = Array.isArray(data.tags) ? data.tags : [];
+    const tagValue = (name) => {
+      const hit = tags.find((t) => t && t.name === name && typeof t.value === 'string');
+      return hit ? hit.value : null;
+    };
+    const workspaceId = tagValue('workspace_id') || (typeof data.workspace_id === 'string' ? data.workspace_id : null);
+    const inviteId = tagValue('invite_id') || (typeof data.invite_id === 'string' ? data.invite_id : null);
+    console.warn(`[invite-email] bounce/failed: event=${type} provider_id=${providerId || 'unknown'}`);
+    if (workspaceId) {
+      try {
+        const workspace = await store.resolveWorkspace(workspaceId);
+        if (workspace) {
+          await store.appendAuditEvent({
+            id: newId('aud'),
+            workspaceId: workspace.id,
+            actor: null,
+            action: type === 'email.bounced' ? 'invite.email_bounced' : 'invite.email_failed',
+            target: inviteId,
+            outcome: 'error',
+            metadata: {
+              provider: 'resend',
+              provider_id: providerId,
+              event: type,
+              invite_id: inviteId,
+            },
+            now: nowIso(),
+          });
+        }
+      } catch (err) {
+        console.warn(`[invite-email] bounce audit failed: ${(err && err.message) || err}`);
+      }
+    }
+  }
+  sendJson(res, 200, { received: true });
 }
 
 // Service-to-service invite claim used by tenon.page's login callback. The caller
@@ -2049,6 +2146,19 @@ async function handleApi(req, res, url, seg, method) {
         requestId: meta.requestId,
         auditId: newId('aud'),
       });
+      await deliverInviteEmail({
+        emailer: inviteEmailer,
+        store,
+        workspaceId: workspace.id,
+        workspaceName: workspace.name || workspace.slug,
+        invite: result.invite,
+        inviteLink: `${PUBLIC_URL}/login?redirect_to=${encodeURIComponent(`/w/${workspace.slug}/members`)}`,
+        actor,
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+        logger: console,
+      });
       sendJson(res, 201, { invite: inviteOut(result.invite) });
       return;
     }
@@ -2980,6 +3090,7 @@ async function renderMembersHtml({
     members: data.members,
     invites: data.invites,
     inviteLink,
+    inviteEmailEnabled: INVITE_EMAIL_ENABLED,
     values,
     error,
     errorCode,
@@ -3346,7 +3457,7 @@ async function handleMembers(req, res, url, seg, auth) {
         res.setHeader('retry-after', String(inviteLimit.retryAfter));
         throw new HttpError(429, 'Too many invites created', { retry_after: inviteLimit.retryAfter }, 'rate_limited');
       }
-      await store.createInvite({
+      const created = await store.createInvite({
         workspaceId: workspace.id,
         id: newId('inv'),
         email: norm.email,
@@ -3357,6 +3468,19 @@ async function handleMembers(req, res, url, seg, auth) {
         ip: meta.ip,
         requestId: meta.requestId,
         auditId: newId('aud'),
+      });
+      await deliverInviteEmail({
+        emailer: inviteEmailer,
+        store,
+        workspaceId: workspace.id,
+        workspaceName: workspace.name || slug,
+        invite: created.invite,
+        inviteLink: `${PUBLIC_URL}/login?redirect_to=${encodeURIComponent(`/w/${slug}/members`)}`,
+        actor,
+        ip: meta.ip,
+        requestId: meta.requestId,
+        auditId: newId('aud'),
+        logger: console,
       });
       sendRedirect(res, `/w/${encodeURIComponent(slug)}/members?flash=invite_created`, 303);
       return;
@@ -3675,6 +3799,10 @@ const server = http.createServer(async (req, res) => {
       await handleInviteClaims(req, res);
       return;
     }
+    if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'webhooks' && seg[2] === 'resend') {
+      await handleResendWebhook(req, res, method);
+      return;
+    }
     if (seg.length === 4 && seg[0] === 'api' && seg[1] === 'service'
         && seg[2] === 'public-crew' && seg[3] === 'import') {
       await handleServicePublicCrewImport(req, res);
@@ -3771,7 +3899,7 @@ server.listen(PORT, HOST, () => {
   );
 });
 
-export { server, store };
+export { server, store, INVITE_EMAIL_ENABLED as inviteEmailEnabled };
 
 function shutdown(signal) {
   console.log(`[spaces-service] ${signal} received, shutting down`);
