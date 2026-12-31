@@ -218,8 +218,8 @@ test('local decisions: nav tab, active state, queue item fields, controls and an
   const navStart = page.text.indexOf('<nav class="site-tabs"');
   const nav = page.text.slice(navStart, page.text.indexOf('</nav>', navStart));
   const hrefs = [...nav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(hrefs.slice(0, 4), ['/', '/decisions', '/work-log', '/next-work']);
-  assert.match(nav, /<a href="\/decisions" aria-current="page">Decisions<\/a>/);
+  assert.deepEqual(hrefs.slice(0, 4), ['/decisions', '/', '/work-log', '/next-work']);
+  assert.match(nav, /<a href="\/decisions" aria-current="page">Inbox<\/a>/);
 
   assert.match(page.text, /id="item-act_decisions_overdue"/);
   assert.match(page.text, /Pick the release date/);

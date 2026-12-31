@@ -93,7 +93,7 @@ test('flows page has its own Flows + Runs nav and tasks nav has no Flows tab', a
   const taskNavStart = tasks.text.indexOf('<nav class="site-tabs"');
   const taskNav = tasks.text.slice(taskNavStart, tasks.text.indexOf('</nav>', taskNavStart));
   assert.doesNotMatch(taskNav, /href="\/flows"/, 'no Flows tab in the tasks workspace nav');
-  assert.deepEqual([...taskNav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]).slice(0, 4), ['/', '/decisions', '/work-log', '/next-work']);
+  assert.deepEqual([...taskNav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]).slice(0, 4), ['/decisions', '/', '/work-log', '/next-work']);
 });
 
 test('flows list empty, loading and error states', async () => {

@@ -1366,8 +1366,9 @@ const PAGE_CSS = `
   .agent-chip.agent-unassigned { background: #f3f4f6; color: #6b7280; }
   .inline-form.owner-form, .inline-form.assignee-form { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 0; }
   .owner-input { min-height: 32px; padding: 4px 6px; font-size: .8rem; width: 170px; max-width: 100%; }
-  .mine-toggle { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; padding: 5px 9px; border-radius: 8px; border: 1px solid #d1d5db; background: #fff; color: #0f172a; font-size: .82rem; font-weight: 600; text-decoration: none; }
-  .mine-toggle[aria-pressed="true"] { background: #0f172a; color: #fff; border-color: #0f172a; }
+  .mine-chip { text-decoration: none; border: 1px solid #d1d5db; background: #fff; color: #374151; }
+  .mine-chip.active, .mine-chip[aria-pressed="true"] { background: #0f172a; border-color: #0f172a; color: #fff; }
+  .goal-chip[aria-pressed="true"] { background: #1d4ed8; border-color: #1d4ed8; color: #fff; font-weight: 600; }
   .nav-badge { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 999px; background: #f5a524; color: #0f172a; font-size: .68rem; font-weight: 800; }
   .goal-unowned { color: #92400e; font-weight: 600; }
   .goal-human-owners { margin-top: 4px; font-size: .84rem; color: #374151; }
@@ -2218,6 +2219,20 @@ function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false, extra = 
 </header>`;
 }
 
+// "Only mine" is a filter on the list it filters, not a nav control: rendered in
+// the page body next to each list's chips (goal chips on Work log / Next work,
+// the queue chips on Decisions). Same link + localStorage + aria-pressed as before.
+function mineToggleHtml(ctx, { chipClass = 'goal-chip' } = {}) {
+  if (!AUTH_ON) return '';
+  const mine = Boolean(ctx?.mine);
+  const base = ctx?.base || '';
+  const href = ctx.mineHref || `${base}/${mine ? '' : '?mine=1'}`;
+  const cls = chipClass === 'goal-chip'
+    ? `goal-chip${mine ? ' active' : ''}`
+    : `${chipClass}${mine ? ' active' : ''}`;
+  return `<a class="${cls}" data-mine-toggle data-mine-workspace="${esc(ctx.workspace?.slug || '')}" href="${esc(href)}" aria-pressed="${mine ? 'true' : 'false'}"><span aria-hidden="true">👤</span> Only mine</a>`;
+}
+
 function hostedNavHtml(ctx, active = '') {
   const base = ctx?.base || '';
   const mine = Boolean(ctx?.mine);
@@ -2233,6 +2248,18 @@ function hostedNavHtml(ctx, active = '') {
       href: ctx.isOwner ? `${base}/settings` : `${base}/settings/keys`,
       label: 'Settings',
     });
+  }
+  // Inbox (the decisions surface) leads the workspace nav; the route stays /decisions.
+  // Done as a reorder so the tab list itself stays the single ordered literal.
+  {
+    const idx = tabs.findIndex((t) => t.id === 'decisions');
+    if (idx > 0) {
+      const [inbox] = tabs.splice(idx, 1);
+      inbox.label = 'Inbox';
+      tabs.unshift(inbox);
+    } else if (idx === 0) {
+      tabs[0].label = 'Inbox';
+    }
   }
   if (mine) {
     for (const tab of tabs) {
@@ -2253,9 +2280,6 @@ function hostedNavHtml(ctx, active = '') {
       <a href="${base}/invites">Invites</a>`
     : '';
   const who = ctx.user ? esc(ctx.user.email || '') : '';
-  const mineToggle = AUTH_ON
-    ? `<a class="mine-toggle" data-mine-toggle data-mine-workspace="${esc(ctx.workspace?.slug || '')}" href="${esc(ctx.mineHref || (mine ? `${base}/` : `${base}/?mine=1`))}" aria-pressed="${mine ? 'true' : 'false'}"><span aria-hidden="true">👤</span> Only mine</a>`
-    : '';
   const menu = `${ownerLinks}
     <a href="${base}/settings/keys">API keys</a>
     <a href="${base}/export">Export data</a>
@@ -2267,7 +2291,7 @@ function hostedNavHtml(ctx, active = '') {
       ${hiddenCsrf(ctx)}
       <button type="submit" class="menu-button">Sign out</button>
     </form>`;
-  return siteHeaderHtml({ tabs, active, menu, hosted: true, extra: mineToggle, currentProduct: ctx?.product === 'flows' ? 'flows' : 'tasks' });
+  return siteHeaderHtml({ tabs, active, menu, hosted: true, currentProduct: ctx?.product === 'flows' ? 'flows' : 'tasks' });
 }
 
 function flowsProductNavHtml(ctx, active = 'flows') {
@@ -3250,6 +3274,7 @@ ${ANALYTICS_BODY_HTML}
     <a class="btn primary" href="${base}/goals/new">New goal</a>
   </div>
   <div class="sub">What your agents are working on. They create the goals; you answer the queue.</div>
+  ${AUTH_ON ? `<div class="goal-filter" aria-label="Filters">${mineToggleHtml(ctx)}</div>` : ''}
   ${banner}
   ${flash}
   ${briefLine}
@@ -3343,13 +3368,13 @@ function fmtDayLabel(day) {
   return `${MONTHS_SHORT[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
 }
 
-function goalFilterHtml(goals, activeGoalId, pagePath) {
+function goalFilterHtml(goals, activeGoalId, pagePath, ctx = {}) {
   const all = `<a class="goal-chip${activeGoalId ? '' : ' active'}" href="${esc(pagePath)}">All goals</a>`;
   const chips = goals.filter((g) => !isModeGoal(g)).map((g) => {
     const href = `${pagePath}?goal=${encodeURIComponent(g.id)}`;
     return `<a class="goal-chip${activeGoalId === g.id ? ' active' : ''}" href="${esc(href)}">${esc(g.title)}</a>`;
   }).join('');
-  return `<div class="goal-filter" aria-label="Filter by goal">${all}${chips}</div>`;
+  return `<div class="goal-filter" aria-label="Filters">${all}${chips}${mineToggleHtml(ctx)}</div>`;
 }
 
 function workLogTaskHref(base, row) {
@@ -3498,7 +3523,7 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
     heading: 'Work log',
     sub: 'Completed tasks, most recent first · grouped by UTC day',
     flash,
-    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath, ctx)}${rowsHtml}`,
   });
 }
 
@@ -3593,7 +3618,7 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
     heading: 'Next work',
     sub: 'Scheduled and waiting tasks, soonest next check first',
     flash,
-    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath, ctx)}${rowsHtml}`,
   });
 }
 
@@ -4583,6 +4608,7 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
   const unassignedChip = privileged
     ? `<a class="chip owner-chip owner-unassigned" href="${esc(base)}/decisions?assignee_user_id=unassigned">Unassigned (${unassignedCount})</a>`
     : '';
+  const mineChip = mineToggleHtml(ctx, { chipClass: 'chip mine-chip' });
   return renderWorkspaceListPage({
     title: 'Decisions',
     ctx,
@@ -4590,7 +4616,7 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
     heading: 'Decisions',
     sub: 'Everything waiting on you · answer, defer, or drop · refreshed every 60s',
     flash,
-    bodyHtml: `${membersDatalistHtml(members)}${banner}<h2>Open queue <span class="count">${decorated.length}</span> ${unassignedChip}</h2>${itemsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${banner}<h2>Open queue <span class="count">${decorated.length}</span> ${mineChip} ${unassignedChip}</h2>${itemsHtml}`,
   });
 }
 
@@ -5308,6 +5334,7 @@ ${ANALYTICS_BODY_HTML}
   <h1>${esc(goal.title)}</h1>
   ${externalGoalLineHtml}
   <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span> · ${priorityBadge(goal.priority)}</div>
+  ${AUTH_ON ? `<div class="goal-filter" aria-label="Filters">${mineToggleHtml(ctx)}</div>` : ''}
   ${goal.is_misc ? '<div class="misc-note">One-off asks not tied to a goal.</div>' : ''}
   ${flash}
   ${errorBanner}
