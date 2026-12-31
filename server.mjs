@@ -319,6 +319,8 @@ const TENON_URL = 'https://tenon.page';
 const CONTEXT4_URL = 'https://context4.tenon.page';
 const CREW_URL = 'https://crew.tenon.page';
 const SPACES_URL = (process.env.SPACES_PUBLIC_URL || 'https://spaces.tenon.page').replace(/\/+$/, '');
+const FLOWS_HOST = 'flows.tenon.page';
+const FLOWS_URL = `https://${FLOWS_HOST}`;
 const SPACES_SSO_KEY = process.env.SPACES_SSO_KEY || null;
 // Cutover flag for the members/invites pages (Spaces M0.3). Off keeps tenon.page's
 // legacy pages and writes; on redirects GET/HEAD to Spaces and freezes the tenon
@@ -1364,8 +1366,9 @@ const PAGE_CSS = `
   .agent-chip.agent-unassigned { background: #f3f4f6; color: #6b7280; }
   .inline-form.owner-form, .inline-form.assignee-form { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 0; }
   .owner-input { min-height: 32px; padding: 4px 6px; font-size: .8rem; width: 170px; max-width: 100%; }
-  .mine-toggle { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; padding: 5px 9px; border-radius: 8px; border: 1px solid #d1d5db; background: #fff; color: #0f172a; font-size: .82rem; font-weight: 600; text-decoration: none; }
-  .mine-toggle[aria-pressed="true"] { background: #0f172a; color: #fff; border-color: #0f172a; }
+  .mine-chip { text-decoration: none; border: 1px solid #d1d5db; background: #fff; color: #374151; }
+  .mine-chip.active, .mine-chip[aria-pressed="true"] { background: #0f172a; border-color: #0f172a; color: #fff; }
+  .goal-chip[aria-pressed="true"] { background: #1d4ed8; border-color: #1d4ed8; color: #fff; font-weight: 600; }
   .nav-badge { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 999px; background: #f5a524; color: #0f172a; font-size: .68rem; font-weight: 800; }
   .goal-unowned { color: #92400e; font-weight: 600; }
   .goal-human-owners { margin-top: 4px; font-size: .84rem; color: #374151; }
@@ -2170,19 +2173,24 @@ async function handlePullForwardToggleForm(res, { ws, workspace, ctx, action, fo
   sendRedirect(res, `${ctx.base || ''}/settings?flash=${flash}`, 303);
 }
 
-function productSwitcherHtml(hosted = false) {
+function productSwitcherHtml(hosted = false, current = 'tasks') {
   if (!hosted) return '';
+  const link = (id, href, label) => (
+    `<a href="${esc(href)}"${id === current ? ' aria-current="page"' : ''}>${esc(label)}</a>`
+  );
   return `<details class="product-menu">
     <summary class="product-toggle">Products</summary>
     <div class="product-panel">
-      <a href="https://${TASKS_HOST}" aria-current="page">Tasks</a>
-      <a href="${CONTEXT4_URL}">Context4</a>
-      <a href="${CREW_URL}">Tenon Crew</a>
+      ${link('tasks', `https://${TASKS_HOST}`, 'Tasks')}
+      ${link('crew', CREW_URL, 'Crew')}
+      ${link('spaces', SPACES_URL, 'Spaces')}
+      ${link('context', CONTEXT4_URL, 'Context')}
+      ${link('flows', FLOWS_URL, 'Flows')}
     </div>
   </details>`;
 }
 
-function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false, extra = '' }) {
+function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false, extra = '', currentProduct = 'tasks' }) {
   const tabHtml = tabs.map((tab) => (
     `<a href="${esc(tab.href)}"${tab.id === active ? ' aria-current="page"' : ''}>${esc(tab.label)}${tab.badge ? `<span class="nav-badge">${esc(String(tab.badge))}</span>` : ''}</a>`
   )).join('\n    ');
@@ -2194,7 +2202,7 @@ function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false, extra = 
     </div>
   </details>`
     : '';
-  const productsHtml = productSwitcherHtml(hosted);
+  const productsHtml = productSwitcherHtml(hosted, currentProduct);
   const actionsHtml = productsHtml || menuHtml
     ? `<div class="header-actions">
     ${productsHtml}
@@ -2211,6 +2219,20 @@ function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false, extra = 
 </header>`;
 }
 
+// "Only mine" is a filter on the list it filters, not a nav control: rendered in
+// the page body next to each list's chips (goal chips on Work log / Next work,
+// the queue chips on Decisions). Same link + localStorage + aria-pressed as before.
+function mineToggleHtml(ctx, { chipClass = 'goal-chip' } = {}) {
+  if (!AUTH_ON) return '';
+  const mine = Boolean(ctx?.mine);
+  const base = ctx?.base || '';
+  const href = ctx.mineHref || `${base}/${mine ? '' : '?mine=1'}`;
+  const cls = chipClass === 'goal-chip'
+    ? `goal-chip${mine ? ' active' : ''}`
+    : `${chipClass}${mine ? ' active' : ''}`;
+  return `<a class="${cls}" data-mine-toggle data-mine-workspace="${esc(ctx.workspace?.slug || '')}" href="${esc(href)}" aria-pressed="${mine ? 'true' : 'false'}"><span aria-hidden="true">👤</span> Only mine</a>`;
+}
+
 function hostedNavHtml(ctx, active = '') {
   const base = ctx?.base || '';
   const mine = Boolean(ctx?.mine);
@@ -2219,7 +2241,6 @@ function hostedNavHtml(ctx, active = '') {
     { id: 'decisions', href: `${base}/decisions`, label: 'Decisions' },
     { id: 'work-log', href: `${base}/work-log`, label: 'Work log' },
     { id: 'next-work', href: `${base}/next-work`, label: 'Next work' },
-    { id: 'flows', href: `${base}/flows`, label: 'Flows' },
   ];
   if (ctx?.hosted) {
     tabs.push({
@@ -2227,6 +2248,18 @@ function hostedNavHtml(ctx, active = '') {
       href: ctx.isOwner ? `${base}/settings` : `${base}/settings/keys`,
       label: 'Settings',
     });
+  }
+  // Inbox (the decisions surface) leads the workspace nav; the route stays /decisions.
+  // Done as a reorder so the tab list itself stays the single ordered literal.
+  {
+    const idx = tabs.findIndex((t) => t.id === 'decisions');
+    if (idx > 0) {
+      const [inbox] = tabs.splice(idx, 1);
+      inbox.label = 'Inbox';
+      tabs.unshift(inbox);
+    } else if (idx === 0) {
+      tabs[0].label = 'Inbox';
+    }
   }
   if (mine) {
     for (const tab of tabs) {
@@ -2247,9 +2280,6 @@ function hostedNavHtml(ctx, active = '') {
       <a href="${base}/invites">Invites</a>`
     : '';
   const who = ctx.user ? esc(ctx.user.email || '') : '';
-  const mineToggle = AUTH_ON
-    ? `<a class="mine-toggle" data-mine-toggle data-mine-workspace="${esc(ctx.workspace?.slug || '')}" href="${esc(ctx.mineHref || (mine ? `${base}/` : `${base}/?mine=1`))}" aria-pressed="${mine ? 'true' : 'false'}"><span aria-hidden="true">👤</span> Only mine</a>`
-    : '';
   const menu = `${ownerLinks}
     <a href="${base}/settings/keys">API keys</a>
     <a href="${base}/export">Export data</a>
@@ -2261,7 +2291,26 @@ function hostedNavHtml(ctx, active = '') {
       ${hiddenCsrf(ctx)}
       <button type="submit" class="menu-button">Sign out</button>
     </form>`;
-  return siteHeaderHtml({ tabs, active, menu, hosted: true, extra: mineToggle });
+  return siteHeaderHtml({ tabs, active, menu, hosted: true, currentProduct: ctx?.product === 'flows' ? 'flows' : 'tasks' });
+}
+
+function flowsProductNavHtml(ctx, active = 'flows') {
+  const base = ctx?.base || '';
+  const tabs = [
+    { id: 'flows', href: `${base}/flows`, label: 'Flows' },
+    { id: 'runs', href: `${base}/flows/runs`, label: 'Runs' },
+  ];
+  if (!ctx?.hosted) return siteHeaderHtml({ tabs, active });
+  const who = ctx.user ? esc(ctx.user.email || '') : '';
+  const menu = `<a href="${base}/settings/keys">API keys</a>
+    <a href="/agents.md">Agent docs</a>
+    <span class="menu-workspace">${esc(ctx.workspace?.name || 'Workspace')}</span>
+    <span class="menu-user">${who}</span>
+    <form method="post" action="/logout" class="menu-form">
+      ${hiddenCsrf(ctx)}
+      <button type="submit" class="menu-button">Sign out</button>
+    </form>`;
+  return siteHeaderHtml({ tabs, active, menu, hosted: true, currentProduct: 'flows' });
 }
 
 function actionControls(item, returnPath, ctx = {}) {
@@ -3225,6 +3274,7 @@ ${ANALYTICS_BODY_HTML}
     <a class="btn primary" href="${base}/goals/new">New goal</a>
   </div>
   <div class="sub">What your agents are working on. They create the goals; you answer the queue.</div>
+  ${AUTH_ON ? `<div class="goal-filter" aria-label="Filters">${mineToggleHtml(ctx)}</div>` : ''}
   ${banner}
   ${flash}
   ${briefLine}
@@ -3318,13 +3368,13 @@ function fmtDayLabel(day) {
   return `${MONTHS_SHORT[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()}`;
 }
 
-function goalFilterHtml(goals, activeGoalId, pagePath) {
+function goalFilterHtml(goals, activeGoalId, pagePath, ctx = {}) {
   const all = `<a class="goal-chip${activeGoalId ? '' : ' active'}" href="${esc(pagePath)}">All goals</a>`;
   const chips = goals.filter((g) => !isModeGoal(g)).map((g) => {
     const href = `${pagePath}?goal=${encodeURIComponent(g.id)}`;
     return `<a class="goal-chip${activeGoalId === g.id ? ' active' : ''}" href="${esc(href)}">${esc(g.title)}</a>`;
   }).join('');
-  return `<div class="goal-filter" aria-label="Filter by goal">${all}${chips}</div>`;
+  return `<div class="goal-filter" aria-label="Filters">${all}${chips}${mineToggleHtml(ctx)}</div>`;
 }
 
 function workLogTaskHref(base, row) {
@@ -3473,7 +3523,7 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
     heading: 'Work log',
     sub: 'Completed tasks, most recent first · grouped by UTC day',
     flash,
-    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath, ctx)}${rowsHtml}`,
   });
 }
 
@@ -3568,7 +3618,7 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
     heading: 'Next work',
     sub: 'Scheduled and waiting tasks, soonest next check first',
     flash,
-    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath, ctx)}${rowsHtml}`,
   });
 }
 
@@ -4558,6 +4608,7 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
   const unassignedChip = privileged
     ? `<a class="chip owner-chip owner-unassigned" href="${esc(base)}/decisions?assignee_user_id=unassigned">Unassigned (${unassignedCount})</a>`
     : '';
+  const mineChip = mineToggleHtml(ctx, { chipClass: 'chip mine-chip' });
   return renderWorkspaceListPage({
     title: 'Decisions',
     ctx,
@@ -4565,7 +4616,7 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
     heading: 'Decisions',
     sub: 'Everything waiting on you · answer, defer, or drop · refreshed every 60s',
     flash,
-    bodyHtml: `${membersDatalistHtml(members)}${banner}<h2>Open queue <span class="count">${decorated.length}</span> ${unassignedChip}</h2>${itemsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${banner}<h2>Open queue <span class="count">${decorated.length}</span> ${mineChip} ${unassignedChip}</h2>${itemsHtml}`,
   });
 }
 
@@ -5283,6 +5334,7 @@ ${ANALYTICS_BODY_HTML}
   <h1>${esc(goal.title)}</h1>
   ${externalGoalLineHtml}
   <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span> · ${priorityBadge(goal.priority)}</div>
+  ${AUTH_ON ? `<div class="goal-filter" aria-label="Filters">${mineToggleHtml(ctx)}</div>` : ''}
   ${goal.is_misc ? '<div class="misc-note">One-off asks not tied to a goal.</div>' : ''}
   ${flash}
   ${errorBanner}
@@ -8019,7 +8071,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main class="flows-main${wide ? ' wide' : ''}">
-  ${hostedNavHtml(ctx, active)}
+  ${ctx?.product === 'flows' ? flowsProductNavHtml(ctx, active) : hostedNavHtml(ctx, active)}
   ${bodyHtml}
   <footer>
     <a href="/privacy">Privacy</a>
@@ -8158,7 +8210,7 @@ async function renderFlowRunsPage(ws, id, url, ctx = {}) {
     }
   }
   const body = renderFlowRunsBody({ ctx, flow, executions, nextCursor, loading, error });
-  return flowsShell(`${flow.name || 'Flow'} — Runs`, body, ctx, { wide: true });
+  return flowsShell(`${flow.name || 'Flow'} — Runs`, body, ctx, { wide: true, active: 'runs' });
 }
 
 async function renderRunDetailPage(ws, id, executionId, url, ctx = {}) {
@@ -8174,7 +8226,35 @@ async function renderRunDetailPage(ws, id, executionId, url, ctx = {}) {
   }
   if (!detail || !detail.execution) return null;
   const body = renderRunDetailBody({ ctx, flow, detail });
-  return flowsShell(`${flow.name || 'Flow'} — Run`, body, ctx, { wide: true });
+  return flowsShell(`${flow.name || 'Flow'} — Run`, body, ctx, { wide: true, active: 'runs' });
+}
+
+async function renderAllFlowRunsPage(ws, url, ctx = {}) {
+  const adapter = flowsAdapter(ws);
+  const flows = await adapter.listFlows();
+  const rows = [];
+  for (const flow of flows) {
+    try {
+      const page = await adapter.listExecutions(flow.id, { limit: 10 });
+      for (const ex of page.executions || []) rows.push({ flow, ex });
+    } catch (err) { /* skip a flow that fails to list */ }
+  }
+  rows.sort((a, b) => String(b.ex.received_at || '').localeCompare(String(a.ex.received_at || '')));
+  const base = ctx.base || '';
+  const body = `<div class="flows-editor-header">
+    <a class="flows-back" href="${esc(base)}/flows">← Flows</a>
+    <strong class="flows-row-name">Runs</strong>
+    <div class="flows-tabs" role="tablist" aria-label="Flows views">
+      <a class="flows-tab" href="${esc(base)}/flows">Flows</a>
+      <a class="flows-tab" href="${esc(base)}/flows/runs" aria-current="page">Runs</a>
+    </div>
+  </div>
+  <div class="flows-head"><div><h1>Runs</h1><div class="flows-sub">Reported by your agents across every flow. Tenon did not run these.</div></div></div>
+  ${rows.length ? `<table class="flows-runs-table"><thead><tr><th scope="col">Flow</th><th scope="col">Started</th><th scope="col">Trigger</th><th scope="col">Status</th><th scope="col">Steps</th><th scope="col">Reported by</th></tr></thead><tbody>${rows.slice(0, 100).map(({ flow, ex }) => {
+    const href = `${base}/flows/${encodeURIComponent(flow.id)}/runs/${encodeURIComponent(ex.id)}`;
+    return `<tr><td><a href="${esc(href)}">${esc(flow.name || flow.id)}</a></td><td>${esc(fmtShort(ex.started_at))}</td><td>${esc(ex.trigger || '—')}</td><td>${esc(ex.state || ex.status || 'reported')}</td><td>${esc(String(ex.steps_done ?? 0))}/${esc(String(ex.steps_total ?? 0))}</td><td>${esc(ex.reported_by || '—')}</td></tr>`;
+  }).join('')}</tbody></table>` : '<div class="flows-empty"><strong>No runs reported yet.</strong>Ask your agent to run a flow or register a schedule.</div>'}`;
+  return flowsShell('Runs', body, ctx, { wide: true, active: 'runs' });
 }
 
 async function renderChooserPage(auth) {
@@ -9381,8 +9461,13 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     workspace,
     isOwner,
     member,
+    product: hostOnly(req.headers.host) === FLOWS_HOST ? 'flows' : 'tasks',
   };
   const ws = store.forWorkspace(workspace.id);
+  if (ctx.product === 'flows' && seg.length === 2) {
+    sendRedirect(res, `${base}/flows`, 303);
+    return;
+  }
   ctx.mine = AUTH_ON ? parseMineParam(url) : false;
   if (AUTH_ON) {
     const sp = new URLSearchParams(url.search);
@@ -9398,8 +9483,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     ));
     ctx.decisionsBadge = ctx.mine
       ? visibleOpen.filter((item) => (item.assignee_user_id ?? null) === auth.user.id).length
-      : visibleOpen.length;
-  }
+      : visibleOpen.length;  }
 
   // Spaces owns workspace members and invites (outline §7). With the cutover flag
   // on, the old tenon pages redirect to Spaces and the tenon write paths are frozen
@@ -9623,6 +9707,13 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       }
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
       const html = await renderNewFlowPage(ws, url, ctx);
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    if (seg.length === 4 && seg[3] === 'runs') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = await renderAllFlowRunsPage(ws, url, ctx);
       if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
       else sendHtml(res, 200, html);
       return;
@@ -10647,6 +10738,18 @@ async function handleTenonServicePurge(req, res, method) {
 }
 
 async function handleHosted(req, res, url, seg, method) {
+  // Flows is its own product host. Deep links on the tasks host redirect there
+  // with the workspace slug preserved.
+  if (hostOnly(req.headers.host) === TASKS_HOST && seg[0] === 'w' && seg.length >= 3 && seg[2] === 'flows') {
+    const status = (method === 'GET' || method === 'HEAD') ? 302 : 308;
+    res.writeHead(status, {
+      location: `${FLOWS_URL}${url.pathname}${url.search}`,
+      'cache-control': 'no-store',
+      'content-length': 0,
+    });
+    res.end();
+    return;
+  }
   // Public crew preview/import lives in Spaces. Redirect before any session or
   // workspace membership check so the spec CTA works for signed-out visitors.
   const publicCrewTarget = tasksPublicCrewRedirect(req.headers.host, url);
@@ -10775,6 +10878,32 @@ async function handleHosted(req, res, url, seg, method) {
       member,
     };
     const html = renderReportPage(run, { ctx, workspace });
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+
+  // flows.tenon.page root: send signed-in users to their workspace's Flows list.
+  if (hostOnly(req.headers.host) === FLOWS_HOST && seg.length === 0) {
+    if (!auth) {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent('/')}`, 303);
+      return;
+    }
+    const memberships = await store.listUserWorkspaces(auth.user.id);
+    if (memberships.length === 1) {
+      sendRedirect(res, `/w/${encodeURIComponent(memberships[0].workspace.slug)}/flows`, 303);
+      return;
+    }
+    if (memberships.length === 0) {
+      if (SPACES_MEMBERS_ON) sendRedirect(res, '/auth/spaces?redirect_to=%2Fnew', 303);
+      else sendHtml(res, 403, renderNotInvitedPage());
+      return;
+    }
+    const html = await renderChooserPage(auth);
     if (method === 'HEAD') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end();
@@ -12759,7 +12888,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'flows') {
-      const ctx = { base: '', workspaceSlug: workspace?.slug || null };
+      const ctx = { base: '', workspaceSlug: workspace?.slug || null, product: 'flows' };
       if (seg.length === 1) {
         if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
         const html = await renderFlowsListPage(ws, url, ctx);

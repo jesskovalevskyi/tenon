@@ -79,14 +79,21 @@ await ws.createTask({
 
 let flowId = null;
 
-test('flows tab sits after Next work in the workspace nav', async () => {
+test('flows page has its own Flows + Runs nav and tasks nav has no Flows tab', async () => {
   const page = await req('GET', '/flows');
   assert.equal(page.status, 200, page.text);
   const navStart = page.text.indexOf('<nav class="site-tabs"');
   const nav = page.text.slice(navStart, page.text.indexOf('</nav>', navStart));
   const hrefs = [...nav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
-  assert.deepEqual(hrefs.slice(0, 5), ['/', '/decisions', '/work-log', '/next-work', '/flows']);
+  assert.deepEqual(hrefs.slice(0, 2), ['/flows', '/flows/runs']);
   assert.match(nav, /<a href="\/flows" aria-current="page">Flows<\/a>/);
+  assert.match(nav, /<a href="\/flows\/runs">Runs<\/a>/);
+
+  const tasks = await req('GET', '/');
+  const taskNavStart = tasks.text.indexOf('<nav class="site-tabs"');
+  const taskNav = tasks.text.slice(taskNavStart, tasks.text.indexOf('</nav>', taskNavStart));
+  assert.doesNotMatch(taskNav, /href="\/flows"/, 'no Flows tab in the tasks workspace nav');
+  assert.deepEqual([...taskNav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]).slice(0, 4), ['/decisions', '/', '/work-log', '/next-work']);
 });
 
 test('flows list empty, loading and error states', async () => {
