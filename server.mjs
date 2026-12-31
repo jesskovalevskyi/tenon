@@ -38,6 +38,8 @@ import {
 } from './lib/attachments.mjs';
 import {
   SESSION_COOKIE,
+  SHARED_SESSION_COOKIE,
+  SHARED_COOKIE_DOMAIN,
   SESSION_TTL_MS,
   SESSION_TOUCH_MS,
   API_KEY_TOUCH_MS,
@@ -7388,9 +7390,31 @@ function unauthorizedError() {
   return err;
 }
 
+// Shared cookie on tenon.page hosts, host-only cookie elsewhere (local/dev/staging
+// with a non-tenon public host). Decided from the configured public origin, not
+// the request Host header.
+const SESSION_COOKIE_DOMAIN = (() => {
+  if (!PUBLIC_URL) return null;
+  try {
+    const host = new URL(PUBLIC_URL).hostname.toLowerCase();
+    if (host === 'tenon.page' || host.endsWith('.tenon.page')) return SHARED_COOKIE_DOMAIN;
+  } catch { /* ignore */ }
+  return null;
+})();
+
+function sessionCookieFor(_req, sessionId) {
+  return sessionCookieHeader(sessionId, SESSION_SECRET, { domain: SESSION_COOKIE_DOMAIN });
+}
+
+function clearSessionCookiesFor(res, _req) {
+  res.setHeader('Set-Cookie', clearSessionCookieHeader({ domain: SESSION_COOKIE_DOMAIN }));
+}
+
 async function loadSessionAuth(req) {
   const cookies = parseCookieHeader(req.headers.cookie);
-  const raw = cookies[SESSION_COOKIE];
+  // Shared session cookie first; the legacy host-only cookie is still accepted
+  // so an existing session survives the switch.
+  const raw = cookies[SHARED_SESSION_COOKIE] || cookies[SESSION_COOKIE];
   if (!raw) return null;
   const sessionId = verifySessionCookieValue(raw, SESSION_SECRET);
   if (!sessionId) return null;
@@ -8765,7 +8789,7 @@ async function handleGoogleCallback(req, res, url) {
       // Q6: Spaces owns workspace creation. tenon.page no longer creates a
       // personal workspace on signup; send the new user to Spaces.
       const sessionId = await createSessionForUser(user.id);
-      appendSetCookie(res, sessionCookieHeader(sessionId, SESSION_SECRET));
+      appendSetCookie(res, sessionCookieFor(req, sessionId));
       await auditEvent(req, {
         actor: email,
         action: 'auth.login',
@@ -8787,7 +8811,7 @@ async function handleGoogleCallback(req, res, url) {
     redirectTo = `/w/${encodeURIComponent(workspace.slug)}/`;
   }
   const sessionId = await createSessionForUser(user.id);
-  appendSetCookie(res, sessionCookieHeader(sessionId, SESSION_SECRET));
+  appendSetCookie(res, sessionCookieFor(req, sessionId));
   await auditEvent(req, {
     actor: email,
     action: 'auth.login',
@@ -8802,7 +8826,7 @@ async function handleLogout(req, res) {
   checkSameOrigin(req);
   const auth = await loadSessionAuth(req);
   if (!auth) {
-    res.setHeader('Set-Cookie', clearSessionCookieHeader());
+    clearSessionCookiesFor(res, req);
     sendRedirect(res, '/login', 303);
     return;
   }
@@ -8817,7 +8841,7 @@ async function handleLogout(req, res) {
     target: auth.user.id,
     metadata: { via: 'logout' },
   });
-  res.setHeader('Set-Cookie', clearSessionCookieHeader());
+  clearSessionCookiesFor(res, req);
   sendRedirect(res, '/login', 303);
 }
 
@@ -10762,6 +10786,34 @@ async function handleHosted(req, res, url, seg, method) {
     });
     res.end();
     return;
+  }
+
+  // flows.tenon.page has no auth entry of its own: the OIDC binding cookie and the
+  // callback live on tasks.tenon.page, so /login, /signup and the Google start
+  // route hand off to the tasks-host login with an absolute return URL.
+  if (hostOnly(req.headers.host) === FLOWS_HOST && (method === 'GET' || method === 'HEAD')) {
+    const isLogin = seg.length === 1 && seg[0] === 'login';
+    const isSignup = seg.length === 1 && seg[0] === 'signup';
+    const isGoogleStart = seg.length === 3 && seg[0] === 'auth' && seg[1] === 'google' && seg[2] === 'start';
+    if (isLogin || isSignup || isGoogleStart) {
+      const requested = url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/';
+      let target;
+      if (typeof requested === 'string' && /^https:\/\//i.test(requested)) {
+        // Absolute only when it is an https URL on a tenon.page host.
+        const abs = validateRedirectTo(requested);
+        target = /^https:\/\//.test(abs) ? abs : `${FLOWS_URL}/`;
+      } else if (typeof requested === 'string' && requested.startsWith('/')
+          && !requested.startsWith('//') && !requested.includes('\\') && !requested.includes('..')) {
+        // A relative path on the flows host: keep the path and query (e.g. /w/acme/flows?goal=g1).
+        target = `${FLOWS_URL}${requested}`;
+      } else {
+        target = `${FLOWS_URL}/`;
+      }
+      const entryOrigin = PUBLIC_URL || `https://${TASKS_HOST}`;
+      const loginUrl = `${entryOrigin}/login?redirect_to=${encodeURIComponent(target)}`;
+      sendRedirect(res, loginUrl, 303);
+      return;
+    }
   }
 
   // Public routes.
