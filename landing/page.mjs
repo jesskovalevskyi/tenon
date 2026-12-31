@@ -4,6 +4,7 @@
 // Design follows Mira's 2026-12-29 v2 mocks (engines + import how-to).
 
 import { esc, renderMarkdown } from './markdown.mjs';
+import { CHANGELOG_PRODUCTS, CHANGELOG_PRODUCT_LABELS, normalizeProductFilter } from './changelog.mjs';
 
 export const SITE_TITLE = 'Tenon: your own workforce of agents';
 export const SITE_DESCRIPTION = 'Every role you need, working around the clock. Tasks are the interface: work lives in tasks, and the few that need you arrive in one decision in one queue.';
@@ -431,6 +432,7 @@ function renderFooter(config) {
         <a href="${esc(config.contextUrl)}">Context</a>
         <a href="${esc(config.contextUrl)}">Context4</a>
         <a href="${esc(agentDocsUrl)}">Agent docs</a>
+        <a href="/changelog">Changelog</a>
         <a href="${esc(config.repoUrl)}">GitHub</a>
         <a href="/privacy">Privacy</a>
         <a href="/terms">Terms</a>
@@ -928,3 +930,136 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
   *, *::before, *::after { animation: none !important; transition: none !important; transform: none !important; }
 }
 `;
+
+export const CHANGELOG_CSS = `
+.changelog-page { max-width: var(--max); margin: 0 auto; padding: 40px 40px 72px; }
+.changelog-head { max-width: 720px; margin-bottom: 24px; }
+.changelog-head h1 { font-size: 44px; line-height: 1.05; letter-spacing: -.03em; margin: 0 0 10px; }
+.changelog-sub { color: var(--muted); font-size: 17px; margin: 0; }
+.changelog-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 22px 0 26px; }
+.changelog-filter { display: inline-flex; align-items: center; min-height: 44px; padding: 8px 14px; border: 1px solid var(--line-2); border-radius: 999px; background: var(--surface); color: var(--ink); text-decoration: none; font-size: 14px; font-weight: 700; }
+.changelog-filter:hover { border-color: var(--ink); }
+.changelog-filter[aria-current="page"] { background: var(--ink); border-color: var(--ink); color: var(--on-ink); }
+.changelog-list { display: flex; flex-direction: column; gap: 14px; }
+.change-entry { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; box-shadow: 0 1px 2px rgba(15,23,42,.05); scroll-margin-top: 24px; }
+.change-entry:target { border-color: var(--amber); box-shadow: 0 0 0 3px rgba(245,165,36,.35); }
+.change-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.change-date { font-variant-numeric: tabular-nums; }
+.change-tag { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; background: var(--subtle); border: 1px solid var(--line); color: var(--ink); font-size: 12px; font-weight: 700; letter-spacing: .02em; }
+.change-tag.product-context { background: var(--amber-tint); border-color: #FDE68A; color: var(--amber-ink); }
+.change-permalink { margin-left: auto; color: var(--muted-2); text-decoration: none; font-weight: 700; padding: 4px 6px; border-radius: 6px; }
+.change-permalink:hover { color: var(--ink); background: var(--subtle); }
+.change-entry h2 { font-size: 21px; line-height: 1.25; margin: 8px 0 8px; letter-spacing: -.01em; }
+.change-bullets { margin: 0; padding-left: 20px; color: var(--body); font-size: 15px; line-height: 1.55; }
+.change-bullets li + li { margin-top: 4px; }
+.change-link { display: inline-flex; align-items: center; min-height: 44px; margin-top: 6px; color: var(--ink); font-size: 14px; font-weight: 700; text-decoration: none; }
+.change-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.changelog-empty { background: var(--surface); border: 1px dashed var(--line-2); border-radius: 14px; padding: 24px; color: var(--muted); }
+.changelog-empty strong { display: block; color: var(--ink); font-size: 18px; margin-bottom: 4px; }
+.changelog-error { background: #FEE2E2; border: 1px solid #FECACA; color: #991B1B; border-radius: 12px; padding: 14px 16px; margin-bottom: 18px; font-weight: 600; }
+.changelog-error a { color: #7F1D1D; font-weight: 700; }
+.changelog-stale { background: var(--amber-tint); border: 1px solid #FDE68A; color: var(--amber-ink); border-radius: 12px; padding: 12px 14px; margin-bottom: 18px; font-size: 14px; font-weight: 600; }
+.changelog-skeleton { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; min-height: 132px; }
+.changelog-skeleton span { display: block; height: 12px; border-radius: 6px; background: #E5E7EB; margin: 10px 0; }
+.changelog-skeleton span:nth-child(1) { width: 28%; height: 16px; }
+.changelog-skeleton span:nth-child(2) { width: 54%; height: 20px; }
+.changelog-skeleton span:nth-child(3) { width: 78%; }
+.changelog-skeleton span:nth-child(4) { width: 64%; }
+@media (max-width: 767px) {
+  .changelog-page { padding: 24px 20px 56px; }
+  .changelog-head h1 { font-size: 34px; }
+  .changelog-sub { font-size: 16px; }
+  .changelog-filter { min-height: 44px; }
+  .change-entry { padding: 16px; }
+  .change-entry h2 { font-size: 19px; }
+}
+`;
+
+function changelogFilterHref(product) {
+  return product === 'all' ? '/changelog' : `/changelog?product=${encodeURIComponent(product)}`;
+}
+
+export function renderChangelogPage(config, {
+  entries = [],
+  product = 'all',
+  loading = false,
+  error = false,
+  stale = false,
+  analytics = {},
+} = {}) {
+  const active = normalizeProductFilter(product);
+  const canonical = `${config.siteUrl}/changelog`;
+  const title = 'Changelog — Tenon';
+  const description = 'What changed in Tenon: one entry per production release across Tasks, Crew, Spaces, Context and Landing.';
+  const filters = ['all', ...CHANGELOG_PRODUCTS].map((p) => {
+    const label = p === 'all' ? 'All' : CHANGELOG_PRODUCT_LABELS[p];
+    return `<a class="changelog-filter" href="${esc(changelogFilterHref(p))}"${p === active ? ' aria-current="page"' : ''}>${esc(label)}</a>`;
+  }).join('');
+  let content = '';
+  if (loading) {
+    content = `<div class="changelog-list" aria-busy="true" aria-label="Loading changelog">
+      <div class="changelog-skeleton" role="status"><span></span><span></span><span></span><span></span></div>
+      <div class="changelog-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+      <div class="changelog-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+    </div>`;
+  } else if (!entries.length) {
+    content = `<div class="changelog-empty">
+      <strong>${error ? 'Could not load the changelog right now.' : 'No changelog entries yet.'}</strong>
+      ${error ? 'Try again in a moment. <a href="/changelog">Retry</a>' : 'Check back after the next release.'}
+    </div>`;
+  } else {
+    content = `${(error || stale) ? '<div class="changelog-stale" role="status">Showing the last loaded entries. Could not refresh the changelog right now.</div>' : ''}
+    <div class="changelog-list">${entries.map((e) => {
+      const label = CHANGELOG_PRODUCT_LABELS[e.product] || e.product;
+      const link = e.link || (e.product === 'context' ? 'https://context4.ai' : null);
+      const bullets = e.bullets.length
+        ? `<ul class="change-bullets">${e.bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>`
+        : '';
+      return `<article class="change-entry" id="${esc(e.id)}" data-entry-id="${esc(e.id)}" data-product="${esc(e.product)}">
+        <div class="change-meta">
+          <time class="change-date" datetime="${esc(e.date)}">${esc(e.date)}</time>
+          <span class="change-tag product-${esc(e.product)}">${esc(label)}</span>
+          <a class="change-permalink" href="#${esc(e.id)}" aria-label="Permalink to ${esc(e.headline)}">#</a>
+        </div>
+        <h2>${esc(e.headline)}</h2>
+        ${bullets}
+        ${link ? `<a class="change-link" href="${esc(link)}">Details →</a>` : ''}
+      </article>`;
+    }).join('')}</div>`;
+  }
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
+<title>${esc(title)}</title>
+<meta name="description" content="${esc(description)}">
+<link rel="canonical" href="${esc(canonical)}">
+<meta property="og:title" content="${esc(title)}">
+<meta property="og:description" content="${esc(description)}">
+<meta property="og:url" content="${esc(canonical)}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Tenon">
+<meta name="robots" content="index,follow">
+<style>${LANDING_CSS}${CHANGELOG_CSS}</style>
+${analytics.headHtml || ''}
+</head>
+<body class="landing changelog-body">
+${analytics.bodyHtml || ''}
+<a class="skip-link" href="#main">Skip to content</a>
+${renderHeader(config)}
+<main id="main" class="changelog-page">
+  <div class="changelog-head">
+    <h1>Changelog</h1>
+    <p class="changelog-sub">What's new in Tenon. One entry per production release.</p>
+  </div>
+  <nav class="changelog-filters" aria-label="Filter by product">${filters}</nav>
+  ${content}
+</main>
+${renderFooter(config)}
+${analytics.bannerHtml || ''}
+<script src="/assets/landing.js" defer></script>
+</body>
+</html>`;
+}
