@@ -2846,9 +2846,9 @@ export function renderOrgGraph(chart, { base = '', canWrite = true } = {}) {
       <h3>No agents yet</h3>
       <p>${noTeams
         ? (canWrite
-          ? 'Create the first team, then add an agent and set who they report to; the graph draws itself from there.'
-          : 'Ask a workspace owner or admin to create the first team, then an agent can be added.')
-        : 'Add an agent and set who they report to; the graph draws itself from there.'}</p>
+          ? 'Create the first team, then add an agent and pick who they report to. The org chart draws itself.'
+          : 'Ask a workspace owner or admin to create the first team. Then you can add an agent.')
+        : 'Add an agent and pick who they report to. The org chart draws itself.'}</p>
       ${canWrite
         ? (noTeams
           ? `<a class="primary" href="${esc(basePath)}/teams/new">Create the first team</a>`
