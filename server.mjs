@@ -8375,7 +8375,9 @@ async function renderInvitesPage(workspace, ctx) {
     const body = `You're invited to Tenon. Open ${inviteLink} and sign in with this Google account.`;
     const mailto = `mailto:${email}?subject=${mailtoEncode(subject)}&body=${mailtoEncode(body)}`;
     return `<div class="invite-share">
-      <p><strong>No email is sent automatically.</strong> Share this link with ${esc(email)}: <a class="invite-link" href="${esc(inviteLink)}">${esc(inviteLink)}</a></p>
+      <p>${ctx.inviteEmailEnabled
+        ? `<strong>We emailed the invitee a sign-in link.</strong> You can still share this link with ${esc(email)}:`
+        : `<strong>No email is sent automatically.</strong> Share this link with ${esc(email)}:`} <a class="invite-link" href="${esc(inviteLink)}">${esc(inviteLink)}</a></p>
       <p><a class="btn small" href="${esc(mailto)}" aria-label="Open an email draft to ${esc(email)}">Email invite</a> Ask them to sign in with this Google account.</p>
     </div>`;
   };

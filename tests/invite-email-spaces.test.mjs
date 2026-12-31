@@ -188,6 +188,15 @@ test('HTML form invite create sends email and redirects', async () => {
   assert.equal(sent.metadata.provider_id, 're_spaces_1');
 });
 
+test('members page with invite email enabled shows emailed copy, flash and copy-link', async () => {
+  const page = await req('GET', '/w/emailws/members?flash=invite_created', { cookie: login.cookie });
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /<p class="form-note">We will email the invitee a sign-in link\. You can still copy this link and send it yourself\.<\/p>/);
+  assert.doesNotMatch(page.text, /No email is sent\./);
+  assert.match(page.text, /<div class="banner ok" role="status">Invite created\. We emailed the sign-in link to the invitee; you can also copy it below\.<\/div>/);
+  assert.match(page.text, /data-copy-link="http:\/\/127\.0\.0\.1\/login\?redirect_to=%2Fw%2Femailws%2Fmembers">Copy invite link<\/button>/);
+});
+
 test('send failure still creates the invite, keeps copy-link and audits invite.email_failed', async () => {
   resendResponder = async () => new Response(JSON.stringify({ name: 'server_error', message: 'upstream down' }), {
     status: 500, headers: { 'content-type': 'application/json' },

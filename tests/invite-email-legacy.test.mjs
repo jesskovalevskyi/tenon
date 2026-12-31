@@ -155,10 +155,13 @@ test('legacy POST /w/:slug/invites sends email and audits invite.email_sent', as
   assert.equal(sent.metadata.invite_id, invite.id);
   assert.ok(!JSON.stringify(sent).includes('legacy-invitee@example.com'));
 
-  // Copy-link fallback still present.
+  // Copy-link fallback still present, and the note says the invitee was emailed.
   const after = await req('GET', created.location, { cookie: aliceCookie });
   assert.equal(after.status, 200, after.text);
+  assert.match(after.text, /<strong>We emailed the invitee a sign-in link\.<\/strong>/);
+  assert.doesNotMatch(after.text, /No email is sent automatically\./);
   assert.ok(after.text.includes('href="http://tenon.test/"'));
+  assert.ok(after.text.includes('mailto:legacy-invitee@example.com?subject='), 'mailto fallback still present');
 });
 
 test('legacy send failure still creates invite and audits invite.email_failed', async () => {

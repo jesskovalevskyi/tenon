@@ -1887,6 +1887,7 @@ export function renderMembersPage({
   status = null,
   fieldErrors = {},
   flash = '',
+  inviteEmailEnabled = false,
 } = {}) {
   const list = asList(members, 'members');
   const pending = asList(invites, 'invites');
@@ -2029,7 +2030,9 @@ export function renderMembersPage({
     </div>
   </form>
   <div class="card invite-link-card">
-    <p class="form-note">No email is sent. Copy this link and send it to the invited person.</p>
+    <p class="form-note">${inviteEmailEnabled
+      ? 'We will email the invitee a sign-in link. You can still copy this link and send it yourself.'
+      : 'No email is sent. Copy this link and send it to the invited person.'}</p>
     <div class="invite-link-row">
       <label class="sr-only" for="invite-link">Invite link</label>
       <input id="invite-link" class="invite-link" type="text" readonly value="${esc(link)}">
@@ -2057,7 +2060,10 @@ export function renderMembersPage({
     ? `<ul class="member-list" aria-labelledby="members-heading">${rows}</ul>`
     : '<div class="empty"><p>No members yet.</p></div>'}
   ${inviteSection}`;
-  return shell({ title: 'Members', ctx, active: 'members', workspace, body, flash });
+  const pageFlash = flash === 'invite_created' && inviteEmailEnabled
+    ? { type: 'ok', message: 'Invite created. We emailed the sign-in link to the invitee; you can also copy it below.' }
+    : flash;
+  return shell({ title: 'Members', ctx, active: 'members', workspace, body, flash: pageFlash });
 }
 
 export function renderMessagePage({
