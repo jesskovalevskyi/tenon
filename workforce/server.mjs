@@ -2839,10 +2839,21 @@ export function renderOrgGraph(chart, { base = '', canWrite = true } = {}) {
   const { roots, nodes } = buildOrgGraphTree(chart?.reporting_tree || [], teamIndexById);
   const agentCount = Number.isFinite(chart?.counts?.employees) ? chart.counts.employees : nodes.length;
   if (agentCount === 0 || nodes.length === 0) {
+    // A workspace with no teams cannot add an agent (Team is required), so the
+    // only primary action here is creating the first team.
+    const noTeams = teams.length === 0;
     return `<div class="empty graph-empty">
       <h3>No agents yet</h3>
-      <p>Add an agent and set who they report to; the graph draws itself from there.</p>
-      ${canWrite ? `<a class="primary" href="${esc(basePath)}/employees/new">New agent</a> <a href="${esc(basePath)}/teams/new">New team</a>` : ''}
+      <p>${noTeams
+        ? (canWrite
+          ? 'Create the first team, then add an agent and set who they report to; the graph draws itself from there.'
+          : 'Ask a workspace owner or admin to create the first team, then an agent can be added.')
+        : 'Add an agent and set who they report to; the graph draws itself from there.'}</p>
+      ${canWrite
+        ? (noTeams
+          ? `<a class="primary" href="${esc(basePath)}/teams/new">Create the first team</a>`
+          : `<a class="primary" href="${esc(basePath)}/employees/new">New agent</a> <a href="${esc(basePath)}/teams/new">New team</a>`)
+        : ''}
     </div>`;
   }
   const edges = orgGraphEdges(roots);
@@ -3152,11 +3163,23 @@ async function renderEmployeeForm(wf, ctx, { values = {}, error = null } = {}) {
     values.reports_to_employee_id,
     { empty: 'No manager (root)' }
   );
+  if (teams.length === 0) {
+    // Team is required on an agent; with no teams the form could never submit.
+    // Show the one action that unblocks the user instead of a required select
+    // with no options.
+    const body = `
+  <a class="back" href="${esc(ctx.base || '')}/">← Org chart</a>
+  <h1>New agent</h1>
+  <div class="sub">Creates a <strong>draft</strong> employee record. Workforce stores metadata only: no keys, no runtime.</div>
+  <div class="banner info" role="status">No teams yet. <a href="${esc(ctx.base || '')}/teams/new">Create the first team</a> before creating an agent.</div>
+  <p>Every agent belongs to a team. Create your first team, then come back to add the agent.</p>
+  <p><a class="primary" href="${esc(ctx.base || '')}/teams/new">Create the first team</a></p>`;
+    return renderShell({ title: 'New agent', ctx, active: 'employee-new', body });
+  }
   const body = `
   <a class="back" href="${esc(ctx.base || '')}/">← Org chart</a>
   <h1>New agent</h1>
   <div class="sub">Creates a <strong>draft</strong> employee record. Workforce stores metadata only: no keys, no runtime.</div>
-  ${teams.length === 0 ? `<div class="banner info" role="status">No teams yet. <a href="${esc(ctx.base || '')}/teams/new">Create the first team</a> before creating an agent.</div>` : ''}
   ${error ? `<div class="banner err" role="alert">${esc(error)}</div>` : ''}
   <form class="form" method="post" action="${esc(ctx.base || '')}/employees">
     ${ctx.csrf ? `<input type="hidden" name="_csrf" value="${esc(ctx.csrf)}">` : ''}

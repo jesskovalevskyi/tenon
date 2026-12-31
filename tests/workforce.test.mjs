@@ -656,15 +656,29 @@ test('org graph empty, one-agent and no-edge states use the specified copy', () 
     unassigned_employees: [],
   }, { base: '', canWrite: true });
   assert.match(empty, /No agents yet/);
-  assert.match(empty, /Add an agent and set who they report to; the graph draws itself from there\./);
-  assert.match(empty, /href="\/employees\/new">New agent<\/a>/);
+  // With no teams the only primary action is creating the first team (Team is required on an agent).
+  assert.match(empty, /Create the first team, then add an agent and set who they report to; the graph draws itself from there\./);
+  assert.match(empty, /href="\/teams\/new">Create the first team<\/a>/);
+  assert.ok(!empty.includes('href="/employees/new"'), 'no New agent CTA while there are no teams');
   assert.ok(!empty.includes('<svg'));
+  const emptyWithTeam = renderOrgGraph({
+    org: { name: 'Tenon Crew' },
+    counts: { employees: 0, teams: 1, reporting_edges: 0 },
+    teams: [{ id: 'team_research', name: 'Research', employees: [] }],
+    reporting_tree: [],
+    reporting_edges: [],
+    unassigned_employees: [],
+  }, { base: '', canWrite: true });
+  assert.match(emptyWithTeam, /Add an agent and set who they report to; the graph draws itself from there\./);
+  assert.match(emptyWithTeam, /href="\/employees\/new">New agent<\/a>/);
+  assert.match(emptyWithTeam, /href="\/teams\/new">New team<\/a>/);
   const emptyReadOnly = renderOrgGraph({
     counts: { employees: 0 },
     teams: [],
     reporting_tree: [],
   }, { base: '', canWrite: false });
   assert.ok(!emptyReadOnly.includes('New agent'));
+  assert.ok(!emptyReadOnly.includes('Create the first team'));
 
   const solo = {
     id: 'emp_solo', display_name: 'Solo', title: 'Chief of Staff', state: 'active',
