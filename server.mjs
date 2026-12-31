@@ -777,6 +777,12 @@ function ownerChipHtml(user) {
   return `<span class="chip owner-chip">Owner: ${esc(personLabel(user))}</span>`;
 }
 
+function needsOwnerFlagHtml(task) {
+  if (!AUTH_ON || !task || !task.owner_user || task.owner_user.member !== false) return '';
+  if (TERMINAL_STATES.has(task.state)) return '';
+  return ' <span class="badge needs-owner">Needs owner</span>';
+}
+
 function agentChipHtml(agent) {
   return agent
     ? `<span class="chip agent-chip">Agent: ${esc(agent)}</span>`
@@ -785,7 +791,7 @@ function agentChipHtml(agent) {
 
 function ownerAgentChipsHtml(task) {
   if (!AUTH_ON) return agentChipHtml(task.owner_agent);
-  return `${ownerChipHtml(task.owner_user)} · ${agentChipHtml(task.owner_agent)}`;
+  return `${ownerChipHtml(task.owner_user)}${needsOwnerFlagHtml(task)} · ${agentChipHtml(task.owner_agent)}`;
 }
 
 function membersDatalistHtml(members = []) {
@@ -799,6 +805,29 @@ function ownerPickerHtml({ task, members = [], ctx, returnPath = '' }) {
   if (!AUTH_ON || !members.length) return '';
   const base = ctx.base || '';
   const owner = task.owner_user || null;
+  const role = String(ctx?.member?.role || '').toLowerCase();
+  const viewerId = ctx?.user?.id || null;
+  const privileged = role === 'owner' || role === 'admin';
+  if (!privileged) {
+    // A plain member can only claim an unowned/former-owned task to self, or clear self.
+    const unowned = !owner || owner.member === false;
+    if (unowned && viewerId) {
+      return `<form method="post" action="${base}/ui/tasks/${encodeURIComponent(task.id)}/owner" class="owner-form inline-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="return_to" value="${esc(returnPath)}">
+    <input type="hidden" name="owner_user_id" value="${esc(viewerId)}">
+    <button type="submit" class="btn small">Claim task</button>
+  </form>`;
+    }
+    if (owner && owner.user_id === viewerId) {
+      return `<form method="post" action="${base}/ui/tasks/${encodeURIComponent(task.id)}/owner" class="owner-form inline-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="return_to" value="${esc(returnPath)}">
+    <button type="submit" name="clear" value="1" class="btn small">Unassign me</button>
+  </form>`;
+    }
+    return '';
+  }
   const value = owner ? (owner.email || (owner.member === false ? '' : owner.user_id || '')) : '';
   return `<form method="post" action="${base}/ui/tasks/${encodeURIComponent(task.id)}/owner" class="owner-form inline-form">
     ${hiddenCsrf(ctx)}
@@ -1207,6 +1236,7 @@ const PAGE_CSS = `
   .badge.priority-high { background: #fee2e2; color: #991b1b; }
   .badge.priority-medium { background: #fef3c7; color: #92400e; }
   .badge.priority-low { background: #e0f2fe; color: #075985; }
+  .badge.needs-owner { background: #fef3c7; color: #92400e; }
   .priority-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
   .priority-label { font-size: .78rem; font-weight: 700; color: #374151; }
   .priority-form { display: inline-flex; align-items: center; gap: 4px; margin: 0; }
@@ -3840,7 +3870,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
             <td class="task-title${child ? ' child' : ''}" data-label="Task">${esc(t.title)}</td>
             <td data-label="State">${stateBadge(t.state)}</td>
             <td data-label="Priority">${priorityBadge(t.priority)} ${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</td>
-            ${AUTH_ON ? `<td data-label="Owner">${ownerChipHtml(t.owner_user)}</td>` : ''}
+            ${AUTH_ON ? `<td data-label="Owner">${ownerChipHtml(t.owner_user)}${needsOwnerFlagHtml(t)}</td>` : ''}
             <td data-label="Agent">${agentChipHtml(t.owner_agent)}</td>
             <td data-label="Needs by">${esc(fmtTime(t.needs_by))}</td>
             <td data-label="Next check">${esc(fmtTime(t.next_check_at))}</td>
@@ -8349,8 +8379,10 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
     }
     const back = typeof form.return_to === 'string' && form.return_to.startsWith('/') ? form.return_to : `${base}/`;
-    const clear = form.clear === '1' || form.owner_email === undefined || String(form.owner_email).trim() === '';
-    const ownerRaw = clear ? '' : String(form.owner_email).trim();
+    const idRaw = typeof form.owner_user_id === 'string' ? form.owner_user_id.trim() : '';
+    const clear = form.clear === '1'
+      || (!idRaw && (form.owner_email === undefined || String(form.owner_email).trim() === ''));
+    const ownerRaw = clear ? '' : (idRaw || String(form.owner_email).trim());
     const body = clear
       ? { owner_user_id: null }
       : (ownerRaw.startsWith('usr_') ? { owner_user_id: ownerRaw } : { owner_email: ownerRaw });
