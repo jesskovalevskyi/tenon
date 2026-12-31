@@ -1166,14 +1166,18 @@ test('SQLite auth: workspace settings rename (owner-only, CSRF, validation, conf
   seedTaskAndItem(store.forWorkspace('ws_rename'), { taskId: 'tsk_rename', itemId: 'act_rename', title: 'Rename task' });
 
   // Owner sees the settings page and nav link; non-owner does not.
+  // Workspace name/slug live in Spaces now; Tasks settings has no rename form.
   const page = await req('GET', '/w/old-name/settings', { cookie: aliceCookie });
   assert.equal(page.status, 200, page.text);
-  const csrf = csrfFrom(page.text);
-  assert.match(page.text, /action="\/w\/old-name\/settings"/);
-  assert.match(page.text, /name="name"/);
-  assert.match(page.text, /name="slug"/);
+  assert.doesNotMatch(page.text, /action="\/w\/old-name\/settings"/);
+  assert.doesNotMatch(page.text, /name="name"/);
+  assert.doesNotMatch(page.text, /name="slug"/);
+  assert.doesNotMatch(page.text, /Save changes/);
+  assert.match(page.text, /Workspace name and slug are managed in Spaces\./);
+  assert.match(page.text, /href="\/auth\/spaces\?redirect_to=%2Fw%2Fold-name%2Fsettings"/);
   const home = await req('GET', '/w/old-name/', { cookie: aliceCookie });
   assert.match(home.text, /href="\/w\/old-name\/settings"/);
+  const csrf = csrfFrom(home.text);
 
   const bobHome = await req('GET', '/w/old-name/', { cookie: bobCookie });
   assert.equal(bobHome.status, 200, bobHome.text);
