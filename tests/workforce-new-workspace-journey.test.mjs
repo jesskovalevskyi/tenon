@@ -104,6 +104,18 @@ test('brand-new signup can create the first team, first agent and edit its instr
   assert.match(org.text, /href="\/w\/new-crew\/teams\/new">New team<\/a>/);
   assert.match(org.text, /No teams yet\. <a href="\/w\/new-crew\/teams\/new">Create the first team<\/a>/);
   assert.ok(!org.text.includes('Create a team with the API'));
+  // The graph empty state leads with "Create the first team" while no team exists.
+  const graphEmpty = org.text.slice(org.text.indexOf('<div class="empty graph-empty">'));
+  assert.match(graphEmpty, /href="\/w\/new-crew\/teams\/new">Create the first team<\/a>/);
+  assert.ok(!graphEmpty.slice(0, graphEmpty.indexOf('</div>')).includes('href="/w/new-crew/employees/new"'), 'no New agent CTA in the graph empty state before a team exists');
+
+  // The New agent form is not a dead end with zero teams: no form, one action.
+  const agentFormNoTeams = await req('GET', '/w/new-crew/employees/new', { cookie });
+  assert.equal(agentFormNoTeams.status, 200, agentFormNoTeams.text);
+  assert.match(agentFormNoTeams.text, /No teams yet\. <a href="\/w\/new-crew\/teams\/new">Create the first team<\/a> before creating an agent\./);
+  assert.match(agentFormNoTeams.text, /<a class="primary" href="\/w\/new-crew\/teams\/new">Create the first team<\/a>/);
+  assert.ok(!agentFormNoTeams.text.includes('<form class="form" method="post" action="/w/new-crew/employees">'), 'no submit form while no team exists');
+  assert.ok(!agentFormNoTeams.text.includes('name="team_id"'));
 
   const teamForm = await req('GET', '/w/new-crew/teams/new', { cookie });
   assert.equal(teamForm.status, 200, teamForm.text);
