@@ -1,7 +1,8 @@
 # Flows M1/M2 — API contract
 
 Status: M1 written 2026-12-30; M2 frozen 2026-12-30 by Bob (developer) for Kit (frontend), Vera (QA)
-and Cipher (security).
+and Cipher (security). M3 backend audited 2026-12-31 against PRD §6 run views; no API shape
+changes (see §11).
 Source: Flows PRD v1 (`plans/flows/prd-v1.txt`, approved 2026-12-30 17:45 UTC), §5.2, §5.3, §5.4,
 §5.6; runner contract `plans/flows/runner-contract.md`.
 Branches: M1 `feat/flows-m1-api` (base `origin/main` @ `4ff73b0`); M2 `feat/flows-m2-api`
@@ -535,7 +536,8 @@ All comparisons are strict `>`; exactly at a boundary is **not** stale/overdue.
   `flow:{id}:overdue#closed#{item id}`) when an applied report arrives, the flow is archived, or no
   active schedule is overdue any more.
 - **`agent_missing`** (informational; never auto-revokes): true when the runner handle is absent
-  from the roster. `agent_missing_source` is `crew` when `ws.listCrewAgents()` is available, else
+  from the roster. `agent_missing_source` is `crew` when `ws.listCrewAgents()` is available (it
+  returns an array, including an empty one), else
   `task_roster` (distinct `tasks.owner_agent` handles, the same fallback the M1 UI uses), else
   `unavailable` (`agent_missing` is false). `agent_missing_reason` is `not_in_roster` or null.
   Per-agent "key revoked" is not derivable in v1 (API keys have no agent binding).
@@ -608,3 +610,26 @@ row shapes to `lib/flows.mjs`; `tests/flows-m1-parity.test.mjs` and
    must tolerate a missing target. Validating them would reject legitimate late reports.
 6. **Archived retention** — no purge in v1; retained indefinitely. Written down in §7. A purge
    job is a later decision, not part of M1/M2.
+
+## 11. M3 backend audit — PRD §6 run views (no shape changes)
+
+Audited 2026-12-31 against PRD §6. Every run-view field is already present in the frozen M2
+shapes; no new response fields were added.
+
+| PRD §6 surface | API data |
+|---|---|
+| Run history | `GET /api/flows/:id/executions?limit=&cursor=`: newest first by `received_at` then `id` desc; `started_at` (agent time), `received_at` (Tenon time), `trigger`, `state`, `error` (failure reason), `reported_by`, `steps_done`, `steps_total`, `stale`/`stale_reason`, `inconsistent`. `duration` is `finished_at - started_at` (null while running), computed by the UI. List items omit step rows/outputs. |
+| Run detail | `GET /api/flows/:id/executions/:executionId`: `definition` is the pinned `flow_version` snapshot; `steps` ordered by that definition; each step carries `task_id`, `output`, `output_chars`, `output_truncated`, `started_at`/`finished_at`, `error`, `updated_at`; execution carries `reported_by`, `inconsistent`, `stale`/`stale_reason`. Step agent/prompt and edge/input data come from the pinned `definition`. |
+| Flow list/detail | `last_execution` summary, `schedules[].next_run_at` (agent-reported next run; use the active row), `derived` flags, `open_request`. |
+| Live run view | Poll `GET /api/flows/:id/executions/:executionId` (responses are `Cache-Control: no-store`). Step states come from the latest report; the running step's agent comes from the pinned `definition`. No event stream. |
+
+Behavior clarifications (no response shape change):
+
+- Run-history `cursor` is a keyset on `(received_at DESC, id DESC)`. It stays valid when the row
+  it pointed at receives a newer report between page requests; pagination does not restart or
+  duplicate the first page.
+- `agent_missing_source` is `crew` whenever `ws.listCrewAgents()` returns an array, even an empty
+  one (aligned with §6.3).
+- Archived flows: late reports are accepted/stored, the flow is hidden from `GET /api/flows`,
+  `GET /api/flows/:id` and `GET /api/flows/:id/executions` still return the flow/versions/history,
+  and v1 has no purge. Covered end to end by `tests/flows-m3.test.mjs`.
