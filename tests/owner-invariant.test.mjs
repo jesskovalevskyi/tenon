@@ -147,6 +147,40 @@ test('PATCH that would leave neither owner assigns the default agent instead', a
   assert.equal(clearedAgent.json.task.owner_agent, 'jess', 'clearing the only owner hands the task to jess');
 });
 
+test('created_by email or non-agent token never becomes owner_agent', async () => {
+  const viaEmail = await req('POST', '/api/tasks', {
+    key: apiKey,
+    json: { title: 'Created by a person email', created_by: 'someone@example.com' },
+  });
+  assert.equal(viaEmail.status, 201, viaEmail.text);
+  assert.equal(viaEmail.json.task.owner_agent, 'jess');
+  assert.equal(viaEmail.json.task.owner_agent.includes('@'), false);
+
+  const viaToken = await req('POST', '/api/tasks', {
+    key: apiKey,
+    json: { title: 'Created by a user id', created_by: 'usr_abc123' },
+  });
+  assert.equal(viaToken.status, 201, viaToken.text);
+  assert.equal(viaToken.json.task.owner_agent, 'jess');
+});
+
+test('the goal page task form never creates an ownerless task', async () => {
+  const goalPage = await req('GET', '/w/oi/goals/goal_oi', { cookie: aliceCookie });
+  assert.equal(goalPage.status, 200, goalPage.text);
+  const csrf = /name="_csrf" value="([^"]+)"/.exec(goalPage.text)[1];
+  // The rendered form posts blank owner fields: Agent '' and Owner '' (explicit null).
+  const created = await req('POST', '/w/oi/goals/goal_oi/tasks', {
+    cookie: aliceCookie,
+    form: { _csrf: csrf, title: 'Form task with no owner', owner_agent: '', owner_email: '' },
+  });
+  assert.equal(created.status, 303, created.text);
+  const rows = await ws.listTasksByGoal('goal_oi');
+  const task = rows.find((t) => t.title === 'Form task with no owner');
+  assert.ok(task, 'form task created');
+  assert.equal(task.owner_agent, 'jess', 'blank owner on the goal form defaults to jess');
+  assert.equal(task.owner_user_id, null);
+});
+
 // --- UI ---------------------------------------------------------------------
 
 const goal = await ws.createGoal({

@@ -682,9 +682,12 @@ function effectiveOwnerAgent(task) {
 
 // The creating agent owns a task created without an owner. Hosted API keys and plain
 // 'api' callers fall back to the default agent; a self-hosted created_by name is used.
+const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 function defaultOwnerAgentFor(createdBy) {
   const cb = String(createdBy || '').trim();
-  if (cb && cb !== 'api' && !cb.startsWith('key:') && !cb.startsWith('user:') && !cb.startsWith('system:')) {
+  if (cb && cb !== 'api' && !cb.includes('@')
+      && !cb.startsWith('key:') && !cb.startsWith('user:') && !cb.startsWith('system:')
+      && AGENT_NAME_RE.test(cb)) {
     return cb;
   }
   return DEFAULT_OWNER_AGENT;
@@ -979,8 +982,7 @@ function assigneeLineHtml(item, task = null) {
   const lineAgent = item && item.owner_agent ? String(item.owner_agent).trim() : '';
   let forLine;
   if (!assignee) {
-    if (!AUTH_ON) forLine = '';
-    else if (lineAgent) forLine = `<span class="chip owner-chip">For: ${esc(lineAgent)} (agent)</span>`;
+    if (lineAgent) forLine = `<span class="chip owner-chip">For: ${esc(lineAgent)} (agent)</span>`;
     else forLine = '<span class="chip owner-chip owner-unassigned">For: Unassigned</span>';
   } else if (assignee.member === false) {
     forLine = `<span class="chip owner-chip owner-former">Former assignee: ${esc(assignee.email || assignee.name || assignee.user_id || '')}</span>`;
@@ -9038,7 +9040,8 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
         parent_id: parentId,
         goal_id_provided: true,
         project_provided: false,
-        owner_agent: ownerAgent,
+        // No owner on the form -> the default agent (jess) owns it; a task is never ownerless.
+        owner_agent: ownerAgent || ((owner.value ?? null) === null ? DEFAULT_OWNER_AGENT : null),
         owner_user_id: owner.value ?? null,
         owner_actor: auth.user.id,
         priority,
