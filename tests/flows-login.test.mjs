@@ -84,12 +84,20 @@ test('validateRedirectTo accepts absolute https on tenon.page hosts only', () =>
   for (const bad of [
     'http://flows.tenon.page/w/acme/flows',
     'https://evil.example/w/acme/flows',
-    'https://flows.tenon.page.evil.example/w/acme/flows',
+    // Host-suffix safety: neither a prefix nor a suffix trick may pass.
     'https://evil-tenon.page/w/acme/flows',
+    'https://tenon.page.evil.com/w/acme/flows',
+    'https://flows.tenon.page.evil.example/w/acme/flows',
+    'https://nottenon.page/w/acme/flows',
+    // https only, no other scheme.
+    'ftp://flows.tenon.page/w/acme/flows',
+    'ws://flows.tenon.page/w/acme/flows',
+    'HTTPS://evil.example/w/acme/flows',
+    'javascript:alert(1)',
+    'data:text/html,hi',
     'https://user:pass@flows.tenon.page/w/acme/flows',
     'https://flows.tenon.page:8443/w/acme/flows',
     '//flows.tenon.page/w/acme/flows',
-    'javascript:alert(1)',
     'https://flows.tenon.page/../etc/passwd',
   ]) {
     assert.equal(validateRedirectTo(bad), '/', bad);
@@ -142,6 +150,10 @@ test('sign-in on tasks.tenon.page returns to the flows deep link and sets a shar
   assert.match(shared, /; Secure/);
   assert.match(shared, /; Domain=\.tenon\.page/);
   assert.equal(setCookieNamed(cb, SESSION_COOKIE), null, 'no host-only session cookie is set by the login flow');
+  // Jess's review conditions: HttpOnly + Secure + SameSite=Lax + Domain=.tenon.page.
+  for (const attr of [/; HttpOnly/, /; Secure/, /; SameSite=Lax/, /; Domain=\.tenon\.page/]) {
+    assert.match(shared, attr);
+  }
 
   // The same session is accepted on both hosts.
   const cookie = shared.split(';')[0];
