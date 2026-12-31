@@ -322,8 +322,9 @@ await store.init();
 await store.ensureMiscGoals();
 // Public changelog store: Firestore in hosted/Firestore mode, in-memory for
 // local sqlite runs. Writes are gated by TENON_CHANGELOG_KEY in the route.
-const changelogStore = STORE_KIND === 'firestore'
-  ? createFirestoreChangelogStore({ projectId: process.env.TENON_FIRESTORE_PROJECT || null })
+const CHANGELOG_FIRESTORE_PROJECT = process.env.TENON_FIRESTORE_PROJECT || '';
+const changelogStore = STORE_KIND === 'firestore' && CHANGELOG_FIRESTORE_PROJECT
+  ? createFirestoreChangelogStore({ projectId: CHANGELOG_FIRESTORE_PROJECT })
   : createMemoryChangelogStore();
 const changelogService = createChangelogService({ store: changelogStore });
 await changelogService.init();

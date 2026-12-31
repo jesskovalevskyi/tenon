@@ -198,5 +198,5 @@ test('timeout, HTTP errors and a missing key become warnings, never throws', asy
     shortSha: 'abc1234', date: '2026-12-31', apiBase: 'http://127.0.0.1:1', key: '',
   });
   assert.equal(noKey.posted, false);
-  assert.match(noKey.warning, /TENON_CHANGELOG_KEY is not set/);
+  assert.match(noKey.warning, /TENON_CHANGELOG_KEY not set/);
 });
