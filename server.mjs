@@ -730,10 +730,7 @@ function livenessHtml(task, hb) {
 }
 
 function taskMetaLineHtml(task, inlineItem, hb) {
-  const ownerHtml = task.owner_agent
-    ? `owner: ${esc(task.owner_agent)}`
-    : '<span class="owner-unassigned">owner: unassigned</span>';
-  const parts = [ownerHtml];
+  const parts = [ownerChipHtml(task.owner_user), agentChipHtml(task.owner_agent)];
   if (task.state === 'scheduled') {
     if (task.next_check_at) {
       const diff = Date.parse(task.next_check_at) - Date.now();
@@ -761,6 +758,83 @@ function taskMetaLineHtml(task, inlineItem, hb) {
     if (task.needs_by) parts.push(`due ${fmtDay(task.needs_by)}`);
   }
   return `<div class="meta">${parts.join(' · ')}${livenessHtml(task, hb)}</div>`;
+}
+
+function personLabel(user) {
+  if (!user) return '';
+  return user.name || user.email || user.user_id || '';
+}
+
+function ownerChipHtml(user) {
+  if (!user) return '<span class="chip owner-chip owner-unassigned">Unassigned</span>';
+  if (user.member === false) {
+    const label = user.email || user.name || user.user_id || 'former member';
+    return `<span class="chip owner-chip owner-former">Former member${user.email ? ` (${esc(user.email)})` : ` (${esc(label)})`}</span>`;
+  }
+  return `<span class="chip owner-chip">Owner: ${esc(personLabel(user))}</span>`;
+}
+
+function agentChipHtml(agent) {
+  return agent
+    ? `<span class="chip agent-chip">Agent: ${esc(agent)}</span>`
+    : '<span class="chip agent-chip agent-unassigned">Agent: unassigned</span>';
+}
+
+function membersDatalistHtml(members = []) {
+  if (!members.length) return '';
+  return `<datalist id="ui-members-list">${members.map((m) => (
+    `<option value="${esc(m.email || m.user_id)}">${esc(m.name || m.email || m.user_id)} (${esc(m.role || 'member')})</option>`
+  )).join('')}</datalist>`;
+}
+
+function ownerPickerHtml({ task, members = [], ctx, returnPath = '' }) {
+  if (!AUTH_ON || !members.length) return '';
+  const base = ctx.base || '';
+  const owner = task.owner_user || null;
+  const value = owner && owner.email ? owner.email : '';
+  return `<form method="post" action="${base}/ui/tasks/${encodeURIComponent(task.id)}/owner" class="owner-form inline-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="return_to" value="${esc(returnPath)}">
+    <label class="sr-only" for="owner-${esc(task.id)}">Owner for ${esc(task.title || task.id)}</label>
+    <input class="owner-input" id="owner-${esc(task.id)}" type="search" name="owner_email" list="ui-members-list" placeholder="Owner name or email" value="${esc(value)}">
+    <button type="submit" class="btn small">Set owner</button>
+    <button type="submit" name="clear" value="1" class="btn small">Unassign</button>
+  </form>`;
+}
+
+function assigneePickerHtml({ item, members = [], ctx, returnPath = '' }) {
+  if (!AUTH_ON || !members.length) return '';
+  const base = ctx.base || '';
+  const assignee = item.assignee_user || null;
+  const value = assignee && assignee.email ? assignee.email : '';
+  return `<form method="post" action="${base}/ui/action-items/${encodeURIComponent(item.id)}/assign" class="assignee-form inline-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="return_to" value="${esc(returnPath)}">
+    <label class="sr-only" for="assignee-${esc(item.id)}">Assignee for ${esc(item.headline || item.id)}</label>
+    <input class="owner-input" id="assignee-${esc(item.id)}" type="search" name="assignee_email" list="ui-members-list" placeholder="Assign to name or email" value="${esc(value)}">
+    <button type="submit" class="btn small">Assign</button>
+    <button type="submit" name="clear" value="1" class="btn small">Unassign</button>
+  </form>`;
+}
+
+function assigneeLineHtml(item, task = null) {
+  const assignee = item && item.assignee_user ? item.assignee_user : null;
+  let forLine;
+  if (!assignee) {
+    forLine = '<span class="chip owner-chip owner-unassigned">For: Unassigned</span>';
+  } else if (assignee.member === false) {
+    forLine = `<span class="chip owner-chip owner-former">Former assignee: ${esc(assignee.email || assignee.name || assignee.user_id || '')}</span>`;
+  } else {
+    const name = esc(assignee.name || assignee.email || assignee.user_id || '');
+    const email = assignee.email && assignee.email !== assignee.name ? ` &lt;${esc(assignee.email)}&gt;` : '';
+    forLine = `<span class="chip owner-chip">For: ${name}${email}</span>`;
+  }
+  const owner = task && task.owner_user ? task.owner_user : null;
+  let both = '';
+  if (owner && assignee && (owner.user_id || null) !== (assignee.user_id || null)) {
+    both = ` <span class="meta">Task owner: ${esc(personLabel(owner))} · Decision for: ${esc(personLabel(assignee))}</span>`;
+  }
+  return `<div class="meta queue-assignee">${forLine}${both}</div>`;
 }
 
 function fmtAge(seconds) {
@@ -1131,6 +1205,19 @@ const PAGE_CSS = `
   .priority-form select { width: auto; max-width: 100%; padding: 4px 6px; font-size: .8rem; }
   .priority-form .btn { min-height: 32px; }
   .goal-card .priority-form { position: relative; z-index: 1; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: .74rem; font-weight: 600; background: #f1f5f9; color: #334155; }
+  .owner-chip.owner-unassigned { background: #fef3c7; color: #92400e; }
+  .owner-chip.owner-former { background: #fee2e2; color: #991b1b; }
+  .agent-chip { background: #e0f2fe; color: #075985; }
+  .agent-chip.agent-unassigned { background: #f3f4f6; color: #6b7280; }
+  .inline-form.owner-form, .inline-form.assignee-form { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 0; }
+  .owner-input { min-height: 32px; padding: 4px 6px; font-size: .8rem; width: 170px; max-width: 100%; }
+  .mine-toggle { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; padding: 5px 9px; border-radius: 8px; border: 1px solid #d1d5db; background: #fff; color: #0f172a; font-size: .82rem; font-weight: 600; text-decoration: none; }
+  .mine-toggle[aria-pressed="true"] { background: #0f172a; color: #fff; border-color: #0f172a; }
+  .nav-badge { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 999px; background: #f5a524; color: #0f172a; font-size: .68rem; font-weight: 800; }
+  .goal-unowned { color: #92400e; font-weight: 600; }
+  .goal-human-owners { margin-top: 4px; font-size: .84rem; color: #374151; }
+  .goal-human-owners .warn { color: #92400e; font-weight: 600; }
   .state-blocked_on_owner { background: #fef3c7; color: #92400e; }
   .state-scheduled { background: #dbeafe; color: #1e40af; }
   .state-waiting_on_condition { background: #ede9fe; color: #5b21b6; }
@@ -1919,9 +2006,9 @@ function productSwitcherHtml(hosted = false) {
   </details>`;
 }
 
-function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false }) {
+function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false, extra = '' }) {
   const tabHtml = tabs.map((tab) => (
-    `<a href="${esc(tab.href)}"${tab.id === active ? ' aria-current="page"' : ''}>${esc(tab.label)}</a>`
+    `<a href="${esc(tab.href)}"${tab.id === active ? ' aria-current="page"' : ''}>${esc(tab.label)}${tab.badge ? `<span class="nav-badge">${esc(String(tab.badge))}</span>` : ''}</a>`
   )).join('\n    ');
   const menuHtml = menu
     ? `<details class="overflow-menu">
@@ -1942,6 +2029,7 @@ function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false }) {
   <a class="site-brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
   <nav class="site-tabs" aria-label="Primary">
     ${tabHtml}
+    ${extra}
   </nav>
   ${actionsHtml}
 </header>`;
@@ -1949,6 +2037,7 @@ function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false }) {
 
 function hostedNavHtml(ctx, active = '') {
   const base = ctx?.base || '';
+  const mine = Boolean(ctx?.mine);
   const tabs = [
     { id: 'goals', href: `${base}/`, label: 'Goals' },
     { id: 'decisions', href: `${base}/decisions`, label: 'Decisions' },
@@ -1963,6 +2052,15 @@ function hostedNavHtml(ctx, active = '') {
       label: 'Settings',
     });
   }
+  if (mine) {
+    for (const tab of tabs) {
+      if (tab.id !== 'settings') tab.href = `${tab.href}${tab.href.includes('?') ? '&' : '?'}mine=1`;
+    }
+  }
+  if (ctx?.hosted && ctx.decisionsBadge) {
+    const d = tabs.find((t) => t.id === 'decisions');
+    if (d) d.badge = ctx.decisionsBadge;
+  }
   if (!ctx || !ctx.hosted) {
     const menu = `<a href="/agents.md">Agent docs</a>
       <a href="${FEEDBACK_URL}" target="_blank" rel="noopener">Feedback</a>`;
@@ -1973,6 +2071,9 @@ function hostedNavHtml(ctx, active = '') {
       <a href="${base}/invites">Invites</a>`
     : '';
   const who = ctx.user ? esc(ctx.user.email || '') : '';
+  const mineToggle = AUTH_ON
+    ? `<a class="mine-toggle" data-mine-toggle data-mine-workspace="${esc(ctx.workspace?.slug || '')}" href="${esc(ctx.mineHref || (mine ? `${base}/` : `${base}/?mine=1`))}" aria-pressed="${mine ? 'true' : 'false'}"><span aria-hidden="true">👤</span> Only mine</a>`
+    : '';
   const menu = `${ownerLinks}
     <a href="${base}/settings/keys">API keys</a>
     <a href="${base}/export">Export data</a>
@@ -1984,7 +2085,7 @@ function hostedNavHtml(ctx, active = '') {
       ${hiddenCsrf(ctx)}
       <button type="submit" class="menu-button">Sign out</button>
     </form>`;
-  return siteHeaderHtml({ tabs, active, menu, hosted: true });
+  return siteHeaderHtml({ tabs, active, menu, hosted: true, extra: mineToggle });
 }
 
 function actionControls(item, returnPath, ctx = {}) {
@@ -2593,11 +2694,49 @@ const TENON_UI_JS = `(function () {
     var fb = tile.querySelector('.att-fallback');
     if (fb) fb.hidden = false;
   }, true);
+
+  // Only mine: URL ?mine=1 plus localStorage per workspace.
+  var mineToggle = document.querySelector('[data-mine-toggle]');
+  if (mineToggle) {
+    var mineWs = mineToggle.getAttribute('data-mine-workspace') || 'default';
+    var mineKey = 'tenon:only-mine:' + mineWs;
+    var mineOn = mineToggle.getAttribute('aria-pressed') === 'true';
+    var storedMine = null;
+    try { storedMine = localStorage.getItem(mineKey); } catch (e) {}
+    if (!mineOn && storedMine === '1' && !new URLSearchParams(location.search).has('mine')) {
+      var mineUrl = new URL(location.href);
+      mineUrl.searchParams.set('mine', '1');
+      location.replace(mineUrl.pathname + mineUrl.search + mineUrl.hash);
+      return;
+    }
+    try { localStorage.setItem(mineKey, mineOn ? '1' : '0'); } catch (e) {}
+    mineToggle.addEventListener('click', function () {
+      try { localStorage.setItem(mineKey, mineOn ? '0' : '1'); } catch (e) {}
+    });
+  }
 })();
 `;
 
-function queueItemHtml(item, returnPath, ctx = {}, goal = null) {
+function queueItemHtml(item, returnPath, ctx = {}, goal = null, members = []) {
   const base = ctx.base || '';
+  const assignee = item.assignee_user || null;
+  let forLine;
+  if (!assignee) {
+    forLine = '<span class="chip owner-chip owner-unassigned">For: Unassigned</span>';
+  } else if (assignee.member === false) {
+    forLine = `<span class="chip owner-chip owner-former">Former assignee: ${esc(assignee.email || assignee.name || assignee.user_id || '')}</span>`;
+  } else {
+    const name = esc(assignee.name || assignee.email || assignee.user_id || '');
+    const email = assignee.email && assignee.email !== assignee.name ? ` &lt;${esc(assignee.email)}&gt;` : '';
+    forLine = `<span class="chip owner-chip">For: ${name}${email}</span>`;
+  }
+  const owner = item.task_owner || null;
+  let bothLine = '';
+  if (owner && assignee && (owner.user_id || null) !== (assignee.user_id || null)) {
+    bothLine = `<div class="meta">Task owner: ${esc(personLabel(owner))} · Decision for: ${esc(personLabel(assignee))}</div>`;
+  } else if (owner && !assignee) {
+    bothLine = `<div class="meta">Task owner: ${esc(personLabel(owner))} · Decision for: Unassigned</div>`;
+  }
   const rec = item.recommendation ? `<div class="rec">Recommendation: ${esc(item.recommendation)}</div>` : '';
   const overdueBadge = item.overdue ? '<span class="badge overdue-badge">Overdue</span> ' : '';
   const deadline = item.needs_by
@@ -2609,12 +2748,14 @@ function queueItemHtml(item, returnPath, ctx = {}, goal = null) {
   return `<div class="card queue-item ${item.overdue ? 'is-overdue' : ''}" id="item-${esc(item.id)}">
     <div class="headline">${esc(item.headline)}</div>
     <div class="meta">${esc(item.project || 'no project')} · goal: ${goalHtml} · task: ${esc(item.task_title || item.task_id)}</div>
+    <div class="meta queue-assignee">${forLine}${bothLine}</div>
     <div class="question">${linkify(item.question)}</div>
     ${attachmentStripHtml(item)}
     ${item.context ? `<div class="context">${linkify(item.context)}</div>` : ''}
     ${rec}
     ${deadline}
     ${linkListHtml(item.links)}
+    ${assigneePickerHtml({ item, members, ctx, returnPath })}
     ${actionControls(item, returnPath, ctx)}
   </div>`;
 }
@@ -2628,6 +2769,9 @@ function heartbeatBanner(hb) {
 
 async function renderPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
+  const resolver = makeUserResolver(ws);
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
+  const dir = await resolver.dir();
   const hb = await ws.heartbeatStatus();
   const queue = await ws.queueRows({ filter: 'all' });
   const flash = await flashHtml(ws, url);
@@ -2694,8 +2838,9 @@ async function renderPage(ws, url, ctx = {}) {
             <span class="badge state-${esc(g.state)}">${esc(g.state)}</span>
           </div>
           <div class="meta">${standing
-            ? `${standingBadgeHtml(g)} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`
-            : `${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`}</div>
+            ? `${standingBadgeHtml(g)} · Agent: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`
+            : `${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · Agent: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`}</div>
+          ${Number(g.counts?.tasks_unowned || 0) > 0 ? `<div class="meta goal-unowned">${esc(String(g.counts.tasks_unowned))} unowned</div>` : ''}
           ${standing ? standingStatusLineHtml(g) : ''}
           ${standing ? '' : `<div class="priority-line">${priorityFormHtml({ kind: 'goal', id: g.id, priority: g.priority, returnPath: `${base}/`, ctx, label: `Priority for ${g.title}` })}</div>`}
           ${g.context_ref ? `<div class="ctx-line ctx-card-line"><span class="ctx-label">Context4</span><code class="ctx-ref">${esc(g.context_ref)}</code><span class="badge ctx-badge">Not verified</span></div>` : ''}
@@ -2724,20 +2869,33 @@ async function renderPage(ws, url, ctx = {}) {
   ${goalsHtml}
   ${closedGoalsHtml}`;
 
-  const tasksHtml = tasks.length
-    ? tasks.map((t) => {
-        const task = taskOut(t);
-        const nextCheck = task.next_check_at ? `Next check ${esc(fmtTime(task.next_check_at))}` : 'No next check set';
-        const deadline = task.needs_by ? ` · needs by ${esc(fmtTime(task.needs_by))}` : '';
-        return `<div class="card task-item" id="task-${esc(task.id)}">
-          <div class="row"><span class="title">${esc(task.title)}</span>${priorityBadge(task.priority)}${stateBadge(task.state)}</div>
-          <div class="meta">${esc(task.project || 'no project')} · owner: ${esc(task.owner_agent || 'unassigned')} · ${esc(task.id)}</div>
-          <div class="meta">${nextCheck}${deadline}</div>
-          ${task.acceptance ? `<div class="acceptance">Done means: ${linkify(task.acceptance)}</div>` : ''}
-          ${linkListHtml(task.links)}
-        </div>`;
-      }).join('')
-    : '<div class="empty">No work items yet.</div>';
+  const taskCards = [];
+  for (const t of tasks) {
+    const task = await resolver.decorateTask(taskOut(t));
+    const nextCheck = task.next_check_at ? `Next check ${esc(fmtTime(task.next_check_at))}` : 'No next check set';
+    const deadline = task.needs_by ? ` · needs by ${esc(fmtTime(task.needs_by))}` : '';
+    taskCards.push(`<div class="card task-item" id="task-${esc(task.id)}">
+      <div class="row"><span class="title">${esc(task.title)}</span>${priorityBadge(task.priority)}${stateBadge(task.state)}</div>
+      <div class="meta">${esc(task.project || 'no project')} · ${ownerChipHtml(task.owner_user)} · ${agentChipHtml(task.owner_agent)} · ${esc(task.id)}</div>
+      <div class="meta">${nextCheck}${deadline}</div>
+      ${ownerPickerHtml({ task, members, ctx, returnPath: `${base}/` })}
+      ${task.acceptance ? `<div class="acceptance">Done means: ${linkify(task.acceptance)}</div>` : ''}
+      ${linkListHtml(task.links)}
+    </div>`);
+  }
+  let tasksHtml = taskCards.join('');
+  if (!taskCards.length) {
+    if (pageMine) {
+      const unowned = AUTH_ON ? filterTasksUnowned(allTasks, dir).length : 0;
+      const privileged = ctx.member && ['owner', 'admin'].includes(String(ctx.member.role || '').toLowerCase());
+      tasksHtml = `<div class="empty mine-empty"><strong>Nothing is on you right now.</strong>
+        <p><a class="btn small" href="${esc(base)}/">Show all work</a></p>
+        ${privileged && unowned > 0 ? `<p><a href="${esc(base)}/decisions?assignee_user_id=unassigned">${unowned} unassigned items</a></p>` : ''}
+      </div>`;
+    } else {
+      tasksHtml = '<div class="empty">No work items yet.</div>';
+    }
+  }
 
   return `<!doctype html>
 <html lang="en">
@@ -2755,6 +2913,7 @@ ${ANALYTICS_HEAD_HTML}
 ${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx, 'goals')}
+  ${membersDatalistHtml(members)}
   <div class="goals-head">
     <h1>Goals</h1>
     <a class="btn primary" href="${base}/goals/new">New goal</a>
@@ -2961,6 +3120,8 @@ ${REFRESH_SCRIPT}
 
 async function renderWorkLogPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
+  const resolver = makeUserResolver(ws);
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const goals = await ws.listGoals();
   const goalTitle = new Map(goals.map((g) => [g.id, g.title]));
   const activeGoalId = url.searchParams.get('goal') || null;
@@ -2975,21 +3136,27 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
     byDay.get(day).push(row);
   }
 
-  const rowsHtml = rows.length
-    ? [...byDay.entries()].map(([day, items]) => `<h2 class="day-heading">${esc(fmtDayLabel(day))}</h2>
-        ${items.map((row) => {
+  const dayHtml = [];
+  for (const [day, items] of byDay.entries()) {
+    const itemCards = [];
+    for (const row of items) {
+          const task = await resolver.decorateTask(taskOut(row));
           const gid = row.goal_id;
           const goalHtml = gid
             ? `<a href="${base}/goals/${encodeURIComponent(gid)}">${esc(goalTitle.get(gid) || gid)}</a>`
             : 'no goal';
-          return `<div class="card work-log-item" id="work-${esc(row.id)}">
+          itemCards.push(`<div class="card work-log-item" id="work-${esc(row.id)}">
             <div class="row">
               <a class="task-link" href="${esc(workLogTaskHref(base, row))}">${esc(row.title)}</a>
               <span class="meta">${esc(fmtHumanTime(row.completed_at))}</span>
             </div>
-            <div class="meta">goal: ${goalHtml} · owner: ${esc(row.owner_agent || 'unassigned')}</div>
-          </div>`;
-        }).join('')}`).join('')
+            <div class="meta">goal: ${goalHtml} · ${ownerChipHtml(task.owner_user)} · ${agentChipHtml(task.owner_agent)}</div>
+          </div>`);
+    }
+    dayHtml.push(`<h2 class="day-heading">${esc(fmtDayLabel(day))}</h2>${itemCards.join('')}`);
+  }
+  const rowsHtml = rows.length
+    ? dayHtml.join('')
     : `<div class="empty">${activeGoalId ? 'No completed tasks for this goal.' : 'No completed tasks yet.'}</div>`;
 
   return renderWorkspaceListPage({
@@ -2999,12 +3166,14 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
     heading: 'Work log',
     sub: 'Completed tasks, most recent first · grouped by UTC day',
     flash,
-    bodyHtml: `${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
   });
 }
 
 async function renderNextWorkPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
+  const resolver = makeUserResolver(ws);
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const goals = await ws.listGoals();
   const goalTitle = new Map(goals.map((g) => [g.id, g.title]));
   const activeGoalId = url.searchParams.get('goal') || null;
@@ -3023,8 +3192,10 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
   }
   const pagePath = `${base}/next-work`;
 
-  const rowsHtml = rows.length
-    ? rows.map((row) => {
+  const rowCards = [];
+  for (const row of rows) {
+    const task = await resolver.decorateTask(taskOut(row));
+    {
         const gid = row.goal_id;
         const goalHtml = gid
           ? `<a href="${base}/goals/${encodeURIComponent(gid)}">${esc(goalTitle.get(gid) || gid)}</a>`
@@ -3032,12 +3203,12 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
         const checkMs = row.next_check_at ? Date.parse(row.next_check_at) : NaN;
         const queued = Number.isFinite(checkMs) && checkMs <= Date.now();
         const nextCheck = queued ? 'due now' : esc(fmtHumanTime(row.next_check_at));
-        return `<div class="card next-work-item" id="next-${esc(row.id)}">
+        rowCards.push(`<div class="card next-work-item" id="next-${esc(row.id)}">
           <div class="row">
             <a class="task-link" href="${esc(nextWorkTaskHref(base, row))}">${esc(row.title)}</a>
             ${stateBadge(row.state)}
           </div>
-          <div class="meta">goal: ${goalHtml} · owner: ${esc(row.owner_agent || 'unassigned')}</div>
+          <div class="meta">goal: ${goalHtml} · ${ownerChipHtml(task.owner_user)} · ${agentChipHtml(task.owner_agent)}</div>
           <div class="meta">next check: ${nextCheck} · needs by: ${esc(fmtHumanTime(row.needs_by))}</div>
           ${queued
             ? `<div class="meta queued-note">Queued for the agent's next check-in</div>`
@@ -3046,9 +3217,15 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
             ${activeGoalId ? `<input type="hidden" name="goal" value="${esc(activeGoalId)}">` : ''}
             <button type="submit" class="btn small">Do it now</button>
           </form>`}
-        </div>`;
-      }).join('')
-    : `<div class="empty">${activeGoalId ? 'Nothing scheduled or waiting for this goal.' : 'Nothing scheduled or waiting.'}</div>`;
+        </div>`);
+    }
+  }
+  let rowsHtml = rowCards.join('');
+  if (!rowCards.length) {
+    rowsHtml = pageMine
+      ? `<div class="empty mine-empty"><strong>Nothing is on you right now.</strong><p><a class="btn small" href="${esc(base)}/next-work">Show all work</a></p></div>`
+      : `<div class="empty">${activeGoalId ? 'Nothing scheduled or waiting for this goal.' : 'Nothing scheduled or waiting.'}</div>`;
+  }
 
   return renderWorkspaceListPage({
     title: 'Next work',
@@ -3057,14 +3234,19 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
     heading: 'Next work',
     sub: 'Scheduled and waiting tasks, soonest next check first',
     flash,
-    bodyHtml: `${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
   });
 }
 
 async function renderDecisionsPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
+  const privileged = ctx.member && ['owner', 'admin'].includes(String(ctx.member.role || '').toLowerCase());
   const hb = await ws.heartbeatStatus();
-  let queue = await ws.queueRows({ filter: 'all' });
+  const allQueue = await ws.queueRows({ filter: 'all' });
+  let queue = allQueue;
   const pageMine = parseMineParam(url);
   if (pageMine) {
     const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
@@ -3073,20 +3255,37 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
     }
     queue = queue.filter((item) => (item.assignee_user_id ?? null) === viewerId);
   }
+  const unassignedFilter = privileged && url.searchParams.get('assignee_user_id') === 'unassigned';
+  if (unassignedFilter) queue = queue.filter((item) => itemIsUnassigned(item, dir));
   const goals = await ws.listGoals();
   const goalById = new Map(goals.map((g) => [g.id, g]));
   const tasks = await ws.listTasks({});
+  const taskById = new Map(tasks.map((t) => [t.id, t]));
   const goalIdByTask = new Map(tasks.map((t) => [t.id, t.goal_id]));
   const flash = await flashHtml(ws, url);
   const banner = heartbeatBanner(hb);
-  const itemsHtml = queue.length
-    ? queue.map((item) => queueItemHtml(
+  const decorated = [];
+  for (const raw of queue) {
+    const item = await resolver.decorateItem(raw);
+    const taskRow = taskById.get(item.task_id);
+    item.task_owner = taskRow ? await resolver.ref(taskRow.owner_user_id ?? null) : null;
+    decorated.push(item);
+  }
+  const unassignedCount = allQueue.filter((item) => itemIsUnassigned(item, dir)).length;
+  const itemsHtml = decorated.length
+    ? decorated.map((item) => queueItemHtml(
         item,
         `${base}/decisions`,
         ctx,
-        goalById.get(goalIdByTask.get(item.task_id)) || null
+        goalById.get(goalIdByTask.get(item.task_id)) || null,
+        members
       )).join('')
-    : '<div class="empty">Nothing is waiting on you.</div>';
+    : (pageMine
+      ? `<div class="empty mine-empty"><strong>Nothing is on you right now.</strong><p><a class="btn small" href="${esc(base)}/decisions">Show all work</a></p>${privileged && unassignedCount > 0 ? `<p><a href="${esc(base)}/decisions?assignee_user_id=unassigned">${unassignedCount} unassigned items</a></p>` : ''}</div>`
+      : '<div class="empty">Nothing is waiting on you.</div>');
+  const unassignedChip = privileged
+    ? `<a class="chip owner-chip owner-unassigned" href="${esc(base)}/decisions${pageMine ? '?mine=1&' : '?'}assignee_user_id=unassigned">Unassigned (${unassignedCount})</a>`
+    : '';
   return renderWorkspaceListPage({
     title: 'Decisions',
     ctx,
@@ -3094,7 +3293,7 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
     heading: 'Decisions',
     sub: 'Everything waiting on you · answer, defer, or drop · refreshed every 60s',
     flash,
-    bodyHtml: `${banner}<h2>Open queue <span class="count">${queue.length}</span></h2>${itemsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${banner}<h2>Open queue <span class="count">${decorated.length}</span> ${unassignedChip}</h2>${itemsHtml}`,
   });
 }
 
@@ -3136,8 +3335,11 @@ function renderGoalTaskForm(goal, tasks, ctx, values = {}) {
         <label class="field field-wide">Acceptance
           <textarea name="acceptance" rows="2" maxlength="4000">${fieldValue('acceptance')}</textarea>
         </label>
-        <label class="field">Owner agent
+        <label class="field">Agent
           <input type="text" name="owner_agent" maxlength="300" value="${fieldValue('owner_agent')}">
+        </label>
+        <label class="field">Owner (human)
+          <input type="search" name="owner_email" list="ui-members-list" placeholder="Name or email (optional)" value="${fieldValue('owner_email')}">
         </label>
         <label class="field">Parent task
           <select name="parent_id">${parentOptions}</select>
@@ -3325,6 +3527,9 @@ ${REFRESH_SCRIPT}
 async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   if (isLockedGoal(goalRow)) return renderLockedGoalPage(ws, goalRow, url, ctx, opts);
   const base = ctx.base || '';
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)), ...standingFields(goalRow) };
   const standing = isStandingGoal(goal);
   let standingHistory = '';
@@ -3367,12 +3572,13 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
     : '';
   const counts = await ws.goalCounts(goal.id);
   const closed = await ws.goalClosedItems(goal.id);
-  const inlineItems = await ws.goalInlineItems(goal.id);
+  const inlineItems = await decorateItems(resolver, await ws.goalInlineItems(goal.id));
   const hb = await ws.heartbeatStatus();
   const flash = await flashHtml(ws, url);
   const errorBanner = opts.error ? `<div class="banner err">${esc(opts.error)}</div>` : '';
   const returnPath = `${base}/goals/${goal.id}`;
-  let taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
+  const allTaskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
+  let taskRows = allTaskRows;
   const pageMine = parseMineParam(url);
   if (pageMine) {
     const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
@@ -3393,9 +3599,20 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
     ));
   }
   const rollups = subtasksRollupsForTasks(taskRows);
-  const allTasks = taskRows
-    .map((row) => taskOut(row, rollups.get(row.id) || null))
-    .sort(compareTaskOrder);
+  const allTasks = (await decorateTasks(
+    resolver,
+    taskRows.map((row) => taskOut(row, rollups.get(row.id) || null))
+  )).sort(compareTaskOrder);
+  const humanOwnerIds = [...new Set(allTaskRows.map((r) => r.owner_user_id).filter(Boolean))];
+  const humanOwnerUsers = [];
+  for (const uid of humanOwnerIds) {
+    const u = await resolver.ref(uid);
+    if (u) humanOwnerUsers.push(u);
+  }
+  const humanOwnersText = humanOwnerUsers.length
+    ? humanOwnerUsers.map((u) => personLabel(u)).join(', ')
+    : 'none';
+  const unownedCount = countTasksUnowned(allTaskRows, dir);
 
   const taskById = new Map(allTasks.map((t) => [t.id, t]));
   const childrenByParent = new Map();
@@ -3445,9 +3662,11 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
     if (item && item.status === 'deferred') {
       return `<div class="inline-item" id="item-${esc(item.id)}">
           <div class="headline">${esc(item.headline)}</div>
+          ${assigneeLineHtml(item, t)}
           <div class="meta">Deferred until ${esc(fmtTime(item.deferred_until))}</div>
           <div class="question">${linkify(item.question)}</div>
           ${attachmentStripHtml(item)}
+          ${assigneePickerHtml({ item, members, ctx, returnPath })}
           ${actionControls(item, returnPath, ctx)}
         </div>`;
     }
@@ -3455,9 +3674,11 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       const itemOverdue = Boolean(item.needs_by && Date.parse(item.needs_by) < nowMs);
       return `<div class="inline-item" id="item-${esc(item.id)}">
           <div class="headline">${esc(item.headline)}</div>
+          ${assigneeLineHtml(item, t)}
           <div class="meta">needs by <span class="goal-due ${itemOverdue ? 'overdue' : ''}">${esc(fmtTime(item.needs_by))}</span></div>
           <div class="question">${linkify(item.question)}</div>
           ${attachmentStripHtml(item)}
+          ${assigneePickerHtml({ item, members, ctx, returnPath })}
           ${actionControls(item, returnPath, ctx)}
         </div>`;
     }
@@ -3495,6 +3716,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       ${breadcrumb}
       ${taskMetaLineHtml(t, inlineItem, hb)}
       <div class="priority-line">${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</div>
+      ${ownerPickerHtml({ task: t, members, ctx, returnPath })}
       ${t.acceptance ? `<div class="acceptance">Done means: ${linkify(t.acceptance)}</div>` : ''}
       ${renderInlineItem(t, inlineItem)}
       ${hints.join('')}
@@ -3539,7 +3761,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
 
   const renderClosedCard = (t, isChild = false) => `<div class="card closed-item closed-task${isChild ? ' task-child' : ''}" id="closed-task-${esc(t.id)}">
     <div class="row"><span class="title">${esc(t.title)}</span>${stateBadge(t.state)}</div>
-    <div class="meta">owner: ${esc(t.owner_agent || 'unassigned')} · updated ${esc(fmtTime(t.updated_at))}</div>
+    <div class="meta">${ownerChipHtml(t.owner_user)} · ${agentChipHtml(t.owner_agent)} · updated ${esc(fmtTime(t.updated_at))}</div>
     ${t.subtasks ? `<div class="meta">${t.subtasks.done}/${t.subtasks.total} sub-stories done</div>` : ''}
   </div>`;
   const closedRoots = terminalTasks.filter((t) => !t.parent_id || !taskById.has(t.parent_id));
@@ -3594,7 +3816,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const tasksTable = allTasks.length
     ? `<div class="table-wrap goal-task-wrap"><table class="task-table">
         <thead><tr>
-          <th>Task</th><th>State</th><th>Priority</th><th>Owner</th><th>Needs by</th><th>Next check</th><th>Updated</th>
+          <th>Task</th><th>State</th><th>Priority</th><th>Owner</th><th>Agent</th><th>Needs by</th><th>Next check</th><th>Updated</th>
         </tr></thead>
         <tbody>${orderedTasks.map(({ task: t, child }) => {
           const terminal = TERMINAL_STATES.has(t.state);
@@ -3602,7 +3824,8 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
             <td class="task-title${child ? ' child' : ''}" data-label="Task">${esc(t.title)}</td>
             <td data-label="State">${stateBadge(t.state)}</td>
             <td data-label="Priority">${priorityBadge(t.priority)} ${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</td>
-            <td data-label="Owner">${esc(t.owner_agent || 'unassigned')}</td>
+            <td data-label="Owner">${ownerChipHtml(t.owner_user)}</td>
+            <td data-label="Agent">${agentChipHtml(t.owner_agent)}</td>
             <td data-label="Needs by">${esc(fmtTime(t.needs_by))}</td>
             <td data-label="Next check">${esc(fmtTime(t.next_check_at))}</td>
             <td data-label="Updated">${esc(fmtTime(t.updated_at))}</td>
@@ -3662,7 +3885,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
         <label class="field">Target date (optional)
           <input type="date" id="goal-target_date" name="target_date" value="${editFieldValue('target_date')}"${editInvalid('target_date')}${editDescribedBy('target_date')}>${editErrorHtml('target_date')}
         </label>
-        <label class="field">Owner agent (optional)
+        <label class="field">Agent (optional)
           <input type="text" id="goal-owner_agent" name="owner_agent" maxlength="300" placeholder="developer" value="${editFieldValue('owner_agent')}"${editInvalid('owner_agent')}${editDescribedBy('owner_agent')}>${editErrorHtml('owner_agent')}
         </label>
         <label class="field field-wide">Next steps (optional)
@@ -3691,6 +3914,7 @@ ${ANALYTICS_HEAD_HTML}
 ${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx, 'goals')}
+  ${membersDatalistHtml(members)}
   <a class="back" href="${base}/">← All goals</a>
   <h1>${esc(goal.title)}</h1>
   <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span> · ${priorityBadge(goal.priority)}</div>
@@ -3700,8 +3924,9 @@ ${ANALYTICS_BODY_HTML}
 
   <div class="card goal-detail">
     <div class="meta">${standing
-      ? `${standingBadgeHtml(goal)} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`
-      : `Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`}</div>
+      ? `${standingBadgeHtml(goal)} · Agent: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`
+      : `Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Agent: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`}</div>
+    ${standing ? '' : `<div class="goal-human-owners">Human owners: ${esc(humanOwnersText)}${unownedCount > 0 ? ` · <span class="warn">${unownedCount} unowned ${unownedCount === 1 ? 'task' : 'tasks'}</span>` : ''}</div>`}
     ${standing ? standingStatusLineHtml(goal) : ''}
     <div class="priority-line">
       <span class="priority-label">Priority</span>
@@ -3756,7 +3981,7 @@ function validateNewGoalForm(form = {}) {
   if (values.target_date && (!/^\d{4}-\d{2}-\d{2}$/.test(values.target_date) || Number.isNaN(Date.parse(values.target_date)))) {
     errors.target_date = 'Enter a date as YYYY-MM-DD';
   }
-  if (values.owner_agent.length > 300) errors.owner_agent = 'Owner agent must be 300 characters or fewer';
+  if (values.owner_agent.length > 300) errors.owner_agent = 'Agent must be 300 characters or fewer';
   const nextSteps = values.next_steps.replace(/\r\n?/g, '\n').trim();
   if (nextSteps.length > 240) errors.next_steps = 'Next steps must be 240 characters or fewer';
   return { values, errors };
@@ -3824,7 +4049,7 @@ ${ANALYTICS_BODY_HTML}
         <label class="field">Target date (optional)
           <input type="date" id="goal-target_date" name="target_date" value="${fieldValue('target_date')}"${invalid('target_date')}${describedBy('target_date')}>${errorHtml('target_date')}
         </label>
-        <label class="field">Owner agent (optional)
+        <label class="field">Agent (optional)
           <input type="text" id="goal-owner_agent" name="owner_agent" maxlength="300" placeholder="developer" value="${fieldValue('owner_agent')}"${invalid('owner_agent')}${describedBy('owner_agent')}>${errorHtml('owner_agent')}
         </label>
         <label class="field field-wide">Next steps (optional)
@@ -7681,6 +7906,23 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     member,
   };
   const ws = store.forWorkspace(workspace.id);
+  ctx.mine = AUTH_ON ? parseMineParam(url) : false;
+  if (AUTH_ON) {
+    const sp = new URLSearchParams(url.search);
+    if (ctx.mine) sp.delete('mine');
+    else sp.set('mine', '1');
+    const qs = sp.toString();
+    ctx.mineHref = `${url.pathname}${qs ? `?${qs}` : ''}`;
+    const queueRows = await ws.queueRows({ filter: 'all' });
+    const nowMs = Date.now();
+    const visibleOpen = (queueRows || []).filter((item) => (
+      item.status === 'open'
+      && (!item.deferred_until || !Number.isFinite(Date.parse(item.deferred_until)) || Date.parse(item.deferred_until) <= nowMs)
+    ));
+    ctx.decisionsBadge = ctx.mine
+      ? visibleOpen.filter((item) => (item.assignee_user_id ?? null) === auth.user.id).length
+      : visibleOpen.length;
+  }
 
   // Spaces owns workspace members and invites (outline §7). With the cutover flag
   // on, the old tenon pages redirect to Spaces and the tenon write paths are frozen
@@ -8087,6 +8329,56 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       base,
       actor: auth.user.email || auth.user.id,
     });
+    return;
+  }
+
+  // Task owner picker: POST /w/:slug/ui/tasks/:id/owner
+  if (seg[2] === 'ui' && seg[3] === 'tasks' && seg.length === 6 && seg[5] === 'owner') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const back = typeof form.return_to === 'string' && form.return_to.startsWith('/') ? form.return_to : `${base}/`;
+    const clear = form.clear === '1' || form.owner_email === undefined || String(form.owner_email).trim() === '';
+    const body = clear ? { owner_user_id: null } : { owner_email: String(form.owner_email).trim() };
+    const sessionCtx = { kind: 'session', viewerId: auth.user.id, memberRole: member.role, actor: auth.user.id };
+    try {
+      await handlePatchTask(ws, seg[4], body, sessionCtx);
+    } catch (err) {
+      if (err instanceof HttpError && [400, 403, 404, 409].includes(err.status)) {
+        sendHtml(res, err.status, renderMessagePage('Could not update owner', err.message, { link: back, linkLabel: 'Back' }));
+        return;
+      }
+      throw err;
+    }
+    sendRedirect(res, back, 303);
+    return;
+  }
+
+  // Action item assignee picker: POST /w/:slug/ui/action-items/:id/assign
+  if (seg[2] === 'ui' && seg[3] === 'action-items' && seg.length === 6 && seg[5] === 'assign') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const back = typeof form.return_to === 'string' && form.return_to.startsWith('/') ? form.return_to : `${base}/decisions`;
+    const clear = form.clear === '1' || form.assignee_email === undefined || String(form.assignee_email).trim() === '';
+    const body = clear ? { assignee_user_id: null } : { assignee_email: String(form.assignee_email).trim() };
+    const sessionCtx = { kind: 'session', viewerId: auth.user.id, memberRole: member.role, actor: auth.user.id };
+    try {
+      await handleAssignActionItem(ws, seg[4], body, sessionCtx);
+    } catch (err) {
+      if (err instanceof HttpError && [400, 403, 404, 409].includes(err.status)) {
+        sendHtml(res, err.status, renderMessagePage('Could not update assignee', err.message, { link: back, linkLabel: 'Back' }));
+        return;
+      }
+      throw err;
+    }
+    sendRedirect(res, back, 303);
     return;
   }
 
