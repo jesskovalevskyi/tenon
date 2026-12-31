@@ -103,7 +103,8 @@ test('tasks pages drop the Flows tab and Products menu lists Tasks/Crew/Spaces/C
   const nav = page.text.slice(navStart, page.text.indexOf('</nav>', navStart));
   assert.doesNotMatch(nav, />Flows</, 'Flows tab is gone from tasks nav');
   assert.match(nav, />Goals</);
-  assert.match(nav, />Decisions</);
+  assert.match(nav, />Inbox</);
+  assert.match(nav, /href="\/w\/acme\/decisions">Inbox</);
   assert.match(nav, />Work log</);
   assert.match(nav, />Next work</);
   const menuStart = page.text.indexOf('<div class="product-panel">');
@@ -131,6 +132,7 @@ test('flows.tenon.page serves the Flows product shell with Flows + Runs nav', as
   assert.match(nav, />Runs</);
   assert.doesNotMatch(nav, />Goals</);
   assert.doesNotMatch(nav, />Decisions</);
+  assert.doesNotMatch(nav, />Inbox</);
   assert.doesNotMatch(nav, />Work log</);
   assert.doesNotMatch(nav, />Next work</);
   const menuStart = page.text.indexOf('<div class="product-panel">');
