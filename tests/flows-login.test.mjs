@@ -206,3 +206,68 @@ test('a legacy __Host-tenon_session cookie still signs the user in; logout clear
   const after = await req('GET', '/w/acme/', { cookie: sharedCookie, host: 'tasks.tenon.page' });
   assert.equal(after.status, 303, 'revoked session redirects to login');
 });
+
+async function freshSessionCookies() {
+  const target = 'https://flows.tenon.page/w/acme/flows?goal=g1';
+  const start = await req('GET', `/auth/google/start?redirect_to=${encodeURIComponent(target)}`, { host: 'tasks.tenon.page' });
+  assert.equal(start.status, 302, start.text);
+  const state = stateFromAuthUrl(start.location);
+  const rawOidc = setCookieNamed(start, OIDC_COOKIE);
+  fake.setClaimsForState(state, { sub: 'sub_alice', email: 'alice@example.com', email_verified: true, name: 'Alice' });
+  const cb = await req('GET', `/auth/google/callback?code=test-code&state=${encodeURIComponent(state)}`, {
+    host: 'tasks.tenon.page', headers: { cookie: rawOidc.split(';')[0] },
+  });
+  assert.equal(cb.status, 303, cb.text);
+  const shared = setCookieNamed(cb, SHARED_SESSION_COOKIE);
+  assert.ok(shared);
+  const value = shared.split(';')[0].slice(`${SHARED_SESSION_COOKIE}=`.length);
+  return { sharedPair: shared.split(';')[0], legacyPair: `${SESSION_COOKIE}=${value}` };
+}
+
+test('tsk_a17a65e91b62: legacy host-only session on tasks /login migrates to the shared cookie before the cross-host redirect', async () => {
+  const { legacyPair } = await freshSessionCookies();
+  const deepLink = 'https://flows.tenon.page/w/acme/flows?goal=g1';
+  const login = await req('GET', `/login?redirect_to=${encodeURIComponent(deepLink)}`, {
+    host: 'tasks.tenon.page', cookie: legacyPair,
+  });
+  assert.equal(login.status, 303, login.text);
+  assert.equal(login.location, deepLink, 'redirects to the flows deep link');
+
+  // Migration on read: the same session id is written as the shared cookie.
+  const migrated = setCookieNamed(login, SHARED_SESSION_COOKIE);
+  assert.ok(migrated, 'shared cookie set when the session came from the legacy cookie');
+  assert.match(migrated, /; Domain=\.tenon\.page/);
+  assert.match(migrated, /; HttpOnly/);
+  assert.match(migrated, /; Secure/);
+  assert.match(migrated, /; SameSite=Lax/);
+  assert.equal(migrated.split(';')[0].slice(`${SHARED_SESSION_COOKIE}=`.length),
+    legacyPair.slice(`${SESSION_COOKIE}=`.length), 'same signed session id');
+
+  // The browser now has the shared cookie on flows.tenon.page: no loop.
+  const flowsPage = await req('GET', '/w/acme/flows', {
+    host: 'flows.tenon.page', cookie: migrated.split(';')[0],
+  });
+  assert.equal(flowsPage.status, 200, flowsPage.text);
+  assert.match(flowsPage.text, /<h1>Flows<\/h1>/);
+});
+
+test('shared session on tasks /login redirects cross-host without re-setting the cookie', async () => {
+  const { sharedPair } = await freshSessionCookies();
+  const deepLink = 'https://flows.tenon.page/w/acme/flows?goal=g1';
+  const login = await req('GET', `/login?redirect_to=${encodeURIComponent(deepLink)}`, {
+    host: 'tasks.tenon.page', cookie: sharedPair,
+  });
+  assert.equal(login.status, 303, login.text);
+  assert.equal(login.location, deepLink);
+  assert.equal(setCookieNamed(login, SHARED_SESSION_COOKIE), null, 'no re-set needed for a shared session');
+  assert.equal(setCookieNamed(login, SESSION_COOKIE), null);
+});
+
+test('flows /login with a shared session goes straight to the flows target', async () => {
+  const { sharedPair } = await freshSessionCookies();
+  const res = await req('GET', `/login?redirect_to=${encodeURIComponent('/w/acme/flows?goal=g1')}`, {
+    host: 'flows.tenon.page', cookie: sharedPair,
+  });
+  assert.equal(res.status, 303, res.text);
+  assert.equal(res.location, 'https://flows.tenon.page/w/acme/flows?goal=g1');
+});

@@ -7414,7 +7414,9 @@ async function loadSessionAuth(req) {
   const cookies = parseCookieHeader(req.headers.cookie);
   // Shared session cookie first; the legacy host-only cookie is still accepted
   // so an existing session survives the switch.
-  const raw = cookies[SHARED_SESSION_COOKIE] || cookies[SESSION_COOKIE];
+  const sharedRaw = cookies[SHARED_SESSION_COOKIE];
+  const legacyRaw = cookies[SESSION_COOKIE];
+  const raw = sharedRaw || legacyRaw;
   if (!raw) return null;
   const sessionId = verifySessionCookieValue(raw, SESSION_SECRET);
   if (!sessionId) return null;
@@ -7429,7 +7431,29 @@ async function loadSessionAuth(req) {
   if (!lastSeen || Date.now() - lastSeen >= SESSION_TOUCH_MS) {
     await store.touchSession(idHash, { now });
   }
-  return { session, user, idHash };
+  return { session, user, idHash, sessionId, source: sharedRaw ? 'shared' : 'legacy' };
+}
+
+// A session that authenticated from the legacy host-only __Host-tenon_session is
+// migrated on read: the same session id is also written as the shared __Secure-
+// cookie (Domain=.tenon.page) so sibling hosts (flows.tenon.page) accept it.
+// Returns true when the response now carries the shared cookie (or the request
+// already had it), i.e. a cross-host redirect cannot bounce back.
+function migrateLegacySessionCookie(res, auth) {
+  if (!auth) return false;
+  if (auth.source === 'shared') return true;
+  if (!SESSION_COOKIE_DOMAIN) return false;
+  appendSetCookie(res, sessionCookieHeader(auth.sessionId, SESSION_SECRET, { domain: SESSION_COOKIE_DOMAIN }));
+  return true;
+}
+
+function isCrossHostRedirect(target, req) {
+  if (typeof target !== 'string' || !/^https:\/\//i.test(target)) return false;
+  try {
+    return new URL(target).hostname.toLowerCase() !== hostOnly(req.headers.host);
+  } catch {
+    return false;
+  }
 }
 
 async function createSessionForUser(userId) {
@@ -10809,6 +10833,14 @@ async function handleHosted(req, res, url, seg, method) {
       } else {
         target = `${FLOWS_URL}/`;
       }
+      // Already signed in on this host (shared cookie): go straight to the target.
+      if (isLogin) {
+        const existing = await loadSessionAuth(req);
+        if (existing) {
+          sendRedirect(res, target, 303);
+          return;
+        }
+      }
       const entryOrigin = PUBLIC_URL || `https://${TASKS_HOST}`;
       const loginUrl = `${entryOrigin}/login?redirect_to=${encodeURIComponent(target)}`;
       sendRedirect(res, loginUrl, 303);
@@ -10828,7 +10860,14 @@ async function handleHosted(req, res, url, seg, method) {
     const redirectTo = validateRedirectTo(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/');
     const auth = await loadSessionAuth(req);
     if (auth) {
-      sendRedirect(res, redirectTo, 303);
+      const sharedReady = migrateLegacySessionCookie(res, auth);
+      // Loop guard: never bounce to another host unless it will receive the session
+      // (shared cookie present or just set). Otherwise stay on this host.
+      if (!isCrossHostRedirect(redirectTo, req) || sharedReady) {
+        sendRedirect(res, redirectTo, 303);
+      } else {
+        sendRedirect(res, '/', 303);
+      }
       return;
     }
     const html = renderLoginPage(redirectTo, { error: url.searchParams.get('error') === 'google', hosted: true });
@@ -10846,13 +10885,16 @@ async function handleHosted(req, res, url, seg, method) {
     const redirectTo = validateRedirectTo(url.searchParams.get('redirect_to') || url.searchParams.get('next') || '/');
     const auth = await loadSessionAuth(req);
     if (auth) {
+      const sharedReady = migrateLegacySessionCookie(res, auth);
       const memberships = await store.listUserWorkspaces(auth.user.id);
       if (memberships.length === 1) {
         sendRedirect(res, `/w/${encodeURIComponent(memberships[0].workspace.slug)}/`, 303);
       } else if (memberships.length === 0 && SPACES_MEMBERS_ON) {
         sendRedirect(res, '/auth/spaces?redirect_to=%2Fnew', 303);
-      } else {
+      } else if (!isCrossHostRedirect(redirectTo, req) || sharedReady) {
         sendRedirect(res, redirectTo, 303);
+      } else {
+        sendRedirect(res, '/', 303);
       }
       return;
     }
