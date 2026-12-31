@@ -4000,6 +4000,9 @@ async function handleCreateGoal(ws, body) {
     );
   }
   const kind = parseGoalKind(body);
+  if (kind === 'standing' && state === 'done') {
+    throw new HttpError(400, 'A standing goal cannot be done; pause or drop it', undefined, 'standing_done_forbidden');
+  }
   let targetDate;
   let condition = null;
   let cadenceDays = null;
@@ -4117,7 +4120,12 @@ async function handlePatchGoal(ws, id, body) {
     }
     set.state = body.state;
   }
+  if (kind === 'standing' && body.state === 'done') {
+    throw new HttpError(400, 'A standing goal cannot be done; pause or drop it', undefined, 'standing_done_forbidden');
+  }
   if (Object.keys(set).length === 0) {
+    // Sending only the unchanged kind is a no-op per contract.
+    if (body.kind !== undefined) return { goal: await goalWithRollup(ws, row) };
     throw new HttpError(400, 'No updatable fields provided');
   }
   const now = nowIso();
