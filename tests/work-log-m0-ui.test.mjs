@@ -225,7 +225,7 @@ test('saving a valid schedule persists the spec shape and redirects', async () =
     ['goal_ids', 'goal_a'],
     ['goal_ids', 'goal_b'],
     ['mail_enabled', '1'],
-    ['mail_to', 'a@example.com\nB@Example.com'],
+    ['mail_to', 'alice@example.com'],
   ];
   const res = await req('POST', '/w/wl/settings/reports', { cookie: aliceCookie, form });
   assert.equal(res.status, 303, res.text);
@@ -236,7 +236,7 @@ test('saving a valid schedule persists the spec shape and redirects', async () =
   assert.equal(lastSaved.send_time, '08:30');
   assert.equal(lastSaved.timezone, 'America/Los_Angeles');
   assert.deepEqual(lastSaved.goal_scope, { mode: 'selected', goal_ids: ['goal_a', 'goal_b'] });
-  assert.deepEqual(lastSaved.channels.mail, { enabled: true, to: ['a@example.com', 'b@example.com'] });
+  assert.deepEqual(lastSaved.channels.mail, { enabled: true, to: ['alice@example.com'] });
   assert.equal(lastSaved.channels.chat.enabled, false);
   assert.equal(lastSaved.channels.chat.target, null);
 

@@ -3023,6 +3023,13 @@ function validateWorkLogSettingsForm(form, { existing = null, goals = [], ownerE
     errors.mail = `channels.mail.to contains an invalid email address: ${emailList.invalid[0]}`;
   } else if (values.mail_enabled && emailList.valid.length === 0) {
     errors.mail = 'channels.mail.to requires at least one email address when mail is enabled';
+  } else if (emailList.valid.length > 1) {
+    errors.mail = 'channels.mail.to allows exactly one recipient (the workspace owner)';
+  } else if (emailList.valid.length === 1) {
+    const expected = String(ownerEmail || '').trim().toLowerCase();
+    if (!expected || emailList.valid[0].toLowerCase() !== expected) {
+      errors.mail = 'channels.mail.to must be the current workspace owner email';
+    }
   }
   const chatTarget = values.chat_enabled
     ? (values.chat_target || (chatBound ? 'chief_of_staff_thread' : null))
@@ -3660,7 +3667,7 @@ async function handleWorkLogSettingsForm(req, res, ws, workspace, ctx, form, url
   const { values, errors, schedule } = validateWorkLogSettingsForm(form, {
     existing: existingRow,
     goals,
-    ownerEmail: ctx.user && ctx.user.email,
+    ownerEmail: (await reportScheduleOwnerEmail(workspace)) || (ctx.user && ctx.user.email) || '',
     chatBound,
   });
   if (Object.keys(errors).length) {
@@ -3675,7 +3682,8 @@ async function handleWorkLogSettingsForm(req, res, ws, workspace, ctx, form, url
     return;
   }
   try {
-    await saveWorkLogSchedule(ws, workspace, schedule);
+    const saved = await saveWorkLogSchedule(ws, workspace, schedule);
+    await auditScheduleChange(req, workspace, (ctx.user && (ctx.user.email || ctx.user.id)) || 'owner', saved);
   } catch (err) {
     if (err instanceof HttpError) {
       const html = await renderWorkLogSettingsPage(workspace, ctx, {
@@ -9019,6 +9027,17 @@ function requireFlowsScope(key, scope) {
   }
 }
 
+// Report routes are in the explicit scope map: unscoped (full-access) keys keep access;
+// a scoped key needs reports:read / reports:write (WL-1/WL-5).
+function requireReportScope(key, scope) {
+  if (!key) return;
+  const scopes = parseKeyScopes(key.scopes);
+  if (scopes === null) return;
+  if (!scopes.includes(scope)) {
+    throw new HttpError(403, 'Insufficient scope', { required_scope: scope }, 'insufficient_scope');
+  }
+}
+
 async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) {
   // Per-IP failed-auth budget is checked before any Firestore read so bogus keys
   // cannot amplify reads.
@@ -9762,29 +9781,56 @@ async function handleGetReportSchedule(ws, workspace) {
   return { schedule: scheduleWithNextSend(schedule) };
 }
 
-async function handlePutReportSchedule(ws, workspace, body) {
+async function auditScheduleChange(req, workspace, actor, schedule) {
+  if (!req) return;
+  await auditEvent(req, {
+    workspaceId: workspace.id,
+    actor: actor || 'api',
+    action: 'report_schedule.saved',
+    target: schedule.id || null,
+    metadata: {
+      enabled: Boolean(schedule.enabled),
+      cadence: schedule.cadence,
+      send_time: schedule.send_time,
+      timezone: schedule.timezone,
+      goal_scope_mode: schedule.goal_scope?.mode || null,
+      mail_enabled: Boolean(schedule.channels?.mail?.enabled),
+      mail_to: schedule.channels?.mail?.to || [],
+      chat_enabled: Boolean(schedule.channels?.chat?.enabled),
+      chat_target: schedule.channels?.chat?.target || null,
+    },
+  });
+}
+
+async function handlePutReportSchedule(ws, workspace, body, ctx = {}) {
   const existing = await ws.getReportSchedule();
   const ownerEmail = await reportScheduleOwnerEmail(workspace);
-  const normalized = validateReportScheduleInput(body, { existing, replace: true, ownerEmail });
+  const normalized = validateReportScheduleInput(body, {
+    existing, replace: true, ownerEmail, requireOwnerRecipient: AUTH_ON,
+  });
   const now = nowIso();
   const saved = await ws.saveReportSchedule({
     id: existing?.id || newId('rs'),
     ...normalized,
     now,
   });
+  await auditScheduleChange(ctx.req, workspace, ctx.actor || 'api', saved);
   return { schedule: scheduleWithNextSend(saved) };
 }
 
-async function handlePatchReportSchedule(ws, workspace, body) {
+async function handlePatchReportSchedule(ws, workspace, body, ctx = {}) {
   const existing = await ws.getReportSchedule();
   const ownerEmail = await reportScheduleOwnerEmail(workspace);
-  const normalized = validateReportScheduleInput(body, { existing, replace: false, ownerEmail });
+  const normalized = validateReportScheduleInput(body, {
+    existing, replace: false, ownerEmail, requireOwnerRecipient: AUTH_ON,
+  });
   const now = nowIso();
   const saved = await ws.saveReportSchedule({
     id: existing?.id || newId('rs'),
     ...normalized,
     now,
   });
+  await auditScheduleChange(ctx.req, workspace, ctx.actor || 'api', saved);
   return { schedule: scheduleWithNextSend(saved) };
 }
 
@@ -10606,6 +10652,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
   }
 
   if (seg[1] === 'report-schedules') {
+    requireReportScope(key, ['GET', 'HEAD', 'OPTIONS'].includes(method) ? 'reports:read' : 'reports:write');
     if (seg.length !== 2) throw new HttpError(404, 'Not found');
     if (method === 'GET') {
       sendJson(res, 200, await handleGetReportSchedule(ws, workspace));
@@ -10613,18 +10660,23 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     }
     if (method === 'PUT') {
       const body = await readApiBody(req, actorOverride);
-      sendJson(res, 200, await handlePutReportSchedule(ws, workspace, body));
+      sendJson(res, 200, await handlePutReportSchedule(ws, workspace, body, {
+        req, actor: actorOverride || 'api',
+      }));
       return;
     }
     if (method === 'PATCH') {
       const body = await readApiBody(req, actorOverride);
-      sendJson(res, 200, await handlePatchReportSchedule(ws, workspace, body));
+      sendJson(res, 200, await handlePatchReportSchedule(ws, workspace, body, {
+        req, actor: actorOverride || 'api',
+      }));
       return;
     }
     throw new HttpError(405, 'Method not allowed');
   }
 
   if (seg[1] === 'reports') {
+    requireReportScope(key, ['GET', 'HEAD', 'OPTIONS'].includes(method) ? 'reports:read' : 'reports:write');
     if (seg.length === 3 && seg[2] === 'data-pack') {
       if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
       sendJson(res, 200, await handleGetDataPack(ws, workspace, url));
