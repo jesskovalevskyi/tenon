@@ -292,9 +292,9 @@ export function registerWorkLogSuite({
     const nav = page.text.slice(navStart, navEnd);
     const hrefs = [...nav.matchAll(/href="([^"]+)"/g)].map((m) => m[1]);
     assert.deepEqual(hrefs.slice(0, 4), [
-      `${base}/`, `${base}/decisions`, `${base}/work-log`, `${base}/next-work`,
+      `${base}/decisions`, `${base}/`, `${base}/work-log`, `${base}/next-work`,
     ]);
-    assert.match(nav, new RegExp(`<a href="${base}/decisions" aria-current="page">Decisions(?:<span class="nav-badge">\\d+</span>)?</a>`));
+    assert.match(nav, new RegExp(`<a href="${base}/decisions" aria-current="page">Inbox(?:<span class="nav-badge">\\d+</span>)?</a>`));
     assert.doesNotMatch(nav, new RegExp(`<a href="${base}/" aria-current="page">Goals</a>`));
 
     assert.match(page.text, /id="item-act_decisions_overdue"/);

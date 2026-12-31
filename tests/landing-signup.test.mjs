@@ -59,9 +59,12 @@ function cookiePairFrom(res) {
 function assertProductSwitcher(html, label) {
   const menu = /<details class="product-menu">\s*<summary class="product-toggle">Products<\/summary>[\s\S]*?<\/details>/.exec(html);
   assert.ok(menu, `${label}: product switcher`);
+  const labels = [...menu[0].matchAll(/>([^<]+)<\/a>/g)].map((m) => m[1].trim());
+  assert.deepEqual(labels, ['Tasks', 'Crew', 'Spaces', 'Context', 'Flows']);
   assert.match(menu[0], /<a href="https:\/\/tasks\.tenon\.page" aria-current="page">Tasks<\/a>/);
-  assert.match(menu[0], /<a href="https:\/\/context4\.tenon\.page">Context4<\/a>/);
-  assert.match(menu[0], /<a href="https:\/\/crew\.tenon\.page">Tenon Crew<\/a>/);
+  assert.match(menu[0], /<a href="https:\/\/crew\.tenon\.page">Crew<\/a>/);
+  assert.match(menu[0], /<a href="https:\/\/context4\.tenon\.page">Context<\/a>/);
+  assert.match(menu[0], /<a href="https:\/\/flows\.tenon\.page">Flows<\/a>/);
 }
 
 function assertProductSwitcherCss(html) {
