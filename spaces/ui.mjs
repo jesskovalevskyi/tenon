@@ -60,6 +60,7 @@ export const FLASH_MESSAGES = {
   crew_imported: 'Crew imported into your workspace.',
   key_created: 'API key created.',
   key_revoked: 'API key revoked.',
+  key_rotated: 'API key rotated. Copy the new key now; it is shown once.',
 };
 
 const FAVICON_LINKS = `<link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -265,6 +266,25 @@ export const SPACES_CSS = `
   .key-created pre { white-space: pre-wrap; word-break: break-all; margin: 8px 0 0; padding: 10px; background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .85rem; }
   .key-create-form { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
   .key-create-form .field { flex: 1 1 240px; margin-bottom: 0; min-width: 0; }
+  .key-create-form-stack { display: block; }
+  .key-create-form-stack .field { margin-bottom: 14px; }
+  .scope-group { margin: 0 0 14px; padding: 12px 14px; border: 1px solid #e5e7eb; border-radius: 10px; min-width: 0; }
+  .scope-group legend { padding: 0 6px; font-weight: 700; color: #0F172A; }
+  .scope-group .checkbox-row { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; padding: 6px 0; font-weight: 600; cursor: pointer; }
+  .scope-group .checkbox-row input { width: 18px; height: 18px; margin: 0; flex: 0 0 auto; }
+  .scope-group .scope-hint { flex: 1 1 220px; font-weight: 400; color: #6b7280; font-size: .85rem; }
+  .scope-group .scope-token { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .8rem; font-weight: 400; color: #4b5563; }
+  .key-scopes { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; }
+  .key-scopes li { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .78rem; padding: 2px 6px; border-radius: 6px; background: #f1f5f9; color: #334155; }
+  .key-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+  .key-actions form { margin: 0; }
+  .key-actions .btn { padding: 6px 10px; min-height: 36px; font-size: .85rem; }
+  .key-status-active { color: #166534; font-weight: 700; }
+  .key-status-revoked { color: #6b7280; }
+  .key-summary { margin: 0 0 16px; }
+  .key-summary dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 14px; margin: 0; }
+  .key-summary dt { color: #6b7280; font-size: .85rem; }
+  .key-summary dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   @media (max-width: 640px) {
     body { padding: 10px; }
     .site-header { gap: 8px; }
@@ -297,6 +317,9 @@ export const SPACES_CSS = `
     .purge-step .btn { width: 100%; }
     .key-create-form { flex-direction: column; align-items: stretch; }
     .key-create-form .btn { width: 100%; }
+    .key-actions { flex-direction: column; align-items: stretch; }
+    .key-actions .btn { width: 100%; }
+    .key-summary dl { grid-template-columns: minmax(0, 1fr); }
   }
   @media (max-width: 360px) {
     body { padding: 8px; }
@@ -856,17 +879,12 @@ function productSwitcherHtml() {
 function keysLinksHtml({ ctx = {}, workspace = {} } = {}) {
   const slug = String(workspace.slug || '');
   if (!slug || !isAdminRole(workspace.role)) return '';
-  const urls = ctx && typeof ctx.urls === 'object' && ctx.urls ? ctx.urls : {};
-  const workforceBase = String(urls.workforce || 'https://crew.tenon.page').replace(/\/+$/, '');
-  const encodedSlug = encodeURIComponent(slug);
-  const tenonKeysHref = localHref(`/w/${encodedSlug}/settings/keys`, ctx);
-  const workforceKeysHref = `${workforceBase}/w/${encodedSlug}/keys`;
+  const keysHref = localHref(`/w/${encodeURIComponent(slug)}/keys`, ctx);
   return `<section class="card" id="api-keys-section" aria-labelledby="api-keys-heading">
-    <h2 id="api-keys-heading">API keys</h2>
-    <p class="section-note">API keys are scoped to this workspace and managed in each service. Keys stay in the service that uses them.</p>
+    <h2 id="api-keys-heading">Workspace keys</h2>
+    <p class="section-note">One workspace key works in tenon and Crew. Create, rotate and revoke keys in Spaces.</p>
     <div class="form-actions">
-      <a class="btn" id="tenon-keys-link" href="${esc(tenonKeysHref)}">Manage tenon API keys</a>
-      <a class="btn" id="workforce-keys-link" href="${esc(workforceKeysHref)}">Manage Workforce API keys</a>
+      <a class="btn" id="workspace-keys-link" href="${esc(keysHref)}">Manage workspace keys</a>
     </div>
   </section>`;
 }
@@ -883,6 +901,11 @@ function siteHeaderHtml({ ctx = {}, active = '', workspace = null } = {}) {
       id: 'services',
       href: localHref(`/w/${encodeURIComponent(workspace.slug)}/services`, ctx),
       label: 'Services',
+    });
+    tabs.push({
+      id: 'keys',
+      href: localHref(`/w/${encodeURIComponent(workspace.slug)}/keys`, ctx),
+      label: 'Keys',
     });
     tabs.push({
       id: 'settings',
@@ -1858,6 +1881,234 @@ export function renderKeysPage({
   ${createHtml}
   ${tableHtml}`;
   return shell({ title: 'API keys', ctx, active: 'settings', workspace, body, flash });
+}
+
+// --- Keys M0: unified workspace keys (/w/:slug/keys) -------------------------
+// One workspace key for tenon and Crew. Plaintext is shown once on create or
+// rotate; the list is metadata only (prefix, label, scopes, created, last used).
+// M0 offers the tasks + workforce scopes only; spaces:read/write stay hidden
+// until a keyed Spaces API exists (Keys M1).
+export const WORKSPACE_KEY_SCOPE_GROUPS = [
+  {
+    service: 'tasks',
+    legend: 'Tasks (tenon.page)',
+    scopes: [
+      { value: 'tasks:read', label: 'Read tasks', hint: 'Read the task list and read MCP tools.' },
+      { value: 'tasks:write', label: 'Write tasks', hint: 'Create, update and delete tasks. Requires Read tasks.' },
+    ],
+  },
+  {
+    service: 'workforce',
+    legend: 'Crew (crew.tenon.page)',
+    scopes: [
+      { value: 'workforce:read', label: 'Read crew', hint: 'Org snapshot, change feed and sync status.' },
+      { value: 'workforce:sync', label: 'Sync crew', hint: 'Sync and usage tools. Requires Read crew.' },
+    ],
+  },
+];
+
+const WORKSPACE_KEY_DEFAULT_SELECTED = ['tasks:read', 'workforce:read'];
+
+function scopeLabelMap() {
+  const out = {};
+  for (const group of WORKSPACE_KEY_SCOPE_GROUPS) {
+    for (const scope of group.scopes) out[scope.value] = scope.label;
+  }
+  return out;
+}
+
+function keyScopesHtml(scopes) {
+  const list = Array.isArray(scopes) ? scopes : [];
+  if (!list.length) return '—';
+  const labels = scopeLabelMap();
+  return `<ul class="key-scopes">${list.map((scope) => (
+    `<li><span class="sr-only">${esc(labels[scope] ? `${labels[scope]} (` : '')}</span>${esc(scope)}<span class="sr-only">${esc(labels[scope] ? ')' : '')}</span></li>`
+  )).join('')}</ul>`;
+}
+
+function workspaceKeysTableHtml(list, { slug, base, canManage, ctx }) {
+  const rows = list.map((k) => {
+    const id = String(k.id || '');
+    const active = !k.revoked_at;
+    const label = String(k.label || k.prefix || id);
+    const status = active
+      ? '<span class="key-status-active">active</span>'
+      : `<span class="key-status-revoked">revoked ${esc(k.revoked_at ? formatUtc(k.revoked_at) : '')}</span>`;
+    const actions = active && canManage
+      ? `<div class="key-actions">
+          <a class="btn" href="${esc(`${base}/keys/${encodeURIComponent(id)}/rotate`)}" aria-label="Rotate key ${esc(label)}">Rotate</a>
+          <a class="btn danger" href="${esc(`${base}/keys/${encodeURIComponent(id)}/revoke`)}" aria-label="Revoke key ${esc(label)}">Revoke</a>
+        </div>`
+      : '';
+    return `<tr>
+      <td><code>${esc(k.prefix || '')}</code></td>
+      <td>${esc(k.label || '')}</td>
+      <td>${keyScopesHtml(k.scopes)}</td>
+      <td>${esc(k.created_by || '')}</td>
+      <td>${esc(k.created_at ? formatUtc(k.created_at) : '—')}</td>
+      <td>${esc(k.last_used_at ? formatUtc(k.last_used_at) : '—')}</td>
+      <td>${status}</td>
+      <td>${actions}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="table-wrap"><table class="keys-table">
+        <thead><tr><th scope="col">Prefix</th><th scope="col">Label</th><th scope="col">Scopes</th><th scope="col">Created by</th><th scope="col">Created</th><th scope="col">Last used</th><th scope="col">Status</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table></div>`;
+}
+
+export function renderWorkspaceKeysPage({
+  ctx = {},
+  workspace = {},
+  keys = [],
+  createdKey = null,
+  values = null,
+  error = null,
+  errorCode = null,
+  status = null,
+  fieldErrors = {},
+  flash = '',
+} = {}) {
+  const list = asList(keys, 'keys');
+  const slug = String(workspace.slug || '');
+  const name = String(workspace.name || slug || 'Workspace');
+  const encodedSlug = encodeURIComponent(slug);
+  const base = (typeof ctx.base === 'string' && ctx.base ? ctx.base : `/w/${encodedSlug}`).replace(/\/+$/, '');
+  const settingsHref = `${base}/settings`;
+  const createAction = `${base}/keys`;
+  const archived = Boolean(workspace.archived_at);
+  const purging = Boolean(workspace.purging_at);
+  const readOnly = archived || purging;
+
+  const selected = new Set(
+    values && Array.isArray(values.scopes)
+      ? values.scopes.map(String)
+      : (values && typeof values.scopes === 'string' && values.scopes ? [values.scopes] : WORKSPACE_KEY_DEFAULT_SELECTED),
+  );
+  const labelValue = values && values.label != null ? String(values.label) : '';
+  const labelError = (fieldErrors && fieldErrors.label) || '';
+  const scopesError = (fieldErrors && fieldErrors.scopes) || '';
+
+  const archivedHtml = archivedBannerHtml(workspace, { canManage: true });
+  const purgingHtml = purging
+    ? '<div class="banner warn" id="keys-purging-notice" role="status">This workspace is already being purged. Workspace keys are read-only.</div>'
+    : '';
+  const createdHtml = createdKey
+    ? `<div class="card key-created" id="new-api-key-banner" role="status">
+        <strong>New API key (shown once — copy it now):</strong>
+        <pre class="key-secret" id="new-key-value">${esc(createdKey)}</pre>
+        <p class="form-note">Copy it now; it is stored hashed and will not be shown again.</p>
+        <div class="invite-link-row">
+          <button class="btn" type="button" data-copy-link="${esc(createdKey)}">Copy key</button>
+          <span class="sr-only" aria-live="polite" data-copy-status></span>
+        </div>
+      </div>`
+    : '';
+
+  const scopeGroupsHtml = WORKSPACE_KEY_SCOPE_GROUPS.map((group) => {
+    const items = group.scopes.map((scope) => {
+      const id = `key-scope-${scope.value.replace(/[^a-z0-9]+/gi, '-')}`;
+      return `<label class="checkbox-row" for="${esc(id)}">
+          <input type="checkbox" id="${esc(id)}" name="scopes" value="${esc(scope.value)}"${selected.has(scope.value) ? ' checked' : ''}>
+          <span>${esc(scope.label)} <span class="scope-token">${esc(scope.value)}</span></span>
+          <span class="scope-hint">${esc(scope.hint)}</span>
+        </label>`;
+    }).join('');
+    return `<fieldset class="scope-group">
+        <legend>${esc(group.legend)}</legend>
+        ${items}
+      </fieldset>`;
+  }).join('');
+
+  const createHtml = readOnly
+    ? ''
+    : `<form method="post" action="${esc(createAction)}" class="form key-create-form-stack" id="create-key-form" novalidate>
+        ${hiddenCsrf(ctx)}
+        <div class="field">
+          <label for="key-label">Label</label>
+          <input id="key-label" name="label" type="text" required maxlength="100" placeholder="e.g. chief-of-staff" value="${esc(labelValue)}" aria-describedby="key-label-hint${labelError ? ' key-label-error' : ''}"${labelError ? ' aria-invalid="true"' : ''}>
+          <p class="hint" id="key-label-hint">1–100 characters. A name for you; the key itself is shown once.</p>
+          <p class="field-error" id="key-label-error" data-error-for="label"${labelError ? ' role="alert"' : ' hidden'}>${esc(labelError)}</p>
+        </div>
+        <fieldset class="scope-fields" aria-describedby="key-scopes-hint${scopesError ? ' key-scopes-error' : ''}">
+          <legend class="sr-only">Scopes</legend>
+          ${scopeGroupsHtml}
+          <p class="hint" id="key-scopes-hint">Reads are selected by default. Writes are explicit and require the matching read scope.</p>
+          <p class="field-error" id="key-scopes-error" data-error-for="scopes"${scopesError ? ' role="alert"' : ' hidden'}>${esc(scopesError)}</p>
+        </fieldset>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">Create key</button>
+        </div>
+      </form>`;
+
+  const listHtml = list.length
+    ? workspaceKeysTableHtml(list, { slug, base, canManage: !readOnly, ctx })
+    : '<div class="empty" id="keys-empty"><p class="empty-title">No workspace keys yet</p><p>Create a key to let an agent call tenon and Crew for this workspace.</p></div>';
+
+  const body = `<a class="back" href="${esc(settingsHref)}">← Workspace settings</a>
+  <div class="page-head">
+    <div>
+      <h1>Keys</h1>
+      <div class="sub">Workspace ${esc(name)} · one key for tenon and Crew · agents send <code>Authorization: Bearer &lt;key&gt;</code> · reads and writes are attributed to <code>key:&lt;prefix&gt;</code></div>
+    </div>
+  </div>
+  ${archivedHtml}
+  ${purgingHtml}
+  ${errorBanner(error, errorCode, status)}
+  ${createdHtml}
+  ${createHtml}
+  <h2 id="keys-heading">Workspace keys (${list.length})</h2>
+  ${listHtml}`;
+  return shell({ title: 'Keys', ctx, active: 'keys', workspace, body, flash });
+}
+
+export function renderKeyConfirmPage({
+  ctx = {},
+  workspace = {},
+  key = {},
+  action = 'revoke',
+  error = null,
+  errorCode = null,
+  status = null,
+  flash = '',
+} = {}) {
+  const slug = String(workspace.slug || '');
+  const encodedSlug = encodeURIComponent(slug);
+  const id = encodeURIComponent(String(key.id || ''));
+  const isRotate = action === 'rotate';
+  const label = String(key.label || key.prefix || key.id || 'this key');
+  const base = (typeof ctx.base === 'string' && ctx.base ? ctx.base : `/w/${encodedSlug}`).replace(/\/+$/, '');
+  const keysHref = `${base}/keys`;
+  const actionHref = `${base}/keys/${id}/${isRotate ? 'rotate' : 'revoke'}`;
+  const verb = isRotate ? 'Rotate' : 'Revoke';
+  const heading = isRotate ? 'Rotate key' : 'Revoke key';
+  const explanation = isRotate
+    ? 'Rotating revokes this key immediately and creates a replacement with the same label and scopes. The old key stops working on the next request in tenon and Crew. The new key is shown once — copy it when it appears.'
+    : 'Revoking stops this key on the next request in tenon and Crew. This cannot be undone.';
+  const body = `<a class="back" href="${esc(keysHref)}">← Keys</a>
+  <div class="page-head">
+    <div>
+      <h1>${esc(heading)}</h1>
+      <div class="sub">${esc(workspace.name || slug)}</div>
+    </div>
+  </div>
+  ${errorBanner(error, errorCode, status)}
+  <div class="card key-summary" id="key-confirm-summary">
+    <dl>
+      <dt>Prefix</dt><dd><code>${esc(key.prefix || '')}</code></dd>
+      <dt>Label</dt><dd>${esc(key.label || '')}</dd>
+      <dt>Scopes</dt><dd>${keyScopesHtml(key.scopes)}</dd>
+    </dl>
+  </div>
+  <p>${esc(explanation)}</p>
+  <form method="post" action="${esc(actionHref)}" class="form" id="key-confirm-form">
+    ${hiddenCsrf(ctx)}
+    <div class="form-actions">
+      <button type="submit" class="btn ${isRotate ? 'primary' : 'danger'}">${esc(verb)} key</button>
+      <a class="btn" href="${esc(keysHref)}">Cancel</a>
+    </div>
+  </form>`;
+  return shell({ title: heading, ctx, active: 'keys', workspace, body, flash });
 }
 
 function roleBadgeHtml(role) {

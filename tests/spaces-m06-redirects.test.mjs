@@ -172,18 +172,20 @@ test('settings stays on Tasks with Experiments; rename POST is frozen and enable
   const offPage = await req('GET', disabled.location, { cookie: ownerCookie });
   assert.match(offPage.text, /role="switch" aria-checked="false"/);
 
-  // SEC-05: the keys page and key create/revoke routes are frozen too.
+  // Keys M0: the keys page renders the read-only Legacy keys list; creating a
+  // legacy key is frozen (409) and points at the Spaces keys page.
   const keys = await req('GET', '/w/acme/settings/keys', { cookie: ownerCookie });
-  assert.equal(keys.status, 303, keys.text);
-  assert.equal(keys.location, `${SPACES_URL}/w/acme/settings/keys`);
+  assert.equal(keys.status, 200, keys.text);
+  assert.match(keys.text, /<h1>Legacy keys<\/h1>/);
+  assert.match(keys.text, /Open workspace keys in Spaces/);
   const keysHead = await req('HEAD', '/w/acme/settings/keys', { cookie: ownerCookie });
-  assert.equal(keysHead.status, 303, keysHead.text);
+  assert.equal(keysHead.status, 200, keysHead.text);
   const keysPost = await req('POST', '/w/acme/settings/keys', {
     cookie: ownerCookie,
     form: { _csrf: 'ignored', label: 'should-not-create' },
   });
   assert.equal(keysPost.status, 409, keysPost.text);
-  assert.equal(keysPost.headers.get('location'), `${SPACES_URL}/w/acme/settings/keys`);
+  assert.equal(keysPost.headers.get('location'), `${SPACES_URL}/w/acme/keys`);
   assert.equal((await store.listApiKeys('ws_acme')).length, 0, 'no key created in tenon');
 });
 

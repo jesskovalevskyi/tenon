@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
-import { SESSION_COOKIE, OIDC_COOKIE } from '../lib/auth.mjs';
+import { SESSION_COOKIE, OIDC_COOKIE, generateApiKey } from '../lib/auth.mjs';
 import {
   signSpacesServiceToken,
   signSpacesToTenonToken,
@@ -200,28 +200,34 @@ const strangerSpaces = await spacesLogin('sub_stranger', 'stranger@example.com',
 const spacesDb = new DatabaseSync(SPACES_DB);
 const tasksDb = new DatabaseSync(TASKS_DB);
 
-test('tenon GET /w/:slug/settings/keys redirects to Spaces, which returns 200 (no 404)', async () => {
+test('tenon GET /w/:slug/settings/keys renders the read-only Legacy keys page with a Spaces link', async () => {
+  // Keys M0: the tenon keys page is a read-only legacy list (mint form removed);
+  // the unified key is minted in Spaces at /w/:slug/keys.
   const get = await req('GET', '/w/keys-cutover/settings/keys', {
     base: TENON_URL, cookie: ownerTenonCookie,
   });
-  assert.equal(get.status, 303, get.text);
-  assert.equal(get.location, `${SPACES_URL}/w/keys-cutover/settings/keys`);
+  assert.equal(get.status, 200, get.text);
+  assert.match(get.text, /<h1>Legacy keys<\/h1>/);
+  assert.match(get.text, /class="banner" role="status"><strong>Legacy keys\.<\/strong> New workspace keys are created in Spaces and work in tenon and Crew\./);
+  assert.match(get.text, new RegExp(`<a href="${SPACES_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/w/keys-cutover/keys">Open workspace keys in Spaces</a>`));
+  assert.doesNotMatch(get.text, /<input[^>]+name="label"/, 'mint form removed');
+  assert.doesNotMatch(get.text, /Create key/);
 
+  const head = await req('HEAD', '/w/keys-cutover/settings/keys', {
+    base: TENON_URL, cookie: ownerTenonCookie,
+  });
+  assert.equal(head.status, 200, head.text);
+
+  // The Spaces M0.6 page at /w/:slug/settings/keys still proxies the legacy list.
   const page = await req('GET', '/w/keys-cutover/settings/keys', {
     cookie: ownerSpaces.cookie, headers: { accept: 'text/html' },
   });
   assert.equal(page.status, 200, page.text);
   assert.match(page.text, /API keys/);
   assert.doesNotMatch(page.text, /That page does not exist/);
-
-  const head = await req('HEAD', '/w/keys-cutover/settings/keys', {
-    base: TENON_URL, cookie: ownerTenonCookie,
-  });
-  assert.equal(head.status, 303, head.text);
-  assert.equal(head.location, `${SPACES_URL}/w/keys-cutover/settings/keys`);
 });
 
-test('tenon keys POST/revoke stay frozen (409, no tenon write)', async () => {
+test('tenon keys create stays frozen (409, no write); legacy revoke still works', async () => {
   const post = await req('POST', '/w/keys-cutover/settings/keys', {
     base: TENON_URL,
     cookie: ownerTenonCookie,
@@ -229,17 +235,39 @@ test('tenon keys POST/revoke stay frozen (409, no tenon write)', async () => {
     body: new URLSearchParams({ _csrf: 'ignored', label: 'should-not-create' }).toString(),
   });
   assert.equal(post.status, 409, post.text);
-  assert.equal(post.location, `${SPACES_URL}/w/keys-cutover/settings/keys`);
+  assert.equal(post.location, `${SPACES_URL}/w/keys-cutover/keys`);
   assert.equal((await tenonStore.listApiKeys('ws_keys')).length, 0, 'tenon wrote no key');
 
-  const revoke = await req('POST', '/w/keys-cutover/settings/keys/key_fake/revoke', {
+  // Revoke for legacy keys stays: seed one legacy key, read the page CSRF, revoke it.
+  const page = await req('GET', '/w/keys-cutover/settings/keys', {
+    base: TENON_URL, cookie: ownerTenonCookie,
+  });
+  const csrf = page.text.match(/name="_csrf" value="([^"]+)"/)[1];
+  const generated = generateApiKey();
+  const legacy = await tenonStore.createApiKey({
+    id: 'key_legacy_cutover',
+    workspaceId: 'ws_keys',
+    keyHash: generated.keyHash,
+    prefix: generated.prefix,
+    label: 'Legacy one',
+    scopes: null,
+    createdBy: 'owner@example.com',
+    now: new Date().toISOString(),
+  });
+  assert.ok(legacy);
+
+  const revoke = await req('POST', '/w/keys-cutover/settings/keys/key_legacy_cutover/revoke', {
     base: TENON_URL,
     cookie: ownerTenonCookie,
     headers: { origin: TENON_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: 'ignored' }).toString(),
+    body: new URLSearchParams({ _csrf: csrf }).toString(),
   });
-  assert.equal(revoke.status, 409, revoke.text);
-  assert.equal(revoke.location, `${SPACES_URL}/w/keys-cutover/settings/keys`);
+  assert.equal(revoke.status, 303, revoke.text);
+  assert.equal(revoke.location, '/w/keys-cutover/settings/keys');
+  const rows = await tenonStore.listApiKeys('ws_keys');
+  assert.ok(rows.find((k) => k.id === 'key_legacy_cutover').revoked_at, 'legacy key revoked');
+  // Remove the seeded legacy key so the next test starts from an empty list.
+  tenonStore.db.prepare('DELETE FROM api_keys WHERE id = ?').run('key_legacy_cutover');
 });
 
 test('Spaces list/create/revoke round trip goes through tenon service only', async () => {

@@ -205,8 +205,7 @@ test('overview and settings keys links point at the Spaces route for owner/admin
       renderSettingsPage({ ctx, workspace: ws }),
     ]) {
       assert.match(html, /id="api-keys-section"/);
-      assert.match(html, /id="tenon-keys-link" href="\/w\/alpha\/settings\/keys"/);
-      assert.match(html, /id="workforce-keys-link" href="https:\/\/crew\.example\.test\/w\/alpha\/keys"/);
+      assert.match(html, /id="workspace-keys-link" href="\/w\/alpha\/keys"/);
     }
   }
   for (const html of [
