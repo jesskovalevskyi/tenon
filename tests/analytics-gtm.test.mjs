@@ -42,6 +42,7 @@ function assertGtmPage(res, label) {
   assert.match(csp, /script-src 'self' 'sha256-[^']+' 'sha256-[^']+' https:\/\/www\.googletagmanager\.com/, `${label}: refresh + GTM hashes`);
 
   const connectSrc = directive(csp, 'connect-src');
+  assert.ok(connectSrc.includes("'self'"), `${label}: connect-src keeps self (Flows UI fetches)`);
   assert.ok(connectSrc.includes('https://www.googletagmanager.com'), `${label}: connect-src GTM`);
   assert.ok(connectSrc.includes('https://*.google-analytics.com'), `${label}: connect-src GA`);
   assert.ok(connectSrc.includes('https://*.analytics.google.com'), `${label}: connect-src GA analytics`);

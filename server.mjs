@@ -88,6 +88,20 @@ import {
   activeAgentsFrom,
 } from './lib/pull-forward.mjs';
 import {
+  handleListFlows,
+  handleGetFlow,
+  handleCreateFlow,
+  handlePatchFlow,
+  handleArchiveFlow,
+  handleListFlowExecutions,
+  handleGetFlowExecution,
+  handleRegisterFlowSchedule,
+  handlePatchFlowSchedule,
+  handleDeleteFlowSchedule,
+  handlePutFlowExecution,
+  handleCreateFlowRequest,
+} from './lib/flows.mjs';
+import {
   isStandingGoal,
   standingFields,
   standingBadgeHtml,
@@ -97,6 +111,24 @@ import {
   checksFromGoalEvents,
   compareStandingGoals,
 } from './lib/standing-goals-ui.mjs';
+import {
+  FLOWS_CSS,
+  FLOWS_UI_JS,
+  FLOWS_RUN_JS,
+  renderFlowsListBody,
+  renderNewFlowBody,
+  renderFlowEditorBody,
+  renderFlowRunsBody,
+  renderRunDetailBody,
+  validateFlow,
+  validateScheduleInput,
+  requestStateText,
+} from './lib/flows-ui.mjs';
+import {
+  flowsAdapter,
+  flowsAgentsFor,
+  flowsFormErrors,
+} from './lib/flows-ui-server.mjs';
 import {
   SERVICE_VERSION,
   STATES,
@@ -1657,6 +1689,7 @@ function hostedNavHtml(ctx, active = '') {
     { id: 'decisions', href: `${base}/decisions`, label: 'Decisions' },
     { id: 'work-log', href: `${base}/work-log`, label: 'Work log' },
     { id: 'next-work', href: `${base}/next-work`, label: 'Next work' },
+    { id: 'flows', href: `${base}/flows`, label: 'Flows' },
   ];
   if (ctx?.hosted) {
     tabs.push({
@@ -3635,7 +3668,7 @@ const CONTENT_SECURITY_POLICY = (() => {
     "form-action 'self'",
   );
   if (GTM_ID || GA_ID) {
-    directives.push('connect-src https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com');
+    directives.push("connect-src 'self' https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com");
   }
   if (GTM_ID) {
     directives.push('frame-src https://www.googletagmanager.com');
@@ -5000,6 +5033,7 @@ const TRUST_PROXY = AUTH_ON && STORE_KIND === 'firestore';
 const loginLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
 const apiRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 600 });
 const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
+const flowsRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 120 });
 // Failed bearer-auth attempts per client IP, checked before any Firestore lookup.
 const apiAuthFailureLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
@@ -5755,6 +5789,178 @@ ${refresh ? REFRESH_SCRIPT : ''}
 </html>`;
 }
 
+function flowsShell(title, bodyHtml, ctx = {}, { wide = false, active = 'flows' } = {}) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
+<title>${esc(title)} — Tenon</title>
+<style>${PAGE_CSS}${FLOWS_CSS}</style>
+${ANALYTICS_HEAD_HTML}
+</head>
+<body>
+${ANALYTICS_BODY_HTML}
+<main class="flows-main${wide ? ' wide' : ''}">
+  ${hostedNavHtml(ctx, active)}
+  ${bodyHtml}
+  <footer>
+    <a href="/privacy">Privacy</a>
+    <a href="/terms">Terms</a>
+    <a href="/support">Support</a>
+    ${COOKIE_SETTINGS_LINK}
+    ${SERVICE_FOOTER_LINKS}
+  </footer>
+</main>
+${CONSENT_BANNER_HTML}
+<script src="/assets/tenon-ui.js" defer></script>
+<script src="/assets/flows-ui.js" defer></script>
+<script src="/assets/flows-run.js" defer></script>
+</body>
+</html>`;
+}
+
+const flowsListCache = new Map();
+
+function flowsCacheKey(ws) {
+  return ws?.workspaceId || ws?.id || 'default';
+}
+
+async function renderFlowsListPage(ws, url, ctx = {}) {
+  const adapter = flowsAdapter(ws);
+  const state = url.searchParams.get('state');
+  const cacheKey = flowsCacheKey(ws);
+  let flows = [];
+  let error = state === 'error';
+  if (state === 'loading') {
+    flows = [];
+  } else if (error) {
+    // Refresh failure keeps already-loaded rows (PRD §4 list error state).
+    flows = flowsListCache.get(cacheKey) || [];
+  } else {
+    try {
+      flows = await adapter.listFlows();
+      flowsListCache.set(cacheKey, flows);
+    } catch (err) {
+      error = true;
+      flows = flowsListCache.get(cacheKey) || [];
+    }
+  }
+  const createError = url.searchParams.get('flash') === 'create_error';
+  const body = renderFlowsListBody({
+    ctx,
+    flows,
+    error,
+    loading: state === 'loading',
+    createError,
+  });
+  return flowsShell('Flows', body, ctx);
+}
+
+async function renderNewFlowPage(ws, url, ctx = {}, opts = {}) {
+  const goals = await ws.listGoals();
+  const { agents } = await flowsAgentsFor(ws);
+  const body = renderNewFlowBody({
+    ctx,
+    goals,
+    agents,
+    values: opts.values || {},
+    errors: opts.errors || {},
+  });
+  return flowsShell('New flow', body, ctx);
+}
+
+function workspaceTimezone(ctx = {}) {
+  const w = ctx.workspace || {};
+  return w.timezone || w.time_zone || 'UTC';
+}
+
+async function renderFlowEditorPage(ws, id, url, ctx = {}, opts = {}) {
+  const adapter = flowsAdapter(ws);
+  let flow = null;
+  try {
+    flow = await adapter.getFlow(id);
+  } catch (err) {
+    const base = ctx.base || '';
+    const body = `<div class="flows-head"><div><a class="flows-back" href="${esc(base)}/flows">← Flows</a>
+      <h1>Couldn't load this flow.</h1></div></div>
+      <div class="flows-banner err" role="alert">Couldn't load this flow. <a href="${esc(base)}/flows/${encodeURIComponent(id)}">Retry</a> · <a href="${esc(base)}/flows">Back to Flows</a></div>`;
+    return flowsShell("Couldn't load this flow", body, ctx, { wide: true });
+  }
+  if (!flow || flow.archived_at) return null;
+  let agents = [];
+  let crewFallback = false;
+  let crewError = false;
+  try {
+    ({ agents, crewFallback } = await flowsAgentsFor(ws));
+  } catch (err) {
+    crewError = true;
+  }
+  const def = flow.definition || flow.definition_json || { steps: [] };
+  const hasSavedDefinition = Number(flow.version) > 1 || (Array.isArray(def.steps) && def.steps.length > 0);
+  const savedAt = hasSavedDefinition ? (flow.updated_at || null) : null;
+  const paletteLoading = url.searchParams.get('palette') === 'loading' || url.searchParams.get('state') === 'loading';
+  const scheduleFlash = opts.scheduleFlash
+    || (url.searchParams.get('flash') === 'schedule_saved' ? 'Schedule request saved.' : '');
+  const body = renderFlowEditorBody({
+    ctx,
+    flow,
+    agents,
+    crewFallback,
+    crewError,
+    savedAt,
+    paletteLoading,
+    defaultTimezone: workspaceTimezone(ctx),
+    scheduleValues: opts.scheduleValues || null,
+    scheduleErrors: opts.scheduleErrors || {},
+    scheduleFlash,
+  });
+  return flowsShell(flow.name || 'Flow', body, ctx, { wide: true });
+}
+
+async function renderFlowRunsPage(ws, id, url, ctx = {}) {
+  const adapter = flowsAdapter(ws);
+  const flow = await adapter.getFlow(id);
+  if (!flow || flow.archived_at) return null;
+  const state = url.searchParams.get('state');
+  const loading = state === 'loading';
+  const error = state === 'error';
+  let executions = [];
+  let nextCursor = null;
+  if (!loading && !error) {
+    try {
+      const page = await adapter.listExecutions(id, {
+        limit: 30,
+        cursor: url.searchParams.get('cursor') || null,
+      });
+      executions = page.executions || [];
+      nextCursor = page.next_cursor || null;
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 404) return null;
+      executions = [];
+    }
+  }
+  const body = renderFlowRunsBody({ ctx, flow, executions, nextCursor, loading, error });
+  return flowsShell(`${flow.name || 'Flow'} — Runs`, body, ctx, { wide: true });
+}
+
+async function renderRunDetailPage(ws, id, executionId, url, ctx = {}) {
+  const adapter = flowsAdapter(ws);
+  const flow = await adapter.getFlow(id);
+  if (!flow || flow.archived_at) return null;
+  let detail = null;
+  try {
+    detail = await adapter.getExecution(id, executionId);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) return null;
+    throw err;
+  }
+  if (!detail || !detail.execution) return null;
+  const body = renderRunDetailBody({ ctx, flow, detail });
+  return flowsShell(`${flow.name || 'Flow'} — Run`, body, ctx, { wide: true });
+}
+
 async function renderChooserPage(auth) {
   const memberships = await store.listUserWorkspaces(auth.user.id);
   const items = memberships.map((m) => `<li class="chooser-row">
@@ -5798,22 +6004,13 @@ ${CONSENT_BANNER_HTML}
 }
 
 async function renderSettingsPage(workspace, ctx, { error = null, values = null, pullForward = null, confirm = null, flash = '' } = {}) {
-  const v = values || { name: workspace.name, slug: workspace.slug };
   const errBanner = error ? `<div class="banner err">${esc(error)}</div>` : '';
   const pf = pullForward || await loadPullForwardState(store.forWorkspace(workspace.id), ctx);
-  const workspaceForm = ctx.hosted
+  const spacesSettingsHref = `/auth/spaces?redirect_to=${encodeURIComponent(`/w/${workspace.slug}/settings`)}`;
+  const workspaceCard = ctx.hosted
     ? `<div class="card">
-      <form method="post" action="${ctx.base}/settings" style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
-        ${hiddenCsrf(ctx)}
-        <label style="display:flex;flex-direction:column;gap:4px">Workspace name
-          <input type="text" name="name" value="${esc(v.name || '')}" required maxlength="${WORKSPACE_NAME_MAX}">
-        </label>
-        <label style="display:flex;flex-direction:column;gap:4px">Workspace slug
-          <input type="text" name="slug" value="${esc(v.slug || '')}" required maxlength="${WORKSPACE_SLUG_MAX}" pattern="[a-z0-9][a-z0-9-]*" title="Lowercase letters, digits, and hyphens; must start with a letter or digit">
-        </label>
-        <button type="submit" class="btn primary">Save changes</button>
-      </form>
-      <p class="meta">Changing the slug changes the workspace URL. Existing links to the old slug will stop working.</p>
+      <p class="meta" style="margin:0 0 8px">Workspace name and slug are managed in Spaces.</p>
+      <a class="btn" href="${esc(spacesSettingsHref)}">Workspace settings in Spaces</a>
     </div>`
     : `<div class="card"><div class="meta">Local workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div></div>`;
   return hostedPageShell('Workspace settings', `
@@ -5821,7 +6018,7 @@ async function renderSettingsPage(workspace, ctx, { error = null, values = null,
     <div class="sub">Workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div>
     ${errBanner}
     ${flash}
-    ${workspaceForm}
+    ${workspaceCard}
     ${renderPullForwardSettingsCard(pf, ctx, confirm)}
   `, ctx, { active: 'settings' });
 }
@@ -5837,9 +6034,12 @@ async function renderKeysPage(workspace, ctx, { createdKey = null, prefillLabel 
   const rows = keys.map((k) => {
     const active = !k.revoked_at;
     const canRevoke = ctx.isOwner || k.created_by === ctx.user.email || k.created_by === ctx.user.id;
+    const keyScopes = parseKeyScopes(k.scopes);
+    const scopeLabel = keyScopes === null ? 'Full access' : (keyScopes.length ? keyScopes.join(', ') : 'None');
     return `<tr>
       <td><code>${esc(k.prefix || '')}</code></td>
       <td>${esc(k.label || '')}</td>
+      <td>${esc(scopeLabel)}</td>
       <td>${esc(k.created_by || '')}</td>
       <td>${esc(fmtTime(k.created_at))}</td>
       <td>${esc(fmtTime(k.last_used_at))}</td>
@@ -5852,7 +6052,7 @@ async function renderKeysPage(workspace, ctx, { createdKey = null, prefillLabel 
   }).join('');
   const table = keys.length
     ? `<div class="table-wrap"><table class="task-table">
-        <thead><tr><th>Prefix</th><th>Label</th><th>Created by</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+        <thead><tr><th>Prefix</th><th>Label</th><th>Scopes</th><th>Created by</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`
     : '<div class="empty">No API keys yet.</div>';
@@ -5864,8 +6064,11 @@ async function renderKeysPage(workspace, ctx, { createdKey = null, prefillLabel 
       <form method="post" action="${ctx.base}/settings/keys" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
         ${hiddenCsrf(ctx)}
         <input type="text" name="label" required maxlength="100" placeholder="Key label (e.g. chief-of-staff)" value="${esc(prefillLabel)}"${prefillLabel ? ' autofocus' : ''}>
+        <label class="meta"><input type="checkbox" name="scope_flows_read" value="1"> flows:read</label>
+        <label class="meta"><input type="checkbox" name="scope_flows_write" value="1"> flows:write</label>
         <button type="submit" class="btn primary">Create key</button>
       </form>
+      <p class="meta">Leave both unchecked for full access (existing keys keep full access). Pick flows:read to read flows and runs; flows:write to create/edit flows, register schedules and report executions.</p>
     </div>
     ${table}
   `, ctx, { active: 'settings' });
@@ -6628,6 +6831,250 @@ async function handlePriorityForm(res, form, kind, id, ws, ctx, { actor = 'owner
   uiRedirect(res, returnPath, 'priority_updated');
 }
 
+async function handleFlowsCreateForm(req, res, url, ws, ctx, { hosted = false, csrf = '' } = {}) {
+  const base = ctx.base || '';
+  checkSameOrigin(req);
+  const form = await readFormBody(req);
+  if (hosted && !csrfMatches(csrf, form._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  const input = {
+    name: String(form.name ?? ''),
+    goal_id: String(form.goal_id ?? ''),
+    runner_agent: String(form.runner_agent ?? ''),
+    description: String(form.description ?? ''),
+  };
+  const errors = flowsFormErrors(input);
+  if (!errors.goal_id) {
+    const goals = await ws.listGoals();
+    if (!goals.some((g) => g.id === input.goal_id && g.state === 'active' && !g.is_misc)) {
+      errors.goal_id = 'Choose an active goal.';
+    }
+  }
+  if (Object.keys(errors).length > 0) {
+    const html = await renderNewFlowPage(ws, url, ctx, { values: input, errors });
+    sendHtml(res, 400, html);
+    return;
+  }
+  try {
+    const adapter = flowsAdapter(ws);
+    const flow = await adapter.createFlow(input);
+    sendRedirect(res, `${base}/flows/${encodeURIComponent(flow.id)}`);
+  } catch (err) {
+    const listUrl = new URL(`${base}/flows?flash=create_error`, 'http://local');
+    const html = await renderFlowsListPage(ws, listUrl, ctx);
+    sendHtml(res, 500, html);
+  }
+}
+
+async function handleFlowsSaveJson(req, res, ws, id, ctx, { hosted = false, csrf = '' } = {}) {
+  checkSameOrigin(req);
+  let body;
+  try {
+    body = await readBody(req);
+    if (typeof body === 'string') body = JSON.parse(body);
+  } catch (err) {
+    sendJson(res, 400, { error: 'Invalid JSON body', code: 'invalid_json' });
+    return;
+  }
+  if (hosted && !csrfMatches(csrf, body?._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  const adapter = flowsAdapter(ws);
+  const existing = await adapter.getFlow(id);
+  if (!existing || existing.archived_at) {
+    sendJson(res, 404, { error: 'Flow not found', code: 'not_found' });
+    return;
+  }
+  const patch = body?.flow && typeof body.flow === 'object' ? body.flow : body;
+  const nextDefinition = patch.definition_json ?? patch.definition ?? existing.definition;
+  const merged = {
+    ...existing,
+    name: patch.name !== undefined ? patch.name : existing.name,
+    goal_id: patch.goal_id !== undefined ? patch.goal_id : existing.goal_id,
+    description: patch.description !== undefined ? patch.description : existing.description,
+    runner_agent: patch.runner_agent !== undefined ? patch.runner_agent : existing.runner_agent,
+    definition: nextDefinition,
+    definition_json: nextDefinition,
+  };
+  const reasons = validateFlow(merged);
+  if (reasons.length > 0) {
+    sendJson(res, 422, { error: 'Flow is not valid', code: 'invalid_flow', reasons });
+    return;
+  }
+  const goals = await ws.listGoals();
+  if (!goals.some((g) => g.id === merged.goal_id)) {
+    sendJson(res, 422, { error: 'Goal not found', code: 'invalid_goal' });
+    return;
+  }
+  try {
+    const updated = await adapter.updateFlow(id, {
+      name: merged.name,
+      goal_id: merged.goal_id,
+      description: merged.description,
+      runner_agent: merged.runner_agent,
+      definition_json: merged.definition,
+    });
+    if (!updated) {
+      sendJson(res, 404, { error: 'Flow not found', code: 'not_found' });
+      return;
+    }
+    sendJson(res, 200, {
+      ok: true,
+      flow: updated,
+      version: updated.version,
+      saved_at: updated.updated_at,
+    });
+  } catch (err) {
+    sendJson(res, 500, { error: 'Could not save the flow', code: 'save_failed' });
+  }
+}
+
+async function handleFlowsDeleteForm(req, res, url, ws, id, ctx, { hosted = false, csrf = '' } = {}) {
+  checkSameOrigin(req);
+  const form = await readFormBody(req);
+  if (hosted && !csrfMatches(csrf, form._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  const adapter = flowsAdapter(ws);
+  const deleted = await adapter.archiveFlow(id);
+  if (!deleted) {
+    const base = ctx.base || '';
+    sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${id}".`, { link: `${base}/flows`, linkLabel: 'Flows' }));
+    return;
+  }
+  sendRedirect(res, `${ctx.base || ''}/flows`);
+}
+
+function scheduleInputFromForm(form) {
+  return {
+    enabled: form.enabled === '1' || form.enabled === 'on' || form.enabled === 'true',
+    cadence: form.cadence,
+    time: form.time,
+    day_of_week: form.day_of_week === undefined || form.day_of_week === '' ? null : form.day_of_week,
+    day_of_month: form.day_of_month === undefined || form.day_of_month === '' ? null : form.day_of_month,
+    timezone: form.timezone,
+  };
+}
+
+async function handleFlowsScheduleRequest(req, res, url, ws, id, ctx, { hosted = false, csrf = '' } = {}) {
+  checkSameOrigin(req);
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  const isJson = contentType.includes('application/json');
+  let input;
+  if (isJson) {
+    let body;
+    try {
+      body = await readBody(req);
+      if (typeof body === 'string') body = JSON.parse(body);
+    } catch (err) {
+      sendJson(res, 400, { error: 'Invalid JSON body', code: 'invalid_json' });
+      return;
+    }
+    if (hosted && !csrfMatches(csrf, body?._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    input = body?.desired_schedule ?? body ?? {};
+  } else {
+    const form = await readFormBody(req);
+    if (hosted && !csrfMatches(csrf, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    input = scheduleInputFromForm(form);
+  }
+  const adapter = flowsAdapter(ws);
+  const existing = await adapter.getFlow(id);
+  if (!existing || existing.archived_at) {
+    if (isJson) sendJson(res, 404, { error: 'Flow not found', code: 'not_found' });
+    else {
+      sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${id}".`, {
+        link: `${ctx.base || ''}/flows`, linkLabel: 'Back to Flows',
+      }));
+    }
+    return;
+  }
+  const result = validateScheduleInput(input);
+  if (!result.valid) {
+    if (isJson) {
+      sendJson(res, 422, { error: 'Schedule request is not valid', code: 'invalid_schedule', errors: result.errors });
+      return;
+    }
+    const html = await renderFlowEditorPage(ws, id, url, ctx, {
+      scheduleValues: input,
+      scheduleErrors: result.errors,
+    });
+    sendHtml(res, 422, html);
+    return;
+  }
+  try {
+    const updated = await adapter.saveDesiredSchedule(id, result.value);
+    if (!updated) {
+      if (isJson) sendJson(res, 404, { error: 'Flow not found', code: 'not_found' });
+      else sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${id}".`, {
+        link: `${ctx.base || ''}/flows`, linkLabel: 'Back to Flows',
+      }));
+      return;
+    }
+    if (isJson) {
+      sendJson(res, 200, { ok: true, desired_schedule: result.value, flow: updated });
+    } else {
+      sendRedirect(res, `${ctx.base || ''}/flows/${encodeURIComponent(id)}?flash=schedule_saved`);
+    }
+  } catch (err) {
+    if (isJson) sendJson(res, 500, { error: 'Could not save the schedule request', code: 'schedule_save_failed' });
+    else throw err;
+  }
+}
+
+async function handleFlowsRequestJson(req, res, ws, id, ctx, { hosted = false, csrf = '' } = {}) {
+  checkSameOrigin(req);
+  let body;
+  try {
+    body = await readBody(req);
+    if (typeof body === 'string') body = JSON.parse(body);
+  } catch (err) {
+    sendJson(res, 400, { error: 'Invalid JSON body', code: 'invalid_json' });
+    return;
+  }
+  if (hosted && !csrfMatches(csrf, body?._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  const kind = body?.kind;
+  if (kind !== 'run' && kind !== 'stop') {
+    sendJson(res, 422, { error: 'kind must be run or stop', code: 'invalid_request' });
+    return;
+  }
+  const adapter = flowsAdapter(ws);
+  const existing = await adapter.getFlow(id);
+  if (!existing || existing.archived_at) {
+    sendJson(res, 404, { error: 'Flow not found', code: 'not_found' });
+    return;
+  }
+  try {
+    const request = await adapter.createRequest(existing, kind, {
+      actor: ctx.user?.email || ctx.user?.id || 'ui',
+      flowUrl: `${ctx.base || ''}/flows/${encodeURIComponent(id)}`,
+      executionId: body?.execution_id || null,
+      now: new Date().toISOString(),
+      baseUrl: SITE_URL,
+      workspaceSlug: ctx.workspace?.slug || ctx.workspaceSlug || null,
+    });
+    const updated = await adapter.getFlow(id);
+    sendJson(res, 201, {
+      ok: true,
+      request,
+      request_text: requestStateText(updated),
+      flow: updated,
+    });
+  } catch (err) {
+    if (err instanceof HttpError) {
+      sendJson(res, err.status, { error: err.message, code: err.code, details: err.details });
+      return;
+    }
+    sendJson(res, 500, { error: 'Could not send the request', code: 'request_failed' });
+  }
+}
+
 async function handleHostedUi(req, res, url, seg, method, auth) {
   // Anonymous callers always get the login redirect (or session-expired page on POST)
   // before the workspace is resolved, so an anonymous request cannot distinguish an
@@ -6698,16 +7145,15 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     ));
     return;
   }
-  if (SPACES_MEMBERS_ON && seg.length === 3 && seg[2] === 'settings') {
+  // Tasks settings stays on Tasks (Experiments switch); only the workspace
+  // name/slug write moved to Spaces, so freeze POST /settings and let GET render.
+  if (SPACES_MEMBERS_ON && seg.length === 3 && seg[2] === 'settings'
+      && method !== 'GET' && method !== 'HEAD') {
     const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/settings`;
-    if (method === 'GET' || method === 'HEAD') {
-      sendRedirect(res, target, 303);
-      return;
-    }
     res.setHeader('location', target);
     sendHtml(res, 409, renderMessagePage(
-      'Workspace settings moved to Spaces',
-      'Workspace settings, archive and delete are managed in Spaces now.',
+      'Workspace name and slug moved to Spaces',
+      'Workspace name, slug, archive and delete are managed in Spaces now. Experiments stay in Tasks settings.',
       { link: target, linkLabel: 'Open settings in Spaces' },
     ));
     return;
@@ -6816,6 +7262,84 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       sendHtml(res, 200, html);
     }
     return;
+  }
+
+  // /w/:slug/flows — list, new, editor, runs placeholder, save/delete.
+  if (seg[2] === 'flows') {
+    const base = ctx.base;
+    if (seg.length === 3) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = await renderFlowsListPage(ws, url, ctx);
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    if (seg.length === 4 && seg[3] === 'new') {
+      if (method === 'POST') {
+        await handleFlowsCreateForm(req, res, url, ws, ctx, { hosted: true, csrf: auth.session.csrf_token });
+        return;
+      }
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = await renderNewFlowPage(ws, url, ctx);
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    const flowId = seg[3];
+    if (seg.length === 4) {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = await renderFlowEditorPage(ws, flowId, url, ctx);
+      if (!html) {
+        sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${flowId}".`, { link: `${base}/flows`, linkLabel: 'Back to Flows' }));
+        return;
+      }
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'runs') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = await renderFlowRunsPage(ws, flowId, url, ctx);
+      if (!html) {
+        sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${flowId}".`, { link: `${base}/flows`, linkLabel: 'Back to Flows' }));
+        return;
+      }
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    if (seg.length === 6 && seg[4] === 'runs') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = await renderRunDetailPage(ws, flowId, seg[5], url, ctx);
+      if (!html) {
+        sendHtml(res, 404, renderMessagePage('Not found', `No run with id "${seg[5]}".`, { link: `${base}/flows/${encodeURIComponent(flowId)}/runs`, linkLabel: 'Back to Runs' }));
+        return;
+      }
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'save') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleFlowsSaveJson(req, res, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'delete') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleFlowsDeleteForm(req, res, url, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'schedule') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleFlowsScheduleRequest(req, res, url, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'requests') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleFlowsRequestJson(req, res, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
+      return;
+    }
+    throw new HttpError(404, 'Not found');
   }
 
   // Add task form: POST /w/:slug/goals/:id/tasks (also /w/:slug/ui/goals/:id/tasks)
@@ -7094,6 +7618,10 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       const label = String(form.label || '').trim();
       if (!label) throw new HttpError(400, 'label is required');
       if (label.length > 100) throw new HttpError(400, 'label is too long (max 100 chars)');
+      const selectedScopes = [];
+      if (form.scope_flows_read === '1') selectedScopes.push('flows:read');
+      if (form.scope_flows_write === '1') selectedScopes.push('flows:write');
+      const scopes = selectedScopes.length ? selectedScopes : null;
       if (workspace.purging_at) {
         throw new HttpError(409, 'Workspace is being purged', undefined, 'workspace_purging');
       }
@@ -7106,6 +7634,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         keyHash: generated.keyHash,
         prefix: generated.prefix,
         label,
+        scopes,
         createdBy: actor,
         now,
       });
@@ -7114,7 +7643,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         actor,
         action: 'key.create',
         target: keyId,
-        metadata: { prefix: generated.prefix, label },
+        metadata: { prefix: generated.prefix, label, scopes },
       });
       const html = await renderKeysPage(workspace, ctx, { createdKey: generated.key });
       sendHtml(res, 201, html);
@@ -7286,6 +7815,32 @@ async function authenticateApiKey(req) {
   return key;
 }
 
+// api_keys.scopes is nullable: null/absent = full access (back-compat). A scope list
+// restricts the key on Flows routes (flows:read / flows:write).
+function parseKeyScopes(raw) {
+  if (raw === null || raw === undefined) return null;
+  if (Array.isArray(raw)) return raw.map(String);
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.map(String) : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function requireFlowsScope(key, scope) {
+  if (!key) return;
+  const scopes = parseKeyScopes(key.scopes);
+  if (scopes === null) return;
+  if (!scopes.includes(scope)) {
+    throw new HttpError(403, 'Insufficient scope', { required_scope: scope }, 'insufficient_scope');
+  }
+}
+
 async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) {
   // Per-IP failed-auth budget is checked before any Firestore read so bogus keys
   // cannot amplify reads.
@@ -7343,8 +7898,8 @@ async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) 
 }
 
 async function handleHostedApi(req, res, url, seg, method) {
-  const { ws, workspace, actorOverride } = await authorizeHostedApiRequest(req, res, method);
-  await dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride });
+  const { key, ws, workspace, actorOverride } = await authorizeHostedApiRequest(req, res, method);
+  await dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride, key });
 }
 
 async function handleHostedMcp(req, res, method) {
@@ -7984,15 +8539,109 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
   });
 }
 
-async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null }) {
+async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null, key = null }) {
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
     || (seg[1] === 'action-items' && seg.length === 5
       && seg[3] === 'attachments' && method === 'DELETE');
   if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
     checkSameOrigin(req);
-    if (!isAttachmentUpload) requireJsonContentType(req);
+    if (!isAttachmentUpload && !(seg[1] === 'flows' && method === 'DELETE')) {
+      requireJsonContentType(req);
+    }
   }
+
+  if (seg[1] === 'flows') {
+    if (key) {
+      const flowLimit = flowsRequestLimiter.hit(`key:${key.id}`);
+      if (!flowLimit.allowed) {
+        res.setHeader('Retry-After', String(flowLimit.retryAfter));
+        throw new HttpError(429, 'Rate limit exceeded', { retry_after: flowLimit.retryAfter }, 'rate_limited');
+      }
+    }
+    const scope = ['GET', 'HEAD', 'OPTIONS'].includes(method) ? 'flows:read' : 'flows:write';
+    requireFlowsScope(key, scope);
+    const flowCtx = {
+      workspaceSlug: workspace?.slug || null,
+      baseUrl: PUBLIC_URL || SITE_URL,
+    };
+
+    if (seg.length === 2) {
+      if (method === 'GET') {
+        sendJson(res, 200, await handleListFlows(ws, flowCtx));
+        return;
+      }
+      if (method === 'POST') {
+        const body = await readApiBody(req, actorOverride);
+        const actor = actorOverride || body.actor || 'api';
+        sendJson(res, 201, await handleCreateFlow(ws, body, { actor }));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 3) {
+      const id = seg[2];
+      if (method === 'GET') {
+        sendJson(res, 200, await handleGetFlow(ws, id, flowCtx));
+        return;
+      }
+      if (method === 'PATCH') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePatchFlow(ws, id, body));
+        return;
+      }
+      if (method === 'DELETE') {
+        sendJson(res, 200, await handleArchiveFlow(ws, id, flowCtx));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 4 && seg[3] === 'executions') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      sendJson(res, 200, await handleListFlowExecutions(ws, seg[2], url));
+      return;
+    }
+    if (seg.length === 5 && seg[3] === 'executions') {
+      if (method === 'GET') {
+        sendJson(res, 200, await handleGetFlowExecution(ws, seg[2], seg[4]));
+        return;
+      }
+      if (method === 'PUT') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePutFlowExecution(ws, seg[2], seg[4], body));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 4 && seg[3] === 'schedules') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      const result = await handleRegisterFlowSchedule(ws, seg[2], body);
+      sendJson(res, result.status, result.payload);
+      return;
+    }
+    if (seg.length === 5 && seg[3] === 'schedules') {
+      if (method === 'PATCH') {
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePatchFlowSchedule(ws, seg[2], seg[4], body));
+        return;
+      }
+      if (method === 'DELETE') {
+        sendJson(res, 200, await handleDeleteFlowSchedule(ws, seg[2], seg[4]));
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+    if (seg.length === 4 && seg[3] === 'requests') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      const result = await handleCreateFlowRequest(ws, seg[2], body, flowCtx);
+      sendJson(res, result.status, result.payload);
+      return;
+    }
+    throw new HttpError(404, 'Not found');
+  }
+
   if (seg[1] === 'goals') {
     if (seg.length === 2) {
       if (method === 'GET') {
@@ -8326,6 +8975,32 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Flows editor behaviour: same-origin, no auth.
+    if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'flows-ui.js') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const headers = {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': Buffer.byteLength(FLOWS_UI_JS),
+      };
+      res.writeHead(200, headers);
+      res.end(method === 'HEAD' ? undefined : FLOWS_UI_JS);
+      return;
+    }
+
+    // Flows run-detail behaviour: same-origin, no auth.
+    if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'flows-run.js') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const headers = {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': Buffer.byteLength(FLOWS_RUN_JS),
+      };
+      res.writeHead(200, headers);
+      res.end(method === 'HEAD' ? undefined : FLOWS_RUN_JS);
+      return;
+    }
+
     // Public legal pages: no auth, available on every surface/mode.
     if (seg.length === 1 && (seg[0] === 'privacy' || seg[0] === 'privacy.md' || seg[0] === 'terms' || seg[0] === 'terms.md')) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -8520,6 +9195,83 @@ const server = http.createServer(async (req, res) => {
         sendHtml(res, 200, html);
       }
       return;
+    }
+
+    if (seg[0] === 'flows') {
+      const ctx = { base: '', workspaceSlug: workspace?.slug || null };
+      if (seg.length === 1) {
+        if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+        const html = await renderFlowsListPage(ws, url, ctx);
+        if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+        else sendHtml(res, 200, html);
+        return;
+      }
+      if (seg.length === 2 && seg[1] === 'new') {
+        if (method === 'POST') {
+          await handleFlowsCreateForm(req, res, url, ws, ctx);
+          return;
+        }
+        if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+        const html = await renderNewFlowPage(ws, url, ctx);
+        if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+        else sendHtml(res, 200, html);
+        return;
+      }
+      const flowId = seg[1];
+      if (seg.length === 2) {
+        if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+        const html = await renderFlowEditorPage(ws, flowId, url, ctx);
+        if (!html) {
+          sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${flowId}".`, { link: '/flows', linkLabel: 'Back to Flows' }));
+          return;
+        }
+        if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+        else sendHtml(res, 200, html);
+        return;
+      }
+      if (seg.length === 3 && seg[2] === 'runs') {
+        if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+        const html = await renderFlowRunsPage(ws, flowId, url, ctx);
+        if (!html) {
+          sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${flowId}".`, { link: '/flows', linkLabel: 'Back to Flows' }));
+          return;
+        }
+        if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+        else sendHtml(res, 200, html);
+        return;
+      }
+      if (seg.length === 4 && seg[2] === 'runs') {
+        if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+        const html = await renderRunDetailPage(ws, flowId, seg[3], url, ctx);
+        if (!html) {
+          sendHtml(res, 404, renderMessagePage('Not found', `No run with id "${seg[3]}".`, { link: `/flows/${encodeURIComponent(flowId)}/runs`, linkLabel: 'Back to Runs' }));
+          return;
+        }
+        if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+        else sendHtml(res, 200, html);
+        return;
+      }
+      if (seg.length === 3 && seg[2] === 'save') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        await handleFlowsSaveJson(req, res, ws, flowId, ctx);
+        return;
+      }
+      if (seg.length === 3 && seg[2] === 'delete') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        await handleFlowsDeleteForm(req, res, url, ws, flowId, ctx);
+        return;
+      }
+      if (seg.length === 3 && seg[2] === 'schedule') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        await handleFlowsScheduleRequest(req, res, url, ws, flowId, ctx);
+        return;
+      }
+      if (seg.length === 3 && seg[2] === 'requests') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        await handleFlowsRequestJson(req, res, ws, flowId, ctx);
+        return;
+      }
+      throw new HttpError(404, 'Not found');
     }
 
     if (seg[0] === 'goals') {

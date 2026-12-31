@@ -213,7 +213,7 @@ function securityHeaders(analytics) {
   }
   directives.push("frame-ancestors 'none'", "base-uri 'none'", "form-action 'self'");
   if (analytics.enabled) {
-    directives.push('connect-src https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com');
+    directives.push("connect-src 'self' https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com");
     if (analytics.headHtml.includes('gtm.js')) directives.push('frame-src https://www.googletagmanager.com');
   }
   return {
