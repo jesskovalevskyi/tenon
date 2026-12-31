@@ -82,6 +82,9 @@ Tools map 1:1 onto the REST handlers:
 | `post_report_narrative` | `POST /api/reports/runs/:id/narrative` |
 | `mark_report_delivered` | `POST /api/reports/runs/:id/delivered` |
 | `report_delivery_failed` | `POST /api/reports/runs/:id/delivery-failed` |
+| `list_report_runs` | `GET /api/reports/runs` |
+| `send_report_now` | `POST /api/reports/send-now` |
+| `get_report_chat_messages` | `GET /api/reports/runs/:id/chat` |
 | `import_public_crew` | — (copies the public crew into this workspace; same flow as the Spaces import) |
 
 Use MCP for interactive agents. The REST API below is still supported for cron heartbeats and existing agents.
