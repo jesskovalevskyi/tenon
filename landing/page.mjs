@@ -3,7 +3,27 @@
 // engines band, proof roster, closing, footer, metadata/OG.
 // Design follows Mira's 2026-12-29 v2 mocks (engines + import how-to).
 
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { esc, renderMarkdown } from './markdown.mjs';
+
+const ACTS_DIR = fileURLToPath(new URL('../assets/acts/', import.meta.url));
+
+// Each act shows a captured screenshot. Until both the desktop and mobile files
+// are on disk the act renders without the frame, so a not-yet-captured act
+// never ships a broken <img>. The asset-existence test is the gate for landing.
+function actShotHtml(act) {
+  if (!fs.existsSync(`${ACTS_DIR}${act.slug}.png`) || !fs.existsSync(`${ACTS_DIR}${act.slug}-mobile.png`)) return '';
+  return `<figure class="act-figure">
+            <div class="act-shot">
+              <picture>
+                <source media="(max-width: 767px)" srcset="/assets/acts/${act.slug}-mobile.png">
+                <img src="/assets/acts/${act.slug}.png" width="768" height="420" alt="${esc(act.alt)}" loading="lazy">
+              </picture>
+            </div>
+            <figcaption>${esc(act.caption)}</figcaption>
+          </figure>`;
+}
 
 export const SITE_TITLE = 'Tenon: your own workforce of agents';
 export const SITE_DESCRIPTION = 'Every role you need, working around the clock. Tasks are the interface: work lives in tasks, and the few that need you arrive in one decision in one queue.';
@@ -283,7 +303,7 @@ export function renderLandingPage(config, analytics = {}) {
       h3: 'It starts with a goal.',
       body: 'One outcome, an owner, and a date. The crew turns it into tasks.',
       caption: 'Goal detail, example workspace.',
-      alt: 'Tenon goal detail for Get 2,000 customers by end of year, target 2026-12-31, owner Jessica, active.',
+      alt: 'Tenon goal detail for Get 2,000 customers by end of year: target 2026-12-31, owner Jessica, active; 18 tasks across six teams; 0 of 18 done.',
       slug: 'act-1-goal',
     },
     {
@@ -301,7 +321,7 @@ export function renderLandingPage(config, analytics = {}) {
       h3: 'One decision waits on you.',
       body: 'Only what needs a human reaches the queue. Pick an option and the work resumes.',
       caption: 'Decision queue, example workspace.',
-      alt: 'Tenon decision queue with one open decision: Approve the launch channel mix, three options, recommendation Reddit and warm intros, due 17 Dec 2026.',
+      alt: 'Tenon decision card for Approve the launch channel mix with three options: Reddit and warm intros (Recommended), Show HN first, Product Hunt first; due 31 Dec 2026.',
       slug: 'act-3-decision',
     },
     {
@@ -331,15 +351,7 @@ export function renderLandingPage(config, analytics = {}) {
             <h3>${esc(act.h3)}</h3>
             <p>${esc(act.body)}</p>
           </div>
-          <figure class="act-figure">
-            <div class="act-shot">
-              <picture>
-                <source media="(max-width: 767px)" srcset="/assets/acts/${act.slug}-mobile.png">
-                <img src="/assets/acts/${act.slug}.png" width="768" height="420" alt="${esc(act.alt)}" loading="lazy">
-              </picture>
-            </div>
-            <figcaption>${esc(act.caption)}</figcaption>
-          </figure>
+          ${actShotHtml(act)}
         </li>`).join('\n        ')}
       </ol>
     </div>
