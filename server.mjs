@@ -3654,7 +3654,7 @@ const CONTENT_SECURITY_POLICY = (() => {
     "form-action 'self'",
   );
   if (GTM_ID || GA_ID) {
-    directives.push('connect-src https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com');
+    directives.push("connect-src 'self' https://www.googletagmanager.com https://*.google-analytics.com https://*.analytics.google.com");
   }
   if (GTM_ID) {
     directives.push('frame-src https://www.googletagmanager.com');

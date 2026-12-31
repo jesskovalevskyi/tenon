@@ -831,7 +831,11 @@ test('analytics is optional and the CTA events are wired when GA is configured',
     assert.match(html, /data-consent="granted"/);
     const csp = res.headers.get('content-security-policy') || '';
     assert.match(csp, /script-src 'self' 'sha256-[^']+' https:\/\/www\.googletagmanager\.com/);
-    assert.match(csp, /connect-src https:\/\/www\.googletagmanager\.com/);
+    const connectSrc = (csp.match(/(?:^|; )connect-src ([^;]+)/) || [])[1] || '';
+    assert.ok(connectSrc.includes("'self'"), 'landing connect-src keeps self');
+    assert.ok(connectSrc.includes('https://www.googletagmanager.com'), 'landing connect-src allows GTM');
+    assert.ok(connectSrc.includes('https://*.google-analytics.com'), 'landing connect-src allows GA');
+    assert.ok(connectSrc.includes('https://*.analytics.google.com'), 'landing connect-src allows GA analytics');
   } finally {
     gaServer.closeAllConnections?.();
     await new Promise((resolve) => gaServer.close(resolve));
