@@ -84,10 +84,11 @@ const BOOLEAN_FLAGS = new Set([
 const VALUE_FLAGS = new Set([
   'env', 'sha', 'qaReport', 'qaVerdict', 'recordDir', 'smokeRoute', 'project',
   'syntheticSessionFile', 'syntheticWorkspace', 'syntheticScript', 'syntheticBase',
+  'changelogProduct', 'changelogHeadline', 'changelogLink',
 ]);
 
 export function parseArgs(argv) {
-  const out = { routes: [] };
+  const out = { routes: [], changelogBullets: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (!a.startsWith('--')) throw new Error(`unexpected argument: ${a}`);
@@ -99,6 +100,12 @@ export function parseArgs(argv) {
       const v = inline === undefined ? argv[++i] : inline;
       if (v === undefined || v === '') throw new Error('--smoke-route needs a value');
       out.routes.push(v);
+      continue;
+    }
+    if (key === 'changelogBullet') {
+      const v = inline === undefined ? argv[++i] : inline;
+      if (v === undefined || v === '') throw new Error('--changelog-bullet needs a value');
+      out.changelogBullets.push(v);
       continue;
     }
     if (BOOLEAN_FLAGS.has(key)) {
@@ -533,6 +540,139 @@ function writeRecord({ recordDir, recordDate, envName, env, args, fullSha, short
   return file;
 }
 
+// --- Changelog hook (spec v1 §3) --------------------------------------------
+//
+// After a successful production deploy only, post one entry to /api/changelog.
+// A missing headline (or bullets) files a published:false draft and warns; any
+// failure is a warning in the release record's Notes and never changes the
+// release exit code. Timeout is 5 seconds.
+export const CHANGELOG_PRODUCTS = ['tasks', 'crew', 'spaces', 'context', 'landing'];
+export const CHANGELOG_TIMEOUT_MS = 5000;
+
+export function buildReleaseChangelogEntry({ args, shortSha, date }) {
+  const product = typeof args.changelogProduct === 'string' ? args.changelogProduct.trim() : '';
+  if (!product) {
+    return { ok: false, reason: 'no --changelog-product given; no entry posted' };
+  }
+  if (!CHANGELOG_PRODUCTS.includes(product)) {
+    return { ok: false, reason: `invalid --changelog-product "${product}"; no entry posted` };
+  }
+  const headline = typeof args.changelogHeadline === 'string' ? args.changelogHeadline.trim() : '';
+  const bullets = (args.changelogBullets || []).map((b) => String(b).trim()).filter(Boolean);
+  if (bullets.length > 3) {
+    return { ok: false, reason: 'more than 3 --changelog-bullet values; no entry posted' };
+  }
+  if (headline.length > 80) {
+    return { ok: false, reason: '--changelog-headline exceeds 80 characters; no entry posted' };
+  }
+  if (bullets.some((b) => b.length > 140)) {
+    return { ok: false, reason: 'a --changelog-bullet exceeds 140 characters; no entry posted' };
+  }
+  let link = null;
+  if (typeof args.changelogLink === 'string' && args.changelogLink.trim()) {
+    try {
+      const u = new URL(args.changelogLink.trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('bad protocol');
+      link = args.changelogLink.trim();
+    } catch {
+      return { ok: false, reason: `invalid --changelog-link "${args.changelogLink}"; no entry posted` };
+    }
+  }
+  const published = headline.length > 0 && bullets.length > 0;
+  const entry = {
+    id: `${date}-${shortSha}`,
+    date,
+    product,
+    headline,
+    bullets,
+    link,
+    sha: shortSha,
+    published,
+  };
+  const reason = published
+    ? null
+    : (headline.length === 0
+      ? 'missing --changelog-headline; posted a draft'
+      : 'missing --changelog-bullet; posted a draft');
+  return { ok: true, entry, draft: !published, reason };
+}
+
+export async function postReleaseChangelog({
+  entry,
+  apiBase,
+  key,
+  timeoutMs = CHANGELOG_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  const base = String(apiBase || '').replace(/\/+$/, '');
+  if (!base) return { posted: false, warning: 'changelog: no API base; entry not posted' };
+  if (!key) return { posted: false, warning: 'changelog: TENON_CHANGELOG_KEY not set; entry not posted' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(`${base}/api/changelog`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify(entry),
+      signal: controller.signal,
+    });
+    let text = '';
+    try { text = await res.text(); } catch { /* body is best-effort detail */ }
+    if (res.status === 201 || res.status === 200) {
+      return {
+        posted: true,
+        status: res.status,
+        deduped: res.status === 200,
+        warning: null,
+        entry,
+      };
+    }
+    const detail = text ? `: ${text.slice(0, 200).replace(/\s+/g, ' ')}` : '';
+    return {
+      posted: false,
+      status: res.status,
+      warning: `changelog: POST /api/changelog returned ${res.status}${detail}`,
+    };
+  } catch (err) {
+    const aborted = Boolean(err && (err.name === 'AbortError' || controller.signal.aborted));
+    return {
+      posted: false,
+      warning: aborted
+        ? `changelog: POST /api/changelog timed out after ${timeoutMs}ms`
+        : `changelog: POST /api/changelog failed: ${err && err.message ? err.message : String(err)}`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function releaseChangelogHook({
+  envName,
+  failed,
+  dryRun,
+  args,
+  shortSha,
+  date,
+  apiBase,
+  key,
+  timeoutMs = CHANGELOG_TIMEOUT_MS,
+  fetchImpl = globalThis.fetch,
+} = {}) {
+  if (dryRun) return { posted: false, warning: null, skipped: 'dry-run' };
+  if (envName !== 'prod') return { posted: false, warning: null, skipped: `${envName} deploy` };
+  if (failed) return { posted: false, warning: null, skipped: 'release failed' };
+  const built = buildReleaseChangelogEntry({ args, shortSha, date });
+  if (!built.ok) return { posted: false, warning: `changelog: ${built.reason}` };
+  const result = await postReleaseChangelog({ entry: built.entry, apiBase, key, timeoutMs, fetchImpl });
+  if (built.reason) {
+    result.warning = result.posted
+      ? `changelog: ${built.reason}`
+      : `${result.warning} (${built.reason})`;
+  }
+  result.entry = built.entry;
+  return result;
+}
+
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   PROJECT = args.project || process.env.TENON_GCP_PROJECT || '';
@@ -866,13 +1006,32 @@ async function main() {
       : (rollbackOk ? ` — rolled back to ${rollbackImage} (verified)` : ' — rollback FAILED');
   }
 
-  const notes = failed
+  let notes = failed
     ? (updatedServices.length === 0
       ? 'Release failed before any service was updated; rollback not needed'
       : rollbackOk
       ? `Release failed; rolled back automatically to ${rollbackImage}; rolled-back revisions Ready and smoke re-run OK`
       : `Release failed; ${rollbackOnFail ? `automatic rollback failed: ${rollbackError}` : `rollback skipped (--no-rollback-on-fail); rollback command: ${rollbackCommand(env, rollbackImage)}`}`)
     : 'none recorded by script — fill in what was not verified.';
+  if (!failed) {
+    const changelog = await releaseChangelogHook({
+      envName,
+      failed,
+      dryRun: false,
+      args,
+      shortSha,
+      date: recordDate,
+      apiBase: env.apiBase,
+      key: process.env.TENON_CHANGELOG_KEY,
+    });
+    if (changelog.posted) {
+      console.log(`changelog: posted ${changelog.entry.id} (HTTP ${changelog.status}${changelog.deduped ? ', deduped' : ''})`);
+    }
+    if (changelog.warning) {
+      console.warn(`warning: ${changelog.warning}`);
+      notes = `${notes} Changelog: ${changelog.warning}`;
+    }
+  }
   writeRecord({
     recordDir, recordDate, envName, env, args, fullSha, shortSha, subject, image, digest,
     before, after, smoke, synthetic, logErrors, rollbackImage, dryRun, status, notes, preflight,

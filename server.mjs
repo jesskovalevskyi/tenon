@@ -77,6 +77,12 @@ import {
 } from './lib/spaces-sso.mjs';
 import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
+  createChangelogService,
+  createMemoryChangelogStore,
+  changelogEtag,
+} from './lib/changelog.mjs';
+import { createFirestoreChangelogStore } from './lib/changelog-firestore.mjs';
+import {
   pullForwardRunOut,
   briefLineForRun,
   activeAgentsFrom,
@@ -314,6 +320,13 @@ const store = STORE_KIND === 'firestore'
 
 await store.init();
 await store.ensureMiscGoals();
+// Public changelog store: Firestore in hosted/Firestore mode, in-memory for
+// local sqlite runs. Writes are gated by TENON_CHANGELOG_KEY in the route.
+const changelogStore = STORE_KIND === 'firestore'
+  ? createFirestoreChangelogStore({ projectId: process.env.TENON_FIRESTORE_PROJECT || null })
+  : createMemoryChangelogStore();
+const changelogService = createChangelogService({ store: changelogStore });
+await changelogService.init();
 const db = store.kind === 'sqlite' ? store.db : null;
 const runMigrations = store.kind === 'sqlite' ? store.runMigrations : () => {};
 
@@ -7338,6 +7351,66 @@ async function handleHostedMcp(req, res, method) {
   await handleMcp(req, res, method, { ws, workspace, actorOverride, key });
 }
 
+// --- Public changelog (spec v1 §2-§3) ----------------------------------------
+//
+// GET is public, no auth, published entries only, newest first, optional
+// ?product= filter, ETag + 60s public cache. POST is bearer-only with the
+// dedicated writer key (TENON_CHANGELOG_KEY, constant-time compare; 503 when
+// unset) and is idempotent on id: 201 new, 200 identical, 409 different content.
+function ifNoneMatchMatches(header, etag) {
+  if (typeof header !== 'string' || !header.trim()) return false;
+  return header.split(',').some((raw) => {
+    const tag = raw.trim();
+    if (tag === '*') return true;
+    return tag === etag || tag.replace(/^W\//, '') === etag;
+  });
+}
+
+async function handleChangelogApi(req, res, url, method) {
+  if (method === 'GET' || method === 'HEAD') {
+    const product = url.searchParams.get('product');
+    const entries = await changelogService.list({ product });
+    const body = JSON.stringify({ entries }, null, 2);
+    const etag = changelogEtag(entries);
+    const cacheControl = 'public, max-age=60';
+    if (ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
+      res.writeHead(304, { 'cache-control': cacheControl, etag });
+      res.end();
+      return;
+    }
+    const headers = {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': cacheControl,
+      etag,
+      'content-length': Buffer.byteLength(body),
+    };
+    if (method === 'HEAD') {
+      res.writeHead(200, headers);
+      res.end();
+      return;
+    }
+    res.writeHead(200, headers);
+    res.end(body);
+    return;
+  }
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const configuredKey = typeof process.env.TENON_CHANGELOG_KEY === 'string'
+    ? process.env.TENON_CHANGELOG_KEY.trim()
+    : '';
+  if (!configuredKey) {
+    throw new HttpError(503, 'Changelog writes are not configured', undefined, 'changelog_unconfigured');
+  }
+  const token = parseBearerToken(req);
+  if (!token || !safeEqual(token, configuredKey)) {
+    res.setHeader('www-authenticate', 'Bearer');
+    throw new HttpError(401, 'Unauthorized', undefined, 'unauthorized');
+  }
+  requireJsonContentType(req);
+  const body = await readBody(req);
+  const result = await changelogService.create(body);
+  sendJson(res, result.status, { entry: result.entry, deduped: result.deduped });
+}
+
 // --- Spaces -> tenon.page service endpoints (M0.6, service token only) -----
 //
 // Spaces calls these with a sp2 token signed by SPACES_SSO_KEY. The actor is
@@ -8340,6 +8413,13 @@ const server = http.createServer(async (req, res) => {
     if (seg.length === 7 && seg[0] === 'api' && seg[1] === 'service' && seg[2] === 'workspaces'
         && seg[4] === 'keys' && seg[6] === 'revoke') {
       await handleTenonServiceKeys(req, res, method, seg[3], seg[5], 'revoke');
+      return;
+    }
+
+    // Public changelog: no session, no workspace; GET public, POST bearer key.
+    // Available on every surface so tenon-api and local runs behave identically.
+    if (seg.length === 2 && seg[0] === 'api' && seg[1] === 'changelog') {
+      await handleChangelogApi(req, res, url, method);
       return;
     }
 
