@@ -77,6 +77,12 @@ import {
 } from './lib/spaces-sso.mjs';
 import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
+  createChangelogService,
+  createMemoryChangelogStore,
+  changelogEtag,
+} from './lib/changelog.mjs';
+import { createFirestoreChangelogStore } from './lib/changelog-firestore.mjs';
+import {
   pullForwardRunOut,
   briefLineForRun,
   activeAgentsFrom,
@@ -101,6 +107,8 @@ import {
   standingBadgeHtml,
   standingStatusLineHtml,
   standingHistoryHtml,
+  standingCheckErrorHtml,
+  standingBrokenFixHtml,
   standingChecksFromGoal,
   checksFromGoalEvents,
   compareStandingGoals,
@@ -161,6 +169,7 @@ import {
   parseCheckEvidence,
   parseCheckNote,
   parseCheckCheckedAt,
+  parseCheckError,
   priorityOf,
   optionalParentId,
   nonNegativeInt,
@@ -346,6 +355,14 @@ const store = STORE_KIND === 'firestore'
 
 await store.init();
 await store.ensureMiscGoals();
+// Public changelog store: Firestore in hosted/Firestore mode, in-memory for
+// local sqlite runs. Writes are gated by TENON_CHANGELOG_KEY in the route.
+const CHANGELOG_FIRESTORE_PROJECT = process.env.TENON_FIRESTORE_PROJECT || '';
+const changelogStore = STORE_KIND === 'firestore' && CHANGELOG_FIRESTORE_PROJECT
+  ? createFirestoreChangelogStore({ projectId: CHANGELOG_FIRESTORE_PROJECT })
+  : createMemoryChangelogStore();
+const changelogService = createChangelogService({ store: changelogStore });
+await changelogService.init();
 const db = store.kind === 'sqlite' ? store.db : null;
 const runMigrations = store.kind === 'sqlite' ? store.runMigrations : () => {};
 
@@ -375,12 +392,291 @@ async function nextStepsFields(ws, row) {
   return { next_steps_effective: null, next_steps_source: 'none' };
 }
 
-async function goalWithRollup(ws, row) {
+// ---------------------------------------------------------------------------
+// Task owner / action-item assignee resolution and read-time decoration
+// ---------------------------------------------------------------------------
+
+function hasOwn(obj, key) {
+  return obj !== null && obj !== undefined
+    && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function roleLower(role) {
+  if (role === null || role === undefined) return null;
+  const text = String(role).trim().toLowerCase();
+  return text || null;
+}
+
+function memberRoleOrDefault(role) {
+  return roleLower(role) || 'member';
+}
+
+function ctxKind(ctx) {
+  return ctx && typeof ctx.kind === 'string' ? ctx.kind : 'self-hosted';
+}
+
+function isSessionCtx(ctx) {
+  return ctxKind(ctx) === 'session' && typeof ctx.viewerId === 'string' && ctx.viewerId.length > 0;
+}
+
+function isPrivilegedSession(ctx) {
+  return isSessionCtx(ctx) && ['owner', 'admin'].includes(roleLower(ctx.memberRole));
+}
+
+function makeUserResolver(ws) {
+  let dirPromise = null;
+  const userCache = new Map();
+  const refCache = new Map();
+
+  async function dir() {
+    if (!dirPromise) {
+      dirPromise = (async () => {
+        if (!AUTH_ON) return new Map();
+        const rows = await store.listMembers(ws.workspaceId);
+        const map = new Map();
+        for (const row of rows || []) {
+          if (row && row.user_id) map.set(row.user_id, row);
+        }
+        return map;
+      })();
+    }
+    return dirPromise;
+  }
+
+  async function profile(userId) {
+    if (!userId) return null;
+    if (!userCache.has(userId)) {
+      userCache.set(userId, Promise.resolve(store.getUser(userId)).catch(() => null));
+    }
+    return userCache.get(userId);
+  }
+
+  async function ref(userId) {
+    if (!userId) return null;
+    if (refCache.has(userId)) return refCache.get(userId);
+    const promise = (async () => {
+      const [directory, user] = await Promise.all([dir(), profile(userId)]);
+      const member = directory.get(userId) || null;
+      return {
+        user_id: userId,
+        email: user && user.email ? user.email : null,
+        name: user && user.name !== undefined ? user.name : null,
+        role: member ? roleLower(member.role) : null,
+        member: Boolean(member),
+      };
+    })();
+    refCache.set(userId, promise);
+    return promise;
+  }
+
+  async function decorateTask(task) {
+    if (!task) return task;
+    return { ...task, owner_user: await ref(task.owner_user_id ?? null) };
+  }
+
+  async function decorateItem(item) {
+    if (!item) return item;
+    return { ...item, assignee_user: await ref(item.assignee_user_id ?? null) };
+  }
+
+  return { dir, profile, ref, decorateTask, decorateItem };
+}
+
+async function decorateTasks(resolver, tasks) {
+  return Promise.all((tasks || []).map((task) => resolver.decorateTask(task)));
+}
+
+async function decorateItems(resolver, items) {
+  return Promise.all((items || []).map((item) => resolver.decorateItem(item)));
+}
+
+async function resolvePrincipalWrite(ws, body, {
+  idKey, emailKey, codes, resolver,
+}) {
+  const hasId = hasOwn(body, idKey);
+  const hasEmail = hasOwn(body, emailKey);
+  if (!hasId && !hasEmail) return { provided: false, value: null };
+  for (const [key, present] of [[idKey, hasId], [emailKey, hasEmail]]) {
+    if (!present) continue;
+    const value = body[key];
+    if (value !== null && typeof value !== 'string') {
+      throw new HttpError(400, `${key} must be a string or null`, undefined, codes.invalid);
+    }
+  }
+  if (!AUTH_ON) {
+    const nonNull = (hasId && body[idKey] !== null) || (hasEmail && body[emailKey] !== null);
+    if (nonNull) {
+      throw new HttpError(
+        400,
+        'Owner and assignee writes require hosted auth',
+        undefined,
+        'owner_requires_hosted'
+      );
+    }
+    return { provided: true, value: null, explicitNull: true };
+  }
+  const dir = await resolver.dir();
+  let emailResolvedId = null;
+  if (hasEmail && body[emailKey] !== null) {
+    const user = await store.getUserByEmail(body[emailKey]);
+    if (!user || !dir.has(user.id)) {
+      throw new HttpError(400, `${emailKey} does not resolve to a current member`, undefined, codes.notMember);
+    }
+    emailResolvedId = user.id;
+  }
+  if (hasId && hasEmail) {
+    const idVal = body[idKey];
+    const emailVal = body[emailKey];
+    if ((idVal === null) !== (emailVal === null)) {
+      throw new HttpError(400, `${idKey} and ${emailKey} disagree`, undefined, codes.conflict);
+    }
+    if (idVal === null && emailVal === null) {
+      return { provided: true, value: null, explicitNull: true };
+    }
+    if (!dir.has(idVal)) {
+      throw new HttpError(400, `${idKey} is not a current member`, undefined, codes.notMember);
+    }
+    if (emailResolvedId !== idVal) {
+      throw new HttpError(400, `${idKey} and ${emailKey} disagree`, undefined, codes.conflict);
+    }
+    return { provided: true, value: idVal };
+  }
+  if (hasId) {
+    const idVal = body[idKey];
+    if (idVal === null) return { provided: true, value: null, explicitNull: true };
+    if (!dir.has(idVal)) {
+      throw new HttpError(400, `${idKey} is not a current member`, undefined, codes.notMember);
+    }
+    return { provided: true, value: idVal };
+  }
+  if (body[emailKey] === null) return { provided: true, value: null, explicitNull: true };
+  return { provided: true, value: emailResolvedId };
+}
+
+const OWNER_CODES = {
+  notMember: 'owner_not_member',
+  conflict: 'owner_conflict',
+  invalid: 'invalid_owner',
+};
+
+const ASSIGNEE_CODES = {
+  notMember: 'assignee_not_member',
+  conflict: 'assignee_conflict',
+  invalid: 'invalid_assignee',
+};
+
+async function resolveOwnerWrite(ws, body, ctx, resolver, { create = false } = {}) {
+  const resolved = await resolvePrincipalWrite(ws, body, {
+    idKey: 'owner_user_id',
+    emailKey: 'owner_email',
+    codes: OWNER_CODES,
+    resolver,
+  });
+  if (resolved.provided) return resolved;
+  if (!create) return { provided: false, value: null };
+  if (!AUTH_ON) return { provided: false, value: null };
+  if (isSessionCtx(ctx)) return { provided: false, value: ctx.viewerId };
+  if (ctxKind(ctx) === 'key' || ctxKind(ctx) === 'mcp') {
+    const dir = await resolver.dir();
+    if (dir.size === 1) return { provided: false, value: [...dir.keys()][0] };
+  }
+  return { provided: false, value: null };
+}
+
+async function resolveAssigneeWrite(ws, body, ctx, resolver, {
+  create = false, task = null, required = false,
+} = {}) {
+  const resolved = await resolvePrincipalWrite(ws, body, {
+    idKey: 'assignee_user_id',
+    emailKey: 'assignee_email',
+    codes: ASSIGNEE_CODES,
+    resolver,
+  });
+  if (resolved.provided) return resolved;
+  if (required) {
+    throw new HttpError(
+      400,
+      'assignee_user_id or assignee_email is required',
+      undefined,
+      'assignee_required'
+    );
+  }
+  if (!create) return { provided: false, value: null };
+  if (!AUTH_ON) return { provided: false, value: null };
+  const dir = await resolver.dir();
+  const taskOwner = task && task.owner_user_id ? task.owner_user_id : null;
+  if (taskOwner && dir.has(taskOwner)) return { provided: false, value: taskOwner };
+  const owners = [...dir.values()].filter((member) => roleLower(member.role) === 'owner');
+  if (owners.length === 1) return { provided: false, value: owners[0].user_id };
+  return { provided: false, value: null };
+}
+
+function parseMineParam(url) {
+  if (!url) return false;
+  const raw = url.searchParams.get('mine');
+  if (raw === null) return false;
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  throw new HttpError(400, 'mine must be 1 or 0', undefined, 'invalid_filter');
+}
+
+function viewerIdOf(ctx) {
+  return isSessionCtx(ctx) ? ctx.viewerId : null;
+}
+
+async function filterTasksOnYou(ws, rows, viewerId) {
+  const out = [];
+  for (const row of rows || []) {
+    if (TERMINAL_STATES.has(row.state)) continue;
+    if ((row.owner_user_id ?? null) === viewerId) {
+      out.push(row);
+      continue;
+    }
+    const items = await ws.listActionItemsByTask(row.id);
+    if (items.some((item) => (
+      (item.status === 'open' || item.status === 'deferred')
+      && (item.assignee_user_id ?? null) === viewerId
+    ))) out.push(row);
+  }
+  return out;
+}
+
+function taskIsUnowned(row, dir) {
+  const owner = row.owner_user_id ?? null;
+  return owner === null || !dir.has(owner);
+}
+
+function filterTasksUnowned(rows, dir) {
+  return (rows || []).filter((row) => (
+    !TERMINAL_STATES.has(row.state) && taskIsUnowned(row, dir)
+  ));
+}
+
+function itemIsUnassigned(item, dir) {
+  const assignee = item.assignee_user_id ?? null;
+  return assignee === null || !dir.has(assignee);
+}
+
+function countTasksUnowned(tasks, dir) {
+  let count = 0;
+  for (const task of tasks || []) {
+    if (TERMINAL_STATES.has(task.state)) continue;
+    if (taskIsUnowned(task, dir)) count += 1;
+  }
+  return count;
+}
+
+async function goalWithRollup(ws, row, resolver = null) {
+  const userResolver = resolver || makeUserResolver(ws);
+  const dir = await userResolver.dir();
+  const tasks = await ws.listTasksByGoal(row.id);
+  const counts = { ...(await ws.goalCounts(row.id)), tasks_unowned: countTasksUnowned(tasks, dir) };
+  const blocked = await decorateItems(userResolver, await ws.goalBlockedItems(row.id));
   return {
     ...goalOut(row),
     ...(await nextStepsFields(ws, row)),
-    counts: await ws.goalCounts(row.id),
-    blocked: await ws.goalBlockedItems(row.id),
+    counts,
+    blocked,
   };
 }
 
@@ -431,8 +727,8 @@ function fmtRelDuration(ms) {
   return `${d}d`;
 }
 
-function progressLine(counts) {
-  return `Progress: ${counts.tasks_done}/${counts.tasks_total} tasks done · ${counts.tasks_in_progress} in progress (${counts.blocked_on_owner} blocked on owner) · ${counts.tasks_dropped} dropped`;
+function progressLine(counts, label = '') {
+  return `Progress${label}: ${counts.tasks_done}/${counts.tasks_total} tasks done · ${counts.tasks_in_progress} in progress (${counts.blocked_on_owner} blocked on owner) · ${counts.tasks_dropped} dropped`;
 }
 
 function livenessHtml(task, hb) {
@@ -451,10 +747,9 @@ function livenessHtml(task, hb) {
 }
 
 function taskMetaLineHtml(task, inlineItem, hb) {
-  const ownerHtml = task.owner_agent
-    ? `owner: ${esc(task.owner_agent)}`
-    : '<span class="owner-unassigned">owner: unassigned</span>';
-  const parts = [ownerHtml];
+  const parts = AUTH_ON
+    ? [ownerChipHtml(task.owner_user), agentChipHtml(task.owner_agent)]
+    : [agentChipHtml(task.owner_agent)];
   if (task.state === 'scheduled') {
     if (task.next_check_at) {
       const diff = Date.parse(task.next_check_at) - Date.now();
@@ -482,6 +777,119 @@ function taskMetaLineHtml(task, inlineItem, hb) {
     if (task.needs_by) parts.push(`due ${fmtDay(task.needs_by)}`);
   }
   return `<div class="meta">${parts.join(' · ')}${livenessHtml(task, hb)}</div>`;
+}
+
+function personLabel(user) {
+  if (!user) return '';
+  return user.name || user.email || user.user_id || '';
+}
+
+function ownerChipHtml(user) {
+  if (!AUTH_ON) return '';
+  if (!user) return '<span class="chip owner-chip owner-unassigned">Unassigned</span>';
+  if (user.member === false) {
+    const label = user.email || user.name || user.user_id || 'former member';
+    return `<span class="chip owner-chip owner-former">Former member${user.email ? ` (${esc(user.email)})` : ` (${esc(label)})`}</span>`;
+  }
+  return `<span class="chip owner-chip">Owner: ${esc(personLabel(user))}</span>`;
+}
+
+function needsOwnerFlagHtml(task) {
+  if (!AUTH_ON || !task || !task.owner_user || task.owner_user.member !== false) return '';
+  if (TERMINAL_STATES.has(task.state)) return '';
+  return ' <span class="badge needs-owner">Needs owner</span>';
+}
+
+function agentChipHtml(agent) {
+  return agent
+    ? `<span class="chip agent-chip">Agent: ${esc(agent)}</span>`
+    : '<span class="chip agent-chip agent-unassigned">Agent: unassigned</span>';
+}
+
+function ownerAgentChipsHtml(task) {
+  if (!AUTH_ON) return agentChipHtml(task.owner_agent);
+  return `${ownerChipHtml(task.owner_user)}${needsOwnerFlagHtml(task)} · ${agentChipHtml(task.owner_agent)}`;
+}
+
+function membersDatalistHtml(members = []) {
+  if (!members.length) return '';
+  return `<datalist id="ui-members-list">${members.map((m) => (
+    `<option value="${esc(m.email || m.user_id)}">${esc(m.name || m.email || m.user_id)} (${esc(m.role || 'member')})</option>`
+  )).join('')}</datalist>`;
+}
+
+function ownerPickerHtml({ task, members = [], ctx, returnPath = '' }) {
+  if (!AUTH_ON || !members.length) return '';
+  const base = ctx.base || '';
+  const owner = task.owner_user || null;
+  const role = String(ctx?.member?.role || '').toLowerCase();
+  const viewerId = ctx?.user?.id || null;
+  const privileged = role === 'owner' || role === 'admin';
+  if (!privileged) {
+    // A plain member can only claim an unowned/former-owned task to self, or clear self.
+    const unowned = !owner || owner.member === false;
+    if (unowned && viewerId) {
+      return `<form method="post" action="${base}/ui/tasks/${encodeURIComponent(task.id)}/owner" class="owner-form inline-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="return_to" value="${esc(returnPath)}">
+    <input type="hidden" name="owner_user_id" value="${esc(viewerId)}">
+    <button type="submit" class="btn small">Claim task</button>
+  </form>`;
+    }
+    if (owner && owner.user_id === viewerId) {
+      return `<form method="post" action="${base}/ui/tasks/${encodeURIComponent(task.id)}/owner" class="owner-form inline-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="return_to" value="${esc(returnPath)}">
+    <button type="submit" name="clear" value="1" class="btn small">Unassign me</button>
+  </form>`;
+    }
+    return '';
+  }
+  const value = owner ? (owner.email || (owner.member === false ? '' : owner.user_id || '')) : '';
+  return `<form method="post" action="${base}/ui/tasks/${encodeURIComponent(task.id)}/owner" class="owner-form inline-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="return_to" value="${esc(returnPath)}">
+    <label class="sr-only" for="owner-${esc(task.id)}">Owner for ${esc(task.title || task.id)}</label>
+    <input class="owner-input" id="owner-${esc(task.id)}" type="search" name="owner_email" list="ui-members-list" placeholder="Member email or id" value="${esc(value)}">
+    <button type="submit" class="btn small">Set owner</button>
+    <button type="submit" name="clear" value="1" class="btn small">Unassign</button>
+  </form>`;
+}
+
+function assigneePickerHtml({ item, members = [], ctx, returnPath = '' }) {
+  if (!AUTH_ON || !members.length) return '';
+  const base = ctx.base || '';
+  const assignee = item.assignee_user || null;
+  const value = assignee ? (assignee.email || (assignee.member === false ? '' : assignee.user_id || '')) : '';
+  return `<form method="post" action="${base}/ui/action-items/${encodeURIComponent(item.id)}/assign" class="assignee-form inline-form">
+    ${hiddenCsrf(ctx)}
+    <input type="hidden" name="return_to" value="${esc(returnPath)}">
+    <label class="sr-only" for="assignee-${esc(item.id)}">Assignee for ${esc(item.headline || item.id)}</label>
+    <input class="owner-input" id="assignee-${esc(item.id)}" type="search" name="assignee_email" list="ui-members-list" placeholder="Member email or id" value="${esc(value)}">
+    <button type="submit" class="btn small">Assign</button>
+    <button type="submit" name="clear" value="1" class="btn small">Unassign</button>
+  </form>`;
+}
+
+function assigneeLineHtml(item, task = null) {
+  if (!AUTH_ON) return '';
+  const assignee = item && item.assignee_user ? item.assignee_user : null;
+  let forLine;
+  if (!assignee) {
+    forLine = '<span class="chip owner-chip owner-unassigned">For: Unassigned</span>';
+  } else if (assignee.member === false) {
+    forLine = `<span class="chip owner-chip owner-former">Former assignee: ${esc(assignee.email || assignee.name || assignee.user_id || '')}</span>`;
+  } else {
+    const name = esc(assignee.name || assignee.email || assignee.user_id || '');
+    const email = assignee.email && assignee.email !== assignee.name ? ` &lt;${esc(assignee.email)}&gt;` : '';
+    forLine = `<span class="chip owner-chip">For: ${name}${email}</span>`;
+  }
+  const owner = task && task.owner_user ? task.owner_user : null;
+  let both = '';
+  if (owner && assignee && (owner.user_id || null) !== (assignee.user_id || null)) {
+    both = ` <span class="meta">Task owner: ${esc(personLabel(owner))} · Decision for: ${esc(personLabel(assignee))}</span>`;
+  }
+  return `<div class="meta queue-assignee">${forLine}${both}</div>`;
 }
 
 function fmtAge(seconds) {
@@ -749,6 +1157,24 @@ const PAGE_CSS = `
   .banner.ok { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
   .banner.flash { font-weight: 600; }
   .card { background: #fff; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 1px 2px rgba(0,0,0,.06); border: 1px solid #e5e7eb; min-width: 0; overflow-wrap: anywhere; }
+  .external-workspaces-card { border-left: 4px solid #0F172A; margin: 4px 0 14px; }
+  .ext-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
+  .ext-label { font-size: .82rem; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; color: #475569; }
+  .ext-number { font-size: 1.35rem; font-weight: 700; color: #0F172A; }
+  .ext-progress { display: block; width: 100%; height: 10px; margin: 8px 0 6px; border: 0; border-radius: 999px; background: #e5e7eb; overflow: hidden; appearance: none; -webkit-appearance: none; }
+  .ext-progress::-webkit-progress-bar { background: #e5e7eb; border-radius: 999px; }
+  .ext-progress::-webkit-progress-value { background: #F5A524; border-radius: 999px; }
+  .ext-progress::-moz-progress-bar { background: #F5A524; border-radius: 999px; }
+  .ext-sub { color: #6b7280; font-size: .82rem; }
+  .ext-sub.ext-error { color: #991b1b; font-weight: 600; }
+  .ext-stale-amber { background: #fef3c7; color: #92400e; }
+  .ext-stale-red { background: #fee2e2; color: #991b1b; }
+  .ext-how { margin: 8px 0 0; }
+  .ext-how > summary { font-size: .82rem; font-weight: 600; color: #1d4ed8; margin: 0; padding: 4px 0; }
+  .ext-how > summary:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
+  .ext-how p { margin: 4px 0 0; color: #374151; font-size: .82rem; }
+  .external-goal-line { color: #374151; font-size: .88rem; margin: 2px 0 6px; }
+  .external-goal-line strong { color: #0F172A; }
   .queue-item { border-left: 4px solid #d97706; }
   .goal-card { border-left: 4px solid #2563eb; }
   .goal-card { position: relative; cursor: pointer; }
@@ -791,6 +1217,11 @@ const PAGE_CSS = `
   .standing-result.result-at_risk { color: #92400e; }
   .standing-result.result-broken { color: #b91c1c; font-weight: 700; }
   .standing-result.result-never { color: #6b7280; }
+  .standing-check-error { margin-top: 6px; padding: 7px 10px; border-radius: 8px; background: #fef3c7; border: 1px solid #fde68a; color: #92400e; font-size: .84rem; }
+  .standing-check-error strong { color: #78350f; }
+  .standing-broken-fix { margin-top: 6px; padding: 7px 10px; border-radius: 8px; background: #fee2e2; border: 1px solid #fecaca; color: #991b1b; font-size: .84rem; }
+  .standing-broken-fix a { color: #7f1d1d; font-weight: 700; }
+  .standing-broken-label { font-weight: 700; }
   .standing-history { margin-top: 10px; padding-top: 8px; border-top: 1px solid #e5e7eb; }
   .standing-history-title { font-size: .88rem; margin: 0 0 6px; color: #374151; }
   .standing-check-list { list-style: none; padding: 0; margin: 0; }
@@ -845,6 +1276,7 @@ const PAGE_CSS = `
   .badge.priority-high { background: #fee2e2; color: #991b1b; }
   .badge.priority-medium { background: #fef3c7; color: #92400e; }
   .badge.priority-low { background: #e0f2fe; color: #075985; }
+  .badge.needs-owner { background: #fef3c7; color: #92400e; }
   .priority-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
   .priority-label { font-size: .78rem; font-weight: 700; color: #374151; }
   .priority-form { display: inline-flex; align-items: center; gap: 4px; margin: 0; }
@@ -852,6 +1284,19 @@ const PAGE_CSS = `
   .priority-form select { width: auto; max-width: 100%; padding: 4px 6px; font-size: .8rem; }
   .priority-form .btn { min-height: 32px; }
   .goal-card .priority-form { position: relative; z-index: 1; }
+  .chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: .74rem; font-weight: 600; background: #f1f5f9; color: #334155; }
+  .owner-chip.owner-unassigned { background: #fef3c7; color: #92400e; }
+  .owner-chip.owner-former { background: #fee2e2; color: #991b1b; }
+  .agent-chip { background: #e0f2fe; color: #075985; }
+  .agent-chip.agent-unassigned { background: #f3f4f6; color: #6b7280; }
+  .inline-form.owner-form, .inline-form.assignee-form { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 0; }
+  .owner-input { min-height: 32px; padding: 4px 6px; font-size: .8rem; width: 170px; max-width: 100%; }
+  .mine-toggle { display: inline-flex; align-items: center; gap: 4px; min-height: 36px; padding: 5px 9px; border-radius: 8px; border: 1px solid #d1d5db; background: #fff; color: #0f172a; font-size: .82rem; font-weight: 600; text-decoration: none; }
+  .mine-toggle[aria-pressed="true"] { background: #0f172a; color: #fff; border-color: #0f172a; }
+  .nav-badge { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 999px; background: #f5a524; color: #0f172a; font-size: .68rem; font-weight: 800; }
+  .goal-unowned { color: #92400e; font-weight: 600; }
+  .goal-human-owners { margin-top: 4px; font-size: .84rem; color: #374151; }
+  .goal-human-owners .warn { color: #92400e; font-weight: 600; }
   .state-blocked_on_owner { background: #fef3c7; color: #92400e; }
   .state-scheduled { background: #dbeafe; color: #1e40af; }
   .state-waiting_on_condition { background: #ede9fe; color: #5b21b6; }
@@ -1412,7 +1857,7 @@ async function loadPullForwardState(ws, ctx = {}) {
   const goals = await ws.listGoals();
   const modeGoal = goals.find((goal) => isModeGoal(goal)) || null;
   const tasks = await ws.listAllTasksOrdered();
-  const hb = await ws.heartbeatStatus();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const activeAgentCount = countActiveAgents(tasks, hb);
   const standingTask = tasks.find((task) => task && task.system_key === 'pull_forward_scan') || null;
   return normalizePullForwardState({
@@ -1640,9 +2085,9 @@ function productSwitcherHtml(hosted = false) {
   </details>`;
 }
 
-function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false }) {
+function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false, extra = '' }) {
   const tabHtml = tabs.map((tab) => (
-    `<a href="${esc(tab.href)}"${tab.id === active ? ' aria-current="page"' : ''}>${esc(tab.label)}</a>`
+    `<a href="${esc(tab.href)}"${tab.id === active ? ' aria-current="page"' : ''}>${esc(tab.label)}${tab.badge ? `<span class="nav-badge">${esc(String(tab.badge))}</span>` : ''}</a>`
   )).join('\n    ');
   const menuHtml = menu
     ? `<details class="overflow-menu">
@@ -1663,6 +2108,7 @@ function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false }) {
   <a class="site-brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
   <nav class="site-tabs" aria-label="Primary">
     ${tabHtml}
+    ${extra}
   </nav>
   ${actionsHtml}
 </header>`;
@@ -1670,6 +2116,7 @@ function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false }) {
 
 function hostedNavHtml(ctx, active = '') {
   const base = ctx?.base || '';
+  const mine = Boolean(ctx?.mine);
   const tabs = [
     { id: 'goals', href: `${base}/`, label: 'Goals' },
     { id: 'decisions', href: `${base}/decisions`, label: 'Decisions' },
@@ -1684,6 +2131,15 @@ function hostedNavHtml(ctx, active = '') {
       label: 'Settings',
     });
   }
+  if (mine) {
+    for (const tab of tabs) {
+      if (tab.id !== 'settings') tab.href = `${tab.href}${tab.href.includes('?') ? '&' : '?'}mine=1`;
+    }
+  }
+  if (ctx?.hosted && ctx.decisionsBadge) {
+    const d = tabs.find((t) => t.id === 'decisions');
+    if (d) d.badge = ctx.decisionsBadge;
+  }
   if (!ctx || !ctx.hosted) {
     const menu = `<a href="/agents.md">Agent docs</a>
       <a href="${FEEDBACK_URL}" target="_blank" rel="noopener">Feedback</a>`;
@@ -1694,6 +2150,9 @@ function hostedNavHtml(ctx, active = '') {
       <a href="${base}/invites">Invites</a>`
     : '';
   const who = ctx.user ? esc(ctx.user.email || '') : '';
+  const mineToggle = AUTH_ON
+    ? `<a class="mine-toggle" data-mine-toggle data-mine-workspace="${esc(ctx.workspace?.slug || '')}" href="${esc(ctx.mineHref || (mine ? `${base}/` : `${base}/?mine=1`))}" aria-pressed="${mine ? 'true' : 'false'}"><span aria-hidden="true">👤</span> Only mine</a>`
+    : '';
   const menu = `${ownerLinks}
     <a href="${base}/settings/keys">API keys</a>
     <a href="${base}/export">Export data</a>
@@ -1705,7 +2164,7 @@ function hostedNavHtml(ctx, active = '') {
       ${hiddenCsrf(ctx)}
       <button type="submit" class="menu-button">Sign out</button>
     </form>`;
-  return siteHeaderHtml({ tabs, active, menu, hosted: true });
+  return siteHeaderHtml({ tabs, active, menu, hosted: true, extra: mineToggle });
 }
 
 function actionControls(item, returnPath, ctx = {}) {
@@ -2314,11 +2773,49 @@ const TENON_UI_JS = `(function () {
     var fb = tile.querySelector('.att-fallback');
     if (fb) fb.hidden = false;
   }, true);
+
+  // Only mine: URL ?mine=1 plus localStorage per workspace.
+  var mineToggle = document.querySelector('[data-mine-toggle]');
+  if (mineToggle) {
+    var mineWs = mineToggle.getAttribute('data-mine-workspace') || 'default';
+    var mineKey = 'tenon:only-mine:' + mineWs;
+    var mineOn = mineToggle.getAttribute('aria-pressed') === 'true';
+    var storedMine = null;
+    try { storedMine = localStorage.getItem(mineKey); } catch (e) {}
+    if (!mineOn && storedMine === '1' && !new URLSearchParams(location.search).has('mine')) {
+      var mineUrl = new URL(location.href);
+      mineUrl.searchParams.set('mine', '1');
+      location.replace(mineUrl.pathname + mineUrl.search + mineUrl.hash);
+      return;
+    }
+    try { localStorage.setItem(mineKey, mineOn ? '1' : '0'); } catch (e) {}
+    mineToggle.addEventListener('click', function () {
+      try { localStorage.setItem(mineKey, mineOn ? '0' : '1'); } catch (e) {}
+    });
+  }
 })();
 `;
 
-function queueItemHtml(item, returnPath, ctx = {}, goal = null) {
+function queueItemHtml(item, returnPath, ctx = {}, goal = null, members = []) {
   const base = ctx.base || '';
+  const assignee = item.assignee_user || null;
+  let forLine = '';
+  if (!assignee) {
+    forLine = AUTH_ON ? '<span class="chip owner-chip owner-unassigned">For: Unassigned</span>' : '';
+  } else if (assignee.member === false) {
+    forLine = `<span class="chip owner-chip owner-former">Former assignee: ${esc(assignee.email || assignee.name || assignee.user_id || '')}</span>`;
+  } else {
+    const name = esc(assignee.name || assignee.email || assignee.user_id || '');
+    const email = assignee.email && assignee.email !== assignee.name ? ` &lt;${esc(assignee.email)}&gt;` : '';
+    forLine = `<span class="chip owner-chip">For: ${name}${email}</span>`;
+  }
+  const owner = item.task_owner || null;
+  let bothLine = '';
+  if (AUTH_ON && owner && assignee && (owner.user_id || null) !== (assignee.user_id || null)) {
+    bothLine = `<div class="meta">Task owner: ${esc(personLabel(owner))} · Decision for: ${esc(personLabel(assignee))}</div>`;
+  } else if (AUTH_ON && owner && !assignee) {
+    bothLine = `<div class="meta">Task owner: ${esc(personLabel(owner))} · Decision for: Unassigned</div>`;
+  }
   const rec = item.recommendation ? `<div class="rec">Recommendation: ${esc(item.recommendation)}</div>` : '';
   const overdueBadge = item.overdue ? '<span class="badge overdue-badge">Overdue</span> ' : '';
   const deadline = item.needs_by
@@ -2330,12 +2827,14 @@ function queueItemHtml(item, returnPath, ctx = {}, goal = null) {
   return `<div class="card queue-item ${item.overdue ? 'is-overdue' : ''}" id="item-${esc(item.id)}">
     <div class="headline">${esc(item.headline)}</div>
     <div class="meta">${esc(item.project || 'no project')} · goal: ${goalHtml} · task: ${esc(item.task_title || item.task_id)}</div>
+    ${forLine || bothLine ? `<div class="meta queue-assignee">${forLine}${bothLine}</div>` : ''}
     <div class="question">${linkify(item.question)}</div>
     ${attachmentStripHtml(item)}
     ${item.context ? `<div class="context">${linkify(item.context)}</div>` : ''}
     ${rec}
     ${deadline}
     ${linkListHtml(item.links)}
+    ${assigneePickerHtml({ item, members, ctx, returnPath })}
     ${actionControls(item, returnPath, ctx)}
   </div>`;
 }
@@ -2347,9 +2846,138 @@ function heartbeatBanner(hb) {
     : `<div class="banner ok">Chief of Staff checked ${esc(fmtAge(hb.age_seconds))} (${esc(fmtTime(hb.last_heartbeat.ran_at))}).</div>`;
 }
 
+const EXTERNAL_WORKSPACES_LIMIT = 100;
+const EXTERNAL_WORKSPACES_GOAL_ID = 'goal_1255969faada';
+const EXTERNAL_WORKSPACES_HOW = `One unique external person who owns at least one live workspace. Internal owners (Slava and Ivanna) are excluded. Counts live workspaces only, refreshed from Firestore every 15 minutes.`;
+
+function isMainWorkspaceMember(ctx) {
+  return Boolean(ctx && ctx.hosted && ctx.user && ctx.workspace && ctx.workspace.slug === 'main');
+}
+
+// The metric is served by the backend contract (GET /api/metrics/external-workspaces
+// reads metrics/external_workspaces). Until that helper lands, the UI reads the
+// store accessor when present and renders an explicit loading/empty/error state.
+async function externalWorkspacesMetricState() {
+  try {
+    if (typeof store.getExternalWorkspacesMetric === 'function') {
+      const metric = await store.getExternalWorkspacesMetric();
+      if (metric === undefined) return { state: 'loading' };
+      if (metric === null) return { state: 'empty' };
+      return { state: 'ok', metric };
+    }
+    if (typeof store.getMetric === 'function') {
+      const metric = await store.getMetric('external_workspaces');
+      if (metric === undefined) return { state: 'loading' };
+      if (metric === null) return { state: 'empty' };
+      return { state: 'ok', metric };
+    }
+  } catch {
+    return { state: 'error' };
+  }
+  return { state: 'loading' };
+}
+
+function externalMetricStale(metric) {
+  const computedMs = metric && metric.computed_at ? Date.parse(metric.computed_at) : NaN;
+  if (!Number.isFinite(computedMs)) return 'unknown';
+  const ageMs = Date.now() - computedMs;
+  if (ageMs > 24 * 60 * 60 * 1000) return 'red';
+  if (ageMs > 2 * 60 * 60 * 1000) return 'amber';
+  return 'fresh';
+}
+
+function externalMetricStaleBadge(metric) {
+  const stale = externalMetricStale(metric);
+  if (stale === 'amber') return ' <span class="badge ext-stale ext-stale-amber">stale</span>';
+  if (stale === 'red') return ' <span class="badge ext-stale ext-stale-red">stale</span>';
+  return '';
+}
+
+function externalWorkspacesCardHtml(state) {
+  const how = `<details class="ext-how"><summary>How this is counted</summary><p>${esc(EXTERNAL_WORKSPACES_HOW)}</p></details>`;
+  const open = `<section class="card external-workspaces-card" id="external-workspaces-card" aria-labelledby="ext-ws-title" data-external-metric-state="${esc(state.state)}">`;
+  if (state.state === 'ok') {
+    const metric = state.metric || {};
+    const count = Number(metric.count);
+    const live = Number(metric.live_workspaces);
+    if (!Number.isFinite(count) || !Number.isFinite(live)) {
+      return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number">— / ${EXTERNAL_WORKSPACES_LIMIT}</div>
+  </div>
+  <div class="ext-sub ext-error" role="alert">Couldn't load the count. Reload to try again.</div>
+  ${how}
+</section>`;
+    }
+    const pct = Math.max(0, Math.min(100, (count / EXTERNAL_WORKSPACES_LIMIT) * 100));
+    const updated = metric.computed_at ? fmtTime(metric.computed_at) : 'unknown';
+    return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number">${count} / ${EXTERNAL_WORKSPACES_LIMIT}</div>
+  </div>
+  <progress class="ext-progress" value="${pct}" max="100" aria-label="External workspaces toward ${EXTERNAL_WORKSPACES_LIMIT}"></progress>
+  <div class="ext-sub">${count} unique external owners · ${live} live workspaces · updated ${esc(updated)}${externalMetricStaleBadge(metric)}</div>
+  ${how}
+</section>`;
+  }
+  if (state.state === 'empty') {
+    return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number">Not counted yet</div>
+  </div>
+  <div class="ext-sub">No metric has been computed. The count refreshes every 15 minutes.</div>
+  ${how}
+</section>`;
+  }
+  if (state.state === 'error') {
+    return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number">— / ${EXTERNAL_WORKSPACES_LIMIT}</div>
+  </div>
+  <div class="ext-sub ext-error" role="alert">Couldn't load the count. Reload to try again.</div>
+  ${how}
+</section>`;
+  }
+  return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number" aria-busy="true">Loading…</div>
+  </div>
+  <progress class="ext-progress" value="0" max="100" aria-label="External workspaces toward ${EXTERNAL_WORKSPACES_LIMIT}"></progress>
+  <div class="ext-sub">Loading the external workspace count.</div>
+  ${how}
+</section>`;
+}
+
+function externalWorkspacesGoalLineHtml(state) {
+  if (state.state === 'ok') {
+    const metric = state.metric || {};
+    const count = Number(metric.count);
+    if (!Number.isFinite(count)) {
+      return `<div class="external-goal-line" data-external-metric-state="error">External workspaces: <strong>— / ${EXTERNAL_WORKSPACES_LIMIT}</strong></div>`;
+    }
+    const updated = metric.computed_at ? fmtTime(metric.computed_at) : 'unknown';
+    return `<div class="external-goal-line" data-external-metric-state="ok">External workspaces: <strong>${count} / ${EXTERNAL_WORKSPACES_LIMIT}</strong> · updated ${esc(updated)}${externalMetricStaleBadge(metric)}</div>`;
+  }
+  if (state.state === 'empty') {
+    return `<div class="external-goal-line" data-external-metric-state="empty">External workspaces: <strong>Not counted yet</strong></div>`;
+  }
+  if (state.state === 'error') {
+    return `<div class="external-goal-line" data-external-metric-state="error">External workspaces: <strong>— / ${EXTERNAL_WORKSPACES_LIMIT}</strong></div>`;
+  }
+  return `<div class="external-goal-line" data-external-metric-state="loading">External workspaces: <strong aria-busy="true">Loading…</strong></div>`;
+}
+
 async function renderPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
-  const hb = await ws.heartbeatStatus();
+  const resolver = makeUserResolver(ws);
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
+  const dir = await resolver.dir();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const queue = await ws.queueRows({ filter: 'all' });
   const flash = await flashHtml(ws, url);
   const allGoalRows = await ws.listGoals();
@@ -2369,7 +2997,15 @@ async function renderPage(ws, url, ctx = {}) {
   }
   closedGoals.sort(compareGoalOrder);
   const allTasks = (await ws.listAllTasksOrdered()).slice().sort(compareTaskOrder);
-  const tasks = allTasks.filter((task) => !isSystemTask(task));
+  let tasks = allTasks.filter((task) => !isSystemTask(task));
+  const pageMine = parseMineParam(url);
+  if (pageMine) {
+    const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
+    if (!viewerId) {
+      throw new HttpError(400, 'mine=1 requires a signed-in session', undefined, 'mine_requires_session');
+    }
+    tasks = await filterTasksOnYou(ws, tasks, viewerId);
+  }
   const pfState = (modeGoalRow || (ctx.workspace && ctx.workspace.pull_forward_mode))
     ? await loadPullForwardState(ws, ctx)
     : null;
@@ -2383,6 +3019,9 @@ async function renderPage(ws, url, ctx = {}) {
   const banner = heartbeatBanner(hb);
   const briefLine = pfState && pfState.brief_line
     ? `<div class="pf-brief" role="status">${esc(pfState.brief_line)}</div>`
+    : '';
+  const externalCardHtml = isMainWorkspaceMember(ctx)
+    ? externalWorkspacesCardHtml(await externalWorkspacesMetricState())
     : '';
 
   const renderGoalCard = (g) => {
@@ -2407,9 +3046,11 @@ async function renderPage(ws, url, ctx = {}) {
             <span class="badge state-${esc(g.state)}">${esc(g.state)}</span>
           </div>
           <div class="meta">${standing
-            ? `${standingBadgeHtml(g)} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`
-            : `${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · owner: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`}</div>
+            ? `${standingBadgeHtml(g)} · Agent: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`
+            : `${g.target_date ? `Target ${esc(g.target_date)}` : 'No target date'} · Agent: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`}</div>
+          ${AUTH_ON && Number(g.counts?.tasks_unowned || 0) > 0 ? `<div class="meta goal-unowned">${esc(String(g.counts.tasks_unowned))} unowned</div>` : ''}
           ${standing ? standingStatusLineHtml(g) : ''}
+          ${standing ? standingCheckErrorHtml(g) : ''}
           ${standing ? '' : `<div class="priority-line">${priorityFormHtml({ kind: 'goal', id: g.id, priority: g.priority, returnPath: `${base}/`, ctx, label: `Priority for ${g.title}` })}</div>`}
           ${g.context_ref ? `<div class="ctx-line ctx-card-line"><span class="ctx-label">Context4</span><code class="ctx-ref">${esc(g.context_ref)}</code><span class="badge ctx-badge">Not verified</span></div>` : ''}
           ${g.status_note ? `<p class="status-note">${linkify(g.status_note)}</p>` : ''}
@@ -2437,20 +3078,33 @@ async function renderPage(ws, url, ctx = {}) {
   ${goalsHtml}
   ${closedGoalsHtml}`;
 
-  const tasksHtml = tasks.length
-    ? tasks.map((t) => {
-        const task = taskOut(t);
-        const nextCheck = task.next_check_at ? `Next check ${esc(fmtTime(task.next_check_at))}` : 'No next check set';
-        const deadline = task.needs_by ? ` · needs by ${esc(fmtTime(task.needs_by))}` : '';
-        return `<div class="card task-item" id="task-${esc(task.id)}">
-          <div class="row"><span class="title">${esc(task.title)}</span>${priorityBadge(task.priority)}${stateBadge(task.state)}</div>
-          <div class="meta">${esc(task.project || 'no project')} · owner: ${esc(task.owner_agent || 'unassigned')} · ${esc(task.id)}</div>
-          <div class="meta">${nextCheck}${deadline}</div>
-          ${task.acceptance ? `<div class="acceptance">Done means: ${linkify(task.acceptance)}</div>` : ''}
-          ${linkListHtml(task.links)}
-        </div>`;
-      }).join('')
-    : '<div class="empty">No work items yet.</div>';
+  const taskCards = [];
+  for (const t of tasks) {
+    const task = await resolver.decorateTask(taskOut(t));
+    const nextCheck = task.next_check_at ? `Next check ${esc(fmtTime(task.next_check_at))}` : 'No next check set';
+    const deadline = task.needs_by ? ` · needs by ${esc(fmtTime(task.needs_by))}` : '';
+    taskCards.push(`<div class="card task-item" id="task-${esc(task.id)}">
+      <div class="row"><span class="title">${esc(task.title)}</span>${priorityBadge(task.priority)}${stateBadge(task.state)}</div>
+      <div class="meta">${esc(task.project || 'no project')} · ${ownerAgentChipsHtml(task)} · ${esc(task.id)}</div>
+      <div class="meta">${nextCheck}${deadline}</div>
+      ${ownerPickerHtml({ task, members, ctx, returnPath: `${base}/` })}
+      ${task.acceptance ? `<div class="acceptance">Done means: ${linkify(task.acceptance)}</div>` : ''}
+      ${linkListHtml(task.links)}
+    </div>`);
+  }
+  let tasksHtml = taskCards.join('');
+  if (!taskCards.length) {
+    if (pageMine) {
+      const unowned = AUTH_ON ? queue.filter((item) => itemIsUnassigned(item, dir)).length : 0;
+      const privileged = ctx.member && ['owner', 'admin'].includes(String(ctx.member.role || '').toLowerCase());
+      tasksHtml = `<div class="empty mine-empty"><strong>Nothing is on you right now.</strong>
+        <p><a class="btn small" href="${esc(base)}/">Show all work</a></p>
+        ${privileged && unowned > 0 ? `<p><a href="${esc(base)}/decisions?assignee_user_id=unassigned">${unowned} unassigned items</a></p>` : ''}
+      </div>`;
+    } else {
+      tasksHtml = '<div class="empty">No work items yet.</div>';
+    }
+  }
 
   return `<!doctype html>
 <html lang="en">
@@ -2468,6 +3122,7 @@ ${ANALYTICS_HEAD_HTML}
 ${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx, 'goals')}
+  ${membersDatalistHtml(members)}
   <div class="goals-head">
     <h1>Goals</h1>
     <a class="btn primary" href="${base}/goals/new">New goal</a>
@@ -2477,6 +3132,7 @@ ${ANALYTICS_BODY_HTML}
   ${flash}
   ${briefLine}
 
+  ${externalCardHtml}
   ${goalsBlockHtml}
 
   <div class="card decisions-cta">
@@ -2674,6 +3330,8 @@ ${REFRESH_SCRIPT}
 
 async function renderWorkLogPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
+  const resolver = makeUserResolver(ws);
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const goals = await ws.listGoals();
   const goalTitle = new Map(goals.map((g) => [g.id, g.title]));
   const activeGoalId = url.searchParams.get('goal') || null;
@@ -2688,21 +3346,27 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
     byDay.get(day).push(row);
   }
 
-  const rowsHtml = rows.length
-    ? [...byDay.entries()].map(([day, items]) => `<h2 class="day-heading">${esc(fmtDayLabel(day))}</h2>
-        ${items.map((row) => {
+  const dayHtml = [];
+  for (const [day, items] of byDay.entries()) {
+    const itemCards = [];
+    for (const row of items) {
+          const task = await resolver.decorateTask(taskOut(row));
           const gid = row.goal_id;
           const goalHtml = gid
             ? `<a href="${base}/goals/${encodeURIComponent(gid)}">${esc(goalTitle.get(gid) || gid)}</a>`
             : 'no goal';
-          return `<div class="card work-log-item" id="work-${esc(row.id)}">
+          itemCards.push(`<div class="card work-log-item" id="work-${esc(row.id)}">
             <div class="row">
               <a class="task-link" href="${esc(workLogTaskHref(base, row))}">${esc(row.title)}</a>
               <span class="meta">${esc(fmtHumanTime(row.completed_at))}</span>
             </div>
-            <div class="meta">goal: ${goalHtml} · owner: ${esc(row.owner_agent || 'unassigned')}</div>
-          </div>`;
-        }).join('')}`).join('')
+            <div class="meta">goal: ${goalHtml} · ${ownerAgentChipsHtml(task)}</div>
+          </div>`);
+    }
+    dayHtml.push(`<h2 class="day-heading">${esc(fmtDayLabel(day))}</h2>${itemCards.join('')}`);
+  }
+  const rowsHtml = rows.length
+    ? dayHtml.join('')
     : `<div class="empty">${activeGoalId ? 'No completed tasks for this goal.' : 'No completed tasks yet.'}</div>`;
 
   return renderWorkspaceListPage({
@@ -2712,21 +3376,36 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
     heading: 'Work log',
     sub: 'Completed tasks, most recent first · grouped by UTC day',
     flash,
-    bodyHtml: `${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
   });
 }
 
 async function renderNextWorkPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
+  const resolver = makeUserResolver(ws);
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const goals = await ws.listGoals();
   const goalTitle = new Map(goals.map((g) => [g.id, g.title]));
   const activeGoalId = url.searchParams.get('goal') || null;
   const flash = await flashHtml(ws, url);
-  const rows = (await nextWorkRows(ws, activeGoalId)).filter((row) => !isSystemTask(row));
+  let rows = (await nextWorkRows(ws, activeGoalId)).filter((row) => !isSystemTask(row));
+  const pageMine = parseMineParam(url);
+  if (pageMine) {
+    const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
+    if (!viewerId) {
+      throw new HttpError(400, 'mine=1 requires a signed-in session', undefined, 'mine_requires_session');
+    }
+    rows = rows.filter((row) => (
+      (row.state === 'scheduled' || row.state === 'waiting_on_condition')
+      && (row.owner_user_id ?? null) === viewerId
+    ));
+  }
   const pagePath = `${base}/next-work`;
 
-  const rowsHtml = rows.length
-    ? rows.map((row) => {
+  const rowCards = [];
+  for (const row of rows) {
+    const task = await resolver.decorateTask(taskOut(row));
+    {
         const gid = row.goal_id;
         const goalHtml = gid
           ? `<a href="${base}/goals/${encodeURIComponent(gid)}">${esc(goalTitle.get(gid) || gid)}</a>`
@@ -2734,12 +3413,12 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
         const checkMs = row.next_check_at ? Date.parse(row.next_check_at) : NaN;
         const queued = Number.isFinite(checkMs) && checkMs <= Date.now();
         const nextCheck = queued ? 'due now' : esc(fmtHumanTime(row.next_check_at));
-        return `<div class="card next-work-item" id="next-${esc(row.id)}">
+        rowCards.push(`<div class="card next-work-item" id="next-${esc(row.id)}">
           <div class="row">
             <a class="task-link" href="${esc(nextWorkTaskHref(base, row))}">${esc(row.title)}</a>
             ${stateBadge(row.state)}
           </div>
-          <div class="meta">goal: ${goalHtml} · owner: ${esc(row.owner_agent || 'unassigned')}</div>
+          <div class="meta">goal: ${goalHtml} · ${ownerAgentChipsHtml(task)}</div>
           <div class="meta">next check: ${nextCheck} · needs by: ${esc(fmtHumanTime(row.needs_by))}</div>
           ${queued
             ? `<div class="meta queued-note">Queued for the agent's next check-in</div>`
@@ -2748,9 +3427,15 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
             ${activeGoalId ? `<input type="hidden" name="goal" value="${esc(activeGoalId)}">` : ''}
             <button type="submit" class="btn small">Do it now</button>
           </form>`}
-        </div>`;
-      }).join('')
-    : `<div class="empty">${activeGoalId ? 'Nothing scheduled or waiting for this goal.' : 'Nothing scheduled or waiting.'}</div>`;
+        </div>`);
+    }
+  }
+  let rowsHtml = rowCards.join('');
+  if (!rowCards.length) {
+    rowsHtml = pageMine
+      ? `<div class="empty mine-empty"><strong>Nothing is on you right now.</strong><p><a class="btn small" href="${esc(base)}/next-work">Show all work</a></p></div>`
+      : `<div class="empty">${activeGoalId ? 'Nothing scheduled or waiting for this goal.' : 'Nothing scheduled or waiting.'}</div>`;
+  }
 
   return renderWorkspaceListPage({
     title: 'Next work',
@@ -2759,28 +3444,58 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
     heading: 'Next work',
     sub: 'Scheduled and waiting tasks, soonest next check first',
     flash,
-    bodyHtml: `${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
   });
 }
 
 async function renderDecisionsPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
-  const hb = await ws.heartbeatStatus();
-  const queue = await ws.queueRows({ filter: 'all' });
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
+  const privileged = ctx.member && ['owner', 'admin'].includes(String(ctx.member.role || '').toLowerCase());
+  const hb = await ws.heartbeatStatus({ includeDue: false });
+  const allQueue = await ws.queueRows({ filter: 'all' });
+  let queue = allQueue;
+  const pageMine = parseMineParam(url);
+  if (pageMine) {
+    const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
+    if (!viewerId) {
+      throw new HttpError(400, 'mine=1 requires a signed-in session', undefined, 'mine_requires_session');
+    }
+    queue = queue.filter((item) => (item.assignee_user_id ?? null) === viewerId);
+  }
+  const unassignedFilter = privileged && url.searchParams.get('assignee_user_id') === 'unassigned';
+  if (unassignedFilter) queue = queue.filter((item) => itemIsUnassigned(item, dir));
   const goals = await ws.listGoals();
   const goalById = new Map(goals.map((g) => [g.id, g]));
   const tasks = await ws.listTasks({});
+  const taskById = new Map(tasks.map((t) => [t.id, t]));
   const goalIdByTask = new Map(tasks.map((t) => [t.id, t.goal_id]));
   const flash = await flashHtml(ws, url);
   const banner = heartbeatBanner(hb);
-  const itemsHtml = queue.length
-    ? queue.map((item) => queueItemHtml(
+  const decorated = [];
+  for (const raw of queue) {
+    const item = await resolver.decorateItem(raw);
+    const taskRow = taskById.get(item.task_id);
+    item.task_owner = taskRow ? await resolver.ref(taskRow.owner_user_id ?? null) : null;
+    decorated.push(item);
+  }
+  const unassignedCount = allQueue.filter((item) => itemIsUnassigned(item, dir)).length;
+  const itemsHtml = decorated.length
+    ? decorated.map((item) => queueItemHtml(
         item,
         `${base}/decisions`,
         ctx,
-        goalById.get(goalIdByTask.get(item.task_id)) || null
+        goalById.get(goalIdByTask.get(item.task_id)) || null,
+        members
       )).join('')
-    : '<div class="empty">Nothing is waiting on you.</div>';
+    : (pageMine
+      ? `<div class="empty mine-empty"><strong>Nothing is on you right now.</strong><p><a class="btn small" href="${esc(base)}/decisions">Show all work</a></p>${privileged && unassignedCount > 0 ? `<p><a href="${esc(base)}/decisions?assignee_user_id=unassigned">${unassignedCount} unassigned items</a></p>` : ''}</div>`
+      : '<div class="empty">Nothing is waiting on you.</div>');
+  const unassignedChip = privileged
+    ? `<a class="chip owner-chip owner-unassigned" href="${esc(base)}/decisions?assignee_user_id=unassigned">Unassigned (${unassignedCount})</a>`
+    : '';
   return renderWorkspaceListPage({
     title: 'Decisions',
     ctx,
@@ -2788,7 +3503,7 @@ async function renderDecisionsPage(ws, url, ctx = {}) {
     heading: 'Decisions',
     sub: 'Everything waiting on you · answer, defer, or drop · refreshed every 60s',
     flash,
-    bodyHtml: `${banner}<h2>Open queue <span class="count">${queue.length}</span></h2>${itemsHtml}`,
+    bodyHtml: `${membersDatalistHtml(members)}${banner}<h2>Open queue <span class="count">${decorated.length}</span> ${unassignedChip}</h2>${itemsHtml}`,
   });
 }
 
@@ -2830,8 +3545,11 @@ function renderGoalTaskForm(goal, tasks, ctx, values = {}) {
         <label class="field field-wide">Acceptance
           <textarea name="acceptance" rows="2" maxlength="4000">${fieldValue('acceptance')}</textarea>
         </label>
-        <label class="field">Owner agent
+        <label class="field">Agent
           <input type="text" name="owner_agent" maxlength="300" value="${fieldValue('owner_agent')}">
+        </label>
+        <label class="field">Owner (human)
+          <input type="search" name="owner_email" list="ui-members-list" placeholder="Name or email (optional)" value="${fieldValue('owner_email')}">
         </label>
         <label class="field">Parent task
           <select name="parent_id">${parentOptions}</select>
@@ -3019,12 +3737,16 @@ ${REFRESH_SCRIPT}
 async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   if (isLockedGoal(goalRow)) return renderLockedGoalPage(ws, goalRow, url, ctx, opts);
   const base = ctx.base || '';
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)), ...standingFields(goalRow) };
   const standing = isStandingGoal(goal);
+  let standingEvents = [];
   let standingHistory = '';
   if (standing) {
-    const events = await ws.listGoalEvents(goal.id, 200);
-    const checks = checksFromGoalEvents(events);
+    standingEvents = await ws.listGoalEvents(goal.id, 200);
+    const checks = checksFromGoalEvents(standingEvents);
     standingHistory = standingHistoryHtml(checks.length ? checks : standingChecksFromGoal(goal));
   }
   const editValues = opts.editValues || {
@@ -3061,16 +3783,58 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
     : '';
   const counts = await ws.goalCounts(goal.id);
   const closed = await ws.goalClosedItems(goal.id);
-  const inlineItems = await ws.goalInlineItems(goal.id);
-  const hb = await ws.heartbeatStatus();
+  const inlineItems = await decorateItems(resolver, await ws.goalInlineItems(goal.id));
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const flash = await flashHtml(ws, url);
   const errorBanner = opts.error ? `<div class="banner err">${esc(opts.error)}</div>` : '';
   const returnPath = `${base}/goals/${goal.id}`;
-  const taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
+  const externalGoalLineHtml = isMainWorkspaceMember(ctx) && goal.id === EXTERNAL_WORKSPACES_GOAL_ID
+    ? externalWorkspacesGoalLineHtml(await externalWorkspacesMetricState())
+    : '';
+  const allTaskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
+  let taskRows = allTaskRows;
+  const pageMine = parseMineParam(url);
+  if (pageMine) {
+    const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
+    if (!viewerId) {
+      throw new HttpError(400, 'mine=1 requires a signed-in session', undefined, 'mine_requires_session');
+    }
+    const onYouItemTaskIds = new Set(
+      inlineItems
+        .filter((item) => (
+          (item.status === 'open' || item.status === 'deferred')
+          && (item.assignee_user_id ?? null) === viewerId
+        ))
+        .map((item) => item.task_id)
+    );
+    taskRows = taskRows.filter((task) => (
+      !TERMINAL_STATES.has(task.state)
+      && ((task.owner_user_id ?? null) === viewerId || onYouItemTaskIds.has(task.id))
+    ));
+  }
   const rollups = subtasksRollupsForTasks(taskRows);
-  const allTasks = taskRows
-    .map((row) => taskOut(row, rollups.get(row.id) || null))
-    .sort(compareTaskOrder);
+  const allTasks = (await decorateTasks(
+    resolver,
+    taskRows.map((row) => taskOut(row, rollups.get(row.id) || null))
+  )).sort(compareTaskOrder);
+  const humanOwnerIds = [...new Set(allTaskRows.map((r) => r.owner_user_id).filter(Boolean))];
+  const humanOwnerUsers = [];
+  for (const uid of humanOwnerIds) {
+    const u = await resolver.ref(uid);
+    if (u) humanOwnerUsers.push(u);
+  }
+  const humanOwnersText = humanOwnerUsers.length
+    ? humanOwnerUsers.map((u) => (
+      u.member === false
+        ? `Former member (${u.email || u.user_id})`
+        : personLabel(u)
+    )).join(', ')
+    : 'none';
+  const unownedCount = AUTH_ON ? countTasksUnowned(allTaskRows, dir) : 0;
+  const standingErrorHtml = standing ? standingCheckErrorHtml(goal, standingEvents) : '';
+  const standingFixHtml = standing
+    ? standingBrokenFixHtml(goal, allTasks, inlineItems, { base })
+    : '';
 
   const taskById = new Map(allTasks.map((t) => [t.id, t]));
   const childrenByParent = new Map();
@@ -3120,9 +3884,11 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
     if (item && item.status === 'deferred') {
       return `<div class="inline-item" id="item-${esc(item.id)}">
           <div class="headline">${esc(item.headline)}</div>
+          ${assigneeLineHtml(item, t)}
           <div class="meta">Deferred until ${esc(fmtTime(item.deferred_until))}</div>
           <div class="question">${linkify(item.question)}</div>
           ${attachmentStripHtml(item)}
+          ${assigneePickerHtml({ item, members, ctx, returnPath })}
           ${actionControls(item, returnPath, ctx)}
         </div>`;
     }
@@ -3130,9 +3896,11 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       const itemOverdue = Boolean(item.needs_by && Date.parse(item.needs_by) < nowMs);
       return `<div class="inline-item" id="item-${esc(item.id)}">
           <div class="headline">${esc(item.headline)}</div>
+          ${assigneeLineHtml(item, t)}
           <div class="meta">needs by <span class="goal-due ${itemOverdue ? 'overdue' : ''}">${esc(fmtTime(item.needs_by))}</span></div>
           <div class="question">${linkify(item.question)}</div>
           ${attachmentStripHtml(item)}
+          ${assigneePickerHtml({ item, members, ctx, returnPath })}
           ${actionControls(item, returnPath, ctx)}
         </div>`;
     }
@@ -3170,6 +3938,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       ${breadcrumb}
       ${taskMetaLineHtml(t, inlineItem, hb)}
       <div class="priority-line">${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</div>
+      ${ownerPickerHtml({ task: t, members, ctx, returnPath })}
       ${t.acceptance ? `<div class="acceptance">Done means: ${linkify(t.acceptance)}</div>` : ''}
       ${renderInlineItem(t, inlineItem)}
       ${hints.join('')}
@@ -3183,10 +3952,12 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
     ? inProgressHtml
     : `<div class="empty">${
         allTasks.length === 0
-          ? 'No tasks in this goal yet.'
+          ? (pageMine && allTaskRows.length > 0
+            ? `Nothing is on you in this goal right now. <a href="${esc(base)}/goals/${encodeURIComponent(goal.id)}">Show all work</a>`
+            : 'No tasks in this goal yet.')
           : `Nothing in progress. ${terminalTasks.length} tasks closed.`
       }</div>`;
-  const inProgressSection = `<h2>In progress (${counts.tasks_in_progress})</h2>
+  const inProgressSection = `<h2>In progress (${counts.tasks_in_progress}${pageMine ? ', all' : ''})</h2>
     ${inProgressBody}`;
 
   const closedItemsHtml = closed.map((item) => {
@@ -3214,7 +3985,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
 
   const renderClosedCard = (t, isChild = false) => `<div class="card closed-item closed-task${isChild ? ' task-child' : ''}" id="closed-task-${esc(t.id)}">
     <div class="row"><span class="title">${esc(t.title)}</span>${stateBadge(t.state)}</div>
-    <div class="meta">owner: ${esc(t.owner_agent || 'unassigned')} · updated ${esc(fmtTime(t.updated_at))}</div>
+    <div class="meta">${ownerAgentChipsHtml(t)} · updated ${esc(fmtTime(t.updated_at))}</div>
     ${t.subtasks ? `<div class="meta">${t.subtasks.done}/${t.subtasks.total} sub-stories done</div>` : ''}
   </div>`;
   const closedRoots = terminalTasks.filter((t) => !t.parent_id || !taskById.has(t.parent_id));
@@ -3225,16 +3996,17 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       : ''}`;
   }).join('');
 
+  const closedTaskCount = pageMine ? terminalTasks.length : counts.closed_tasks;
   let closedSummary = null;
-  if (counts.closed_tasks > 0 && counts.closed_items > 0) {
-    closedSummary = `Closed: ${counts.closed_tasks} tasks · ${counts.closed_items} items`;
-  } else if (counts.closed_tasks > 0) {
-    closedSummary = `Closed: ${counts.closed_tasks} tasks`;
+  if (closedTaskCount > 0 && counts.closed_items > 0) {
+    closedSummary = `Closed: ${closedTaskCount} tasks · ${counts.closed_items} items`;
+  } else if (closedTaskCount > 0) {
+    closedSummary = `Closed: ${closedTaskCount} tasks`;
   } else if (counts.closed_items > 0) {
     closedSummary = `Closed: ${counts.closed_items} items`;
   }
-  const closedTasksGroup = counts.closed_tasks > 0
-    ? `<h3 class="closed-group-title">Closed tasks (${counts.closed_tasks})</h3>${closedTasksHtml}`
+  const closedTasksGroup = closedTaskCount > 0
+    ? `<h3 class="closed-group-title">Closed tasks (${closedTaskCount})</h3>${closedTasksHtml}`
     : '';
   const closedItemsNote = counts.closed_items > 20
     ? `<div class="meta">Showing latest 20 of ${counts.closed_items}.</div>`
@@ -3269,7 +4041,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const tasksTable = allTasks.length
     ? `<div class="table-wrap goal-task-wrap"><table class="task-table">
         <thead><tr>
-          <th>Task</th><th>State</th><th>Priority</th><th>Owner</th><th>Needs by</th><th>Next check</th><th>Updated</th>
+          <th>Task</th><th>State</th><th>Priority</th>${AUTH_ON ? '<th>Owner</th>' : ''}<th>Agent</th><th>Needs by</th><th>Next check</th><th>Updated</th>
         </tr></thead>
         <tbody>${orderedTasks.map(({ task: t, child }) => {
           const terminal = TERMINAL_STATES.has(t.state);
@@ -3277,7 +4049,8 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
             <td class="task-title${child ? ' child' : ''}" data-label="Task">${esc(t.title)}</td>
             <td data-label="State">${stateBadge(t.state)}</td>
             <td data-label="Priority">${priorityBadge(t.priority)} ${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</td>
-            <td data-label="Owner">${esc(t.owner_agent || 'unassigned')}</td>
+            ${AUTH_ON ? `<td data-label="Owner">${ownerChipHtml(t.owner_user)}${needsOwnerFlagHtml(t)}</td>` : ''}
+            <td data-label="Agent">${agentChipHtml(t.owner_agent)}</td>
             <td data-label="Needs by">${esc(fmtTime(t.needs_by))}</td>
             <td data-label="Next check">${esc(fmtTime(t.next_check_at))}</td>
             <td data-label="Updated">${esc(fmtTime(t.updated_at))}</td>
@@ -3287,7 +4060,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
     : '';
 
   const allTasksDetails = allTasks.length
-    ? `<details class="all-tasks"><summary>All tasks (${counts.tasks_total})</summary>
+    ? `<details class="all-tasks"><summary>All tasks (${allTasks.length})</summary>
         ${tasksTable}
       </details>`
     : '';
@@ -3337,7 +4110,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
         <label class="field">Target date (optional)
           <input type="date" id="goal-target_date" name="target_date" value="${editFieldValue('target_date')}"${editInvalid('target_date')}${editDescribedBy('target_date')}>${editErrorHtml('target_date')}
         </label>
-        <label class="field">Owner agent (optional)
+        <label class="field">Agent (optional)
           <input type="text" id="goal-owner_agent" name="owner_agent" maxlength="300" placeholder="developer" value="${editFieldValue('owner_agent')}"${editInvalid('owner_agent')}${editDescribedBy('owner_agent')}>${editErrorHtml('owner_agent')}
         </label>
         <label class="field field-wide">Next steps (optional)
@@ -3366,8 +4139,10 @@ ${ANALYTICS_HEAD_HTML}
 ${ANALYTICS_BODY_HTML}
 <main>
   ${hostedNavHtml(ctx, 'goals')}
+  ${membersDatalistHtml(members)}
   <a class="back" href="${base}/">← All goals</a>
   <h1>${esc(goal.title)}</h1>
+  ${externalGoalLineHtml}
   <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span> · ${priorityBadge(goal.priority)}</div>
   ${goal.is_misc ? '<div class="misc-note">One-off asks not tied to a goal.</div>' : ''}
   ${flash}
@@ -3375,9 +4150,12 @@ ${ANALYTICS_BODY_HTML}
 
   <div class="card goal-detail">
     <div class="meta">${standing
-      ? `${standingBadgeHtml(goal)} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`
-      : `Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Owner: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`}</div>
+      ? `${standingBadgeHtml(goal)} · Agent: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`
+      : `Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Agent: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`}</div>
+    ${standing || !AUTH_ON ? '' : `<div class="goal-human-owners">Human owners${pageMine ? ' (all)' : ''}: ${esc(humanOwnersText)}${unownedCount > 0 ? ` · <span class="warn">${unownedCount} unowned ${unownedCount === 1 ? 'task' : 'tasks'}</span>` : ''}</div>`}
     ${standing ? standingStatusLineHtml(goal) : ''}
+    ${standingErrorHtml}
+    ${standingFixHtml}
     <div class="priority-line">
       <span class="priority-label">Priority</span>
       ${priorityBadge(goal.priority)}
@@ -3388,7 +4166,7 @@ ${ANALYTICS_BODY_HTML}
     ${goal.status_note ? `<p class="status-note">${linkify(goal.status_note)}</p>` : '<p class="meta">No status note yet.</p>'}
     ${nextStepsHtml(goal)}
     ${standingHistory}
-    ${standing ? '' : `<div class="progress">${progressLine(counts)}</div>`}
+    ${standing ? '' : `<div class="progress">${progressLine(counts, pageMine ? ' (all)' : '')}</div>`}
     ${contextBlockHtml(goal, ctx, opts)}
   </div>
   ${goalEditHtml}
@@ -3431,7 +4209,7 @@ function validateNewGoalForm(form = {}) {
   if (values.target_date && (!/^\d{4}-\d{2}-\d{2}$/.test(values.target_date) || Number.isNaN(Date.parse(values.target_date)))) {
     errors.target_date = 'Enter a date as YYYY-MM-DD';
   }
-  if (values.owner_agent.length > 300) errors.owner_agent = 'Owner agent must be 300 characters or fewer';
+  if (values.owner_agent.length > 300) errors.owner_agent = 'Agent must be 300 characters or fewer';
   const nextSteps = values.next_steps.replace(/\r\n?/g, '\n').trim();
   if (nextSteps.length > 240) errors.next_steps = 'Next steps must be 240 characters or fewer';
   return { values, errors };
@@ -3499,7 +4277,7 @@ ${ANALYTICS_BODY_HTML}
         <label class="field">Target date (optional)
           <input type="date" id="goal-target_date" name="target_date" value="${fieldValue('target_date')}"${invalid('target_date')}${describedBy('target_date')}>${errorHtml('target_date')}
         </label>
-        <label class="field">Owner agent (optional)
+        <label class="field">Agent (optional)
           <input type="text" id="goal-owner_agent" name="owner_agent" maxlength="300" placeholder="developer" value="${fieldValue('owner_agent')}"${invalid('owner_agent')}${describedBy('owner_agent')}>${errorHtml('owner_agent')}
         </label>
         <label class="field field-wide">Next steps (optional)
@@ -3923,7 +4701,7 @@ function uiRedirect(res, returnPath, flash, itemId, taskId) {
 function handleHealth(ws) {
   return (async () => {
     const summary = typeof ws.readSummary === 'function' ? await ws.readSummary() : null;
-    const hb = await ws.heartbeatStatus({ summary });
+    const hb = await ws.heartbeatStatus({ summary, includeDue: false });
     const counts = await ws.healthCounts({ summary });
     return {
       ok: true,
@@ -3938,7 +4716,9 @@ function handleHealth(ws) {
   })();
 }
 
-async function handleListGoals(ws, url = null) {
+async function handleListGoals(ws, url = null, ctx = {}) {
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
   const system = url ? url.searchParams.get('system') : null;
   const filterMisc = system === 'misc';
   // Goal pickers exclude the locked Pull forward mode goal; list views still receive it
@@ -3948,15 +4728,33 @@ async function handleListGoals(ws, url = null) {
     let goals = await ws.listGoalsSummary();
     if (filterMisc) goals = goals.filter((g) => g.is_misc);
     if (picker) goals = goals.filter((g) => g.kind !== 'mode');
+    const allTasks = await ws.listAllTasksOrdered();
+    goals = await Promise.all(goals.map(async (goal) => {
+      const tasks = allTasks.filter((task) => task.goal_id === goal.id);
+      return {
+        ...goal,
+        counts: {
+          ...(goal.counts || {}),
+          tasks_unowned: countTasksUnowned(tasks, dir),
+        },
+        blocked: await decorateItems(resolver, goal.blocked || []),
+      };
+    }));
     return { goals, count: goals.length };
   }
   const rows = await ws.listGoals();
   let filtered = filterMisc ? rows.filter((row) => row.is_misc) : rows;
   if (picker) filtered = filtered.filter((row) => row.kind !== 'mode');
   const goals = [];
-  for (const row of filtered) goals.push(await goalWithRollup(ws, row));
+  for (const row of filtered) goals.push(await goalWithRollup(ws, row, resolver));
   return { goals, count: goals.length };
 }
+
+const CHECK_READ_ONLY_FIELDS = [
+  'last_checked_at', 'last_result', 'last_check_note',
+  'last_check_error', 'last_check_error_at', 'consecutive_check_errors',
+  'broken_task_id', 'broken_action_item_id',
+];
 
 async function handleCreateGoal(ws, body) {
   const title = requiredString(body, 'title', 300);
@@ -3969,16 +4767,18 @@ async function handleCreateGoal(ws, body) {
     throw new HttpError(400, `state must be one of: ${GOAL_STATES.join(', ')}`);
   }
   const ownerAgent = optionalString(body, 'owner_agent', 300);
-  if (body.last_checked_at !== undefined || body.last_result !== undefined
-      || body.last_check_note !== undefined) {
+  if (CHECK_READ_ONLY_FIELDS.some((field) => body[field] !== undefined)) {
     throw new HttpError(
       400,
-      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      'check state fields are set by the check/check-error endpoints',
       undefined,
       'check_fields_read_only',
     );
   }
   const kind = parseGoalKind(body);
+  if (kind === 'standing' && state === 'done') {
+    throw new HttpError(400, 'A standing goal cannot be done; pause or drop it', undefined, 'standing_done_forbidden');
+  }
   let targetDate;
   let condition = null;
   let cadenceDays = null;
@@ -4018,19 +4818,52 @@ async function handleCreateGoal(ws, body) {
   return { goal: await goalWithRollup(ws, row) };
 }
 
-async function handleGetGoal(ws, id) {
+async function handleGetGoal(ws, id, url = null, ctx = {}) {
   const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
+  const mineOn = parseMineParam(url);
+  const viewerId = viewerIdOf(ctx);
+  if (mineOn && !viewerId) {
+    throw new HttpError(
+      400,
+      'mine=1 requires a signed-in session',
+      undefined,
+      'mine_requires_session'
+    );
+  }
   const tasks = await ws.listTasksByGoal(id, { mode: 'detail' });
   const rollups = subtasksRollupsForTasks(tasks);
   const items = await ws.listActionItemsByGoal(id);
   const history = await ws.listGoalEvents(id, 200);
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  let visibleTasks = tasks;
+  if (mineOn) {
+    const onYouItemTaskIds = new Set(
+      items
+        .filter((item) => (
+          (item.status === 'open' || item.status === 'deferred')
+          && (item.assignee_user_id ?? null) === viewerId
+        ))
+        .map((item) => item.task_id)
+    );
+    visibleTasks = tasks.filter((task) => (
+      !TERMINAL_STATES.has(task.state)
+      && ((task.owner_user_id ?? null) === viewerId || onYouItemTaskIds.has(task.id))
+    ));
+  }
   return {
     goal: { ...goalOut(row), ...(await nextStepsFields(ws, row)) },
-    counts: await ws.goalCounts(id),
-    blocked: await ws.goalBlockedItems(id),
-    tasks: tasks.map((task) => taskOut(task, rollups.get(task.id) || null)),
-    action_items: items.map(actionItemOut),
+    counts: {
+      ...(await ws.goalCounts(id)),
+      tasks_unowned: countTasksUnowned(tasks, dir),
+    },
+    blocked: await decorateItems(resolver, await ws.goalBlockedItems(id)),
+    tasks: await decorateTasks(
+      resolver,
+      visibleTasks.map((task) => taskOut(task, rollups.get(task.id) || null))
+    ),
+    action_items: await decorateItems(resolver, items.map(actionItemOut)),
     history: history.map(goalEventOut),
   };
 }
@@ -4051,11 +4884,10 @@ async function handlePatchGoal(ws, id, body) {
       throw new HttpError(400, 'kind cannot be changed', undefined, 'kind_immutable');
     }
   }
-  if (body.last_checked_at !== undefined || body.last_result !== undefined
-      || body.last_check_note !== undefined) {
+  if (CHECK_READ_ONLY_FIELDS.some((field) => body[field] !== undefined)) {
     throw new HttpError(
       400,
-      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      'check state fields are set by the check/check-error endpoints',
       undefined,
       'check_fields_read_only',
     );
@@ -4097,7 +4929,12 @@ async function handlePatchGoal(ws, id, body) {
     }
     set.state = body.state;
   }
+  if (kind === 'standing' && body.state === 'done') {
+    throw new HttpError(400, 'A standing goal cannot be done; pause or drop it', undefined, 'standing_done_forbidden');
+  }
   if (Object.keys(set).length === 0) {
+    // Sending only the unchanged kind is a no-op per contract.
+    if (body.kind !== undefined) return { goal: await goalWithRollup(ws, row) };
     throw new HttpError(400, 'No updatable fields provided');
   }
   const now = nowIso();
@@ -4132,7 +4969,28 @@ async function handleCheckGoal(ws, id, body) {
   return { goal: await goalWithRollup(ws, goalRow), check: goalEventOut(checkRow) };
 }
 
-async function handleListTasks(ws, url) {
+async function handleCheckGoalError(ws, id, body) {
+  const row = await ws.getGoalRow(id);
+  if (!row) throw new HttpError(404, 'Goal not found');
+  if ((row.kind || 'dated') !== 'standing') {
+    throw new HttpError(
+      400,
+      'Check errors are only supported for standing goals',
+      undefined,
+      'not_standing_goal',
+    );
+  }
+  const error = parseCheckError(body);
+  const now = nowIso();
+  const checkedAt = parseCheckCheckedAt(body, now);
+  const actor = optionalString(body, 'actor') || 'api';
+  const { goalRow, eventRow } = await ws.recordGoalCheckError({
+    goalId: id, error, checkedAt, actor, now,
+  });
+  return { goal: await goalWithRollup(ws, goalRow), event: goalEventOut(eventRow) };
+}
+
+async function handleListTasks(ws, url, ctx = {}) {
   const state = url.searchParams.get('state');
   const project = url.searchParams.get('project');
   const q = url.searchParams.get('q');
@@ -4140,12 +4998,44 @@ async function handleListTasks(ws, url) {
   const parentRaw = url.searchParams.get('parent_id');
   let parentId;
   if (parentRaw !== null) parentId = parentRaw === 'null' ? null : parentRaw;
-  const rows = await ws.listTasks({ state, project, goalId, q, parentId });
+  const mineOn = parseMineParam(url);
+  const ownerRaw = url.searchParams.get('owner_user_id');
+  const viewerId = viewerIdOf(ctx);
+  if ((mineOn || ownerRaw === 'me') && !viewerId) {
+    throw new HttpError(
+      400,
+      'mine=1 requires a signed-in session',
+      undefined,
+      'mine_requires_session'
+    );
+  }
+  if (mineOn && ownerRaw !== null && ownerRaw !== 'me') {
+    throw new HttpError(
+      400,
+      'mine=1 conflicts with owner_user_id',
+      undefined,
+      'filter_conflict'
+    );
+  }
+  const effectiveMine = mineOn || ownerRaw === 'me';
+  let rows = await ws.listTasks({ state, project, goalId, q, parentId });
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  if (effectiveMine) {
+    rows = await filterTasksOnYou(ws, rows, viewerId);
+  } else if (ownerRaw === 'null' || ownerRaw === 'unassigned') {
+    rows = filterTasksUnowned(rows, dir);
+  } else if (ownerRaw !== null) {
+    rows = rows.filter((row) => (row.owner_user_id ?? null) === ownerRaw);
+  }
   const rollups = typeof ws.listChildTasksForParents === 'function'
     ? await computeRollupsForTaskIds(ws, rows.map((r) => r.id))
     : new Map();
   return {
-    tasks: rows.map((row) => taskOut(row, rollups.get(row.id) || null)),
+    tasks: await decorateTasks(
+      resolver,
+      rows.map((row) => taskOut(row, rollups.get(row.id) || null))
+    ),
     count: rows.length,
   };
 }
@@ -4155,7 +5045,7 @@ async function computeRollupsForTaskIds(ws, ids) {
   return subtasksRollupsForTasks(children);
 }
 
-async function handleCreateTask(ws, body) {
+async function handleCreateTask(ws, body, ctx = {}) {
   const title = requiredString(body, 'title', 300);
   const state = body.state === undefined || body.state === null ? 'scheduled' : body.state;
   if (!STATES.includes(state)) {
@@ -4180,6 +5070,8 @@ async function handleCreateTask(ws, body) {
   const links = optionalArray(body, 'links');
   const createdBy = optionalString(body, 'created_by') || 'api';
   const priority = optionalPriority(body) ?? DEFAULT_PRIORITY;
+  const resolver = makeUserResolver(ws);
+  const owner = await resolveOwnerWrite(ws, body, ctx, resolver, { create: true });
   const row = await ws.createTask({
     id,
     fields: {
@@ -4193,6 +5085,8 @@ async function handleCreateTask(ws, body) {
       goal_id_provided: body.goal_id !== undefined,
       project_provided: body.project !== undefined,
       owner_agent: optionalString(body, 'owner_agent'),
+      owner_user_id: owner.value ?? null,
+      owner_actor: isSessionCtx(ctx) ? ctx.viewerId : undefined,
       priority,
       next_check_at: nextCheckAt,
       condition,
@@ -4205,30 +5099,32 @@ async function handleCreateTask(ws, body) {
     actor: createdBy,
     now,
   });
-  return { task: taskOut(row) };
+  return { task: await resolver.decorateTask(taskOut(row)) };
 }
 
-async function handleGetTask(ws, id) {
+async function handleGetTask(ws, id, ctx = {}) {
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
   const items = await ws.listActionItemsByTask(id);
   const history = await ws.listTaskEvents({ taskId: id, limit: 200 });
   const childRows = typeof ws.listChildTasks === 'function' ? await ws.listChildTasks(id) : [];
+  const resolver = makeUserResolver(ws);
   return {
-    task: taskOut(row, subtasksRollup(childRows)),
-    action_items: items.map(actionItemOut),
+    task: await resolver.decorateTask(taskOut(row, subtasksRollup(childRows))),
+    action_items: await decorateItems(resolver, items.map(actionItemOut)),
     history: history.map(eventOut),
-    children: childRows.map((child) => taskOut(child)),
+    children: await decorateTasks(resolver, childRows.map((child) => taskOut(child))),
   };
 }
 
-async function taskOutWithSubtasks(ws, row) {
+async function taskOutWithSubtasks(ws, row, resolver = null) {
   if (!row) return null;
   const childRows = typeof ws.listChildTasks === 'function' ? await ws.listChildTasks(row.id) : [];
-  return taskOut(row, subtasksRollup(childRows));
+  const userResolver = resolver || makeUserResolver(ws);
+  return userResolver.decorateTask(taskOut(row, subtasksRollup(childRows)));
 }
 
-async function handlePatchTask(ws, id, body) {
+async function handlePatchTask(ws, id, body, ctx = {}) {
   if (Object.prototype.hasOwnProperty.call(body, 'workspace_id')) {
     throw new HttpError(400, 'workspace_id cannot be changed');
   }
@@ -4242,6 +5138,8 @@ async function handlePatchTask(ws, id, body) {
   }
   const set = {};
   const changed = [];
+  const ownerProvided = hasOwn(body, 'owner_user_id') || hasOwn(body, 'owner_email');
+  const resolver = makeUserResolver(ws);
   const add = (col, value) => {
     set[col] = value;
     changed.push(col);
@@ -4280,16 +5178,48 @@ async function handlePatchTask(ws, id, body) {
   if (body.needs_by !== undefined) add('needs_by', toIso(body.needs_by, 'needs_by'));
   if (body.links !== undefined) add('links', JSON.stringify(optionalArray(body, 'links')));
   if (body.action_item_id !== undefined) add('action_item_id', optionalString(body, 'action_item_id'));
-  if (changed.length === 0) {
+  if (changed.length === 0 && !ownerProvided) {
     throw new HttpError(400, 'No updatable fields provided');
   }
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'api';
-  const updated = await ws.patchTask(id, { set, changedCols: changed, actor, now });
-  return { task: await taskOutWithSubtasks(ws, updated) };
+  let updated = row;
+  if (ownerProvided) {
+    const owner = await resolveOwnerWrite(ws, body, ctx, resolver, { create: false });
+    const selfHostedNoop = !AUTH_ON && owner.provided && owner.explicitNull;
+    if (!selfHostedNoop) {
+      const reason = optionalString(body, 'reason', 1000);
+      const dir = await resolver.dir();
+      const nextOwner = owner.value ?? null;
+      const guard = (currentRow, oldOwner) => {
+        if (!isSessionCtx(ctx) || isPrivilegedSession(ctx)) return;
+        const oldIsCurrent = oldOwner !== null && dir.has(oldOwner);
+        const unowned = oldOwner === null || !oldIsCurrent;
+        if (nextOwner === null) {
+          if (oldOwner !== ctx.viewerId) {
+            throw new HttpError(403, 'Forbidden', undefined, 'forbidden');
+          }
+        } else if (!(unowned && nextOwner === ctx.viewerId)) {
+          throw new HttpError(403, 'Forbidden', undefined, 'forbidden');
+        }
+      };
+      const result = await ws.patchTaskOwner(id, {
+        newOwnerId: nextOwner,
+        actor: isSessionCtx(ctx) ? ctx.viewerId : actor,
+        reason,
+        now,
+        guard,
+      });
+      updated = result.task;
+    }
+  }
+  if (changed.length > 0) {
+    updated = await ws.patchTask(id, { set, changedCols: changed, actor, now });
+  }
+  return { task: await taskOutWithSubtasks(ws, updated, resolver) };
 }
 
-async function handleTransition(ws, id, body) {
+async function handleTransition(ws, id, body, ctx = {}) {
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
   if (row.locked || row.recurring || row.system_key) {
@@ -4449,7 +5379,11 @@ async function handleListTaskActionItems(ws, id) {
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
   const items = await ws.listActionItemsByTask(id);
-  return { action_items: items.map(actionItemOut), count: items.length };
+  const resolver = makeUserResolver(ws);
+  return {
+    action_items: await decorateItems(resolver, items.map(actionItemOut)),
+    count: items.length,
+  };
 }
 
 function validateActionItemFields(body) {
@@ -4497,7 +5431,7 @@ function validateActionItemFields(body) {
   };
 }
 
-async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null } = {}) {
+async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null, ctx = {} } = {}) {
   const task = await ws.getTaskRow(taskId);
   if (!task) throw new HttpError(404, 'Task not found');
   if (TERMINAL_STATES.has(task.state)) {
@@ -4521,6 +5455,8 @@ async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null } 
   const now = nowIso();
   const id = forcedId || newId('act');
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
+  const resolver = makeUserResolver(ws);
+  const assignee = await resolveAssigneeWrite(ws, body, ctx, resolver, { create: true, task });
   const result = await ws.createActionItem(taskId, {
     id,
     headline,
@@ -4536,24 +5472,32 @@ async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null } 
     dedupeKey,
     queue_task_id: fields.queue_task_id,
     source: fields.source,
+    assignee_user_id: assignee.value ?? null,
+    assign_actor: isSessionCtx(ctx) ? ctx.viewerId : undefined,
     actor,
     now,
   });
   if (result.deduped) {
-    return { status: 200, payload: { action_item: actionItemOut(result.action_item), deduped: true } };
+    return {
+      status: 200,
+      payload: {
+        action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+        deduped: true,
+      },
+    };
   }
   return {
     status: 201,
     payload: {
-      action_item: actionItemOut(result.action_item),
-      task: await taskOutWithSubtasks(ws, result.task),
+      action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+      task: await taskOutWithSubtasks(ws, result.task, resolver),
     },
   };
 }
 
 // One-call Misc ask: creates a task in the workspace Misc goal plus its open action
 // item in a single transaction. goal_id is required and must be the Misc goal.
-async function handleCreateMiscActionItem(ws, body) {
+async function handleCreateMiscActionItem(ws, body, ctx = {}) {
   const goalId = body.goal_id;
   if (goalId === undefined || goalId === null || goalId === '') {
     throw new HttpError(
@@ -4587,6 +5531,8 @@ async function handleCreateMiscActionItem(ws, body) {
   }
   const now = nowIso();
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
+  const resolver = makeUserResolver(ws);
+  const assignee = await resolveAssigneeWrite(ws, body, ctx, resolver, { create: true, task: null });
   const result = await ws.createTaskWithActionItem({
     taskId: newId('tsk'),
     itemId: newId('act'),
@@ -4620,6 +5566,8 @@ async function handleCreateMiscActionItem(ws, body) {
       dedupeKey,
       queue_task_id: fields.queue_task_id,
       source: fields.source,
+      assignee_user_id: assignee.value ?? null,
+      assign_actor: isSessionCtx(ctx) ? ctx.viewerId : undefined,
     },
     actor,
     now,
@@ -4629,8 +5577,8 @@ async function handleCreateMiscActionItem(ws, body) {
     return {
       status: 200,
       payload: {
-        action_item: actionItemOut(result.action_item),
-        task: await taskOutWithSubtasks(ws, result.task),
+        action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+        task: await taskOutWithSubtasks(ws, result.task, resolver),
         goal: goalSummary,
         deduped: true,
       },
@@ -4639,22 +5587,52 @@ async function handleCreateMiscActionItem(ws, body) {
   return {
     status: 201,
     payload: {
-      action_item: actionItemOut(result.action_item),
-      task: await taskOutWithSubtasks(ws, result.task),
+      action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+      task: await taskOutWithSubtasks(ws, result.task, resolver),
       goal: goalSummary,
     },
   };
 }
 
-async function handleQueue(ws, url) {
+async function handleQueue(ws, url, ctx = {}) {
   const project = url.searchParams.get('project') || null;
   const filter = url.searchParams.get('filter') || 'all';
   if (!['all', 'today', 'overdue'].includes(filter)) {
     throw new HttpError(400, 'filter must be one of: all, today, overdue');
   }
+  const mineOn = parseMineParam(url);
+  const assigneeRaw = url.searchParams.get('assignee_user_id');
+  const viewerId = viewerIdOf(ctx);
+  if ((mineOn || assigneeRaw === 'me') && !viewerId) {
+    throw new HttpError(
+      400,
+      'mine=1 requires a signed-in session',
+      undefined,
+      'mine_requires_session'
+    );
+  }
+  if (mineOn && assigneeRaw !== null && assigneeRaw !== 'me') {
+    throw new HttpError(
+      400,
+      'mine=1 conflicts with assignee_user_id',
+      undefined,
+      'filter_conflict'
+    );
+  }
+  const effectiveMine = mineOn || assigneeRaw === 'me';
   const summary = typeof ws.readSummary === 'function' ? await ws.readSummary() : null;
-  const items = await ws.queueRows({ project, filter, summary });
-  const hb = await ws.heartbeatStatus({ summary });
+  let items = await ws.queueRows({ project, filter, summary });
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  if (effectiveMine) {
+    items = items.filter((item) => (item.assignee_user_id ?? null) === viewerId);
+  } else if (assigneeRaw === 'null' || assigneeRaw === 'unassigned') {
+    items = items.filter((item) => itemIsUnassigned(item, dir));
+  } else if (assigneeRaw !== null) {
+    items = items.filter((item) => (item.assignee_user_id ?? null) === assigneeRaw);
+  }
+  items = await decorateItems(resolver, items);
+  const hb = await ws.heartbeatStatus({ summary, includeDue: false });
   return {
     generated_at: hb.now,
     count: items.length,
@@ -4670,7 +5648,7 @@ async function handleQueue(ws, url) {
   };
 }
 
-async function handleAnswerActionItem(ws, id, body) {
+async function handleAnswerActionItem(ws, id, body, ctx = {}) {
   const item = await ws.getActionItemRow(id);
   if (!item) throw new HttpError(404, 'Action item not found');
   if (item.status === 'answered') {
@@ -4756,13 +5734,14 @@ async function handleAnswerActionItem(ws, id, body) {
   const result = await ws.answerActionItem(id, {
     answerText, answerOption, note, answeredBy, now, kind,
   });
+  const resolver = makeUserResolver(ws);
   return {
-    action_item: actionItemOut(result.action_item),
-    task: await taskOutWithSubtasks(ws, result.task),
+    action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+    task: await taskOutWithSubtasks(ws, result.task, resolver),
   };
 }
 
-async function handleDeferActionItem(ws, id, body) {
+async function handleDeferActionItem(ws, id, body, ctx = {}) {
   const item = await ws.getActionItemRow(id);
   if (!item) throw new HttpError(404, 'Action item not found');
   if (item.status === 'answered') {
@@ -4776,10 +5755,11 @@ async function handleDeferActionItem(ws, id, body) {
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'owner';
   const result = await ws.deferActionItem(id, { until, actor, now });
-  return { action_item: actionItemOut(result.action_item) };
+  const resolver = makeUserResolver(ws);
+  return { action_item: await resolver.decorateItem(actionItemOut(result.action_item)) };
 }
 
-async function handleDropActionItem(ws, id, body) {
+async function handleDropActionItem(ws, id, body, ctx = {}) {
   const item = await ws.getActionItemRow(id);
   if (!item) throw new HttpError(404, 'Action item not found');
   if (item.status === 'answered') {
@@ -4799,10 +5779,68 @@ async function handleDropActionItem(ws, id, body) {
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'owner';
   const result = await ws.dropActionItem(id, { reason, actor, now });
+  const resolver = makeUserResolver(ws);
   return {
-    action_item: actionItemOut(result.action_item),
-    task: await taskOutWithSubtasks(ws, result.task),
+    action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+    task: await taskOutWithSubtasks(ws, result.task, resolver),
   };
+}
+
+async function handleAssignActionItem(ws, id, body, ctx = {}) {
+  const item = await ws.getActionItemRow(id);
+  if (!item) throw new HttpError(404, 'Action item not found');
+  if (item.status !== 'open' && item.status !== 'deferred') {
+    throw new HttpError(409, 'Action item is closed', undefined, 'action_item_closed');
+  }
+  const resolver = makeUserResolver(ws);
+  const resolved = await resolveAssigneeWrite(ws, body, ctx, resolver, {
+    create: false,
+    required: true,
+  });
+  if (!AUTH_ON && resolved.explicitNull) {
+    return { action_item: await resolver.decorateItem(actionItemOut(item)) };
+  }
+  const reason = optionalString(body, 'reason', 1000);
+  const actor = optionalString(body, 'actor') || 'api';
+  const nextAssignee = resolved.value ?? null;
+  const guard = (currentItem, task) => {
+    if (!isSessionCtx(ctx) || isPrivilegedSession(ctx)) return;
+    const taskOwner = task && task.owner_user_id ? task.owner_user_id : null;
+    const currentAssignee = currentItem.assignee_user_id ?? null;
+    if (taskOwner !== ctx.viewerId && currentAssignee !== ctx.viewerId) {
+      throw new HttpError(403, 'Forbidden', undefined, 'forbidden');
+    }
+  };
+  const result = await ws.assignActionItem(id, {
+    newAssigneeId: nextAssignee,
+    actor: isSessionCtx(ctx) ? ctx.viewerId : actor,
+    reason,
+    now: nowIso(),
+    guard,
+  });
+  return { action_item: await resolver.decorateItem(actionItemOut(result.action_item)) };
+}
+
+async function handleListMembers(workspace) {
+  if (!AUTH_ON) return { members: [], count: 0 };
+  const rows = await store.listMembers(workspace.id);
+  const sorted = (rows || []).slice().sort((a, b) => {
+    const ac = String(a.created_at || '');
+    const bc = String(b.created_at || '');
+    if (ac !== bc) return ac < bc ? -1 : 1;
+    return String(a.user_id || '').localeCompare(String(b.user_id || ''));
+  });
+  const members = [];
+  for (const row of sorted) {
+    const user = await store.getUser(row.user_id);
+    members.push({
+      user_id: row.user_id,
+      email: user && user.email ? user.email : null,
+      name: user && user.name !== undefined ? user.name : null,
+      role: memberRoleOrDefault(row.role),
+    });
+  }
+  return { members, count: members.length };
 }
 
 async function handlePostHeartbeat(ws, body) {
@@ -4827,7 +5865,7 @@ async function handlePostHeartbeat(ws, body) {
     note: optionalString(body, 'note'),
     source: optionalString(body, 'source') || 'openclaw-cron',
   });
-  const status = await ws.heartbeatStatus();
+  const status = await ws.heartbeatStatus({ includeDue: false });
   return { heartbeat: heartbeatOut(row), stale: status.stale, age_seconds: status.age_seconds };
 }
 
@@ -5990,22 +7028,13 @@ ${CONSENT_BANNER_HTML}
 }
 
 async function renderSettingsPage(workspace, ctx, { error = null, values = null, pullForward = null, confirm = null, flash = '' } = {}) {
-  const v = values || { name: workspace.name, slug: workspace.slug };
   const errBanner = error ? `<div class="banner err">${esc(error)}</div>` : '';
   const pf = pullForward || await loadPullForwardState(store.forWorkspace(workspace.id), ctx);
-  const workspaceForm = ctx.hosted
+  const spacesSettingsHref = `/auth/spaces?redirect_to=${encodeURIComponent(`/w/${workspace.slug}/settings`)}`;
+  const workspaceCard = ctx.hosted
     ? `<div class="card">
-      <form method="post" action="${ctx.base}/settings" style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
-        ${hiddenCsrf(ctx)}
-        <label style="display:flex;flex-direction:column;gap:4px">Workspace name
-          <input type="text" name="name" value="${esc(v.name || '')}" required maxlength="${WORKSPACE_NAME_MAX}">
-        </label>
-        <label style="display:flex;flex-direction:column;gap:4px">Workspace slug
-          <input type="text" name="slug" value="${esc(v.slug || '')}" required maxlength="${WORKSPACE_SLUG_MAX}" pattern="[a-z0-9][a-z0-9-]*" title="Lowercase letters, digits, and hyphens; must start with a letter or digit">
-        </label>
-        <button type="submit" class="btn primary">Save changes</button>
-      </form>
-      <p class="meta">Changing the slug changes the workspace URL. Existing links to the old slug will stop working.</p>
+      <p class="meta" style="margin:0 0 8px">Workspace name and slug are managed in Spaces.</p>
+      <a class="btn" href="${esc(spacesSettingsHref)}">Workspace settings in Spaces</a>
     </div>`
     : `<div class="card"><div class="meta">Local workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div></div>`;
   return hostedPageShell('Workspace settings', `
@@ -6013,7 +7042,7 @@ async function renderSettingsPage(workspace, ctx, { error = null, values = null,
     <div class="sub">Workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div>
     ${errBanner}
     ${flash}
-    ${workspaceForm}
+    ${workspaceCard}
     ${renderPullForwardSettingsCard(pf, ctx, confirm)}
   `, ctx, { active: 'settings' });
 }
@@ -6562,6 +7591,22 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
   }
   const needsBy = toIso(form.needs_by, 'needs_by');
   const priority = form.priority === undefined ? DEFAULT_PRIORITY : optionalPriority(form);
+  const resolver = makeUserResolver(ws);
+  const ownerBody = {};
+  if (hasOwn(form, 'owner_user_id')) {
+    ownerBody.owner_user_id = form.owner_user_id === '' ? null : form.owner_user_id;
+  }
+  if (hasOwn(form, 'owner_email')) {
+    const raw = form.owner_email === '' ? null : form.owner_email;
+    if (typeof raw === 'string' && raw.startsWith('usr_')) ownerBody.owner_user_id = raw;
+    else ownerBody.owner_email = raw;
+  }
+  const sessionCtx = {
+    kind: 'session',
+    viewerId: auth.user.id,
+    memberRole: 'member',
+  };
+  const owner = await resolveOwnerWrite(ws, ownerBody, sessionCtx, resolver, { create: true });
   const now = nowIso();
   const nextCheckAt = toIso(form.next_check_at, 'next_check_at') || now;
   const blocked = parseBlockedSection(form);
@@ -6620,6 +7665,8 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
         goal_id_provided: true,
         project_provided: false,
         owner_agent: ownerAgent,
+        owner_user_id: owner.value ?? null,
+        owner_actor: auth.user.id,
         priority,
         next_check_at: nextCheckAt,
         condition: null,
@@ -6633,7 +7680,12 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
       now,
     });
     if (blocked) {
-      await handleCreateActionItem(ws, id, { ...blocked, source: 'ui', actor }, { id: itemId });
+      await handleCreateActionItem(
+        ws,
+        id,
+        { ...blocked, source: 'ui', actor },
+        { id: itemId, ctx: sessionCtx }
+      );
       if (pending.length) {
         await ws.addAttachments(itemId, pending);
       }
@@ -7108,6 +8160,23 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     member,
   };
   const ws = store.forWorkspace(workspace.id);
+  ctx.mine = AUTH_ON ? parseMineParam(url) : false;
+  if (AUTH_ON) {
+    const sp = new URLSearchParams(url.search);
+    if (ctx.mine) sp.delete('mine');
+    else sp.set('mine', '1');
+    const qs = sp.toString();
+    ctx.mineHref = `${url.pathname}${qs ? `?${qs}` : ''}`;
+    const queueRows = await ws.queueRows({ filter: 'all' });
+    const nowMs = Date.now();
+    const visibleOpen = (queueRows || []).filter((item) => (
+      item.status === 'open'
+      && (!item.deferred_until || !Number.isFinite(Date.parse(item.deferred_until)) || Date.parse(item.deferred_until) <= nowMs)
+    ));
+    ctx.decisionsBadge = ctx.mine
+      ? visibleOpen.filter((item) => (item.assignee_user_id ?? null) === auth.user.id).length
+      : visibleOpen.length;
+  }
 
   // Spaces owns workspace members and invites (outline §7). With the cutover flag
   // on, the old tenon pages redirect to Spaces and the tenon write paths are frozen
@@ -7140,16 +8209,15 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     ));
     return;
   }
-  if (SPACES_MEMBERS_ON && seg.length === 3 && seg[2] === 'settings') {
+  // Tasks settings stays on Tasks (Experiments switch); only the workspace
+  // name/slug write moved to Spaces, so freeze POST /settings and let GET render.
+  if (SPACES_MEMBERS_ON && seg.length === 3 && seg[2] === 'settings'
+      && method !== 'GET' && method !== 'HEAD') {
     const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/settings`;
-    if (method === 'GET' || method === 'HEAD') {
-      sendRedirect(res, target, 303);
-      return;
-    }
     res.setHeader('location', target);
     sendHtml(res, 409, renderMessagePage(
-      'Workspace settings moved to Spaces',
-      'Workspace settings, archive and delete are managed in Spaces now.',
+      'Workspace name and slug moved to Spaces',
+      'Workspace name, slug, archive and delete are managed in Spaces now. Experiments stay in Tasks settings.',
       { link: target, linkLabel: 'Open settings in Spaces' },
     ));
     return;
@@ -7168,6 +8236,40 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       'Workspace API keys are managed in Spaces now.',
       { link: target, linkLabel: 'Open API keys in Spaces' },
     ));
+    return;
+  }
+
+  // /w/:slug/api/* — session-authenticated JSON for the UI: members picker and
+  // viewer-relative filters. Mutations require the session CSRF token.
+  if (seg[2] === 'api') {
+    const apiSeg = ['api', ...seg.slice(3)];
+    const sessionCtx = {
+      kind: 'session',
+      viewerId: auth.user.id,
+      memberRole: member.role,
+      actor: auth.user.id,
+    };
+    if (method === 'GET' || method === 'HEAD') {
+      await dispatchApi(req, res, url, apiSeg, method, {
+        ws,
+        workspace,
+        actorOverride: null,
+        ctx: sessionCtx,
+      });
+      return;
+    }
+    checkSameOrigin(req);
+    const csrfHeader = req.headers['x-csrf-token'] || req.headers['x-csrf'];
+    const csrfValue = typeof csrfHeader === 'string' ? csrfHeader : '';
+    if (csrfValue && !csrfMatches(auth.session.csrf_token, csrfValue)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    await dispatchApi(req, res, url, apiSeg, method, {
+      ws,
+      workspace,
+      actorOverride: auth.user.id,
+      ctx: sessionCtx,
+    });
     return;
   }
 
@@ -7480,6 +8582,64 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       base,
       actor: auth.user.email || auth.user.id,
     });
+    return;
+  }
+
+  // Task owner picker: POST /w/:slug/ui/tasks/:id/owner
+  if (seg[2] === 'ui' && seg[3] === 'tasks' && seg.length === 6 && seg[5] === 'owner') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const back = typeof form.return_to === 'string' && form.return_to.startsWith('/') ? form.return_to : `${base}/`;
+    const idRaw = typeof form.owner_user_id === 'string' ? form.owner_user_id.trim() : '';
+    const clear = form.clear === '1'
+      || (!idRaw && (form.owner_email === undefined || String(form.owner_email).trim() === ''));
+    const ownerRaw = clear ? '' : (idRaw || String(form.owner_email).trim());
+    const body = clear
+      ? { owner_user_id: null }
+      : (ownerRaw.startsWith('usr_') ? { owner_user_id: ownerRaw } : { owner_email: ownerRaw });
+    const sessionCtx = { kind: 'session', viewerId: auth.user.id, memberRole: member.role, actor: auth.user.id };
+    try {
+      await handlePatchTask(ws, seg[4], body, sessionCtx);
+    } catch (err) {
+      if (err instanceof HttpError && [400, 403, 404, 409].includes(err.status)) {
+        sendHtml(res, err.status, renderMessagePage('Could not update owner', err.message, { link: back, linkLabel: 'Back' }));
+        return;
+      }
+      throw err;
+    }
+    sendRedirect(res, back, 303);
+    return;
+  }
+
+  // Action item assignee picker: POST /w/:slug/ui/action-items/:id/assign
+  if (seg[2] === 'ui' && seg[3] === 'action-items' && seg.length === 6 && seg[5] === 'assign') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const back = typeof form.return_to === 'string' && form.return_to.startsWith('/') ? form.return_to : `${base}/decisions`;
+    const clear = form.clear === '1' || form.assignee_email === undefined || String(form.assignee_email).trim() === '';
+    const assigneeRaw = clear ? '' : String(form.assignee_email).trim();
+    const body = clear
+      ? { assignee_user_id: null }
+      : (assigneeRaw.startsWith('usr_') ? { assignee_user_id: assigneeRaw } : { assignee_email: assigneeRaw });
+    const sessionCtx = { kind: 'session', viewerId: auth.user.id, memberRole: member.role, actor: auth.user.id };
+    try {
+      await handleAssignActionItem(ws, seg[4], body, sessionCtx);
+    } catch (err) {
+      if (err instanceof HttpError && [400, 403, 404, 409].includes(err.status)) {
+        sendHtml(res, err.status, renderMessagePage('Could not update assignee', err.message, { link: back, linkLabel: 'Back' }));
+        return;
+      }
+      throw err;
+    }
+    sendRedirect(res, back, 303);
     return;
   }
 
@@ -7895,12 +9055,78 @@ async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) 
 
 async function handleHostedApi(req, res, url, seg, method) {
   const { key, ws, workspace, actorOverride } = await authorizeHostedApiRequest(req, res, method);
-  await dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride, key });
+  await dispatchApi(req, res, url, seg, method, {
+    ws,
+    workspace,
+    actorOverride,
+    key,
+    ctx: { kind: 'key', actor: actorOverride },
+  });
 }
 
 async function handleHostedMcp(req, res, method) {
   const { key, workspace, ws, actorOverride } = await authorizeHostedApiRequest(req, res, method, { countWrite: false });
   await handleMcp(req, res, method, { ws, workspace, actorOverride, key });
+}
+
+// --- Public changelog (spec v1 §2-§3) ----------------------------------------
+//
+// GET is public, no auth, published entries only, newest first, optional
+// ?product= filter, ETag + 60s public cache. POST is bearer-only with the
+// dedicated writer key (TENON_CHANGELOG_KEY, constant-time compare; 503 when
+// unset) and is idempotent on id: 201 new, 200 identical, 409 different content.
+function ifNoneMatchMatches(header, etag) {
+  if (typeof header !== 'string' || !header.trim()) return false;
+  return header.split(',').some((raw) => {
+    const tag = raw.trim();
+    if (tag === '*') return true;
+    return tag === etag || tag.replace(/^W\//, '') === etag;
+  });
+}
+
+async function handleChangelogApi(req, res, url, method) {
+  if (method === 'GET' || method === 'HEAD') {
+    const product = url.searchParams.get('product');
+    const entries = await changelogService.list({ product });
+    const body = JSON.stringify({ entries }, null, 2);
+    const etag = changelogEtag(entries);
+    const cacheControl = 'public, max-age=60';
+    if (ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
+      res.writeHead(304, { 'cache-control': cacheControl, etag });
+      res.end();
+      return;
+    }
+    const headers = {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': cacheControl,
+      etag,
+      'content-length': Buffer.byteLength(body),
+    };
+    if (method === 'HEAD') {
+      res.writeHead(200, headers);
+      res.end();
+      return;
+    }
+    res.writeHead(200, headers);
+    res.end(body);
+    return;
+  }
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  const configuredKey = typeof process.env.TENON_CHANGELOG_KEY === 'string'
+    ? process.env.TENON_CHANGELOG_KEY.trim()
+    : '';
+  if (!configuredKey) {
+    throw new HttpError(503, 'Changelog writes are not configured', undefined, 'changelog_unconfigured');
+  }
+  const token = parseBearerToken(req);
+  if (!token || !safeEqual(token, configuredKey)) {
+    res.setHeader('www-authenticate', 'Bearer');
+    throw new HttpError(401, 'Unauthorized', undefined, 'unauthorized');
+  }
+  requireJsonContentType(req);
+  const body = await readBody(req);
+  const result = await changelogService.create(body);
+  sendJson(res, result.status, { entry: result.entry, deduped: result.deduped });
 }
 
 // --- Spaces -> tenon.page service endpoints (M0.6, service token only) -----
@@ -8376,9 +9602,15 @@ async function handleMcpImportPublicCrew({ workspace, key }) {
 
 // Tools map 1:1 onto the REST core handlers; no business logic lives here.
 function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {}) {
+  const toolCtx = key
+    ? { kind: 'key', actor: actorOverride }
+    : { kind: 'self-hosted' };
+  const mineQuery = (value) => (
+    value === true ? '1' : value === false ? '0' : undefined
+  );
   return {
-    list_goals: (args) => handleListGoals(ws, mcpQueryUrl({ system: args.system })),
-    get_goal: (args) => handleGetGoal(ws, args.id),
+    list_goals: (args) => handleListGoals(ws, mcpQueryUrl({ system: args.system }), toolCtx),
+    get_goal: (args) => handleGetGoal(ws, args.id, null, toolCtx),
     create_goal: (args) => handleCreateGoal(ws, mcpApiBody(args, actorOverride)),
     patch_goal: (args) => {
       const { id, ...rest } = args;
@@ -8394,50 +9626,64 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
       q: args.q,
       goal_id: args.goal_id,
       parent_id: args.parent_id,
-    })),
-    get_task: (args) => handleGetTask(ws, args.id),
-    create_task: (args) => handleCreateTask(ws, mcpApiBody(args, actorOverride)),
+      owner_user_id: args.owner_user_id,
+      mine: mineQuery(args.mine),
+    }), toolCtx),
+    get_task: (args) => handleGetTask(ws, args.id, toolCtx),
+    create_task: (args) => handleCreateTask(ws, mcpApiBody(args, actorOverride), toolCtx),
     patch_task: (args) => {
       const { id, ...rest } = args;
-      return handlePatchTask(ws, id, mcpApiBody(rest, actorOverride));
+      return handlePatchTask(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     transition_task: (args) => {
       const { id, ...rest } = args;
-      return handleTransition(ws, id, mcpApiBody(rest, actorOverride));
+      return handleTransition(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     list_queue: (args) => handleQueue(ws, mcpQueryUrl({
       project: args.project,
       filter: args.filter,
-    })),
+      assignee_user_id: args.assignee_user_id,
+      mine: mineQuery(args.mine),
+    }), toolCtx),
     create_action_item: async (args) => {
       const { task_id: taskId, goal_id: goalId, ...rest } = args;
       if (taskId && goalId) {
         throw new HttpError(400, 'Provide task_id or goal_id, not both');
       }
       if (taskId) {
-        const result = await handleCreateActionItem(ws, taskId, mcpApiBody(rest, actorOverride));
+        const result = await handleCreateActionItem(
+          ws,
+          taskId,
+          mcpApiBody(rest, actorOverride),
+          { ctx: toolCtx }
+        );
         return result.payload;
       }
       if (goalId) {
         const result = await handleCreateMiscActionItem(
           ws,
-          mcpApiBody({ ...rest, goal_id: goalId }, actorOverride)
+          mcpApiBody({ ...rest, goal_id: goalId }, actorOverride),
+          toolCtx
         );
         return result.payload;
       }
       throw new HttpError(400, 'task_id or goal_id is required');
     },
+    assign_action_item: (args) => {
+      const { id, ...rest } = args;
+      return handleAssignActionItem(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
+    },
     answer_action_item: (args) => {
       const { id, ...rest } = args;
-      return handleAnswerActionItem(ws, id, mcpApiBody(rest, actorOverride));
+      return handleAnswerActionItem(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     defer_action_item: (args) => {
       const { id, ...rest } = args;
-      return handleDeferActionItem(ws, id, mcpApiBody(rest, actorOverride));
+      return handleDeferActionItem(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     drop_action_item: (args) => {
       const { id, ...rest } = args;
-      return handleDropActionItem(ws, id, mcpApiBody(rest, actorOverride));
+      return handleDropActionItem(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     post_heartbeat: (args) => handlePostHeartbeat(ws, mcpApiBody(args, actorOverride)),
     list_events: (args) => handleEvents(ws, mcpQueryUrl({
@@ -8475,7 +9721,67 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
   });
 }
 
-async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null, key = null }) {
+// ---------------------------------------------------------------------------
+// External workspace metric
+// ---------------------------------------------------------------------------
+
+function assertMainWorkspace(workspace) {
+  const slug = String(workspace?.slug || '').toLowerCase();
+  if (slug === 'main' || workspace?.id === 'main' || workspace?.id === 'ws_default') return;
+  throw new HttpError(
+    403,
+    'External workspace metric is only available in the main workspace',
+    undefined,
+    'forbidden',
+  );
+}
+
+async function handleGetExternalWorkspacesMetric(ws, workspace) {
+  assertMainWorkspace(workspace);
+  return store.getExternalWorkspacesMetric({ now: nowIso() });
+}
+
+async function authorizeMetricsRefresh(req) {
+  const token = parseBearerToken(req);
+  if (!token) throw unauthorizedError();
+  const staticToken = process.env.TENON_METRICS_SERVICE_TOKEN || '';
+  if (staticToken && safeEqual(String(token), staticToken)) return;
+  const audience = process.env.TENON_METRICS_AUDIENCE || process.env.TENON_PUBLIC_URL || '';
+  if (!audience) {
+    if (staticToken) throw new HttpError(401, 'Unauthorized service token', undefined, 'service_auth_failed');
+    throw new HttpError(503, 'Metrics refresh service auth is not configured', undefined, 'service_auth_unconfigured');
+  }
+  let mod;
+  try {
+    mod = await import('google-auth-library');
+  } catch {
+    throw new HttpError(503, 'Metrics refresh service auth is not configured', undefined, 'service_auth_unconfigured');
+  }
+  const client = new mod.OAuth2Client();
+  let ticket;
+  try {
+    ticket = await client.verifyIdToken({ idToken: token, audience });
+  } catch {
+    throw new HttpError(401, 'Unauthorized service token', undefined, 'service_auth_failed');
+  }
+  const payload = ticket.getPayload();
+  const expectedEmail = process.env.TENON_METRICS_SERVICE_ACCOUNT
+    || 'tenon-scheduler@gen-lang-client-0666974601.iam.gserviceaccount.com';
+  if (payload?.email !== expectedEmail || payload?.email_verified !== true) {
+    throw new HttpError(401, 'Unauthorized service token', undefined, 'service_auth_failed');
+  }
+}
+
+async function handleMetricsRefresh(req, res, method) {
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  await authorizeMetricsRefresh(req);
+  const metric = await store.refreshExternalWorkspacesMetric({ now: nowIso() });
+  sendJson(res, 200, metric);
+}
+
+async function dispatchApi(req, res, url, seg, method, {
+  ws, workspace, actorOverride = null, key = null, ctx = { kind: 'self-hosted' },
+}) {
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
     || (seg[1] === 'action-items' && seg.length === 5
@@ -8581,7 +9887,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
   if (seg[1] === 'goals') {
     if (seg.length === 2) {
       if (method === 'GET') {
-        sendJson(res, 200, await handleListGoals(ws, url));
+        sendJson(res, 200, await handleListGoals(ws, url, ctx));
         return;
       }
       if (method === 'POST') {
@@ -8594,7 +9900,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     if (seg.length === 3) {
       const id = seg[2];
       if (method === 'GET') {
-        sendJson(res, 200, await handleGetGoal(ws, id));
+        sendJson(res, 200, await handleGetGoal(ws, id, url, ctx));
         return;
       }
       if (method === 'PATCH') {
@@ -8617,17 +9923,29 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       sendJson(res, 201, await handleCheckGoal(ws, seg[2], body));
       return;
     }
+    if (seg.length === 4 && seg[3] === 'check-error') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 201, await handleCheckGoalError(ws, seg[2], body));
+      return;
+    }
+  }
+
+  if (seg.length === 3 && seg[1] === 'metrics' && seg[2] === 'external-workspaces') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleGetExternalWorkspacesMetric(ws, workspace));
+    return;
   }
 
   if (seg[1] === 'tasks') {
     if (seg.length === 2) {
       if (method === 'GET') {
-        sendJson(res, 200, await handleListTasks(ws, url));
+        sendJson(res, 200, await handleListTasks(ws, url, ctx));
         return;
       }
       if (method === 'POST') {
         const body = await readApiBody(req, actorOverride);
-        sendJson(res, 201, await handleCreateTask(ws, body));
+        sendJson(res, 201, await handleCreateTask(ws, body, ctx));
         return;
       }
       throw new HttpError(405, 'Method not allowed');
@@ -8635,12 +9953,12 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     if (seg.length === 3) {
       const id = seg[2];
       if (method === 'GET') {
-        sendJson(res, 200, await handleGetTask(ws, id));
+        sendJson(res, 200, await handleGetTask(ws, id, ctx));
         return;
       }
       if (method === 'PATCH') {
         const body = await readApiBody(req, actorOverride);
-        sendJson(res, 200, await handlePatchTask(ws, id, body));
+        sendJson(res, 200, await handlePatchTask(ws, id, body, ctx));
         return;
       }
       throw new HttpError(405, 'Method not allowed');
@@ -8648,7 +9966,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     if (seg.length === 4 && seg[3] === 'transition') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
       const body = await readApiBody(req, actorOverride);
-      sendJson(res, 200, await handleTransition(ws, seg[2], body));
+      sendJson(res, 200, await handleTransition(ws, seg[2], body, ctx));
       return;
     }
     if (seg.length === 4 && seg[3] === 'action-items') {
@@ -8658,7 +9976,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       }
       if (method === 'POST') {
         const body = await readApiBody(req, actorOverride);
-        const result = await handleCreateActionItem(ws, seg[2], body);
+        const result = await handleCreateActionItem(ws, seg[2], body, { ctx });
         sendJson(res, result.status, result.payload);
         return;
       }
@@ -8721,14 +10039,20 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
 
   if (seg.length === 2 && seg[1] === 'queue') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
-    sendJson(res, 200, await handleQueue(ws, url));
+    sendJson(res, 200, await handleQueue(ws, url, ctx));
+    return;
+  }
+
+  if (seg.length === 2 && seg[1] === 'members') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleListMembers(workspace));
     return;
   }
 
   if (seg[1] === 'action-items' && seg.length === 2) {
     if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
     const body = await readApiBody(req, actorOverride);
-    const result = await handleCreateMiscActionItem(ws, body);
+    const result = await handleCreateMiscActionItem(ws, body, ctx);
     sendJson(res, result.status, result.payload);
     return;
   }
@@ -8759,15 +10083,19 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     const action = seg[3];
     const body = await readApiBody(req, actorOverride);
     if (action === 'answer') {
-      sendJson(res, 200, await handleAnswerActionItem(ws, id, body));
+      sendJson(res, 200, await handleAnswerActionItem(ws, id, body, ctx));
       return;
     }
     if (action === 'defer') {
-      sendJson(res, 200, await handleDeferActionItem(ws, id, body));
+      sendJson(res, 200, await handleDeferActionItem(ws, id, body, ctx));
       return;
     }
     if (action === 'drop') {
-      sendJson(res, 200, await handleDropActionItem(ws, id, body));
+      sendJson(res, 200, await handleDropActionItem(ws, id, body, ctx));
+      return;
+    }
+    if (action === 'assign') {
+      sendJson(res, 200, await handleAssignActionItem(ws, id, body, ctx));
       return;
     }
     throw new HttpError(404, 'Unknown action item action');
@@ -9016,6 +10344,18 @@ const server = http.createServer(async (req, res) => {
 
     // Spaces -> tenon service endpoints. Service-token only (sp2); they work on
     // every surface (tenon-ui, tenon-api, local) and never accept a session cookie.
+    if (seg.length === 5 && seg[0] === 'api' && seg[1] === 'service'
+        && seg[2] === 'metrics' && seg[3] === 'external-workspaces' && seg[4] === 'refresh') {
+      await handleMetricsRefresh(req, res, method);
+      return;
+    }
+    // Scheduler runbook alias: POST /api/metrics/external-workspaces/refresh (same OIDC-only auth).
+    if (seg.length === 4 && seg[0] === 'api' && seg[1] === 'metrics'
+        && seg[2] === 'external-workspaces' && seg[3] === 'refresh') {
+      await handleMetricsRefresh(req, res, method);
+      return;
+    }
+
     if (seg.length === 5 && seg[0] === 'api' && seg[1] === 'service' && seg[2] === 'workspaces') {
       if (seg[4] === 'export') { await handleTenonServiceExport(req, res, method); return; }
       if (seg[4] === 'purge') { await handleTenonServicePurge(req, res, method); return; }
@@ -9025,6 +10365,13 @@ const server = http.createServer(async (req, res) => {
     if (seg.length === 7 && seg[0] === 'api' && seg[1] === 'service' && seg[2] === 'workspaces'
         && seg[4] === 'keys' && seg[6] === 'revoke') {
       await handleTenonServiceKeys(req, res, method, seg[3], seg[5], 'revoke');
+      return;
+    }
+
+    // Public changelog: no session, no workspace; GET public, POST bearer key.
+    // Available on every surface so tenon-api and local runs behave identically.
+    if (seg.length === 2 && seg[0] === 'api' && seg[1] === 'changelog') {
+      await handleChangelogApi(req, res, url, method);
       return;
     }
 
@@ -9272,7 +10619,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'api') {
-      await dispatchApi(req, res, url, seg, method, { ws, workspace });
+      await dispatchApi(req, res, url, seg, method, {
+        ws,
+        workspace,
+        ctx: { kind: 'self-hosted' },
+      });
       return;
     }
 

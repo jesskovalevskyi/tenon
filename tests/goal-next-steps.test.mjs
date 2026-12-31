@@ -398,7 +398,7 @@ test('goal page: In progress ordering, inline action, collapsed Closed and All t
 
   // Row details and inline action controls on the blocked task row.
   assert.match(inProgressHtml, new RegExp(`id="progress-task-${blocked.id}"`));
-  assert.match(inProgressHtml, /owner: agent-b · waiting on owner: Inline headline.*\(by Dec 22\)/);
+  assert.match(inProgressHtml, /Agent: agent-b(?:<\/span>)? · waiting on owner: Inline headline.*\(by Dec 22\)/);
   assert.match(inProgressHtml, new RegExp(`starts in .* UTC\\) · due ${scheduledDueDay}`));
   assert.match(inProgressHtml, /waiting on: CI green · check Dec 24/);
   assert.match(inProgressHtml, /not started/);
@@ -422,7 +422,7 @@ test('goal page: In progress ordering, inline action, collapsed Closed and All t
   assert.doesNotMatch(html, /<details class="all-tasks" open/);
   const allTasksHtml = html.slice(allTasksStart);
   assert.match(allTasksHtml, /<table class="task-table">/);
-  assert.match(allTasksHtml, /<th>Task<\/th><th>State<\/th><th>Priority<\/th><th>Owner<\/th><th>Needs by<\/th><th>Next check<\/th><th>Updated<\/th>/);
+  assert.match(allTasksHtml, /<th>Task<\/th><th>State<\/th><th>Priority<\/th><th>Agent<\/th><th>Needs by<\/th><th>Next check<\/th><th>Updated<\/th>/);
   for (const t of [blocked, scheduled, waiting, done]) {
     assert.match(allTasksHtml, new RegExp(t.title));
   }

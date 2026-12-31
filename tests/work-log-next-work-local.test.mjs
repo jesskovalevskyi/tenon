@@ -190,7 +190,7 @@ test('local next work: ordering, fields, filter, Do it now form and bump', async
   assert.match(queuedRow, /Queued for the agent's next check-in/);
   assert.match(queuedRow, /next check: due now/);
   assert.match(queuedRow, /goal: <a href="\/goals\/goal_alpha">Alpha launch<\/a>/);
-  assert.match(queuedRow, /owner: agent-a/);
+  assert.match(queuedRow, /Agent: agent-a/);
   assert.match(queuedRow, /needs by: Jan 10 10:00 UTC/);
   assert.match(queuedRow, /href="\/goals\/goal_alpha#progress-task-tsk_next_later"/);
   assert.doesNotMatch(queuedRow, /action="\/ui\/tasks\/tsk_next_later\/bump"/);

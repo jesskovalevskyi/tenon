@@ -39,6 +39,7 @@ function runUiScript(js) {
       if (sel === 'details.product-menu, details.overflow-menu') return [productMenu, overflowMenu];
       return [];
     },
+    querySelector() { return null; },
     getElementById() { return null; },
     addEventListener(type, fn) {
       (documentListeners[type] ||= []).push(fn);

@@ -1,6 +1,7 @@
-// Tenon M0.6: /w/:slug/settings redirects to Spaces and POST is frozen; signup
-// with zero memberships sends the user to Spaces /new through the SSO handoff
-// (no personal workspace created in tenon); invite claim still works.
+// Tenon M0.6: /w/:slug/settings stays on Tasks (Experiments switch) while the
+// workspace rename POST and members/keys/invites routes redirect to Spaces;
+// signup with zero memberships sends the user to Spaces /new through the SSO
+// handoff (no personal workspace created in tenon); invite claim still works.
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
@@ -85,6 +86,12 @@ function cookiePairFrom(res) {
   return raw ? raw.split(';')[0] : null;
 }
 
+function csrfFrom(html) {
+  const m = /name="_csrf" value="([^"]+)"/.exec(html);
+  assert.ok(m, 'expected hidden _csrf field');
+  return m[1];
+}
+
 async function login(email, claimsObj) {
   const start = await req('GET', `/auth/google/start?redirect_to=${encodeURIComponent('/')}`);
   assert.equal(start.status, 302, start.text);
@@ -99,16 +106,34 @@ async function login(email, claimsObj) {
 
 const ownerUser = await store.upsertUser({ googleSub: 'sub_owner', email: 'owner@example.com', name: 'Owner' });
 await store.createWorkspace({ id: 'ws_acme', name: 'Acme', slug: 'acme', ownerUserId: ownerUser.id });
+const acmeWs = store.forWorkspace('ws_acme');
+await acmeWs.createTask({
+  id: 'tsk_acme_agent',
+  fields: {
+    title: 'Seed agent task', outcome: null, acceptance: null, state: 'scheduled', project: null,
+    goal_id: null, owner_agent: 'jess', next_check_at: '2026-12-31T06:00:00.000Z', condition: null,
+    timeout_at: null, needs_by: null, links: '[]', last_checked_at: null, created_by: 'seed',
+  },
+  actor: 'seed',
+  now: '2026-12-31T05:00:00.000Z',
+});
 
 const ownerLogin = await login('owner@example.com', { sub: 'sub_owner', name: 'Owner' });
 assert.equal(ownerLogin.status, 303, ownerLogin.text);
 const ownerCookie = cookiePairFrom(ownerLogin);
 assert.ok(ownerCookie);
 
-test('settings redirects to Spaces and POST is frozen (no dual write)', async () => {
+test('settings stays on Tasks with Experiments; rename POST is frozen and enable/disable works', async () => {
   const get = await req('GET', '/w/acme/settings', { cookie: ownerCookie });
-  assert.equal(get.status, 303, get.text);
-  assert.equal(get.location, `${SPACES_URL}/w/acme/settings`);
+  assert.equal(get.status, 200, get.text);
+  assert.match(get.text, /<h1>Workspace settings<\/h1>/);
+  assert.match(get.text, /<h2 id="experiments">Experiments<\/h2>/);
+  assert.match(get.text, /Workspace name and slug are managed in Spaces\./);
+  assert.match(get.text, /href="\/auth\/spaces\?redirect_to=%2Fw%2Facme%2Fsettings">Workspace settings in Spaces<\/a>/);
+  assert.doesNotMatch(get.text, /name="slug"/);
+  assert.doesNotMatch(get.text, /name="name"/);
+  assert.match(get.text, /action="\/w\/acme\/settings\/pull-forward\/enable"/);
+  assert.match(get.text, /role="switch" aria-checked="false"/);
 
   const post = await req('POST', '/w/acme/settings', {
     cookie: ownerCookie,
@@ -118,6 +143,34 @@ test('settings redirects to Spaces and POST is frozen (no dual write)', async ()
   assert.equal(post.headers.get('location'), `${SPACES_URL}/w/acme/settings`);
   const ws = await store.resolveWorkspace('acme');
   assert.equal(ws.name, 'Acme', 'tenon did not write the rename');
+
+  const csrf = csrfFrom(get.text);
+  const noConfirm = await req('POST', '/w/acme/settings/pull-forward/enable', {
+    cookie: ownerCookie,
+    form: { _csrf: csrf },
+  });
+  assert.equal(noConfirm.status, 200, noConfirm.text);
+  assert.match(noConfirm.text, /<dialog open class="pf-dialog"/);
+
+  const enabled = await req('POST', '/w/acme/settings/pull-forward/enable', {
+    cookie: ownerCookie,
+    form: { _csrf: csrf, confirm: '1' },
+  });
+  assert.equal(enabled.status, 303, enabled.text);
+  assert.equal(enabled.location, '/w/acme/settings?flash=pull_forward_enabled');
+  const onPage = await req('GET', enabled.location, { cookie: ownerCookie });
+  assert.equal(onPage.status, 200, onPage.text);
+  assert.match(onPage.text, /role="switch" aria-checked="true"/);
+  assert.match(onPage.text, /Open locked goal/);
+
+  const disabled = await req('POST', '/w/acme/settings/pull-forward/disable', {
+    cookie: ownerCookie,
+    form: { _csrf: csrf, confirm: '1' },
+  });
+  assert.equal(disabled.status, 303, disabled.text);
+  assert.equal(disabled.location, '/w/acme/settings?flash=pull_forward_disabled');
+  const offPage = await req('GET', disabled.location, { cookie: ownerCookie });
+  assert.match(offPage.text, /role="switch" aria-checked="false"/);
 
   // SEC-05: the keys page and key create/revoke routes are frozen too.
   const keys = await req('GET', '/w/acme/settings/keys', { cookie: ownerCookie });

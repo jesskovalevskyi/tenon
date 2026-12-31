@@ -259,7 +259,7 @@ export function registerWorkLogSuite({
     assert.match(queuedRow, /Queued for the agent's next check-in/);
     assert.match(queuedRow, /next check: due now/);
     assert.match(queuedRow, new RegExp(`goal: <a href="${base}/goals/goal_alpha">Alpha launch</a>`));
-    assert.match(queuedRow, /owner: agent-a/);
+    assert.match(queuedRow, /Agent: agent-a/);
     assert.match(queuedRow, /needs by: Jan 10 10:00 UTC/);
     assert.match(queuedRow, new RegExp(`href="${base}/goals/goal_alpha#progress-task-tsk_next_later"`));
     assert.doesNotMatch(queuedRow, new RegExp(`action="${base}/ui/tasks/tsk_next_later/bump"`));
@@ -294,7 +294,7 @@ export function registerWorkLogSuite({
     assert.deepEqual(hrefs.slice(0, 4), [
       `${base}/`, `${base}/decisions`, `${base}/work-log`, `${base}/next-work`,
     ]);
-    assert.match(nav, new RegExp(`<a href="${base}/decisions" aria-current="page">Decisions</a>`));
+    assert.match(nav, new RegExp(`<a href="${base}/decisions" aria-current="page">Decisions(?:<span class="nav-badge">\\d+</span>)?</a>`));
     assert.doesNotMatch(nav, new RegExp(`<a href="${base}/" aria-current="page">Goals</a>`));
 
     assert.match(page.text, /id="item-act_decisions_overdue"/);

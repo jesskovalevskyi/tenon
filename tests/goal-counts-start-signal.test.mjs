@@ -475,12 +475,12 @@ test('per-task lines and derived next_steps use starts/blocked/condition, never 
   });
 
   const page = await (await fetch(`${base}/goals/${goal.id}`)).text();
-  assert.match(page, /owner: agent-a · waiting on owner: Approve P0 scope \(by /);
-  assert.match(page, /owner: agent-a · starts in 2d \(/);
-  assert.match(page, /owner: agent-a · (?:<span class="overdue">)?start overdue 2h/);
-  assert.match(page, /owner: agent-a · (?:<span class="overdue">)?start not scheduled/);
-  assert.match(page, /owner: agent-a · waiting on: CI green · check /);
-  assert.match(page, /<span class="owner-unassigned">owner: unassigned<\/span>/);
+  assert.match(page, /Agent: agent-a(?:<\/span>)? · waiting on owner: Approve P0 scope \(by /);
+  assert.match(page, /Agent: agent-a(?:<\/span>)? · starts in 2d \(/);
+  assert.match(page, /Agent: agent-a(?:<\/span>)? · (?:<span class="overdue">)?start overdue 2h/);
+  assert.match(page, /Agent: agent-a(?:<\/span>)? · (?:<span class="overdue">)?start not scheduled/);
+  assert.match(page, /Agent: agent-a(?:<\/span>)? · waiting on: CI green · check /);
+  assert.match(page, /<span class="chip agent-chip agent-unassigned">Agent: unassigned<\/span>/);
   assert.match(page, / · due /);
   assert.ok(futureTask.id && overdueTask.id && waitingTask.id && driftTask.id);
 
