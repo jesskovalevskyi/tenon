@@ -717,6 +717,24 @@ const PAGE_CSS = `
   .banner.ok { background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; }
   .banner.flash { font-weight: 600; }
   .card { background: #fff; border-radius: 12px; padding: 12px 14px; margin-bottom: 10px; box-shadow: 0 1px 2px rgba(0,0,0,.06); border: 1px solid #e5e7eb; min-width: 0; overflow-wrap: anywhere; }
+  .external-workspaces-card { border-left: 4px solid #0F172A; margin: 4px 0 14px; }
+  .ext-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px; }
+  .ext-label { font-size: .82rem; font-weight: 700; letter-spacing: .02em; text-transform: uppercase; color: #475569; }
+  .ext-number { font-size: 1.35rem; font-weight: 700; color: #0F172A; }
+  .ext-progress { display: block; width: 100%; height: 10px; margin: 8px 0 6px; border: 0; border-radius: 999px; background: #e5e7eb; overflow: hidden; appearance: none; -webkit-appearance: none; }
+  .ext-progress::-webkit-progress-bar { background: #e5e7eb; border-radius: 999px; }
+  .ext-progress::-webkit-progress-value { background: #F5A524; border-radius: 999px; }
+  .ext-progress::-moz-progress-bar { background: #F5A524; border-radius: 999px; }
+  .ext-sub { color: #6b7280; font-size: .82rem; }
+  .ext-sub.ext-error { color: #991b1b; font-weight: 600; }
+  .ext-stale-amber { background: #fef3c7; color: #92400e; }
+  .ext-stale-red { background: #fee2e2; color: #991b1b; }
+  .ext-how { margin: 8px 0 0; }
+  .ext-how > summary { font-size: .82rem; font-weight: 600; color: #1d4ed8; margin: 0; padding: 4px 0; }
+  .ext-how > summary:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
+  .ext-how p { margin: 4px 0 0; color: #374151; font-size: .82rem; }
+  .external-goal-line { color: #374151; font-size: .88rem; margin: 2px 0 6px; }
+  .external-goal-line strong { color: #0F172A; }
   .queue-item { border-left: 4px solid #d97706; }
   .goal-card { border-left: 4px solid #2563eb; }
   .goal-card { position: relative; cursor: pointer; }
@@ -2314,6 +2332,132 @@ function heartbeatBanner(hb) {
     : `<div class="banner ok">Chief of Staff checked ${esc(fmtAge(hb.age_seconds))} (${esc(fmtTime(hb.last_heartbeat.ran_at))}).</div>`;
 }
 
+const EXTERNAL_WORKSPACES_LIMIT = 100;
+const EXTERNAL_WORKSPACES_GOAL_ID = 'goal_1255969faada';
+const EXTERNAL_WORKSPACES_HOW = `One unique external person who owns at least one live workspace. Internal owners (Slava and Ivanna) are excluded. Counts live workspaces only, refreshed from Firestore every 15 minutes.`;
+
+function isMainWorkspaceMember(ctx) {
+  return Boolean(ctx && ctx.hosted && ctx.user && ctx.workspace && ctx.workspace.slug === 'main');
+}
+
+// The metric is served by the backend contract (GET /api/metrics/external-workspaces
+// reads metrics/external_workspaces). Until that helper lands, the UI reads the
+// store accessor when present and renders an explicit loading/empty/error state.
+async function externalWorkspacesMetricState() {
+  try {
+    if (typeof store.getExternalWorkspacesMetric === 'function') {
+      const metric = await store.getExternalWorkspacesMetric();
+      if (metric === undefined) return { state: 'loading' };
+      if (metric === null) return { state: 'empty' };
+      return { state: 'ok', metric };
+    }
+    if (typeof store.getMetric === 'function') {
+      const metric = await store.getMetric('external_workspaces');
+      if (metric === undefined) return { state: 'loading' };
+      if (metric === null) return { state: 'empty' };
+      return { state: 'ok', metric };
+    }
+  } catch {
+    return { state: 'error' };
+  }
+  return { state: 'loading' };
+}
+
+function externalMetricStale(metric) {
+  const computedMs = metric && metric.computed_at ? Date.parse(metric.computed_at) : NaN;
+  if (!Number.isFinite(computedMs)) return 'unknown';
+  const ageMs = Date.now() - computedMs;
+  if (ageMs > 24 * 60 * 60 * 1000) return 'red';
+  if (ageMs > 2 * 60 * 60 * 1000) return 'amber';
+  return 'fresh';
+}
+
+function externalMetricStaleBadge(metric) {
+  const stale = externalMetricStale(metric);
+  if (stale === 'amber') return ' <span class="badge ext-stale ext-stale-amber">stale</span>';
+  if (stale === 'red') return ' <span class="badge ext-stale ext-stale-red">stale</span>';
+  return '';
+}
+
+function externalWorkspacesCardHtml(state) {
+  const how = `<details class="ext-how"><summary>How this is counted</summary><p>${esc(EXTERNAL_WORKSPACES_HOW)}</p></details>`;
+  const open = `<section class="card external-workspaces-card" id="external-workspaces-card" aria-labelledby="ext-ws-title" data-external-metric-state="${esc(state.state)}">`;
+  if (state.state === 'ok') {
+    const metric = state.metric || {};
+    const count = Number(metric.count);
+    const live = Number(metric.live_workspaces);
+    if (!Number.isFinite(count) || !Number.isFinite(live)) {
+      return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number">— / ${EXTERNAL_WORKSPACES_LIMIT}</div>
+  </div>
+  <div class="ext-sub ext-error" role="alert">Couldn't load the count. Reload to try again.</div>
+  ${how}
+</section>`;
+    }
+    const pct = Math.max(0, Math.min(100, (count / EXTERNAL_WORKSPACES_LIMIT) * 100));
+    const updated = metric.computed_at ? fmtTime(metric.computed_at) : 'unknown';
+    return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number">${count} / ${EXTERNAL_WORKSPACES_LIMIT}</div>
+  </div>
+  <progress class="ext-progress" value="${pct}" max="100" aria-label="External workspaces toward ${EXTERNAL_WORKSPACES_LIMIT}"></progress>
+  <div class="ext-sub">${count} unique external owners · ${live} live workspaces · updated ${esc(updated)}${externalMetricStaleBadge(metric)}</div>
+  ${how}
+</section>`;
+  }
+  if (state.state === 'empty') {
+    return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number">Not counted yet</div>
+  </div>
+  <div class="ext-sub">No metric has been computed. The count refreshes every 15 minutes.</div>
+  ${how}
+</section>`;
+  }
+  if (state.state === 'error') {
+    return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number">— / ${EXTERNAL_WORKSPACES_LIMIT}</div>
+  </div>
+  <div class="ext-sub ext-error" role="alert">Couldn't load the count. Reload to try again.</div>
+  ${how}
+</section>`;
+  }
+  return `${open}
+  <div class="ext-head">
+    <div class="ext-label" id="ext-ws-title">External workspaces</div>
+    <div class="ext-number" aria-busy="true">Loading…</div>
+  </div>
+  <progress class="ext-progress" value="0" max="100" aria-label="External workspaces toward ${EXTERNAL_WORKSPACES_LIMIT}"></progress>
+  <div class="ext-sub">Loading the external workspace count.</div>
+  ${how}
+</section>`;
+}
+
+function externalWorkspacesGoalLineHtml(state) {
+  if (state.state === 'ok') {
+    const metric = state.metric || {};
+    const count = Number(metric.count);
+    if (!Number.isFinite(count)) {
+      return `<div class="external-goal-line" data-external-metric-state="error">External workspaces: <strong>— / ${EXTERNAL_WORKSPACES_LIMIT}</strong></div>`;
+    }
+    const updated = metric.computed_at ? fmtTime(metric.computed_at) : 'unknown';
+    return `<div class="external-goal-line" data-external-metric-state="ok">External workspaces: <strong>${count} / ${EXTERNAL_WORKSPACES_LIMIT}</strong> · updated ${esc(updated)}${externalMetricStaleBadge(metric)}</div>`;
+  }
+  if (state.state === 'empty') {
+    return `<div class="external-goal-line" data-external-metric-state="empty">External workspaces: <strong>Not counted yet</strong></div>`;
+  }
+  if (state.state === 'error') {
+    return `<div class="external-goal-line" data-external-metric-state="error">External workspaces: <strong>— / ${EXTERNAL_WORKSPACES_LIMIT}</strong></div>`;
+  }
+  return `<div class="external-goal-line" data-external-metric-state="loading">External workspaces: <strong aria-busy="true">Loading…</strong></div>`;
+}
+
 async function renderPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
   const hb = await ws.heartbeatStatus();
@@ -2350,6 +2494,9 @@ async function renderPage(ws, url, ctx = {}) {
   const banner = heartbeatBanner(hb);
   const briefLine = pfState && pfState.brief_line
     ? `<div class="pf-brief" role="status">${esc(pfState.brief_line)}</div>`
+    : '';
+  const externalCardHtml = isMainWorkspaceMember(ctx)
+    ? externalWorkspacesCardHtml(await externalWorkspacesMetricState())
     : '';
 
   const renderGoalCard = (g) => {
@@ -2444,6 +2591,7 @@ ${ANALYTICS_BODY_HTML}
   ${flash}
   ${briefLine}
 
+  ${externalCardHtml}
   ${goalsBlockHtml}
 
   <div class="card decisions-cta">
@@ -3033,6 +3181,9 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const flash = await flashHtml(ws, url);
   const errorBanner = opts.error ? `<div class="banner err">${esc(opts.error)}</div>` : '';
   const returnPath = `${base}/goals/${goal.id}`;
+  const externalGoalLineHtml = isMainWorkspaceMember(ctx) && goal.id === EXTERNAL_WORKSPACES_GOAL_ID
+    ? externalWorkspacesGoalLineHtml(await externalWorkspacesMetricState())
+    : '';
   const taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
   const rollups = subtasksRollupsForTasks(taskRows);
   const allTasks = taskRows
@@ -3335,6 +3486,7 @@ ${ANALYTICS_BODY_HTML}
   ${hostedNavHtml(ctx, 'goals')}
   <a class="back" href="${base}/">← All goals</a>
   <h1>${esc(goal.title)}</h1>
+  ${externalGoalLineHtml}
   <div class="sub">Goal ${esc(goal.id)} · <span class="badge state-${esc(goal.state)}">${esc(goal.state)}</span> · ${priorityBadge(goal.priority)}</div>
   ${goal.is_misc ? '<div class="misc-note">One-off asks not tied to a goal.</div>' : ''}
   ${flash}
