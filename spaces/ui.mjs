@@ -1886,7 +1886,7 @@ export function renderKeysPage({
 // --- Keys M0: unified workspace keys (/w/:slug/keys) -------------------------
 // One workspace key for tenon and Crew. Plaintext is shown once on create or
 // rotate; the list is metadata only (prefix, label, scopes, created, last used).
-// M0 offers the tasks + workforce scopes only; spaces:read/write stay hidden
+// M0 offers the tasks, workforce, flows and reports scopes; spaces:read/write stay hidden
 // until a keyed Spaces API exists (Keys M1).
 export const WORKSPACE_KEY_SCOPE_GROUPS = [
   {
@@ -1903,6 +1903,22 @@ export const WORKSPACE_KEY_SCOPE_GROUPS = [
     scopes: [
       { value: 'workforce:read', label: 'Read crew', hint: 'Org snapshot, change feed and sync status.' },
       { value: 'workforce:sync', label: 'Sync crew', hint: 'Sync and usage tools. Requires Read crew.' },
+    ],
+  },
+  {
+    service: 'flows',
+    legend: 'Flows (tenon.page)',
+    scopes: [
+      { value: 'flows:read', label: 'Read flows', hint: 'List flows, runs and execution history.' },
+      { value: 'flows:write', label: 'Write flows', hint: 'Create and edit flows, register schedules and report executions. Requires Read flows.' },
+    ],
+  },
+  {
+    service: 'reports',
+    legend: 'Reports (tenon.page)',
+    scopes: [
+      { value: 'reports:read', label: 'Read reports', hint: 'Read the work-log report pack and run history.' },
+      { value: 'reports:write', label: 'Write reports', hint: 'Save report schedules and send reports. Requires Read reports.' },
     ],
   },
 ];

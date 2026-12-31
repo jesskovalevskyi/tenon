@@ -116,9 +116,14 @@ function formPost(login, pathname, fields) {
 
 // --- pure markup ------------------------------------------------------------
 
-test('scope groups offer tasks + workforce only; reads checked, writes unchecked by default', () => {
+test('scope groups offer tasks, workforce, flows and reports; reads checked, writes unchecked by default', () => {
   const values = WORKSPACE_KEY_SCOPE_GROUPS.flatMap((g) => g.scopes.map((s) => s.value));
-  assert.deepEqual(values, ['tasks:read', 'tasks:write', 'workforce:read', 'workforce:sync']);
+  assert.deepEqual(values, [
+    'tasks:read', 'tasks:write',
+    'workforce:read', 'workforce:sync',
+    'flows:read', 'flows:write',
+    'reports:read', 'reports:write',
+  ]);
   assert.equal(values.some((v) => v.startsWith('spaces:')), false, 'spaces scopes not offered in M0');
   const html = renderWorkspaceKeysPage({
     ctx: { user: { email: 'o@example.com' }, csrf: 'c' },
@@ -127,10 +132,16 @@ test('scope groups offer tasks + workforce only; reads checked, writes unchecked
   });
   assert.match(html, /<fieldset class="scope-group">\s*<legend>Tasks \(tenon\.page\)<\/legend>/);
   assert.match(html, /<legend>Crew \(crew\.tenon\.page\)<\/legend>/);
+  assert.match(html, /<legend>Flows \(tenon\.page\)<\/legend>/);
+  assert.match(html, /<legend>Reports \(tenon\.page\)<\/legend>/);
   assert.match(html, /id="key-scope-tasks-read" name="scopes" value="tasks:read" checked>/);
   assert.match(html, /id="key-scope-workforce-read" name="scopes" value="workforce:read" checked>/);
   assert.match(html, /id="key-scope-tasks-write" name="scopes" value="tasks:write">/);
   assert.match(html, /id="key-scope-workforce-sync" name="scopes" value="workforce:sync">/);
+  assert.match(html, /id="key-scope-flows-read" name="scopes" value="flows:read">/);
+  assert.match(html, /id="key-scope-flows-write" name="scopes" value="flows:write">/);
+  assert.match(html, /id="key-scope-reports-read" name="scopes" value="reports:read">/);
+  assert.match(html, /id="key-scope-reports-write" name="scopes" value="reports:write">/);
   assert.doesNotMatch(html, /name="scopes" value="spaces:/);
   assert.match(html, /<a href="\/w\/alpha\/keys" aria-current="page">Keys<\/a>/, 'Keys tab active');
 });

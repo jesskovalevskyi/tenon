@@ -136,6 +136,16 @@ test('scope rules: defaults, dependency rules, unknown and empty', () => {
   assert.throws(() => normalizeWorkspaceKeyScopes(['spaces:write']), (err) => err.status === 400 && err.code === 'scope_requires');
   assert.deepEqual(normalizeWorkspaceKeyScopes(['spaces:read']), ['spaces:read']);
   assert.deepEqual(normalizeWorkspaceKeyScopes(['spaces:read', 'spaces:write']), ['spaces:read', 'spaces:write']);
+  // KEYS-M0-01: Flows and work-log report scope groups, with their dependency rules.
+  assert.deepEqual(normalizeWorkspaceKeyScopes(['flows:read']), ['flows:read']);
+  assert.deepEqual(normalizeWorkspaceKeyScopes(['flows:read', 'flows:write']), ['flows:read', 'flows:write']);
+  assert.deepEqual(normalizeWorkspaceKeyScopes(['reports:read']), ['reports:read']);
+  assert.deepEqual(
+    normalizeWorkspaceKeyScopes(['reports:write', 'reports:read', 'flows:write', 'flows:read']),
+    ['flows:read', 'flows:write', 'reports:read', 'reports:write'],
+  );
+  assert.throws(() => normalizeWorkspaceKeyScopes(['flows:write']), (err) => err.status === 400 && err.code === 'scope_requires' && err.details?.requires === 'flows:read');
+  assert.throws(() => normalizeWorkspaceKeyScopes(['reports:write']), (err) => err.status === 400 && err.code === 'scope_requires' && err.details?.requires === 'reports:read');
 });
 
 // --- mint / list / revoke / rotate -----------------------------------------
@@ -458,4 +468,21 @@ test('completePurge deletes the workspace workspace_keys rows and reports the co
   assert.equal(result.deleted.workspace_keys, 2);
   assert.equal((await store.listWorkspaceKeys('ws_purgekeys')).length, 0);
   assert.ok((await store.listWorkspaceKeys('ws_k')).some((r) => r.id === 'key_keep'));
+});
+
+test('KEYS-M0-01: a key can be minted with flows:read + reports:read and the API rejects writes without reads', async () => {
+  const ok = await req('POST', '/api/workspaces/ws_k/keys', {
+    cookie: ownerLogin.cookie,
+    headers: authHeaders(ownerLogin.csrf),
+    body: { label: 'Flows agent', scopes: ['flows:read', 'flows:write', 'reports:read'] },
+  });
+  assert.equal(ok.status, 201, ok.text);
+  assert.deepEqual(ok.json.workspace_key.scopes, ['flows:read', 'flows:write', 'reports:read']);
+  const denied = await req('POST', '/api/workspaces/ws_k/keys', {
+    cookie: ownerLogin.cookie,
+    headers: authHeaders(ownerLogin.csrf),
+    body: { label: 'Bad', scopes: ['reports:write'] },
+  });
+  assert.equal(denied.status, 400, denied.text);
+  assert.equal(denied.json.code, 'scope_requires');
 });
