@@ -59,6 +59,8 @@ const ENVS = {
     apiService: 'tenon-api',
     uiBase: 'https://tenon.page',
     apiBase: 'https://api.tenon.page',
+    flowsBase: 'https://flows.tenon.page',
+    tasksBase: 'https://tasks.tenon.page',
     syntheticBase: 'https://tasks.tenon.page',
     requireMerged: true,
     requireQa: true,
@@ -392,6 +394,22 @@ export async function fetchCheck(check) {
     ok = loc.includes(check.location);
     detail += ` location=${loc}`;
   }
+  if (ok && check.locationExact !== undefined) {
+    const loc = res.headers.get('location') || '';
+    ok = loc === check.locationExact;
+    detail += ` location=${loc}`;
+    if (!ok) detail += ` expected=${check.locationExact}`;
+  }
+  if (ok && check.noSetCookie) {
+    const cookies = typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : (res.headers.get('set-cookie') ? [res.headers.get('set-cookie')] : []);
+    ok = cookies.length === 0;
+    // Names only: never print cookie values.
+    detail += cookies.length
+      ? ` set-cookie present (${cookies.map((c) => c.split('=')[0].trim()).join(', ')})`
+      : ' no set-cookie';
+  }
   if (ok && check.json) {
     try {
       const parsed = JSON.parse(body);
@@ -410,20 +428,48 @@ function rollbackCommand(env, image) {
   return `${flag(env.uiService)}, then ${flag(env.apiService)}`;
 }
 
-function smokeChecks(env, routes) {
+export function smokeChecks(env, routes) {
+  const flowsChecks = env.flowsBase && env.tasksBase
+    ? [
+      {
+        name: 'flows sign-in handoff',
+        url: `${env.flowsBase}/login`,
+        status: 303,
+        locationExact: `${env.tasksBase}/login?redirect_to=${encodeURIComponent(`${env.flowsBase}/`)}`,
+      },
+      {
+        name: 'flows sign-in no cookie on flows host',
+        url: `${env.flowsBase}/login`,
+        status: 303,
+        noSetCookie: true,
+      },
+      {
+        name: 'flows / redirects to login',
+        url: `${env.flowsBase}/`,
+        status: 303,
+        locationExact: '/login?redirect_to=%2F',
+      },
+      {
+        name: 'tasks /login',
+        url: `${env.tasksBase}/login`,
+        status: 200,
+      },
+    ]
+    : [];
   return [
     { name: 'api /health', url: `${env.apiBase}/health`, status: 200, json: (b) => b?.ok === true },
     { name: 'anon /api/queue', url: `${env.apiBase}/api/queue`, status: 401 },
     { name: 'ui /', url: `${env.uiBase}/`, status: 200 },
     { name: 'ui /login', url: `${env.uiBase}/login`, status: 200, followRedirects: true },
     { name: 'ui /agents.md', url: `${env.uiBase}/agents.md`, status: 200 },
+    ...flowsChecks,
     ...routes.map((r) => ({
       name: `extra ${r.path}`, url: `${env.uiBase}${r.path}`, status: r.status,
     })),
   ];
 }
 
-async function runSmoke(env, routes, smoke, prefix = '') {
+export async function runSmoke(env, routes, smoke, prefix = '') {
   let ok = true;
   for (const check of smokeChecks(env, routes)) {
     let result;
@@ -821,6 +867,9 @@ async function main() {
     console.log(`[dry-run] would: gcloud run services update ${env.uiService} --image ${image} ...`);
     console.log(`[dry-run] would: gcloud run services update ${env.apiService} --image ${image} ...`);
     console.log(`[dry-run] would smoke: ${env.apiBase}/health, ${env.apiBase}/api/queue (401), ${env.uiBase}/, ${env.uiBase}/login, ${env.uiBase}/agents.md`);
+    if (env.flowsBase) {
+      console.log(`[dry-run] would smoke flows sign-in handoff: ${env.flowsBase}/login -> ${env.tasksBase}/login, ${env.flowsBase}/ -> /login?redirect_to=%2F, ${env.tasksBase}/login -> 200`);
+    }
     for (const r of routes) console.log(`[dry-run] would smoke route: ${r.path} -> ${r.status}`);
     if (syntheticCookie) {
       const syntheticScript = path.resolve(repoRoot, args.syntheticScript || 'scripts/synthetic-forms.mjs');
