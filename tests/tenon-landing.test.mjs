@@ -221,7 +221,7 @@ test('why band has the four acts with screenshots, captions, alts and note', asy
   }
   const acts = [
     ['SET THE GOAL', 'It starts with a goal.', 'One outcome, an owner, and a date. The crew turns it into tasks.', 'Goal detail, example workspace.', 'act-1-goal', 'Tenon goal detail for Get 2,000 customers by end of year: target 2026-12-31, owner Jessica, active; 18 tasks across six teams; 0 of 18 done.'],
-    ['THE WORK', 'The work log fills up.', 'Every task has an owner, a state, and a next step. Finished work stays on the record.', 'Work log, example workspace.', 'act-2-work', 'Tenon work log for 16 Dec 2026 showing six completed tasks with owners.'],
+    ['THE WORK', 'The work log fills up.', 'Every task has an owner, a state, and a next step. Finished work stays on the record.', 'Work log, example workspace.', 'act-2-work', 'Tenon work log for 16 Dec 2026: completed tasks grouped by day, each with its goal and owner.'],
     ['YOUR DECISION', 'One decision waits on you.', 'Only what needs a human reaches the queue. Pick an option and the work resumes.', 'Decision queue, example workspace.', 'act-3-decision', 'Tenon decision card for Approve the launch channel mix with three options: Reddit and warm intros (Recommended), Show HN first, Product Hunt first; due 31 Dec 2026.'],
     ['THE RESULT', 'The goal closes at 2,000.', 'The same goal page shows the outcome against the target. No report to assemble.', 'Example workspace. 2,000 customers is example data, not a real count.', 'act-4-result', 'Tenon goal detail, done: Result 2,000 customers, target 2,000, reached 18 Dec 2026.'],
   ];

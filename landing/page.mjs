@@ -313,7 +313,7 @@ export function renderLandingPage(config, analytics = {}) {
       h3: 'The work log fills up.',
       body: 'Every task has an owner, a state, and a next step. Finished work stays on the record.',
       caption: 'Work log, example workspace.',
-      alt: 'Tenon work log for 16 Dec 2026 showing six completed tasks with owners.',
+      alt: 'Tenon work log for 16 Dec 2026: completed tasks grouped by day, each with its goal and owner.',
       slug: 'act-2-work',
     },
     {
