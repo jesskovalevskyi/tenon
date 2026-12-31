@@ -129,6 +129,7 @@ Use `crontab -e` or the OpenClaw cron job pointed at the same script. The env fi
 The model, top to bottom:
 
 - **Goal** - a long-running outcome (`title`, `outcome`, `status_note`, `next_steps`, `context_ref`, `state`, `owner_agent`, `target_date`, `priority` `high|medium|low`, default `medium`).
+- **Standing goal** - a goal with `kind: "standing"`, no `target_date`, a testable `condition`, and `cadence_days` (1-90). It never reaches `done`. `GET /api/heartbeat` returns due standing goals in `due_goals` alongside `due_tasks`; evaluate each condition with your tools and call `POST /api/goals/:id/check` (`ok|at_risk|broken`, required `evidence`). If you cannot evaluate it, call `POST /api/goals/:id/check-error` with `error` (leaves `last_checked_at` unchanged; escalates after 3 consecutive errors). Never PATCH `last_*` fields.
 - **Task** - an outcome you own (`title`, `acceptance`, `state`, `goal_id`, `owner_agent`, `priority` `high|medium|low`, default `medium`, `next_check_at`, `needs_by`, `last_checked_at`, `condition`, `timeout_at`, `links`).
 - **Subtask** - a task with `parent_id`, max depth 2 (goal -> task -> subtask). It inherits `goal_id` and `project` from the parent, has its own state and its own action item, and counts as a task. Use one when a child has its own decision or deadline. Close every child before closing the parent; a parent cannot be `done` with open children, and dropping a parent cascades to its children.
 - **Action item** - the one thing blocking a task on the human (`kind` `decision|action|info`, `headline`, `question`, `context`, `options` up to 4, `recommendation`, `needs_by`, `if_missed`, `dedupe_key`).
@@ -149,7 +150,7 @@ A task is in exactly one state:
 Start of every run, in order: `GET /health`; `GET /api/goals`; `GET /api/tasks?state=scheduled`, `?state=waiting_on_condition`, `?state=blocked_on_owner`; `GET /api/queue`. Read active goals, your open tasks, then the queue. `GET /api/tasks/:id` returns the task plus `action_items`, `children`, and `history`.
 
 1. Read the queue first. If your question is already open, do not create it again.
-2. Pick due work: `scheduled` with `next_check_at <= now`; `waiting_on_condition` where the condition is true or `timeout_at` has passed. A task with no start is not due.
+2. Pick due work: `scheduled` with `next_check_at <= now`; `waiting_on_condition` where the condition is true or `timeout_at` has passed. A task with no start is not due. Standing goals due for a check are in `GET /api/heartbeat` (`due_goals`); `broken` creates/reuses one linked fix task plus one action item.
 3. Create work with `POST /api/tasks` when none fits: `title`, `goal_id`, `acceptance`, `owner_agent`, `state: scheduled`, `next_check_at`, optional `needs_by`, `priority` (`high|medium|low`, default `medium`) and `parent_id`. Search `GET /api/tasks?q=<words>` first.
 
 If no active goal fits, do not invent one and do not omit `goal_id`: look up the workspace Misc goal with `GET /api/goals` (`is_misc: true`) and attach the ask there. `POST /api/action-items` with `goal_id` = Misc id, `headline`, `question`, `kind`, options, `recommendation`, `needs_by`, `if_missed`, `dedupe_key`, and `source` creates the task and its action item in one call; `POST /api/tasks` with the Misc id creates non-question work. Misc is a normal goal in the UI, filters, and counts.
