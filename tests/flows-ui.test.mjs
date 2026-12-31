@@ -245,6 +245,94 @@ test('flows editor JS asset parses and carries the interaction copy', async () =
   assert.match(res.text, /Unsaved changes/);
   assert.match(res.text, /added\./);
   assert.match(res.text, /Connected /);
+  assert.match(res.text, /beforeunload/);
+  assert.match(res.text, /You have unsaved changes\. Leave without saving\?/);
+  assert.match(res.text, /document\.activeElement !== prompt/);
+  assert.match(res.text, /is duplicated\./);
+  assert.match(res.text, /timeout must be a positive number\./);
+});
+
+test('new flow rejects an unknown goal and an empty runner (FLOWS-03, FLOWS-04)', async () => {
+  const bogusGoal = await req('POST', '/flows/new', {
+    headers: { origin: base },
+    form: { name: 'Bogus goal flow', goal_id: 'goal_nope', runner_agent: 'jess' },
+  });
+  assert.equal(bogusGoal.status, 400, bogusGoal.text);
+  assert.match(bogusGoal.text, /Choose an active goal\./);
+
+  const noRunner = await req('POST', '/flows/new', {
+    headers: { origin: base },
+    form: { name: 'No runner flow', goal_id: 'goal_alpha' },
+  });
+  assert.equal(noRunner.status, 400, noRunner.text);
+  assert.match(noRunner.text, /Choose a runner agent\./);
+
+  const list = await req('GET', '/flows');
+  assert.doesNotMatch(list.text, /Bogus goal flow/);
+  assert.doesNotMatch(list.text, /No runner flow/);
+});
+
+test('save rejects duplicate step ids and non-positive timeout (FLOWS-05)', async () => {
+  const dup = await req('POST', `/flows/${flowId}/save`, {
+    headers: { origin: base },
+    json: {
+      flow: {
+        name: 'Weekly news analysis',
+        goal_id: 'goal_alpha',
+        runner_agent: 'jess',
+        definition_json: {
+          steps: [
+            { id: 'stp_dup', name: 'One', agent_handle: 'researcher', prompt: 'Find news', timeout_hours: 24 },
+            { id: 'stp_dup', name: 'Two', agent_handle: 'jess', prompt: 'Write brief', timeout_hours: 24 },
+          ],
+          edges: [],
+        },
+      },
+    },
+  });
+  assert.equal(dup.status, 422, dup.text);
+  assert.match(dup.text, /Step id \\"stp_dup\\" is duplicated\./);
+
+  const negative = await req('POST', `/flows/${flowId}/save`, {
+    headers: { origin: base },
+    json: {
+      flow: {
+        name: 'Weekly news analysis',
+        goal_id: 'goal_alpha',
+        runner_agent: 'jess',
+        definition_json: {
+          steps: [
+            { id: 'stp_research', name: 'Research', agent_handle: 'researcher', prompt: 'Find news', timeout_hours: -5 },
+          ],
+          edges: [],
+        },
+      },
+    },
+  });
+  assert.equal(negative.status, 422, negative.text);
+  assert.match(negative.text, /timeout must be a positive number\./);
+});
+
+test('list shows the last reported run (FLOWS-02)', async () => {
+  await ws.upsertFlowExecution(flowId, 'agent_run_ui_1', {
+    flow_version: 2,
+    schedule_id: null,
+    trigger: 'manual',
+    state: 'done',
+    started_at: '2026-12-31T00:59:00Z',
+    finished_at: '2026-12-31T01:00:00Z',
+    reported_at: '2026-12-31T01:00:05Z',
+    error: null,
+    reported_by: 'jess',
+    request_task_id: null,
+    steps: [
+      { step_id: 'stp_research', state: 'done', started_at: '2026-12-31T00:59:00Z', finished_at: '2026-12-31T00:59:30Z', output: 'Five stories', output_chars: 12, output_truncated: false, error: null, task_id: null },
+      { step_id: 'stp_brief', state: 'done', started_at: '2026-12-31T00:59:30Z', finished_at: '2026-12-31T01:00:00Z', output: 'Brief', output_chars: 5, output_truncated: false, error: null, task_id: null },
+    ],
+  }, { now: '2026-12-31T01:00:06Z' });
+  const list = await req('GET', '/flows');
+  assert.equal(list.status, 200, list.text);
+  assert.match(list.text, /Last run: Dec 31, 2026 01:00 UTC · done/);
 });
 
 test('editor exposes remove/change connection controls (FLOWS-10)', async () => {
@@ -267,6 +355,13 @@ test('editor exposes remove/change connection controls (FLOWS-10)', async () => 
 });
 
 test('delete flow soft-deletes and returns to the list', async () => {
+  const missing = await req('POST', '/flows/flw_nope/delete', {
+    headers: { origin: base },
+    form: {},
+  });
+  assert.equal(missing.status, 404, missing.text);
+  assert.match(missing.text, /No flow with id/);
+
   const del = await req('POST', `/flows/${flowId}/delete`, {
     headers: { origin: base },
     form: {},
