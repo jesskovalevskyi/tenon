@@ -204,6 +204,29 @@ import {
   computeMetrics,
   goalReportsForRuns,
 } from './lib/pull-forward-ui.mjs';
+import {
+  WORK_LOG_CADENCES,
+  KPI_DIRECTIONS,
+  defaultReportSchedule,
+  validateScheduleInput as validateReportScheduleInput,
+  normalizeKpiRow,
+  parseKpiNumber,
+  parseKpiDirection,
+  parseKpiAsOf,
+  parseKpiSource,
+  lastCompletedPeriod,
+  nextSendAt,
+  lastSendSlotBefore,
+  buildWorkLogDataPack,
+  renderWorkLog,
+  normalizeReportRunRow,
+  validateReportNarrative,
+  buildFallbackNarrative,
+  buildChatReportMessages,
+  REPORT_RETRY_WINDOW_MS,
+  validateCadence,
+  validateTimezone,
+} from './lib/work-log.mjs';
 
 const PORT = Number(process.env.PORT || 8080);
 const DB_PATH = process.env.TASKS_DB || '/data/tasks.sqlite';
@@ -932,6 +955,24 @@ const PAGE_CSS = `
   .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
   .field { display: flex; flex-direction: column; gap: 4px; font-size: .85rem; font-weight: 600; color: #374151; }
   .field-wide { grid-column: 1 / -1; }
+  .work-log-form fieldset { border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px; margin: 0; min-width: 0; }
+  .work-log-form legend { font-size: .85rem; font-weight: 700; padding: 0 4px; color: #374151; }
+  .check-row { display: flex; align-items: flex-start; gap: 8px; font-size: .88rem; font-weight: 500; color: #1f2937; margin: 4px 0; }
+  .check-row input { margin-top: 3px; }
+  .goal-picker { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; max-height: 240px; overflow-y: auto; padding: 6px 8px; border: 1px solid #e5e7eb; border-radius: 8px; background: #f9fafb; }
+  .kpi-card { margin-top: 8px; }
+  .kpi-history { margin: 4px 0 0; padding-left: 18px; font-size: .82rem; color: #374151; }
+  .kpi-history li { margin-top: 2px; }
+  .kpi-add, .kpi-record { margin: 8px 0 0; }
+  .kpi-add > summary, .kpi-record > summary { font-size: .88rem; font-weight: 600; color: #374151; margin: 0; padding: 4px 0; }
+  .preview-banner { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
+  .report-section { margin-top: 18px; }
+  .report-section h2 { margin: 0 0 8px; }
+  .report-group { margin: 8px 0; }
+  .report-group h3 { font-size: .9rem; margin: 0 0 4px; color: #374151; }
+  .report-list { margin: 4px 0 0; padding-left: 20px; font-size: .88rem; color: #1f2937; }
+  .report-list li { margin-top: 3px; }
+  .report-card { margin-bottom: 0; }
   .blocked-section { border: 1px solid #e5e7eb; border-radius: 10px; padding: 10px 12px 12px; margin: 0; display: flex; flex-direction: column; gap: 8px; }
   .blocked-section legend { font-size: .85rem; font-weight: 700; padding: 0 4px; }
   .action-form textarea { margin-bottom: 6px; }
@@ -1207,7 +1248,7 @@ const PAGE_CSS = `
   .pf-card .meta a, .pf-detail .meta a { color: #1d4ed8; }
 `;
 
-const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'goal_updated', 'goal_done', 'goal_dropped', 'goal_paused', 'goal_resumed', 'priority_updated', 'crew_imported', 'pull_forward_enabled', 'pull_forward_disabled']);
+const FLASH_OK_CODES = new Set(['answered', 'answered_text', 'done', 'deferred', 'dropped', 'task_created', 'bumped', 'context_saved', 'context_removed', 'goal_created', 'goal_updated', 'goal_done', 'goal_dropped', 'goal_paused', 'goal_resumed', 'priority_updated', 'crew_imported', 'pull_forward_enabled', 'pull_forward_disabled', 'kpi_created', 'kpi_recorded', 'report_schedule_saved']);
 const FLASH_ERR_CODES = new Set([
   'already_answered',
   'empty_answer',
@@ -1316,6 +1357,12 @@ async function flashHtml(ws, url) {
     message = 'Priority updated';
   } else if (code === 'crew_imported') {
     message = 'Crew imported into your workspace.';
+  } else if (code === 'kpi_created') {
+    message = 'KPI added';
+  } else if (code === 'kpi_recorded') {
+    message = 'KPI value recorded';
+  } else if (code === 'report_schedule_saved') {
+    message = 'Report schedule saved';
   } else {
     message = 'Could not update that item';
   }
@@ -2716,6 +2763,33 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
   });
 }
 
+function renderReportPage(run, { ctx = {}, workspace = null } = {}) {
+  const base = ctx.base || '';
+  const workspaceName = workspace?.name || run.workspace_id;
+  const statusLine = `Status: ${workLogRunStatusLabel(run)}${run.fallback ? ' (fallback narrative)' : ''}`;
+  const delivery = [];
+  if (run.delivered_mail_at) delivery.push(`mail ${run.delivered_mail_at}`);
+  if (run.delivered_chat_at) delivery.push(`chat ${run.delivered_chat_at}`);
+  const meta = [
+    `${run.period_start} to ${run.period_end}`,
+    statusLine,
+    delivery.length ? `Delivered: ${delivery.join(', ')}` : 'Not delivered',
+  ].join(' · ');
+  const body = run.body_html
+    ? run.body_html
+    : '<p>This report has not been rendered yet.</p>';
+  const errorLine = run.error ? `<div class="banner err">${esc(run.error)}</div>` : '';
+  return renderWorkspaceListPage({
+    title: 'Work log report',
+    ctx,
+    heading: 'Work log report',
+    sub: `${workspaceName} · ${meta}`,
+    bodyHtml: `${errorLine}<div class="card report-body">${body}</div>
+      <p class="meta"><a href="${esc(base || '/')}">Back to workspace</a></p>`,
+    active: '',
+  });
+}
+
 async function renderNextWorkPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
   const goals = await ws.listGoals();
@@ -2761,6 +2835,936 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
     flash,
     bodyHtml: `${goalFilterHtml(goals, activeGoalId, pagePath)}${rowsHtml}`,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Periodic work-log report M0 UI: settings, KPI entry, preview
+// ---------------------------------------------------------------------------
+
+const WORK_LOG_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const WORK_LOG_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const WORK_LOG_EMPTY = {
+  landings: 'No landings recorded in this period.',
+  kpi_none: 'No KPI defined for this goal',
+  kpi_start_missing: 'start not recorded',
+  kpi_end_missing: 'end not recorded',
+  evidence_missing: 'no evidence recorded',
+  highlights: 'No highlights recorded.',
+  lowlights: 'No lowlights recorded.',
+  plan: 'No plan recorded for this goal.',
+};
+
+function workLogDefaultSchedule(ctx = {}, workspace = {}) {
+  const email = ctx.user && ctx.user.email ? String(ctx.user.email).toLowerCase() : '';
+  return {
+    enabled: false,
+    cadence: 'weekly',
+    send_time: '09:00',
+    timezone: (ctx.user && ctx.user.timezone) || 'UTC',
+    goal_scope: { mode: 'all', goal_ids: [] },
+    channels: {
+      mail: { enabled: true, to: email ? [email] : [] },
+      chat: { enabled: false, target: null },
+    },
+  };
+}
+
+function normalizeWorkLogScheduleRow(row, ctx = {}, workspace = {}) {
+  if (!row) return workLogDefaultSchedule(ctx, workspace);
+  const goalScope = typeof row.goal_scope === 'string'
+    ? parseJson(row.goal_scope, { mode: 'all', goal_ids: [] })
+    : (row.goal_scope || { mode: 'all', goal_ids: [] });
+  const channels = typeof row.channels === 'string'
+    ? parseJson(row.channels, {})
+    : (row.channels || {});
+  const mail = channels.mail || {};
+  const chat = channels.chat || {};
+  return {
+    id: row.id || null,
+    enabled: Boolean(row.enabled),
+    cadence: row.cadence || 'weekly',
+    send_time: row.send_time || '09:00',
+    timezone: row.timezone || 'UTC',
+    goal_scope: {
+      mode: goalScope.mode === 'selected' ? 'selected' : 'all',
+      goal_ids: Array.isArray(goalScope.goal_ids) ? [...goalScope.goal_ids] : [],
+    },
+    channels: {
+      mail: {
+        enabled: Boolean(mail.enabled),
+        to: Array.isArray(mail.to) ? [...mail.to] : [],
+      },
+      chat: {
+        enabled: Boolean(chat.enabled),
+        target: chat.target ?? null,
+      },
+    },
+  };
+}
+
+async function loadWorkLogScheduleRow(ws, workspace) {
+  try {
+    if (typeof ws.getReportSchedule === 'function') return await ws.getReportSchedule();
+    if (typeof store.getReportSchedule === 'function') return await store.getReportSchedule(workspace.id);
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function loadWorkLogSchedule(ws, workspace, ctx) {
+  const row = await loadWorkLogScheduleRow(ws, workspace);
+  return normalizeWorkLogScheduleRow(row, ctx, workspace);
+}
+
+async function saveWorkLogSchedule(ws, workspace, schedule) {
+  if (typeof ws.saveReportSchedule === 'function') {
+    return ws.saveReportSchedule({
+      id: schedule.id || newId('rpt'),
+      enabled: schedule.enabled,
+      cadence: schedule.cadence,
+      send_time: schedule.send_time,
+      timezone: schedule.timezone,
+      goal_scope: schedule.goal_scope,
+      channels: schedule.channels,
+      now: nowIso(),
+    });
+  }
+  if (typeof store.saveReportSchedule === 'function') {
+    return store.saveReportSchedule(workspace.id, schedule);
+  }
+  throw new HttpError(503, 'Report schedules are not available yet', undefined, 'work_log_unavailable');
+}
+
+function workLogChatBound(schedule, ctx = {}, workspace = {}) {
+  const target = schedule && schedule.channels && schedule.channels.chat
+    ? schedule.channels.chat.target
+    : null;
+  return Boolean(target)
+    || Boolean(schedule && schedule.chat_thread_bound)
+    || Boolean(workspace && workspace.chat_thread_bound)
+    || Boolean(ctx && ctx.chatThreadBound);
+}
+
+function isValidIanaTimezone(tz) {
+  if (typeof tz !== 'string' || !tz.trim()) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz.trim() }).format(new Date(0));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function splitWorkLogEmails(raw) {
+  const parts = String(raw || '').split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+  const valid = [];
+  const invalid = [];
+  for (const part of parts) {
+    if (!WORK_LOG_EMAIL_RE.test(part)) {
+      invalid.push(part);
+      continue;
+    }
+    const lower = part.toLowerCase();
+    if (!valid.includes(lower)) valid.push(lower);
+  }
+  return { valid, invalid };
+}
+
+function workLogFormValuesFromSchedule(schedule) {
+  const mail = (schedule.channels && schedule.channels.mail) || {};
+  const chat = (schedule.channels && schedule.channels.chat) || {};
+  return {
+    enabled: Boolean(schedule.enabled),
+    cadence: schedule.cadence || 'weekly',
+    send_time: schedule.send_time || '09:00',
+    timezone: schedule.timezone || 'UTC',
+    goal_scope_mode: (schedule.goal_scope && schedule.goal_scope.mode) || 'all',
+    goal_ids: (schedule.goal_scope && schedule.goal_scope.goal_ids) || [],
+    mail_enabled: Boolean(mail.enabled),
+    mail_to: Array.isArray(mail.to) ? mail.to.join('\n') : '',
+    chat_enabled: Boolean(chat.enabled),
+    chat_target: chat.target || null,
+  };
+}
+
+function workLogFormValuesFromForm(form) {
+  const goalIds = Array.isArray(form.goal_ids)
+    ? form.goal_ids
+    : (form.goal_ids ? [form.goal_ids] : []);
+  return {
+    enabled: form.enabled === '1' || form.enabled === 'on' || form.enabled === true,
+    cadence: String(form.cadence || ''),
+    send_time: String(form.send_time || ''),
+    timezone: String(form.timezone || '').trim(),
+    goal_scope_mode: form.goal_scope_mode === 'selected' ? 'selected' : 'all',
+    goal_ids: goalIds.filter(Boolean),
+    mail_enabled: form.mail_enabled === '1' || form.mail_enabled === 'on' || form.mail_enabled === true,
+    mail_to: String(form.mail_to || ''),
+    chat_enabled: form.chat_enabled === '1' || form.chat_enabled === 'on' || form.chat_enabled === true,
+    chat_target: String(form.chat_target || '').trim() || null,
+  };
+}
+
+function validateWorkLogSettingsForm(form, { existing = null, goals = [], ownerEmail = '', chatBound = false } = {}) {
+  const values = workLogFormValuesFromForm(form);
+  const errors = {};
+  if (!WORK_LOG_CADENCES.includes(values.cadence)) {
+    errors.cadence = `cadence must be one of: ${WORK_LOG_CADENCES.join(', ')}`;
+  }
+  if (!WORK_LOG_TIME_RE.test(values.send_time)) {
+    errors.send_time = 'send_time must be HH:MM (24-hour)';
+  }
+  if (!isValidIanaTimezone(values.timezone)) {
+    errors.timezone = 'timezone must be a valid IANA time zone name';
+  }
+  const emailList = splitWorkLogEmails(values.mail_to);
+  if (emailList.invalid.length) {
+    errors.mail = `channels.mail.to contains an invalid email address: ${emailList.invalid[0]}`;
+  } else if (values.mail_enabled && emailList.valid.length === 0) {
+    errors.mail = 'channels.mail.to requires at least one email address when mail is enabled';
+  }
+  const chatTarget = values.chat_enabled
+    ? (values.chat_target || (chatBound ? 'chief_of_staff_thread' : null))
+    : values.chat_target;
+  if (values.chat_enabled && (!chatBound || !chatTarget)) {
+    errors.chat = 'channels.chat.target is required when chat is enabled';
+  }
+  if (values.enabled && !values.mail_enabled && !values.chat_enabled) {
+    errors.channels = 'enabled requires at least one enabled channel';
+  }
+  if (values.enabled && values.goal_scope_mode === 'selected' && values.goal_ids.length === 0) {
+    errors.goal_scope = 'goal_scope.goal_ids requires at least one goal when mode is selected';
+  }
+  const schedule = {
+    id: existing && existing.id ? existing.id : null,
+    enabled: values.enabled,
+    cadence: values.cadence,
+    send_time: values.send_time,
+    timezone: values.timezone.trim(),
+    goal_scope: {
+      mode: values.goal_scope_mode,
+      goal_ids: values.goal_scope_mode === 'selected' ? values.goal_ids : [],
+    },
+    channels: {
+      mail: { enabled: values.mail_enabled, to: emailList.valid },
+      chat: { enabled: values.chat_enabled && chatBound, target: chatTarget },
+    },
+  };
+  return { values, errors, schedule };
+}
+
+function workLogErrorSummaryHtml(errors, title) {
+  const keys = Object.keys(errors).filter((k) => errors[k]);
+  if (!keys.length) return '';
+  const anchors = {
+    cadence: 'wl-cadence',
+    send_time: 'wl-send-time',
+    timezone: 'wl-timezone',
+    mail: 'wl-mail-to',
+    chat: 'wl-chat-enabled',
+    channels: 'wl-channels',
+    goal_scope: 'wl-goal-scope',
+  };
+  return `<div class="form-error-summary" role="alert">
+    <strong>Fix ${keys.length === 1 ? 'this field' : 'these fields'} to ${esc(title)}:</strong>
+    <ul>${keys.map((k) => {
+      const msg = esc(errors[k]);
+      return anchors[k] ? `<li><a href="#${anchors[k]}">${msg}</a></li>` : `<li>${msg}</li>`;
+    }).join('')}</ul>
+  </div>`;
+}
+
+function workLogFieldError(errors, key) {
+  return errors[key] ? `<span class="field-error">${esc(errors[key])}</span>` : '';
+}
+
+function workLogRunStatusLabel(run) {
+  if (run.status === 'skipped_no_goals') return 'Skipped — no goals in scope';
+  if (run.quiet) return 'Quiet report — no recorded activity';
+  if (run.status === 'rendered') return 'Rendered, not delivered';
+  if (run.status === 'partial') return 'Partial delivery';
+  if (run.status === 'sent') return 'Sent';
+  if (run.status === 'failed') return 'Failed';
+  if (run.status === 'due') return 'Due';
+  return run.status || 'Unknown';
+}
+
+function workLogRunStatusHtml(run, base = '') {
+  const channels = [];
+  for (const ch of ['mail', 'chat']) {
+    if (run[`delivered_${ch}_at`]) channels.push(`${ch} delivered ${esc(fmtTime(run[`delivered_${ch}_at`]))}`);
+    else if (run[`failed_${ch}_at`]) channels.push(`${ch} failed ${esc(fmtTime(run[`failed_${ch}_at`]))}`);
+    else channels.push(`${ch} not delivered`);
+  }
+  const retry = run.failed_channel || run.delivery_attempts > 0
+    ? ` · retry ${esc(String(run.delivery_attempts || 0))}${run.failed_channel ? ` (${esc(run.failed_channel)})` : ''}`
+    : '';
+  const link = run.body_html
+    ? ` · <a href="/reports/${encodeURIComponent(run.id)}">Open report</a>`
+    : '';
+  const error = run.error ? `<div class="meta field-error">Error: ${esc(run.error)}</div>` : '';
+  const fallback = run.fallback ? ' · fallback narrative' : '';
+  return `<li class="work-log-run" data-run-id="${esc(run.id)}" data-run-status="${esc(run.status)}">
+    <div><strong>${esc(run.period_start)} to ${esc(run.period_end)}</strong> · <span class="badge state-${esc(run.status)}">${esc(workLogRunStatusLabel(run))}</span>${esc(fallback)}${retry}${link}</div>
+    <div class="meta">${channels.join(' · ')}</div>
+    ${error}
+  </li>`;
+}
+
+function workLogRunsHtml(runs = [], ctx = {}) {
+  const list = Array.isArray(runs) ? runs : [];
+  if (!list.length) {
+    return `<div class="card" data-work-log-runs><h2>Latest runs</h2><div class="meta">No report runs yet.</div></div>`;
+  }
+  const base = ctx.base || '';
+  const items = list.slice(0, 10).map((run) => workLogRunStatusHtml(run, base)).join('');
+  return `<div class="card" data-work-log-runs><h2>Latest runs</h2><ul class="work-log-run-list">${items}</ul></div>`;
+}
+
+function workLogSendNowHtml(sendNow, ctx) {
+  if (!sendNow) return '';
+  const base = ctx.base || '';
+  if (sendNow.stage === 'confirm') {
+    return `<div class="card" data-send-now-confirm><h2>Send now?</h2>
+      <p>Send the last completed period to the enabled channels? This creates a run for your agent to deliver.</p>
+      <form method="post" action="${base}/settings/reports/send-now" class="inline-form">
+        ${hiddenCsrf(ctx)}
+        <input type="hidden" name="confirm" value="1">
+        <button type="submit" class="btn primary" data-send-now-confirmed>Send now</button>
+        <a class="btn" href="${base}/settings/reports">Cancel</a>
+      </form></div>`;
+  }
+  if (sendNow.stage === 'duplicate') {
+    return `<div class="card" data-send-now-duplicate><h2>A report was already sent for this period</h2>
+      <p>Run ${esc(sendNow.existingRunId || '')} already covers the last completed period. Send it again?</p>
+      <form method="post" action="${base}/settings/reports/send-now" class="inline-form">
+        ${hiddenCsrf(ctx)}
+        <input type="hidden" name="confirm" value="1">
+        <input type="hidden" name="force" value="1">
+        <button type="submit" class="btn primary" data-send-again>Send again</button>
+        <a class="btn" href="${base}/settings/reports">Cancel</a>
+      </form></div>`;
+  }
+  if (sendNow.stage === 'error') {
+    return `<div class="banner err" role="alert" data-send-now-error>${esc(sendNow.message || 'Could not send now.')}</div>`;
+  }
+  if (sendNow.stage === 'done') {
+    const run = sendNow.run || {};
+    const link = run.body_html ? ` · <a href="/reports/${encodeURIComponent(run.id)}">Open report</a>` : '';
+    return `<div class="banner ok" role="status" data-send-now-done>Run ${esc(run.id || '')} ${sendNow.created ? 'created' : 'existing'} (${esc(workLogRunStatusLabel(run))}). Your agent will deliver it on its next check${link}.</div>`;
+  }
+  return '';
+}
+
+async function renderWorkLogSettingsPage(workspace, ctx, { schedule, goals, values, errors = {}, runs = null, sendNow = null } = {}) {
+  const base = ctx.base || '';
+  const runList = runs !== null ? runs : (schedule?.id ? await store.forWorkspace(workspace.id).listReportRuns({ scheduleId: schedule.id, limit: 10 }) : []);
+  const chatBound = workLogChatBound(schedule, ctx, workspace);
+  const v = values || workLogFormValuesFromSchedule(schedule);
+  const err = errors || {};
+  const cadenceOptions = WORK_LOG_CADENCES.map((c) => (
+    `<option value="${c}"${v.cadence === c ? ' selected' : ''}>${c.charAt(0).toUpperCase() + c.slice(1)}</option>`
+  )).join('');
+  const goalRows = (goals || []).filter((g) => !g.is_misc).map((g) => {
+    const checked = (v.goal_ids || []).includes(g.id) ? ' checked' : '';
+    return `<label class="check-row"><input type="checkbox" name="goal_ids" value="${esc(g.id)}"${checked}> ${esc(g.title)} <span class="meta">(${esc(g.state)})</span></label>`;
+  }).join('');
+  const goalPicker = goalRows
+    ? `<div class="goal-picker" id="wl-goal-picker">${goalRows}</div>`
+    : '<div class="meta">No goals in this workspace yet.</div>';
+  const mailTo = esc(v.mail_to || '');
+  const chatDisabled = chatBound ? '' : ' disabled';
+  const chatChecked = v.chat_enabled && chatBound ? ' checked' : '';
+  return hostedPageShell('Reports / Work log', `
+    <a class="back" href="${base}/settings">← Settings</a>
+    <h1>Reports / Work log</h1>
+    <div class="sub">Workspace ${esc(workspace.name)} · one schedule per workspace · period boundaries use the schedule timezone</div>
+    ${workLogErrorSummaryHtml(err, 'save the schedule')}
+    <div class="card">
+      <form method="post" action="${base}/settings/reports" class="work-log-form">
+        ${hiddenCsrf(ctx)}
+        <div class="form-grid">
+          <label class="field field-wide check-row" for="wl-enabled">
+            <span><input type="checkbox" id="wl-enabled" name="enabled" value="1"${v.enabled ? ' checked' : ''}> Enabled</span>
+            <span class="field-hint">Off means no runs. Preview still works.</span>
+          </label>
+          <label class="field" for="wl-cadence">Cadence
+            <select id="wl-cadence" name="cadence">${cadenceOptions}</select>
+            ${workLogFieldError(err, 'cadence')}
+          </label>
+          <label class="field" for="wl-send-time">Send time (HH:MM)
+            <input type="time" id="wl-send-time" name="send_time" value="${esc(v.send_time || '')}" required>
+            <span class="field-hint">Local time in the schedule timezone.</span>
+            ${workLogFieldError(err, 'send_time')}
+          </label>
+          <label class="field field-wide" for="wl-timezone">IANA timezone
+            <input type="text" id="wl-timezone" name="timezone" value="${esc(v.timezone || '')}" list="wl-timezone-list" required>
+            <datalist id="wl-timezone-list">
+              <option value="UTC"></option>
+              <option value="America/Los_Angeles"></option>
+              <option value="America/New_York"></option>
+              <option value="Europe/London"></option>
+              <option value="Europe/Kyiv"></option>
+            </datalist>
+            ${workLogFieldError(err, 'timezone')}
+          </label>
+          <fieldset class="field field-wide" id="wl-goal-scope">
+            <legend>Goal scope</legend>
+            <label class="check-row"><input type="radio" name="goal_scope_mode" value="all"${v.goal_scope_mode !== 'selected' ? ' checked' : ''}> All goals</label>
+            <label class="check-row"><input type="radio" name="goal_scope_mode" value="selected"${v.goal_scope_mode === 'selected' ? ' checked' : ''}> Selected goals</label>
+            <span class="field-hint">Only used when Selected goals is chosen.</span>
+            ${goalPicker}
+            ${workLogFieldError(err, 'goal_scope')}
+          </fieldset>
+          <fieldset class="field field-wide" id="wl-channels">
+            <legend>Delivery channels</legend>
+            <label class="check-row"><input type="checkbox" name="mail_enabled" value="1"${v.mail_enabled ? ' checked' : ''}> Mail</label>
+            <label class="field" for="wl-mail-to">Mail recipients (one per line or comma-separated)
+              <textarea id="wl-mail-to" name="mail_to" rows="3" placeholder="owner@example.com">${mailTo}</textarea>
+              ${workLogFieldError(err, 'mail')}
+            </label>
+            <label class="check-row" for="wl-chat-enabled"><input type="checkbox" id="wl-chat-enabled" name="chat_enabled" value="1"${chatChecked}${chatDisabled}> Chat</label>
+            ${chatBound
+              ? `<input type="hidden" name="chat_target" value="${esc(v.chat_target || 'chief_of_staff_thread')}">`
+              : '<span class="field-hint" id="wl-chat-hint">Chat stays off until a chief-of-staff thread is bound.</span>'}
+            ${workLogFieldError(err, 'chat')}
+            ${workLogFieldError(err, 'channels')}
+          </fieldset>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn primary">Save schedule</button>
+          <a class="btn" href="${base}/settings/reports/preview">Preview</a>
+        </div>
+        <p class="meta">Preview generates the last completed period and sends nothing. It works even when the schedule is off.</p>
+      </form>
+    </div>
+    <div class="card" data-send-now-card>
+      <h2>Send now</h2>
+      <p class="meta">Creates a run for the last completed period and hands it to your agent to deliver. Tenon does not send it itself.</p>
+      ${workLogSendNowHtml(sendNow, ctx)}
+      <form method="post" action="${base}/settings/reports/send-now" class="inline-form">
+        ${hiddenCsrf(ctx)}
+        <button type="submit" class="btn" data-send-now${schedule?.enabled ? '' : ' disabled'}>Send now</button>
+      </form>
+      ${schedule?.enabled ? '' : '<p class="meta">Enable the schedule and save before sending now.</p>'}
+    </div>
+    ${workLogRunsHtml(runList, ctx)}
+  `, ctx, { active: 'settings' });
+}
+
+function safeHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw));
+    return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function workLogRefsSuffix(refs) {
+  if (!Array.isArray(refs) || refs.length === 0) return '';
+  return ` <span class="meta">(refs: ${refs.map((r) => `${esc(r.type)} ${esc(r.id)}`).join(', ')})</span>`;
+}
+
+function workLogLandingsHtml(pack) {
+  if (!Array.isArray(pack.landings) || pack.landings.length === 0) {
+    return `<div class="empty">${WORK_LOG_EMPTY.landings}</div>`;
+  }
+  const groups = Array.isArray(pack.landings_by_goal) && pack.landings_by_goal.length
+    ? pack.landings_by_goal
+    : [{ goal_title: null, landings: pack.landings }];
+  return groups.map((group) => {
+    const heading = group.goal_title ? esc(group.goal_title) : 'No goal';
+    const items = (group.landings || []).map((l) => `<li>
+      <strong>${esc(l.title)}</strong>
+      <span class="meta"> · owner ${esc(l.owner_agent || 'unowned')} · done ${esc(fmtTime(l.done_at))} · evidence: ${esc(l.evidence_text || WORK_LOG_EMPTY.evidence_missing)}</span>
+    </li>`).join('');
+    return `<div class="report-group"><h3>${heading}</h3><ul class="report-list">${items}</ul></div>`;
+  }).join('');
+}
+
+function workLogKpiHtml(pack) {
+  const groups = Array.isArray(pack.kpi_progress) ? pack.kpi_progress : [];
+  if (!groups.length) return `<div class="empty">${WORK_LOG_EMPTY.kpi_none}</div>`;
+  return groups.map((group) => {
+    const rows = Array.isArray(group.kpis) ? group.kpis : [];
+    if (!rows.length) {
+      return `<div class="report-group"><h3>${esc(group.goal_title || group.goal_id || 'Goal')}</h3><div class="meta">${WORK_LOG_EMPTY.kpi_none}</div></div>`;
+    }
+    const items = rows.map((k) => {
+      const start = k.start_value === null || k.start_value === undefined ? WORK_LOG_EMPTY.kpi_start_missing : String(k.start_value);
+      const end = k.end_value === null || k.end_value === undefined ? WORK_LOG_EMPTY.kpi_end_missing : String(k.end_value);
+      const target = k.target === null || k.target === undefined ? '—' : String(k.target);
+      const change = k.change === null || k.change === undefined ? '—' : String(k.change);
+      const asOf = k.end_as_of || '—';
+      const source = k.end_source || k.start_source || '—';
+      return `<li><strong>${esc(k.name)}</strong>: start ${esc(start)}; end ${esc(end)}; target ${esc(target)}; change ${esc(change)}; as of ${esc(asOf)}; source ${esc(source)}${k.stale_label ? ` <span class="meta">(${esc(k.stale_label)})</span>` : ''}</li>`;
+    }).join('');
+    return `<div class="report-group"><h3>${esc(group.goal_title || group.goal_id || 'Goal')}</h3><ul class="report-list">${items}</ul></div>`;
+  }).join('');
+}
+
+function workLogCandidatesHtml(candidates, emptyLabel) {
+  const list = Array.isArray(candidates) ? candidates.slice(0, 3) : [];
+  if (!list.length) return `<div class="empty">${emptyLabel}</div>`;
+  return `<ul class="report-list">${list.map((c) => {
+    const text = typeof c === 'string' ? c : c.text;
+    return `<li>${esc(text)}${workLogRefsSuffix(c.refs)}</li>`;
+  }).join('')}</ul>`;
+}
+
+function workLogPlanHtml(pack) {
+  const plan = Array.isArray(pack.plan) ? pack.plan : [];
+  if (!plan.length) return `<div class="empty">${WORK_LOG_EMPTY.plan}</div>`;
+  return plan.map((goal) => {
+    const title = esc(goal.goal_title || goal.goal_id || 'Goal');
+    if (goal.empty) {
+      return `<div class="report-group"><h3>${title}</h3><div class="meta">${WORK_LOG_EMPTY.plan}</div></div>`;
+    }
+    const mentioned = new Set(Array.isArray(goal.next_steps_mentions_task_ids) ? goal.next_steps_mentions_task_ids : []);
+    const lines = [];
+    if (goal.next_steps && mentioned.size === 0) lines.push(`<li>Next steps: ${esc(goal.next_steps)}</li>`);
+    for (const t of goal.scheduled_tasks || []) {
+      lines.push(`<li>Scheduled: ${esc(t.title)} — owner ${esc(t.owner_agent || 'unowned')} — next check ${esc(fmtTime(t.next_check_at))}</li>`);
+    }
+    for (const ask of goal.open_asks || []) {
+      lines.push(`<li>Open ask: ${esc(ask.headline)} — needs by ${esc(fmtTime(ask.needs_by))}</li>`);
+    }
+    if (goal.target_date) lines.push(`<li>Target date: ${esc(goal.target_date)}</li>`);
+    return `<div class="report-group"><h3>${title}</h3><ul class="report-list">${lines.join('')}</ul></div>`;
+  }).join('');
+}
+
+function emptyWorkLogPack(workspace, schedule) {
+  return {
+    workspace: { name: workspace.name, slug: workspace.slug },
+    cadence: schedule.cadence,
+    timezone: schedule.timezone,
+    period_start: null,
+    period_end: null,
+    generated_at: null,
+    scope: { mode: schedule.goal_scope.mode, count: 0, removed_goal_ids: [] },
+    landings: [],
+    landings_by_goal: [],
+    kpi_progress: [],
+    highlights: [],
+    lowlights: [],
+    plan: [],
+  };
+}
+
+async function loadWorkLogPreviewPack(ws, workspace, schedule) {
+  try {
+    if (typeof ws.buildWorkLogPreview === 'function') return await ws.buildWorkLogPreview({ schedule });
+    if (typeof ws.buildWorkLogDataPack === 'function') return await ws.buildWorkLogDataPack({ schedule });
+    if (typeof store.buildWorkLogPreview === 'function') return await store.buildWorkLogPreview({ ws, workspace, schedule });
+    if (typeof store.buildWorkLogDataPack === 'function') return await store.buildWorkLogDataPack({ ws, workspace, schedule });
+    // Bob's M0 backend adds lib/work-log.mjs; use it when the branch is merged.
+    try {
+      const mod = await import('./lib/work-log.mjs');
+      if (mod && typeof mod.buildWorkLogDataPack === 'function') {
+        const nowMs = Date.now();
+        const cadence = schedule.cadence || 'weekly';
+        const timezone = schedule.timezone || 'UTC';
+        const last = typeof mod.lastCompletedPeriod === 'function'
+          ? mod.lastCompletedPeriod(cadence, timezone, nowMs)
+          : null;
+        if (last) {
+          return await mod.buildWorkLogDataPack({
+            ws,
+            workspace,
+            cadence,
+            timezone,
+            goalScope: schedule.goal_scope || { mode: 'all', goal_ids: [] },
+            periodStartMs: last.start_ms,
+            periodEndMs: last.end_ms,
+            nowMs,
+            generatedAt: new Date(nowMs).toISOString(),
+          });
+        }
+      }
+    } catch {
+      // Backend work-log module is not present on this branch yet.
+    }
+  } catch (err) {
+    return { __error: err && err.message ? err.message : 'Could not build the preview.' };
+  }
+  return null;
+}
+
+async function renderWorkLogPreviewPage(workspace, ctx, { schedule, pack }) {
+  const base = ctx.base || '';
+  const p = pack && !pack.__error ? pack : emptyWorkLogPack(workspace, schedule);
+  const packError = pack && pack.__error ? pack.__error : null;
+  const workspaceName = (p.workspace && p.workspace.name) || workspace.name;
+  const scope = p.scope || { mode: schedule.goal_scope.mode, count: 0, removed_goal_ids: [] };
+  const removed = Array.isArray(scope.removed_goal_ids) && scope.removed_goal_ids.length
+    ? ` · goal removed: ${scope.removed_goal_ids.join(', ')}`
+    : '';
+  return hostedPageShell('Work log preview', `
+    <a class="back" href="${base}/settings/reports">← Reports / Work log</a>
+    <h1>Work log preview</h1>
+    <div class="sub">Last completed period · ${esc(workspaceName)}</div>
+    <div class="banner preview-banner" role="status"><strong>Preview - nothing sent</strong> · This page uses the report template and sends nothing.</div>
+    ${packError ? `<div class="banner err" role="alert">${esc(packError)}</div>` : ''}
+    <section class="report-section" id="preview-header">
+      <h2>Header</h2>
+      <div class="card report-card">
+        <div class="meta">Workspace: ${esc(workspaceName)}</div>
+        <div class="meta">Cadence: ${esc(p.cadence || schedule.cadence)}</div>
+        <div class="meta">Period: ${p.period_start ? esc(fmtTime(p.period_start)) : 'not available'} to ${p.period_end ? esc(fmtTime(p.period_end)) : 'not available'} (${esc(p.timezone || schedule.timezone)})</div>
+        <div class="meta">Generated: ${p.generated_at ? esc(fmtTime(p.generated_at)) : 'not available'}</div>
+        <div class="meta">Scope: ${esc(scope.count || 0)} goals (${esc(scope.mode || schedule.goal_scope.mode)})${esc(removed)}</div>
+        ${p.first_report ? '<span class="badge">First report</span>' : ''}
+      </div>
+    </section>
+    <section class="report-section" id="preview-landings">
+      <h2>Landings</h2>
+      ${workLogLandingsHtml(p)}
+    </section>
+    <section class="report-section" id="preview-kpis">
+      <h2>KPI progress</h2>
+      ${workLogKpiHtml(p)}
+    </section>
+    <section class="report-section" id="preview-highlights">
+      <h2>Highlights</h2>
+      ${workLogCandidatesHtml(p.highlights, WORK_LOG_EMPTY.highlights)}
+    </section>
+    <section class="report-section" id="preview-lowlights">
+      <h2>Lowlights</h2>
+      ${workLogCandidatesHtml(p.lowlights, WORK_LOG_EMPTY.lowlights)}
+    </section>
+    <section class="report-section" id="preview-plan">
+      <h2>Plan for next period</h2>
+      ${workLogPlanHtml(p)}
+    </section>
+  `, ctx, { active: 'settings' });
+}
+
+function parseKpiFormNumber(raw, field, { required = false } = {}) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') {
+    if (required) return { error: `${field} is required` };
+    return { value: null };
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return { error: `${field} must be a finite number` };
+  return { value: n };
+}
+
+function validateKpiAsOf(raw) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return { error: 'as_of is required and must be an ISO date or timestamp' };
+  }
+  const value = raw.trim();
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00.000Z` : value;
+  const d = new Date(normalized);
+  if (Number.isNaN(d.getTime())) return { error: 'as_of must be an ISO date or timestamp' };
+  return { value: d.toISOString() };
+}
+
+function validateKpiSource(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return { error: 'source is required and must be a non-empty string' };
+  if (value.length > 300) return { error: 'source is too long (max 300 chars)' };
+  return { value };
+}
+
+function validateGoalKpiCreateForm(form = {}) {
+  const values = {
+    name: String(form.name || '').trim(),
+    unit: String(form.unit || '').trim(),
+    direction: String(form.direction || 'increase'),
+    baseline: String(form.baseline || '').trim(),
+    target: String(form.target || '').trim(),
+    current: String(form.current || '').trim(),
+    as_of: String(form.as_of || '').trim(),
+    source: String(form.source || '').trim(),
+    source_url: String(form.source_url || '').trim(),
+  };
+  const errors = {};
+  if (!values.name) errors.name = 'name is required';
+  if (!['increase', 'decrease'].includes(values.direction)) {
+    errors.direction = 'direction must be "increase" or "decrease"';
+  }
+  const baseline = parseKpiFormNumber(values.baseline, 'baseline');
+  if (baseline.error) errors.baseline = baseline.error;
+  const target = parseKpiFormNumber(values.target, 'target');
+  if (target.error) errors.target = target.error;
+  const current = parseKpiFormNumber(values.current, 'current', { required: true });
+  if (current.error) errors.current = current.error;
+  const asOf = validateKpiAsOf(values.as_of);
+  if (asOf.error) errors.as_of = asOf.error;
+  const source = validateKpiSource(values.source);
+  if (source.error) errors.source = source.error;
+  if (values.source_url && !safeHttpUrl(values.source_url)) {
+    errors.source_url = 'source_url must be an http(s) URL';
+  }
+  return {
+    values,
+    errors,
+    data: {
+      name: values.name,
+      unit: values.unit || null,
+      direction: values.direction,
+      baseline: baseline.value,
+      target: target.value,
+      current: current.value,
+      as_of: asOf.value,
+      source: source.value,
+      source_url: values.source_url || null,
+    },
+  };
+}
+
+function validateGoalKpiSnapshotForm(form = {}) {
+  const values = {
+    value: String(form.value || '').trim(),
+    as_of: String(form.as_of || '').trim(),
+    source: String(form.source || '').trim(),
+  };
+  const errors = {};
+  const value = parseKpiFormNumber(values.value, 'value', { required: true });
+  if (value.error) errors.value = value.error;
+  const asOf = validateKpiAsOf(values.as_of);
+  if (asOf.error) errors.as_of = asOf.error;
+  const source = validateKpiSource(values.source);
+  if (source.error) errors.source = source.error;
+  return { values, errors, data: { value: value.value, as_of: asOf.value, source: source.value } };
+}
+
+async function listKpiSnapshots(ws, kpiId) {
+  if (typeof ws.listGoalKpiSnapshots !== 'function') return [];
+  try {
+    const rows = await ws.listGoalKpiSnapshots({ kpiId });
+    return Array.isArray(rows) ? rows : [];
+  } catch {
+    return [];
+  }
+}
+
+function kpiFieldError(errors, key) {
+  return errors[key] ? `<span class="field-error">${esc(errors[key])}</span>` : '';
+}
+
+async function renderGoalKpisSection(ws, goal, ctx, opts = {}) {
+  const base = ctx.base || '';
+  let kpis = [];
+  if (typeof ws.listGoalKpis === 'function') {
+    try {
+      const rows = await ws.listGoalKpis(goal.id);
+      if (Array.isArray(rows)) kpis = rows;
+    } catch {
+      kpis = [];
+    }
+  }
+  const errors = opts.kpiErrors || {};
+  const values = opts.kpiValues || {};
+  const fieldValue = (name) => esc(values[name] === undefined || values[name] === null ? '' : String(values[name]));
+  const errorKeys = Object.keys(errors).filter((k) => errors[k]);
+  const summary = errorKeys.length
+    ? `<div class="form-error-summary" role="alert"><strong>Fix ${errorKeys.length === 1 ? 'this field' : 'these fields'} to add the KPI:</strong>
+        <ul>${errorKeys.map((k) => `<li><a href="#kpi-${esc(k)}">${esc(errors[k])}</a></li>`).join('')}</ul>
+      </div>`
+    : '';
+  const cards = [];
+  for (const kpi of kpis) {
+    const snapshots = await listKpiSnapshots(ws, kpi.id);
+    const history = snapshots.length
+      ? `<ul class="kpi-history">${snapshots.slice().reverse().map((s) => `<li>
+          <strong>${esc(s.value)}</strong> · as of ${esc(String(s.as_of).slice(0, 10))} · source: ${esc(s.source)} · recorded ${esc(fmtTime(s.recorded_at))}${s.recorded_by ? ` by ${esc(s.recorded_by)}` : ''}
+        </li>`).join('')}</ul>`
+      : '<div class="meta">No values recorded yet.</div>';
+    const sourceUrl = kpi.source_url ? safeHttpUrl(kpi.source_url) : null;
+    const sourceHtml = kpi.source
+      ? (sourceUrl
+        ? `<a href="${esc(sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(kpi.source)}</a>`
+        : esc(kpi.source))
+      : '—';
+    cards.push(`<div class="card kpi-card" id="kpi-${esc(kpi.id)}">
+      <div class="row"><strong>${esc(kpi.name)}</strong><span class="badge">${esc(kpi.direction)}</span></div>
+      <div class="meta">unit: ${esc(kpi.unit || '—')} · baseline: ${kpi.baseline === null || kpi.baseline === undefined ? '—' : esc(kpi.baseline)} · target: ${kpi.target === null || kpi.target === undefined ? '—' : esc(kpi.target)} · current: ${kpi.current === null || kpi.current === undefined ? '—' : esc(kpi.current)}${kpi.current_as_of ? ` (as of ${esc(String(kpi.current_as_of).slice(0, 10))})` : ''} · source: ${sourceHtml}</div>
+      <div class="kpi-history-wrap"><div class="meta"><strong>History</strong></div>${history}</div>
+      <details class="kpi-record"><summary>Record value</summary>
+        <form method="post" action="${base}/goals/${encodeURIComponent(goal.id)}/kpis/${encodeURIComponent(kpi.id)}/snapshots" class="add-task-form">
+          ${hiddenCsrf(ctx)}
+          <div class="form-grid">
+            <label class="field">Value
+              <input type="text" name="value" inputmode="decimal" required value="">
+            </label>
+            <label class="field">As of (date)
+              <input type="date" name="as_of" required value="">
+            </label>
+            <label class="field field-wide">Source (required)
+              <input type="text" name="source" maxlength="300" required value="">
+            </label>
+          </div>
+          <div class="form-actions"><button type="submit" class="btn">Record value</button></div>
+        </form>
+      </details>
+    </div>`);
+  }
+  const listHtml = cards.length ? cards.join('') : '<div class="empty">No KPI defined for this goal</div>';
+  return `<section class="goal-kpis" id="goal-kpis">
+    <h2>KPIs <span class="count">${kpis.length}</span></h2>
+    ${opts.kpiError ? `<div class="banner err" role="alert">${esc(opts.kpiError)}</div>` : ''}
+    ${summary}
+    ${listHtml}
+    <details class="kpi-add"${errorKeys.length ? ' open' : ''}><summary>Add KPI</summary>
+      <form method="post" action="${base}/goals/${encodeURIComponent(goal.id)}/kpis" class="add-task-form">
+        ${hiddenCsrf(ctx)}
+        <div class="form-grid">
+          <label class="field field-wide">Name
+            <input type="text" id="kpi-name" name="name" required maxlength="200" value="${fieldValue('name')}">${kpiFieldError(errors, 'name')}
+          </label>
+          <label class="field">Unit
+            <input type="text" id="kpi-unit" name="unit" maxlength="60" placeholder="users, %, days" value="${fieldValue('unit')}">${kpiFieldError(errors, 'unit')}
+          </label>
+          <label class="field">Direction
+            <select id="kpi-direction" name="direction">
+              <option value="increase"${values.direction !== 'decrease' ? ' selected' : ''}>increase</option>
+              <option value="decrease"${values.direction === 'decrease' ? ' selected' : ''}>decrease</option>
+            </select>${kpiFieldError(errors, 'direction')}
+          </label>
+          <label class="field">Baseline
+            <input type="text" id="kpi-baseline" name="baseline" inputmode="decimal" value="${fieldValue('baseline')}">${kpiFieldError(errors, 'baseline')}
+          </label>
+          <label class="field">Target
+            <input type="text" id="kpi-target" name="target" inputmode="decimal" value="${fieldValue('target')}">${kpiFieldError(errors, 'target')}
+          </label>
+          <label class="field">Current
+            <input type="text" id="kpi-current" name="current" inputmode="decimal" required value="${fieldValue('current')}">${kpiFieldError(errors, 'current')}
+          </label>
+          <label class="field">As of (date)
+            <input type="date" id="kpi-as_of" name="as_of" required value="${fieldValue('as_of')}">${kpiFieldError(errors, 'as_of')}
+          </label>
+          <label class="field field-wide">Source (required)
+            <input type="text" id="kpi-source" name="source" maxlength="300" required placeholder="Stripe, analytics, manual count" value="${fieldValue('source')}">${kpiFieldError(errors, 'source')}
+          </label>
+          <label class="field field-wide">Source URL (optional)
+            <input type="url" id="kpi-source_url" name="source_url" maxlength="500" placeholder="https://" value="${fieldValue('source_url')}">${kpiFieldError(errors, 'source_url')}
+          </label>
+        </div>
+        <div class="form-actions"><button type="submit" class="btn primary">Add KPI</button></div>
+      </form>
+    </details>
+  </section>`;
+}
+
+async function handleWorkLogSettingsForm(req, res, ws, workspace, ctx, form, url) {
+  const base = ctx.base || '';
+  const existingRow = await loadWorkLogScheduleRow(ws, workspace);
+  const existing = normalizeWorkLogScheduleRow(existingRow, ctx, workspace);
+  const goals = await ws.listGoals();
+  const chatBound = workLogChatBound(existing, ctx, workspace);
+  const { values, errors, schedule } = validateWorkLogSettingsForm(form, {
+    existing: existingRow,
+    goals,
+    ownerEmail: ctx.user && ctx.user.email,
+    chatBound,
+  });
+  if (Object.keys(errors).length) {
+    setRequestErrorCode(res, 'form_invalid');
+    const html = await renderWorkLogSettingsPage(workspace, ctx, {
+      schedule: existing,
+      goals,
+      values,
+      errors,
+    });
+    sendHtml(res, 400, html);
+    return;
+  }
+  try {
+    await saveWorkLogSchedule(ws, workspace, schedule);
+  } catch (err) {
+    if (err instanceof HttpError) {
+      const html = await renderWorkLogSettingsPage(workspace, ctx, {
+        schedule: existing,
+        goals,
+        values,
+        errors: { _form: err.message },
+      });
+      sendHtml(res, err.status || 400, html);
+      return;
+    }
+    throw err;
+  }
+  sendRedirect(res, `${base}/settings/reports?flash=report_schedule_saved`, 303);
+}
+
+async function handleGoalKpiCreateForm(res, ws, ctx, goalRow, form, url, { actor = 'owner' } = {}) {
+  const { values, errors, data } = validateGoalKpiCreateForm(form);
+  if (Object.keys(errors).length) {
+    setRequestErrorCode(res, 'form_invalid');
+    const html = await renderGoalPage(ws, goalRow, url, ctx, { kpiValues: values, kpiErrors: errors });
+    sendHtml(res, 400, html);
+    return;
+  }
+  if (typeof ws.createGoalKpi !== 'function' || typeof ws.appendGoalKpiSnapshot !== 'function') {
+    const html = await renderGoalPage(ws, goalRow, url, ctx, {
+      kpiValues: values,
+      kpiError: 'KPI storage is not available yet.',
+    });
+    sendHtml(res, 503, html);
+    return;
+  }
+  const now = nowIso();
+  const kpiId = newId('kpi');
+  await ws.createGoalKpi({
+    id: kpiId,
+    goal_id: goalRow.id,
+    name: data.name,
+    unit: data.unit,
+    direction: data.direction,
+    baseline: data.baseline,
+    target: data.target,
+    source: data.source,
+    source_url: data.source_url,
+    updated_by: actor,
+    now,
+  });
+  await ws.appendGoalKpiSnapshot({
+    id: newId('kps'),
+    kpi_id: kpiId,
+    goal_id: goalRow.id,
+    value: data.current,
+    as_of: data.as_of,
+    source: data.source,
+    recorded_by: actor,
+    recorded_at: now,
+  });
+  sendRedirect(res, `${ctx.base || ''}/goals/${encodeURIComponent(goalRow.id)}?flash=kpi_created`, 303);
+}
+
+async function handleGoalKpiSnapshotForm(res, ws, ctx, goalRow, kpiId, form, url, { actor = 'owner' } = {}) {
+  const kpi = typeof ws.getGoalKpi === 'function' ? await ws.getGoalKpi(kpiId) : null;
+  if (!kpi || kpi.goal_id !== goalRow.id) {
+    sendHtml(res, 404, renderMessagePage('Not found', 'That KPI does not exist for this goal.', { link: `${ctx.base || ''}/goals/${encodeURIComponent(goalRow.id)}`, linkLabel: 'Back' }));
+    return;
+  }
+  const { values, errors, data } = validateGoalKpiSnapshotForm(form);
+  if (Object.keys(errors).length) {
+    setRequestErrorCode(res, 'form_invalid');
+    const html = await renderGoalPage(ws, goalRow, url, ctx, { kpiError: Object.values(errors)[0] });
+    sendHtml(res, 400, html);
+    return;
+  }
+  if (typeof ws.appendGoalKpiSnapshot !== 'function') {
+    const html = await renderGoalPage(ws, goalRow, url, ctx, { kpiError: 'KPI storage is not available yet.' });
+    sendHtml(res, 503, html);
+    return;
+  }
+  await ws.appendGoalKpiSnapshot({
+    id: newId('kps'),
+    kpi_id: kpiId,
+    goal_id: goalRow.id,
+    value: data.value,
+    as_of: data.as_of,
+    source: data.source,
+    recorded_by: actor,
+    recorded_at: nowIso(),
+  });
+  sendRedirect(res, `${ctx.base || ''}/goals/${encodeURIComponent(goalRow.id)}?flash=kpi_recorded`, 303);
 }
 
 async function renderDecisionsPage(ws, url, ctx = {}) {
@@ -3066,6 +4070,11 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const flash = await flashHtml(ws, url);
   const errorBanner = opts.error ? `<div class="banner err">${esc(opts.error)}</div>` : '';
   const returnPath = `${base}/goals/${goal.id}`;
+  const kpiSectionHtml = await renderGoalKpisSection(ws, goal, ctx, {
+    kpiErrors: opts.kpiErrors,
+    kpiValues: opts.kpiValues,
+    kpiError: opts.kpiError,
+  });
   const taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
   const rollups = subtasksRollupsForTasks(taskRows);
   const allTasks = taskRows
@@ -3392,6 +4401,7 @@ ${ANALYTICS_BODY_HTML}
     ${contextBlockHtml(goal, ctx, opts)}
   </div>
   ${goalEditHtml}
+  ${kpiSectionHtml}
 
   ${addTaskForm}
   ${inProgressSection}
@@ -3773,6 +4783,34 @@ function readFormBody(req) {
       const out = {};
       for (const [key, value] of params) {
         if (!Object.prototype.hasOwnProperty.call(out, key)) out[key] = value;
+      }
+      resolve(out);
+    });
+    req.on('error', reject);
+  });
+}
+
+// Same parser as readFormBody but keeps repeated keys (goal picker checkboxes).
+function readFormBodyList(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 1_000_000) {
+        reject(new HttpError(413, 'Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      const params = new URLSearchParams(raw);
+      const out = {};
+      for (const [key, value] of params) {
+        if (!out[key]) out[key] = [];
+        out[key].push(value);
       }
       resolve(out);
     });
@@ -4805,7 +5843,7 @@ async function handleDropActionItem(ws, id, body) {
   };
 }
 
-async function handlePostHeartbeat(ws, body) {
+async function handlePostHeartbeat(ws, body, workspace = null) {
   const now = nowIso();
   let errors = 0;
   let detail = null;
@@ -4827,12 +5865,25 @@ async function handlePostHeartbeat(ws, body) {
     note: optionalString(body, 'note'),
     source: optionalString(body, 'source') || 'openclaw-cron',
   });
+  const hbMs = Date.parse(ranAt);
+  const nowMs = Number.isFinite(hbMs) ? hbMs : Date.now();
+  const reportWorkspace = workspace || await store.resolveWorkspace(ws.workspaceId)
+    || { id: ws.workspaceId, name: 'Workspace', slug: null };
+  const dueRuns = await processReportHeartbeat(ws, reportWorkspace, nowMs);
   const status = await ws.heartbeatStatus();
-  return { heartbeat: heartbeatOut(row), stale: status.stale, age_seconds: status.age_seconds };
+  return {
+    heartbeat: heartbeatOut(row),
+    stale: status.stale,
+    age_seconds: status.age_seconds,
+    due_run_ids: dueRuns.map((r) => r.id),
+    due_runs: dueRuns,
+  };
 }
 
 async function handleGetHeartbeat(ws) {
-  return ws.heartbeatStatus();
+  const status = await ws.heartbeatStatus();
+  const dueRuns = await collectReportDueRuns(ws, Date.now());
+  return { ...status, due_run_ids: dueRuns.map((r) => r.id), due_runs: dueRuns };
 }
 
 function pullForwardStatusOut(status) {
@@ -5989,7 +7040,7 @@ ${CONSENT_BANNER_HTML}
 </html>`;
 }
 
-async function renderSettingsPage(workspace, ctx, { error = null, values = null, pullForward = null, confirm = null, flash = '' } = {}) {
+async function renderSettingsPage(workspace, ctx, { error = null, values = null, pullForward = null, confirm = null, flash = '', runs = [] } = {}) {
   const errBanner = error ? `<div class="banner err">${esc(error)}</div>` : '';
   const pf = pullForward || await loadPullForwardState(store.forWorkspace(workspace.id), ctx);
   const spacesSettingsHref = `/auth/spaces?redirect_to=${encodeURIComponent(`/w/${workspace.slug}/settings`)}`;
@@ -5999,6 +7050,32 @@ async function renderSettingsPage(workspace, ctx, { error = null, values = null,
       <a class="btn" href="${esc(spacesSettingsHref)}">Workspace settings in Spaces</a>
     </div>`
     : `<div class="card"><div class="meta">Local workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div></div>`;
+  const runRows = runs.map((run) => {
+    const delivery = [];
+    if (run.delivered_mail_at) delivery.push('mail');
+    if (run.delivered_chat_at) delivery.push('chat');
+    const labels = [];
+    if (run.first_report) labels.push('first report');
+    if (run.quiet) labels.push('quiet');
+    if (run.fallback) labels.push('fallback');
+    if (run.force) labels.push('forced');
+    return `<tr>
+      <td>${esc(run.period_start)} → ${esc(run.period_end)}</td>
+      <td>${esc(run.status)}${labels.length ? ` (${esc(labels.join(', '))})` : ''}</td>
+      <td>${delivery.length ? esc(delivery.join(', ')) : '—'}</td>
+      <td>${run.error ? esc(run.error) : '—'}</td>
+      <td><a href="/reports/${encodeURIComponent(run.id)}">Open</a></td>
+    </tr>`;
+  }).join('');
+  const runsCard = `<div class="card">
+    <h2>Work log reports</h2>
+    ${runs.length
+      ? `<div class="table-wrap"><table class="task-table">
+          <thead><tr><th>Period</th><th>Status</th><th>Delivered</th><th>Error</th><th></th></tr></thead>
+          <tbody>${runRows}</tbody>
+        </table></div>`
+      : '<div class="empty">No work log reports yet.</div>'}
+  </div>`;
   return hostedPageShell('Workspace settings', `
     <h1>Workspace settings</h1>
     <div class="sub">Workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div>
@@ -6006,6 +7083,11 @@ async function renderSettingsPage(workspace, ctx, { error = null, values = null,
     ${flash}
     ${workspaceCard}
     ${renderPullForwardSettingsCard(pf, ctx, confirm)}
+    <div class="card">
+      <a class="goal-title" href="${ctx.base}/settings/reports">Reports / Work log</a>
+      <div class="meta">Periodic work log report: schedule, delivery channels, goal scope, and preview.</div>
+    </div>
+    ${runsCard}
   `, ctx, { active: 'settings' });
 }
 
@@ -7233,6 +8315,27 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
 
+  // /w/:slug/goals/:id/kpis and /w/:slug/goals/:id/kpis/:kpiId/snapshots
+  if (seg[2] === 'goals' && seg[4] === 'kpis' && (seg.length === 5 || (seg.length === 7 && seg[6] === 'snapshots'))) {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    const row = await ws.getGoalRow(seg[3]);
+    if (!row) {
+      sendHtml(res, 404, renderMessagePage('Not found', `No goal with id "${seg[3]}".`, { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (seg.length === 5) {
+      await handleGoalKpiCreateForm(res, ws, ctx, row, form, url, { actor });
+      return;
+    }
+    await handleGoalKpiSnapshotForm(res, ws, ctx, row, seg[5], form, url, { actor });
+    return;
+  }
+
   // /w/:slug/decisions, /w/:slug/work-log and /w/:slug/next-work
   if ((seg[2] === 'decisions' || seg[2] === 'work-log' || seg[2] === 'next-work') && seg.length === 3) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -7514,6 +8617,89 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     return;
   }
 
+  // /w/:slug/settings/reports and /w/:slug/settings/reports/preview (owner only)
+  if (seg[2] === 'settings' && seg[3] === 'reports') {
+    if (!isOwner) {
+      sendHtml(res, 403, renderMessagePage('Forbidden', 'Only workspace owners can change report settings.', { link: `${base}/`, linkLabel: 'Back' }));
+      return;
+    }
+    if (seg.length === 4 && (method === 'GET' || method === 'HEAD')) {
+      const schedule = await loadWorkLogSchedule(ws, workspace, ctx);
+      const goals = await ws.listGoals();
+      const html = await renderWorkLogSettingsPage(workspace, ctx, { schedule, goals });
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
+    if (seg.length === 4 && method === 'POST') {
+      checkSameOrigin(req);
+      const rawForm = await readFormBodyList(req);
+      const form = {};
+      for (const [key, values] of Object.entries(rawForm)) form[key] = values.length > 1 ? values : values[0];
+      form.goal_ids = rawForm.goal_ids || [];
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      await handleWorkLogSettingsForm(req, res, ws, workspace, ctx, form, url);
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'preview' && (method === 'GET' || method === 'HEAD')) {
+      const schedule = await loadWorkLogSchedule(ws, workspace, ctx);
+      const pack = await loadWorkLogPreviewPack(ws, workspace, schedule);
+      const html = await renderWorkLogPreviewPage(workspace, ctx, { schedule, pack });
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'send-now' && method === 'POST') {
+      checkSameOrigin(req);
+      const form = await readFormBody(req);
+      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+      }
+      const schedule = await loadWorkLogSchedule(ws, workspace, ctx);
+      const goals = await ws.listGoals();
+      const renderWith = async (sendNow, status = 200) => {
+        const runs = schedule?.id
+          ? await store.forWorkspace(workspace.id).listReportRuns({ scheduleId: schedule.id, limit: 10 })
+          : [];
+        const html = await renderWorkLogSettingsPage(workspace, ctx, { schedule, goals, runs, sendNow });
+        sendHtml(res, status, html);
+      };
+      if (form.confirm !== '1' && form.force !== '1') {
+        await renderWith({ stage: 'confirm' });
+        return;
+      }
+      try {
+        const result = await handleSendReportNow(ws, workspace, {
+          force: form.force === '1',
+          now: new Date().toISOString(),
+        });
+        await renderWith({ stage: 'done', run: result.run, created: result.created });
+        return;
+      } catch (err) {
+        if (err instanceof HttpError && err.code === 'duplicate_warning') {
+          const existingId = err.details?.existing_run_id || err.details?.existing_run?.id || '';
+          await renderWith({ stage: 'duplicate', existingRunId: existingId }, 409);
+          return;
+        }
+        if (err instanceof HttpError && [400, 409].includes(err.status)) {
+          await renderWith({ stage: 'error', message: err.message }, err.status);
+          return;
+        }
+        throw err;
+      }
+    }
+  }
+
   // /w/:slug/settings (owner only)
   if (seg[2] === 'settings' && seg.length === 3) {
     if (!isOwner) {
@@ -7521,7 +8707,8 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       return;
     }
     if (method === 'GET' || method === 'HEAD') {
-      const html = await renderSettingsPage(workspace, ctx, { flash: await flashHtml(ws, url) });
+      const runs = await ws.listReportRuns({ limit: 20 });
+      const html = await renderSettingsPage(workspace, ctx, { flash: await flashHtml(ws, url), runs });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();
@@ -7547,6 +8734,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         const html = await renderSettingsPage(workspace, ctx, {
           error: err.message,
           values: { name: String(submittedName ?? ''), slug: String(submittedSlug ?? '') },
+          runs: await ws.listReportRuns({ limit: 20 }),
         });
         sendHtml(res, 400, html);
         return;
@@ -7561,7 +8749,11 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     } catch (err) {
       if (err instanceof HttpError && err.status === 409 && err.code === 'slug_taken') {
         setRequestErrorCode(res, err.code || 'slug_taken');
-        sendHtml(res, 409, await renderSettingsPage(workspace, ctx, { error: err.message, values: norm }));
+        sendHtml(res, 409, await renderSettingsPage(workspace, ctx, {
+          error: err.message,
+          values: norm,
+          runs: await ws.listReportRuns({ limit: 20 }),
+        }));
         return;
       }
       throw err;
@@ -8162,6 +9354,48 @@ async function handleHosted(req, res, url, seg, method) {
 
   const auth = await loadSessionAuth(req);
 
+  // Read-only work-log report page; workspace membership is required.
+  if (seg.length === 2 && seg[0] === 'reports') {
+    if (!auth) {
+      if (method === 'POST') {
+        sendHtml(res, 401, renderSessionExpiredPage());
+        return;
+      }
+      const next = validateRedirectTo(url.pathname);
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(next)}`, 303);
+      return;
+    }
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const run = await store.getReportRunById(seg[1]);
+    if (!run) {
+      sendHtml(res, 404, renderMessagePage('Not found', 'That report does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
+      return;
+    }
+    const member = await store.getMembership(run.workspace_id, auth.user.id);
+    if (!member) {
+      sendHtml(res, 404, renderMessagePage('Not found', 'That report does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
+      return;
+    }
+    const workspace = await store.resolveWorkspace(run.workspace_id);
+    const base = `/w/${encodeURIComponent(workspace?.slug || run.workspace_id)}`;
+    const ctx = {
+      hosted: true,
+      base,
+      user: auth.user,
+      workspace,
+      isOwner: member.role === 'owner',
+      member,
+    };
+    const html = renderReportPage(run, { ctx, workspace });
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+
   // Private attachment reads for the UI: session + workspace membership.
   if (seg[0] === 'attachments' && seg.length === 2) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -8429,7 +9663,33 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
       const { id, ...rest } = args;
       return handleDropActionItem(ws, id, mcpApiBody(rest, actorOverride));
     },
-    post_heartbeat: (args) => handlePostHeartbeat(ws, mcpApiBody(args, actorOverride)),
+    post_heartbeat: (args) => handlePostHeartbeat(ws, mcpApiBody(args, actorOverride), workspace),
+    list_goal_kpis: (args) => handleListGoalKpis(ws, args.goal_id),
+    create_goal_kpi: (args) => {
+      const { goal_id: goalId, ...rest } = args;
+      return handleCreateGoalKpi(ws, goalId, mcpApiBody(rest, actorOverride), actorOverride);
+    },
+    record_goal_kpi_value: (args) => {
+      const { goal_id: goalId, kpi_id: kpiId, ...rest } = args;
+      return handleRecordGoalKpiValue(ws, goalId, kpiId, mcpApiBody(rest, actorOverride), actorOverride);
+    },
+    get_report_run: (args) => handleGetReportRun(ws, args.run_id),
+    get_report_run_pack: (args) => handleGetReportRunPack(ws, workspace, args.run_id),
+    post_report_narrative: (args) => {
+      const { run_id: runId, ...rest } = args;
+      return handlePostReportNarrative(ws, workspace, runId, mcpApiBody(rest, actorOverride));
+    },
+    mark_report_delivered: (args) => {
+      const { run_id: runId, ...rest } = args;
+      return handleMarkReportDelivered(ws, runId, mcpApiBody(rest, actorOverride));
+    },
+    report_delivery_failed: (args) => {
+      const { run_id: runId, ...rest } = args;
+      return handleReportDeliveryFailed(ws, runId, mcpApiBody(rest, actorOverride));
+    },
+    list_report_runs: (args) => handleListReportRuns(ws, mcpQueryUrl({ limit: args.limit })),
+    send_report_now: (args) => handleSendReportNow(ws, workspace, mcpApiBody(args, actorOverride)),
+    get_report_chat_messages: (args) => handleGetReportRunChat(ws, args.run_id),
     list_events: (args) => handleEvents(ws, mcpQueryUrl({
       task_id: args.task_id,
       type: args.type,
@@ -8463,6 +9723,702 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
     handlers: mcpToolHandlers(ws, actorOverride, { workspace, key }),
     serverInfo: { name: 'tenon', version: SERVICE_VERSION },
   });
+}
+
+
+// ---------------------------------------------------------------------------
+// Work-log report M0: schedules, KPIs, data pack, preview
+// ---------------------------------------------------------------------------
+
+function scheduleWithNextSend(schedule) {
+  if (!schedule) return null;
+  const next_send_at = schedule.enabled
+    ? nextSendAt(schedule.cadence, schedule.send_time, schedule.timezone, Date.now(), { strict: false })
+    : null;
+  return { ...schedule, next_send_at };
+}
+
+async function reportScheduleOwnerEmail(workspace) {
+  try {
+    const members = await store.listMembers(workspace.id);
+    const owner = (members || []).find((m) => m.role === 'owner');
+    if (!owner) return null;
+    const user = await store.getUser(owner.user_id);
+    return user?.email || null;
+  } catch {
+    return null;
+  }
+}
+
+async function handleGetReportSchedule(ws, workspace) {
+  const schedule = await ws.getReportSchedule();
+  if (!schedule) {
+    const ownerEmail = await reportScheduleOwnerEmail(workspace);
+    return {
+      schedule: null,
+      defaults: defaultReportSchedule({ ownerEmail }),
+    };
+  }
+  return { schedule: scheduleWithNextSend(schedule) };
+}
+
+async function handlePutReportSchedule(ws, workspace, body) {
+  const existing = await ws.getReportSchedule();
+  const ownerEmail = await reportScheduleOwnerEmail(workspace);
+  const normalized = validateReportScheduleInput(body, { existing, replace: true, ownerEmail });
+  const now = nowIso();
+  const saved = await ws.saveReportSchedule({
+    id: existing?.id || newId('rs'),
+    ...normalized,
+    now,
+  });
+  return { schedule: scheduleWithNextSend(saved) };
+}
+
+async function handlePatchReportSchedule(ws, workspace, body) {
+  const existing = await ws.getReportSchedule();
+  const ownerEmail = await reportScheduleOwnerEmail(workspace);
+  const normalized = validateReportScheduleInput(body, { existing, replace: false, ownerEmail });
+  const now = nowIso();
+  const saved = await ws.saveReportSchedule({
+    id: existing?.id || newId('rs'),
+    ...normalized,
+    now,
+  });
+  return { schedule: scheduleWithNextSend(saved) };
+}
+
+async function requireGoal(ws, goalId) {
+  const goal = await ws.getGoalRow(goalId);
+  if (!goal) throw new HttpError(404, 'Goal not found');
+  return goal;
+}
+
+async function handleListGoalKpis(ws, goalId) {
+  await requireGoal(ws, goalId);
+  const kpis = (await ws.listGoalKpis(goalId)).map(normalizeKpiRow);
+  return { kpis, count: kpis.length };
+}
+
+function optionalKpiString(body, field, maxLen = 300) {
+  const v = body[field];
+  if (v === undefined || v === null) return null;
+  if (typeof v !== 'string') throw new HttpError(400, `${field} must be a string`);
+  if (v.length > maxLen) throw new HttpError(400, `${field} is too long (max ${maxLen} chars)`);
+  const trimmed = v.trim();
+  return trimmed || null;
+}
+
+async function handleCreateGoalKpi(ws, goalId, body, actor) {
+  await requireGoal(ws, goalId);
+  const name = requiredString(body, 'name', 200);
+  const unit = optionalKpiString(body, 'unit', 60);
+  const direction = parseKpiDirection(body.direction);
+  const baseline = parseKpiNumber(body.baseline, 'baseline');
+  const target = parseKpiNumber(body.target, 'target');
+  const sourceUrl = optionalKpiString(body, 'source_url', 2000);
+  let source = null;
+  if (body.source !== undefined && body.source !== null && body.source !== '') {
+    source = parseKpiSource(body.source);
+  }
+  const hasInitial = body.value !== undefined && body.value !== null && body.value !== '';
+  let initialValue = null;
+  let initialAsOf = null;
+  let initialSource = null;
+  if (hasInitial) {
+    // A value write requires value, source and as_of; validate everything before
+    // creating the KPI row so a 400 never leaves a partial record behind.
+    initialValue = parseKpiNumber(body.value, 'value', { required: true });
+    initialAsOf = parseKpiAsOf(body.as_of);
+    initialSource = parseKpiSource(body.source);
+  }
+  const now = nowIso();
+  const id = newId('kpi');
+  let kpi = await ws.createGoalKpi({
+    id,
+    goal_id: goalId,
+    name,
+    unit,
+    direction,
+    baseline,
+    target,
+    source: initialSource || source,
+    source_url: sourceUrl,
+    updated_by: actor || 'api',
+    now,
+  });
+  if (hasInitial) {
+    const result = await ws.appendGoalKpiSnapshot({
+      id: newId('ksnap'),
+      kpi_id: id,
+      goal_id: goalId,
+      value: initialValue,
+      as_of: initialAsOf,
+      source: initialSource,
+      recorded_by: actor || body.recorded_by || 'api',
+      recorded_at: now,
+    });
+    kpi = result.kpi;
+  }
+  return { kpi: normalizeKpiRow(kpi) };
+}
+
+async function handleGetGoalKpi(ws, goalId, kpiId) {
+  await requireGoal(ws, goalId);
+  const kpi = await ws.getGoalKpi(kpiId);
+  if (!kpi || kpi.goal_id !== goalId) throw new HttpError(404, 'KPI not found');
+  return { kpi };
+}
+
+async function handlePatchGoalKpi(ws, goalId, kpiId, body, actor) {
+  await requireGoal(ws, goalId);
+  const existing = await ws.getGoalKpi(kpiId);
+  if (!existing || existing.goal_id !== goalId) throw new HttpError(404, 'KPI not found');
+  if (body.value !== undefined || body.current !== undefined || body.as_of !== undefined) {
+    throw new HttpError(
+      400,
+      'KPI values are written with POST /api/goals/:id/kpis/:kpiId/values so every write appends a snapshot',
+      undefined,
+      'value_requires_snapshot',
+    );
+  }
+  const set = {};
+  if (body.name !== undefined) set.name = requiredString(body, 'name', 200);
+  if (body.unit !== undefined) set.unit = optionalKpiString(body, 'unit', 60);
+  if (body.direction !== undefined) set.direction = parseKpiDirection(body.direction);
+  if (body.baseline !== undefined) set.baseline = parseKpiNumber(body.baseline, 'baseline');
+  if (body.target !== undefined) set.target = parseKpiNumber(body.target, 'target');
+  if (body.source_url !== undefined) set.source_url = optionalKpiString(body, 'source_url', 2000);
+  if (Object.keys(set).length === 0) {
+    throw new HttpError(400, 'No updatable fields provided');
+  }
+  set.updated_by = actor || 'api';
+  const kpi = await ws.updateGoalKpi(kpiId, { set, now: nowIso() });
+  return { kpi: normalizeKpiRow(kpi) };
+}
+
+async function handleRecordGoalKpiValue(ws, goalId, kpiId, body, actor) {
+  await requireGoal(ws, goalId);
+  const existing = await ws.getGoalKpi(kpiId);
+  if (!existing || existing.goal_id !== goalId) throw new HttpError(404, 'KPI not found');
+  const value = parseKpiNumber(body.value, 'value', { required: true });
+  const asOf = parseKpiAsOf(body.as_of);
+  const source = parseKpiSource(body.source);
+  const result = await ws.appendGoalKpiSnapshot({
+    id: newId('ksnap'),
+    kpi_id: kpiId,
+    goal_id: goalId,
+    value,
+    as_of: asOf,
+    source,
+    recorded_by: actor || body.recorded_by || 'api',
+    recorded_at: nowIso(),
+  });
+  return { kpi: normalizeKpiRow(result.kpi), snapshot: result.snapshot };
+}
+
+async function handleListGoalKpiSnapshots(ws, goalId, kpiId) {
+  await requireGoal(ws, goalId);
+  const kpi = await ws.getGoalKpi(kpiId);
+  if (!kpi || kpi.goal_id !== goalId) throw new HttpError(404, 'KPI not found');
+  const snapshots = await ws.listGoalKpiSnapshots({ kpiId });
+  return { snapshots, count: snapshots.length };
+}
+
+function parseReportQueryPeriod(url, schedule, nowMs) {
+  const cadenceParam = url.searchParams.get('cadence');
+  const timezoneParam = url.searchParams.get('timezone');
+  const cadence = cadenceParam || schedule?.cadence || 'weekly';
+  const timezone = timezoneParam || schedule?.timezone || 'UTC';
+  validateCadence(cadence);
+  validateTimezone(timezone);
+  const startParam = url.searchParams.get('period_start');
+  const endParam = url.searchParams.get('period_end');
+  let periodStartMs;
+  let periodEndMs;
+  if (startParam || endParam) {
+    if (!startParam || !endParam) {
+      throw new HttpError(400, 'period_start and period_end must be provided together', undefined, 'invalid_period');
+    }
+    periodStartMs = Date.parse(startParam);
+    periodEndMs = Date.parse(endParam);
+    if (!Number.isFinite(periodStartMs) || !Number.isFinite(periodEndMs)) {
+      throw new HttpError(400, 'period_start and period_end must be ISO timestamps', undefined, 'invalid_period');
+    }
+    if (periodEndMs <= periodStartMs) {
+      throw new HttpError(400, 'period_end must be after period_start', undefined, 'invalid_period');
+    }
+  } else {
+    const last = lastCompletedPeriod(cadence, timezone, nowMs);
+    periodStartMs = last.start_ms;
+    periodEndMs = last.end_ms;
+  }
+  let goalScope = schedule?.goal_scope || { mode: 'all', goal_ids: [] };
+  const scopeParam = url.searchParams.get('scope') || url.searchParams.get('goal_scope_mode');
+  const goalIds = url.searchParams.getAll('goal_id').filter((v) => v && v.trim());
+  if (scopeParam || goalIds.length > 0) {
+    const mode = scopeParam || 'selected';
+    if (mode !== 'all' && mode !== 'selected') {
+      throw new HttpError(400, 'scope must be "all" or "selected"', undefined, 'invalid_goal_scope_mode');
+    }
+    goalScope = { mode, goal_ids: goalIds };
+  }
+  return { cadence, timezone, periodStartMs, periodEndMs, goalScope };
+}
+
+function parseReportNow(url) {
+  const raw = url.searchParams.get('now');
+  if (!raw) return Date.now();
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) {
+    throw new HttpError(400, 'now must be an ISO timestamp', undefined, 'invalid_now');
+  }
+  return ms;
+}
+
+async function buildReportForRequest(ws, workspace, url) {
+  const schedule = await ws.getReportSchedule();
+  const nowMs = parseReportNow(url);
+  const { cadence, timezone, periodStartMs, periodEndMs, goalScope } = parseReportQueryPeriod(url, schedule, nowMs);
+  const pack = await buildWorkLogDataPack({
+    ws,
+    workspace,
+    cadence,
+    timezone,
+    goalScope,
+    periodStartMs,
+    periodEndMs,
+    nowMs,
+    generatedAt: new Date(nowMs).toISOString(),
+  });
+  return { schedule, pack };
+}
+
+async function handleGetDataPack(ws, workspace, url) {
+  const { pack } = await buildReportForRequest(ws, workspace, url);
+  return { pack };
+}
+
+async function handleGetReportPreview(ws, workspace, url) {
+  const { schedule, pack } = await buildReportForRequest(ws, workspace, url);
+  const { body_md, body_html } = renderWorkLog(pack);
+  return {
+    preview: {
+      sent: false,
+      schedule_id: schedule?.id ?? null,
+      cadence: pack.cadence,
+      timezone: pack.timezone,
+      period_start: pack.period_start,
+      period_end: pack.period_end,
+      generated_at: pack.generated_at,
+      pack_hash: pack.pack_hash,
+      pack,
+      body_md,
+      body_html,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Work-log report M1: runs, heartbeat due list, narrative, delivery state
+// ---------------------------------------------------------------------------
+
+function publicReportRun(run, { includeBody = true, includePack = false } = {}) {
+  if (!run) return null;
+  const out = { ...run };
+  if (!includePack) delete out.pack;
+  if (!includeBody) {
+    delete out.body_md;
+    delete out.body_html;
+  }
+  return out;
+}
+
+function reportRunPendingChannels(run) {
+  const channels = run.channels || {};
+  const pending = [];
+  for (const channel of ['mail', 'chat']) {
+    if (!channels?.[channel]?.enabled) continue;
+    if (run[`delivered_${channel}_at`]) continue;
+    pending.push(channel);
+  }
+  return pending;
+}
+
+function reportRunNeedsAction(run) {
+  if (run.status === 'due') return true;
+  if (run.status === 'rendered' || run.status === 'partial') {
+    return reportRunPendingChannels(run).length > 0;
+  }
+  return false;
+}
+
+async function collectReportDueRuns(ws) {
+  const runs = await ws.listReportRuns({ limit: 200 });
+  const due = [];
+  for (const run of runs) {
+    if (!reportRunNeedsAction(run)) continue;
+    const pending = reportRunPendingChannels(run);
+    const failedPending = pending.filter((channel) => run[`failed_${channel}_at`]);
+    let needs = 'delivery';
+    if (run.status === 'due') needs = 'narrative';
+    else if (failedPending.length > 0) needs = 'retry';
+    due.push({
+      id: run.id,
+      schedule_id: run.schedule_id,
+      period_start: run.period_start,
+      period_end: run.period_end,
+      status: run.status,
+      force: run.force,
+      first_report: run.first_report,
+      quiet: run.quiet,
+      needs,
+      pending_channels: pending,
+      failed_channels: failedPending,
+      report_url: `/reports/${run.id}`,
+    });
+  }
+  return due;
+}
+
+async function createReportRunForPeriod(ws, workspace, { schedule, period, nowMs, force = false }) {
+  const now = new Date(nowMs).toISOString();
+  const pack = await buildWorkLogDataPack({
+    ws,
+    workspace,
+    cadence: schedule.cadence,
+    timezone: schedule.timezone,
+    goalScope: schedule.goal_scope,
+    periodStartMs: period.start_ms ?? Date.parse(period.period_start),
+    periodEndMs: period.end_ms ?? Date.parse(period.period_end),
+    nowMs,
+    generatedAt: now,
+  });
+  const priorRuns = await ws.listReportRuns({ scheduleId: schedule.id, limit: 500 });
+  const firstReport = !priorRuns.some((r) => r.status !== 'skipped_no_goals');
+  let status = 'due';
+  let quiet = false;
+  let bodyMd = null;
+  let bodyHtml = null;
+  if (pack.scope.count === 0) {
+    status = 'skipped_no_goals';
+  } else if (pack.quiet) {
+    status = 'rendered';
+    quiet = true;
+    const nextSend = nextSendAt(schedule.cadence, schedule.send_time, schedule.timezone, nowMs, { strict: true });
+    const rendered = renderWorkLog(pack, {
+      firstReport,
+      quiet: true,
+      nextSendAt: nextSend,
+    });
+    bodyMd = rendered.body_md;
+    bodyHtml = rendered.body_html;
+  }
+  const row = {
+    id: newId('rr'),
+    schedule_id: schedule.id,
+    period_start: pack.period_start,
+    period_end: pack.period_end,
+    cadence: pack.cadence,
+    timezone: pack.timezone,
+    goal_scope: schedule.goal_scope,
+    channels: schedule.channels,
+    status,
+    force: Boolean(force),
+    first_report: firstReport,
+    quiet,
+    fallback: false,
+    narrative_json: null,
+    pack_json: pack,
+    data_pack_hash: pack.pack_hash,
+    body_md: bodyMd,
+    body_html: bodyHtml,
+    created_at: now,
+    updated_at: now,
+  };
+  return ws.createReportRunIfAbsent(row);
+}
+
+async function processReportHeartbeat(ws, workspace, nowMs) {
+  const now = new Date(nowMs).toISOString();
+  const runs = await ws.listReportRuns({ limit: 200 });
+  for (const run of runs) {
+    if (run.status !== 'rendered' && run.status !== 'partial') continue;
+    for (const channel of reportRunPendingChannels(run)) {
+      const failedAt = run[`failed_${channel}_at`];
+      if (!failedAt) continue;
+      const failedMs = Date.parse(failedAt);
+      if (!Number.isFinite(failedMs) || nowMs - failedMs < REPORT_RETRY_WINDOW_MS) continue;
+      const err = run.error || `${channel} delivery failed`;
+      await ws.updateReportRun(run.id, {
+        set: {
+          status: 'failed',
+          failed_channel: channel,
+          error: err.includes(channel) ? err : `${channel}: ${err}`,
+        },
+        now,
+      });
+      break;
+    }
+  }
+  const schedule = await ws.getReportSchedule();
+  if (schedule && schedule.enabled) {
+    const slot = lastSendSlotBefore(schedule.cadence, schedule.send_time, schedule.timezone, nowMs);
+    const enabledMs = Date.parse(schedule.enabled_at || schedule.created_at || 0);
+    if (slot && Number.isFinite(enabledMs) && slot.slot_ms > enabledMs && slot.slot_ms <= nowMs
+      && slot.end_ms > enabledMs) {
+      const existing = await ws.getReportRunForPeriod(schedule.id, slot.period_start, { force: false });
+      if (!existing) {
+        await createReportRunForPeriod(ws, workspace, { schedule, period: slot, nowMs });
+      }
+    }
+  }
+  return collectReportDueRuns(ws);
+}
+
+async function requireReportRun(ws, id) {
+  const run = await ws.getReportRun(id);
+  if (!run) throw new HttpError(404, 'Report run not found');
+  return run;
+}
+
+async function reportPackForRun(ws, workspace, run) {
+  if (run.pack) return run.pack;
+  return buildWorkLogDataPack({
+    ws,
+    workspace,
+    cadence: run.cadence,
+    timezone: run.timezone,
+    goalScope: run.goal_scope,
+    periodStartMs: Date.parse(run.period_start),
+    periodEndMs: Date.parse(run.period_end),
+    nowMs: Date.parse(run.created_at) || Date.now(),
+    generatedAt: run.created_at || nowIso(),
+  });
+}
+
+async function handleGetReportRun(ws, id) {
+  const run = await requireReportRun(ws, id);
+  return { run: publicReportRun(run) };
+}
+
+async function handleGetReportRunPack(ws, workspace, id) {
+  const run = await requireReportRun(ws, id);
+  const pack = await reportPackForRun(ws, workspace, run);
+  return { run: publicReportRun(run, { includeBody: false }), pack };
+}
+
+async function handlePostReportNarrative(ws, workspace, id, body) {
+  const run = await requireReportRun(ws, id);
+  if (run.quiet) {
+    throw new HttpError(
+      409,
+      'Quiet report runs are already rendered; deliver them without a narrative',
+      undefined,
+      'quiet_report',
+    );
+  }
+  if (!['due', 'rendered'].includes(run.status)) {
+    throw new HttpError(
+      409,
+      `Cannot attach narrative to a run in status ${run.status}`,
+      undefined,
+      'invalid_run_state',
+    );
+  }
+  const pack = await reportPackForRun(ws, workspace, run);
+  const input = body && typeof body.narrative === 'object' && body.narrative !== null
+    ? body.narrative
+    : body;
+  const validation = validateReportNarrative(input, pack);
+  const narrative = validation.ok ? validation.narrative : buildFallbackNarrative(pack);
+  const fallback = !validation.ok;
+  const fallbackReason = fallback ? validation.errors.join('; ') : null;
+  const rendered = renderWorkLog(pack, { firstReport: run.first_report, narrative });
+  const updated = await ws.updateReportRun(run.id, {
+    set: {
+      narrative_json: narrative,
+      fallback,
+      fallback_reason: fallbackReason,
+      body_md: rendered.body_md,
+      body_html: rendered.body_html,
+      data_pack_hash: pack.pack_hash,
+      status: 'rendered',
+    },
+    now: nowIso(),
+  });
+  return {
+    run: publicReportRun(updated),
+    fallback,
+    validation_errors: validation.errors,
+  };
+}
+
+async function handleMarkReportDelivered(ws, id, body) {
+  const run = await requireReportRun(ws, id);
+  if (!['rendered', 'partial'].includes(run.status)) {
+    throw new HttpError(
+      409,
+      `Cannot mark a run in status ${run.status} as delivered`,
+      undefined,
+      'invalid_run_state',
+    );
+  }
+  const channel = body.channel;
+  if (!['mail', 'chat'].includes(channel)) {
+    throw new HttpError(400, 'channel must be "mail" or "chat"', undefined, 'invalid_channel');
+  }
+  if (!run.channels?.[channel]?.enabled) {
+    throw new HttpError(400, `Channel ${channel} is not enabled for this run`, undefined, 'channel_not_enabled');
+  }
+  const ids = [];
+  if (typeof body.message_id === 'string' && body.message_id.trim()) ids.push(body.message_id.trim());
+  if (Array.isArray(body.message_ids)) {
+    for (const value of body.message_ids) {
+      if (typeof value === 'string' && value.trim() && !ids.includes(value.trim())) ids.push(value.trim());
+    }
+  }
+  if (ids.length === 0 && typeof body.id === 'string' && body.id.trim()) ids.push(body.id.trim());
+  if (ids.length === 0) {
+    throw new HttpError(400, 'message_id is required', undefined, 'message_id_required');
+  }
+  const existingId = run[`delivered_${channel}_id`];
+  if (existingId) {
+    if (existingId === ids[0]) return { run: publicReportRun(run) };
+    throw new HttpError(409, `Channel ${channel} was already marked delivered`, undefined, 'already_delivered');
+  }
+  const deliveredAt = body.delivered_at ? toIso(body.delivered_at, 'delivered_at') : nowIso();
+  const set = {
+    [`delivered_${channel}_at`]: deliveredAt,
+    [`delivered_${channel}_id`]: ids[0],
+  };
+  if (channel === 'chat') set.delivered_chat_ids = ids;
+  const enabled = ['mail', 'chat'].filter((ch) => run.channels?.[ch]?.enabled);
+  const deliveredCount = enabled.filter((ch) => ch === channel || run[`delivered_${ch}_at`]).length;
+  set.status = deliveredCount === enabled.length ? 'sent' : (deliveredCount > 0 ? 'partial' : 'rendered');
+  const stillFailed = enabled.filter((ch) => ch !== channel && !run[`delivered_${ch}_at`] && run[`failed_${ch}_at`]);
+  if (run.failed_channel === channel && stillFailed.length === 0) {
+    set.failed_channel = null;
+    set.error = null;
+  }
+  const updated = await ws.updateReportRun(run.id, { set, now: nowIso() });
+  return { run: publicReportRun(updated) };
+}
+
+async function handleReportDeliveryFailed(ws, id, body) {
+  const run = await requireReportRun(ws, id);
+  if (!['rendered', 'partial'].includes(run.status)) {
+    throw new HttpError(
+      409,
+      `Cannot record a delivery failure for a run in status ${run.status}`,
+      undefined,
+      'invalid_run_state',
+    );
+  }
+  const channel = body.channel;
+  if (!['mail', 'chat'].includes(channel)) {
+    throw new HttpError(400, 'channel must be "mail" or "chat"', undefined, 'invalid_channel');
+  }
+  if (!run.channels?.[channel]?.enabled) {
+    throw new HttpError(400, `Channel ${channel} is not enabled for this run`, undefined, 'channel_not_enabled');
+  }
+  if (run[`delivered_${channel}_at`]) {
+    throw new HttpError(409, `Channel ${channel} was already delivered`, undefined, 'already_delivered');
+  }
+  const message = typeof body.error === 'string' ? body.error.trim() : '';
+  if (!message) throw new HttpError(400, 'error is required', undefined, 'error_required');
+  const failedAt = body.failed_at ? toIso(body.failed_at, 'failed_at') : nowIso();
+  const firstFailure = run[`failed_${channel}_at`] || failedAt;
+  const enabled = ['mail', 'chat'].filter((ch) => run.channels?.[ch]?.enabled);
+  const anyDelivered = enabled.some((ch) => run[`delivered_${ch}_at`]);
+  const updated = await ws.updateReportRun(run.id, {
+    set: {
+      [`failed_${channel}_at`]: firstFailure,
+      failed_channel: channel,
+      error: `${channel}: ${message}`,
+      delivery_attempts: (run.delivery_attempts || 0) + 1,
+      status: anyDelivered ? 'partial' : 'rendered',
+    },
+    now: nowIso(),
+  });
+  return { run: publicReportRun(updated) };
+}
+
+async function handleListReportRuns(ws, url) {
+  const limitRaw = Number(url.searchParams.get('limit') || 50);
+  const limit = Number.isFinite(limitRaw) ? limitRaw : 50;
+  const runs = await ws.listReportRuns({ limit });
+  const out = runs.map((run) => ({
+    ...publicReportRun(run, { includeBody: false }),
+    report_url: `/reports/${run.id}`,
+  }));
+  return { runs: out, count: out.length };
+}
+
+async function handleSendReportNow(ws, workspace, body) {
+  const schedule = await ws.getReportSchedule();
+  if (!schedule) {
+    throw new HttpError(400, 'No report schedule exists yet', undefined, 'schedule_required');
+  }
+  if (!schedule.enabled) {
+    throw new HttpError(409, 'Enable the report schedule before sending', undefined, 'schedule_disabled');
+  }
+  const enabledChannels = ['mail', 'chat'].filter((ch) => schedule.channels?.[ch]?.enabled);
+  if (enabledChannels.length === 0) {
+    throw new HttpError(400, 'enabled requires at least one enabled channel', undefined, 'channel_required');
+  }
+  const nowMs = body.now ? Date.parse(toIso(body.now, 'now')) : Date.now();
+  if (!Number.isFinite(nowMs)) {
+    throw new HttpError(400, 'now must be an ISO timestamp', undefined, 'invalid_now');
+  }
+  const period = lastCompletedPeriod(schedule.cadence, schedule.timezone, nowMs);
+  const force = body.force === true || body.force === 1 || body.force === '1' || body.force === 'true';
+  const existing = await ws.getReportRunForPeriod(schedule.id, period.period_start, { force: false });
+  if (existing && !force) {
+    const sentish = ['sent', 'partial', 'failed'].includes(existing.status)
+      || Boolean(existing.delivered_mail_at) || Boolean(existing.delivered_chat_at);
+    if (sentish) {
+      throw new HttpError(
+        409,
+        'A report for this period was already sent; resend with force=1',
+        {
+          existing_run_id: existing.id,
+          existing_run: publicReportRun(existing, { includeBody: false }),
+        },
+        'duplicate_warning',
+      );
+    }
+    return {
+      run: publicReportRun(existing),
+      existing: true,
+      created: false,
+      duplicate_of: null,
+      forced: false,
+    };
+  }
+  const result = await createReportRunForPeriod(ws, workspace, {
+    schedule,
+    period,
+    nowMs,
+    force,
+  });
+  return {
+    run: publicReportRun(result.run),
+    existing: false,
+    created: result.created,
+    duplicate_of: existing ? existing.id : null,
+    forced: force,
+  };
+}
+
+async function handleGetReportRunChat(ws, id) {
+  const run = await requireReportRun(ws, id);
+  if (!run.body_md) {
+    throw new HttpError(409, 'Report run has not been rendered yet', undefined, 'not_rendered');
+  }
+  const reportUrl = `/reports/${run.id}`;
+  const messages = buildChatReportMessages(run.body_md, { reportUrl });
+  return { run_id: run.id, report_url: reportUrl, messages, count: messages.length };
 }
 
 async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null, key = null }) {
@@ -8569,6 +10525,46 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
   }
 
   if (seg[1] === 'goals') {
+    if (seg.length >= 4 && seg[3] === 'kpis') {
+      const goalId = seg[2];
+      if (seg.length === 4) {
+        if (method === 'GET') {
+          sendJson(res, 200, await handleListGoalKpis(ws, goalId));
+          return;
+        }
+        if (method === 'POST') {
+          const body = await readApiBody(req, actorOverride);
+          sendJson(res, 201, await handleCreateGoalKpi(ws, goalId, body, actorOverride));
+          return;
+        }
+        throw new HttpError(405, 'Method not allowed');
+      }
+      if (seg.length === 5) {
+        const kpiId = seg[4];
+        if (method === 'GET') {
+          sendJson(res, 200, await handleGetGoalKpi(ws, goalId, kpiId));
+          return;
+        }
+        if (method === 'PATCH') {
+          const body = await readApiBody(req, actorOverride);
+          sendJson(res, 200, await handlePatchGoalKpi(ws, goalId, kpiId, body, actorOverride));
+          return;
+        }
+        throw new HttpError(405, 'Method not allowed');
+      }
+      if (seg.length === 6 && seg[5] === 'values') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 201, await handleRecordGoalKpiValue(ws, goalId, seg[4], body, actorOverride));
+        return;
+      }
+      if (seg.length === 6 && seg[5] === 'snapshots') {
+        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+        sendJson(res, 200, await handleListGoalKpiSnapshots(ws, goalId, seg[4]));
+        return;
+      }
+      throw new HttpError(404, 'Not found');
+    }
     if (seg.length === 2) {
       if (method === 'GET') {
         sendJson(res, 200, await handleListGoals(ws, url));
@@ -8607,6 +10603,94 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       sendJson(res, 201, await handleCheckGoal(ws, seg[2], body));
       return;
     }
+  }
+
+  if (seg[1] === 'report-schedules') {
+    if (seg.length !== 2) throw new HttpError(404, 'Not found');
+    if (method === 'GET') {
+      sendJson(res, 200, await handleGetReportSchedule(ws, workspace));
+      return;
+    }
+    if (method === 'PUT') {
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 200, await handlePutReportSchedule(ws, workspace, body));
+      return;
+    }
+    if (method === 'PATCH') {
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 200, await handlePatchReportSchedule(ws, workspace, body));
+      return;
+    }
+    throw new HttpError(405, 'Method not allowed');
+  }
+
+  if (seg[1] === 'reports') {
+    if (seg.length === 3 && seg[2] === 'data-pack') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      sendJson(res, 200, await handleGetDataPack(ws, workspace, url));
+      return;
+    }
+    if (seg.length === 3 && seg[2] === 'preview') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      const result = await handleGetReportPreview(ws, workspace, url);
+      if (url.searchParams.get('format') === 'html') {
+        const html = `<!doctype html><html><head><meta charset="utf-8"><title>Tenon work log preview</title></head><body>${result.preview.body_html}</body></html>`;
+        sendHtml(res, 200, html);
+        return;
+      }
+      sendJson(res, 200, result);
+      return;
+    }
+    if (seg.length === 4 && seg[2] === 'runs') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      sendJson(res, 200, await handleGetReportRun(ws, seg[3]));
+      return;
+    }
+    if (seg.length === 3 && seg[2] === 'runs') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      sendJson(res, 200, await handleListReportRuns(ws, url));
+      return;
+    }
+    if (seg.length === 3 && seg[2] === 'send-now') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      const result = await handleSendReportNow(ws, workspace, body);
+      sendJson(res, result.created ? 201 : 200, result);
+      return;
+    }
+    if (seg.length === 5 && seg[2] === 'runs') {
+      const runId = seg[3];
+      if (seg[4] === 'pack') {
+        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+        sendJson(res, 200, await handleGetReportRunPack(ws, workspace, runId));
+        return;
+      }
+      if (seg[4] === 'narrative') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePostReportNarrative(ws, workspace, runId, body));
+        return;
+      }
+      if (seg[4] === 'delivered') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handleMarkReportDelivered(ws, runId, body));
+        return;
+      }
+      if (seg[4] === 'delivery-failed') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handleReportDeliveryFailed(ws, runId, body));
+        return;
+      }
+      if (seg[4] === 'chat') {
+        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+        sendJson(res, 200, await handleGetReportRunChat(ws, runId));
+        return;
+      }
+      throw new HttpError(404, 'Not found');
+    }
+    throw new HttpError(404, 'Not found');
   }
 
   if (seg[1] === 'tasks') {
@@ -8790,7 +10874,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     }
     if (method === 'POST') {
       const body = await readApiBody(req, actorOverride);
-      sendJson(res, 201, await handlePostHeartbeat(ws, body));
+      sendJson(res, 201, await handlePostHeartbeat(ws, body, workspace));
       return;
     }
     throw new HttpError(405, 'Method not allowed');
@@ -9083,6 +11167,22 @@ const server = http.createServer(async (req, res) => {
       }
       return;
     }
+    if (seg.length === 2 && seg[0] === 'reports') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const run = await store.getReportRunById(seg[1]);
+      if (!run || run.workspace_id !== workspace.id) {
+        sendHtml(res, 404, renderNotFoundPage('That report does not exist.'));
+        return;
+      }
+      const html = renderReportPage(run, { ctx: { base: '' }, workspace });
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
+      return;
+    }
 
     if (seg[0] === 'settings' && seg[1] === 'pull-forward' && seg.length === 3
         && (seg[2] === 'enable' || seg[2] === 'disable')) {
@@ -9225,6 +11325,22 @@ const server = http.createServer(async (req, res) => {
           return;
         }
         await handleGoalContextForm(res, form, row, ws, {}, url, { actor: 'owner' });
+        return;
+      }
+      if (seg[2] === 'kpis' && (seg.length === 3 || (seg.length === 5 && seg[4] === 'snapshots'))) {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        checkSameOrigin(req);
+        const form = await readFormBody(req);
+        const row = await ws.getGoalRow(seg[1]);
+        if (!row) {
+          sendHtml(res, 404, renderNotFoundPage(`No goal with id "${seg[1]}".`));
+          return;
+        }
+        if (seg.length === 3) {
+          await handleGoalKpiCreateForm(res, ws, {}, row, form, url, { actor: 'owner' });
+          return;
+        }
+        await handleGoalKpiSnapshotForm(res, ws, {}, row, seg[3], form, url, { actor: 'owner' });
         return;
       }
       if (method !== 'GET' && method !== 'HEAD') {
