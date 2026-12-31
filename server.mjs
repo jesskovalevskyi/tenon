@@ -7910,6 +7910,64 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
   });
 }
 
+// ---------------------------------------------------------------------------
+// External workspace metric
+// ---------------------------------------------------------------------------
+
+function assertMainWorkspace(workspace) {
+  const slug = String(workspace?.slug || '').toLowerCase();
+  if (slug === 'main' || workspace?.id === 'main' || workspace?.id === 'ws_default') return;
+  throw new HttpError(
+    403,
+    'External workspace metric is only available in the main workspace',
+    undefined,
+    'forbidden',
+  );
+}
+
+async function handleGetExternalWorkspacesMetric(ws, workspace) {
+  assertMainWorkspace(workspace);
+  return store.getExternalWorkspacesMetric({ now: nowIso() });
+}
+
+async function authorizeMetricsRefresh(req) {
+  const token = parseBearerToken(req);
+  if (!token) throw unauthorizedError();
+  const staticToken = process.env.TENON_METRICS_SERVICE_TOKEN || '';
+  if (staticToken && safeEqual(String(token), staticToken)) return;
+  const audience = process.env.TENON_METRICS_AUDIENCE || process.env.TENON_PUBLIC_URL || '';
+  if (!audience) {
+    if (staticToken) throw new HttpError(401, 'Unauthorized service token', undefined, 'service_auth_failed');
+    throw new HttpError(503, 'Metrics refresh service auth is not configured', undefined, 'service_auth_unconfigured');
+  }
+  let mod;
+  try {
+    mod = await import('google-auth-library');
+  } catch {
+    throw new HttpError(503, 'Metrics refresh service auth is not configured', undefined, 'service_auth_unconfigured');
+  }
+  const client = new mod.OAuth2Client();
+  let ticket;
+  try {
+    ticket = await client.verifyIdToken({ idToken: token, audience });
+  } catch {
+    throw new HttpError(401, 'Unauthorized service token', undefined, 'service_auth_failed');
+  }
+  const payload = ticket.getPayload();
+  const expectedEmail = process.env.TENON_METRICS_SERVICE_ACCOUNT
+    || 'tenon-scheduler@gen-lang-client-0666974601.iam.gserviceaccount.com';
+  if (payload?.email !== expectedEmail || payload?.email_verified !== true) {
+    throw new HttpError(401, 'Unauthorized service token', undefined, 'service_auth_failed');
+  }
+}
+
+async function handleMetricsRefresh(req, res, method) {
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  await authorizeMetricsRefresh(req);
+  const metric = await store.refreshExternalWorkspacesMetric({ now: nowIso() });
+  sendJson(res, 200, metric);
+}
+
 async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null }) {
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
@@ -7958,6 +8016,12 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       sendJson(res, 201, await handleCheckGoal(ws, seg[2], body));
       return;
     }
+  }
+
+  if (seg.length === 3 && seg[1] === 'metrics' && seg[2] === 'external-workspaces') {
+    if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleGetExternalWorkspacesMetric(ws, workspace));
+    return;
   }
 
   if (seg[1] === 'tasks') {
@@ -8331,6 +8395,18 @@ const server = http.createServer(async (req, res) => {
 
     // Spaces -> tenon service endpoints. Service-token only (sp2); they work on
     // every surface (tenon-ui, tenon-api, local) and never accept a session cookie.
+    if (seg.length === 5 && seg[0] === 'api' && seg[1] === 'service'
+        && seg[2] === 'metrics' && seg[3] === 'external-workspaces' && seg[4] === 'refresh') {
+      await handleMetricsRefresh(req, res, method);
+      return;
+    }
+    // Scheduler runbook alias: POST /api/metrics/external-workspaces/refresh (same OIDC-only auth).
+    if (seg.length === 4 && seg[0] === 'api' && seg[1] === 'metrics'
+        && seg[2] === 'external-workspaces' && seg[3] === 'refresh') {
+      await handleMetricsRefresh(req, res, method);
+      return;
+    }
+
     if (seg.length === 5 && seg[0] === 'api' && seg[1] === 'service' && seg[2] === 'workspaces') {
       if (seg[4] === 'export') { await handleTenonServiceExport(req, res, method); return; }
       if (seg[4] === 'purge') { await handleTenonServicePurge(req, res, method); return; }

@@ -388,7 +388,8 @@ test('query shapes execute and match firestore.indexes.json', async () => {
   await store.listPendingInvitesByEmail('owner@example.com');
   await ws.goalBlockedItems('gq');
   await ws.reopenExpiredDeferred();
-  // Last-owner check query (role == owner, limit 2).
+  // Owner membership query (role == owner; all owners are read to keep the
+  // denormalized owner fields on the workspace document in sync).
   await assert.rejects(() => store.removeMember('ws_q', 'nobody'), (err) => err.status === 404);
   const claimed = await store.claimInvite('ws_q', (await store.listPendingInvitesByEmail('owner@example.com'))[0].id, { userId: 'u1', email: 'owner@example.com' });
   assert.equal(claimed.member_created, true);
@@ -409,7 +410,7 @@ test('query shapes execute and match firestore.indexes.json', async () => {
   assert.ok(has((q) => q.collection === 'api_keys' && filtersOf(q) === 'prefix=='), 'key by prefix');
   assert.ok(has((q) => q.collection === 'api_keys' && filtersOf(q) === 'workspace_id==' && q.orderBy.some((o) => o.field === 'created_at' && o.direction === 'desc')), 'keys by workspace');
   assert.ok(has((q) => q.collectionGroup === 'invites' && filtersOf(q) === 'email==,status==' && q.limit === 100), 'pending invites collection group');
-  assert.ok(has((q) => q.collection === 'workspaces/ws_q/members' && filtersOf(q) === 'role==' && q.limit === 2), 'last owner query');
+  assert.ok(has((q) => q.collection === 'workspaces/ws_q/members' && filtersOf(q) === 'role=='), 'owner membership query');
 
   const indexes = JSON.parse(fs.readFileSync(path.join(ROOT, 'firestore.indexes.json'), 'utf8'));
   const indexKey = (i) => `${i.collectionGroup}:${i.queryScope}:${i.fields.map((f) => `${f.fieldPath} ${f.order}`).join(',')}`;
@@ -433,8 +434,9 @@ test('query shapes execute and match firestore.indexes.json', async () => {
     'workforce_webhook_deliveries:COLLECTION:workspace_id ASCENDING,status ASCENDING',
     'audit_events:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
     'invites:COLLECTION_GROUP:email ASCENDING,status ASCENDING',
+    'members:COLLECTION_GROUP:role ASCENDING',
   ];
-  assert.equal(indexes.indexes.length, 18);
+  assert.equal(indexes.indexes.length, 19);
   assert.equal(indexes.fieldOverrides.length, 3);
   assert.equal(indexes.fieldOverrides[0].collectionGroup, 'members');
   assert.equal(indexes.fieldOverrides[0].fieldPath, 'user_id');
