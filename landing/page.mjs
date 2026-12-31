@@ -986,7 +986,7 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
 .act-figure figcaption, .import-shot figcaption { margin-top: 10px; font-size: 12px; line-height: 1.4; color: var(--muted-2); }
 .import-shot { margin: 20px 0 0; }
 .import-shot .act-shot { width: 100%; height: auto; aspect-ratio: 768 / 420; }
-@media (max-width: 1100px) {
+@media (max-width: 1200px) {
   .act { grid-template-columns: 24px minmax(0, 1fr); }
   .act-copy { grid-column: 2; }
   .act-figure { grid-column: 2; margin-top: 24px; }

@@ -246,6 +246,8 @@ test('why band has the four acts with screenshots, captions, alts and note', asy
   // LANDING-V3-02: the import screenshot fits its 560px column; the step body can shrink (V3-03).
   assert.match(html, /\.import-shot \.act-shot \{ width: 100%; height: auto; aspect-ratio: 768 \/ 420; \}/);
   assert.match(html, /\.import-step-body \{ min-width: 0; \}/);
+  // LANDING-V3-02 residual: the fixed four-act grid only fits from 1200px up.
+  assert.match(html, /@media \(max-width: 1200px\) \{\n  \.act \{ grid-template-columns: 24px minmax\(0, 1fr\); \}/);
   assert.match(html, /@media \(max-width: 767px\)[\s\S]*?\.act \{ display: block; \}/);
 });
 
