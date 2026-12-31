@@ -375,12 +375,291 @@ async function nextStepsFields(ws, row) {
   return { next_steps_effective: null, next_steps_source: 'none' };
 }
 
-async function goalWithRollup(ws, row) {
+// ---------------------------------------------------------------------------
+// Task owner / action-item assignee resolution and read-time decoration
+// ---------------------------------------------------------------------------
+
+function hasOwn(obj, key) {
+  return obj !== null && obj !== undefined
+    && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function roleLower(role) {
+  if (role === null || role === undefined) return null;
+  const text = String(role).trim().toLowerCase();
+  return text || null;
+}
+
+function memberRoleOrDefault(role) {
+  return roleLower(role) || 'member';
+}
+
+function ctxKind(ctx) {
+  return ctx && typeof ctx.kind === 'string' ? ctx.kind : 'self-hosted';
+}
+
+function isSessionCtx(ctx) {
+  return ctxKind(ctx) === 'session' && typeof ctx.viewerId === 'string' && ctx.viewerId.length > 0;
+}
+
+function isPrivilegedSession(ctx) {
+  return isSessionCtx(ctx) && ['owner', 'admin'].includes(roleLower(ctx.memberRole));
+}
+
+function makeUserResolver(ws) {
+  let dirPromise = null;
+  const userCache = new Map();
+  const refCache = new Map();
+
+  async function dir() {
+    if (!dirPromise) {
+      dirPromise = (async () => {
+        if (!AUTH_ON) return new Map();
+        const rows = await store.listMembers(ws.workspaceId);
+        const map = new Map();
+        for (const row of rows || []) {
+          if (row && row.user_id) map.set(row.user_id, row);
+        }
+        return map;
+      })();
+    }
+    return dirPromise;
+  }
+
+  async function profile(userId) {
+    if (!userId) return null;
+    if (!userCache.has(userId)) {
+      userCache.set(userId, Promise.resolve(store.getUser(userId)).catch(() => null));
+    }
+    return userCache.get(userId);
+  }
+
+  async function ref(userId) {
+    if (!userId) return null;
+    if (refCache.has(userId)) return refCache.get(userId);
+    const promise = (async () => {
+      const [directory, user] = await Promise.all([dir(), profile(userId)]);
+      const member = directory.get(userId) || null;
+      return {
+        user_id: userId,
+        email: user && user.email ? user.email : null,
+        name: user && user.name !== undefined ? user.name : null,
+        role: member ? roleLower(member.role) : null,
+        member: Boolean(member),
+      };
+    })();
+    refCache.set(userId, promise);
+    return promise;
+  }
+
+  async function decorateTask(task) {
+    if (!task) return task;
+    return { ...task, owner_user: await ref(task.owner_user_id ?? null) };
+  }
+
+  async function decorateItem(item) {
+    if (!item) return item;
+    return { ...item, assignee_user: await ref(item.assignee_user_id ?? null) };
+  }
+
+  return { dir, profile, ref, decorateTask, decorateItem };
+}
+
+async function decorateTasks(resolver, tasks) {
+  return Promise.all((tasks || []).map((task) => resolver.decorateTask(task)));
+}
+
+async function decorateItems(resolver, items) {
+  return Promise.all((items || []).map((item) => resolver.decorateItem(item)));
+}
+
+async function resolvePrincipalWrite(ws, body, {
+  idKey, emailKey, codes, resolver,
+}) {
+  const hasId = hasOwn(body, idKey);
+  const hasEmail = hasOwn(body, emailKey);
+  if (!hasId && !hasEmail) return { provided: false, value: null };
+  for (const [key, present] of [[idKey, hasId], [emailKey, hasEmail]]) {
+    if (!present) continue;
+    const value = body[key];
+    if (value !== null && typeof value !== 'string') {
+      throw new HttpError(400, `${key} must be a string or null`, undefined, codes.invalid);
+    }
+  }
+  if (!AUTH_ON) {
+    const nonNull = (hasId && body[idKey] !== null) || (hasEmail && body[emailKey] !== null);
+    if (nonNull) {
+      throw new HttpError(
+        400,
+        'Owner and assignee writes require hosted auth',
+        undefined,
+        'owner_requires_hosted'
+      );
+    }
+    return { provided: true, value: null, explicitNull: true };
+  }
+  const dir = await resolver.dir();
+  let emailResolvedId = null;
+  if (hasEmail && body[emailKey] !== null) {
+    const user = await store.getUserByEmail(body[emailKey]);
+    if (!user || !dir.has(user.id)) {
+      throw new HttpError(400, `${emailKey} does not resolve to a current member`, undefined, codes.notMember);
+    }
+    emailResolvedId = user.id;
+  }
+  if (hasId && hasEmail) {
+    const idVal = body[idKey];
+    const emailVal = body[emailKey];
+    if ((idVal === null) !== (emailVal === null)) {
+      throw new HttpError(400, `${idKey} and ${emailKey} disagree`, undefined, codes.conflict);
+    }
+    if (idVal === null && emailVal === null) {
+      return { provided: true, value: null, explicitNull: true };
+    }
+    if (!dir.has(idVal)) {
+      throw new HttpError(400, `${idKey} is not a current member`, undefined, codes.notMember);
+    }
+    if (emailResolvedId !== idVal) {
+      throw new HttpError(400, `${idKey} and ${emailKey} disagree`, undefined, codes.conflict);
+    }
+    return { provided: true, value: idVal };
+  }
+  if (hasId) {
+    const idVal = body[idKey];
+    if (idVal === null) return { provided: true, value: null, explicitNull: true };
+    if (!dir.has(idVal)) {
+      throw new HttpError(400, `${idKey} is not a current member`, undefined, codes.notMember);
+    }
+    return { provided: true, value: idVal };
+  }
+  if (body[emailKey] === null) return { provided: true, value: null, explicitNull: true };
+  return { provided: true, value: emailResolvedId };
+}
+
+const OWNER_CODES = {
+  notMember: 'owner_not_member',
+  conflict: 'owner_conflict',
+  invalid: 'invalid_owner',
+};
+
+const ASSIGNEE_CODES = {
+  notMember: 'assignee_not_member',
+  conflict: 'assignee_conflict',
+  invalid: 'invalid_assignee',
+};
+
+async function resolveOwnerWrite(ws, body, ctx, resolver, { create = false } = {}) {
+  const resolved = await resolvePrincipalWrite(ws, body, {
+    idKey: 'owner_user_id',
+    emailKey: 'owner_email',
+    codes: OWNER_CODES,
+    resolver,
+  });
+  if (resolved.provided) return resolved;
+  if (!create) return { provided: false, value: null };
+  if (!AUTH_ON) return { provided: false, value: null };
+  if (isSessionCtx(ctx)) return { provided: false, value: ctx.viewerId };
+  if (ctxKind(ctx) === 'key' || ctxKind(ctx) === 'mcp') {
+    const dir = await resolver.dir();
+    if (dir.size === 1) return { provided: false, value: [...dir.keys()][0] };
+  }
+  return { provided: false, value: null };
+}
+
+async function resolveAssigneeWrite(ws, body, ctx, resolver, {
+  create = false, task = null, required = false,
+} = {}) {
+  const resolved = await resolvePrincipalWrite(ws, body, {
+    idKey: 'assignee_user_id',
+    emailKey: 'assignee_email',
+    codes: ASSIGNEE_CODES,
+    resolver,
+  });
+  if (resolved.provided) return resolved;
+  if (required) {
+    throw new HttpError(
+      400,
+      'assignee_user_id or assignee_email is required',
+      undefined,
+      'assignee_required'
+    );
+  }
+  if (!create) return { provided: false, value: null };
+  if (!AUTH_ON) return { provided: false, value: null };
+  const dir = await resolver.dir();
+  const taskOwner = task && task.owner_user_id ? task.owner_user_id : null;
+  if (taskOwner && dir.has(taskOwner)) return { provided: false, value: taskOwner };
+  const owners = [...dir.values()].filter((member) => roleLower(member.role) === 'owner');
+  if (owners.length === 1) return { provided: false, value: owners[0].user_id };
+  return { provided: false, value: null };
+}
+
+function parseMineParam(url) {
+  if (!url) return false;
+  const raw = url.searchParams.get('mine');
+  if (raw === null) return false;
+  if (raw === '1') return true;
+  if (raw === '0') return false;
+  throw new HttpError(400, 'mine must be 1 or 0', undefined, 'invalid_filter');
+}
+
+function viewerIdOf(ctx) {
+  return isSessionCtx(ctx) ? ctx.viewerId : null;
+}
+
+async function filterTasksOnYou(ws, rows, viewerId) {
+  const out = [];
+  for (const row of rows || []) {
+    if (TERMINAL_STATES.has(row.state)) continue;
+    if ((row.owner_user_id ?? null) === viewerId) {
+      out.push(row);
+      continue;
+    }
+    const items = await ws.listActionItemsByTask(row.id);
+    if (items.some((item) => (
+      (item.status === 'open' || item.status === 'deferred')
+      && (item.assignee_user_id ?? null) === viewerId
+    ))) out.push(row);
+  }
+  return out;
+}
+
+function taskIsUnowned(row, dir) {
+  const owner = row.owner_user_id ?? null;
+  return owner === null || !dir.has(owner);
+}
+
+function filterTasksUnowned(rows, dir) {
+  return (rows || []).filter((row) => (
+    !TERMINAL_STATES.has(row.state) && taskIsUnowned(row, dir)
+  ));
+}
+
+function itemIsUnassigned(item, dir) {
+  const assignee = item.assignee_user_id ?? null;
+  return assignee === null || !dir.has(assignee);
+}
+
+function countTasksUnowned(tasks, dir) {
+  let count = 0;
+  for (const task of tasks || []) {
+    if (TERMINAL_STATES.has(task.state)) continue;
+    if (taskIsUnowned(task, dir)) count += 1;
+  }
+  return count;
+}
+
+async function goalWithRollup(ws, row, resolver = null) {
+  const userResolver = resolver || makeUserResolver(ws);
+  const dir = await userResolver.dir();
+  const tasks = await ws.listTasksByGoal(row.id);
+  const counts = { ...(await ws.goalCounts(row.id)), tasks_unowned: countTasksUnowned(tasks, dir) };
+  const blocked = await decorateItems(userResolver, await ws.goalBlockedItems(row.id));
   return {
     ...goalOut(row),
     ...(await nextStepsFields(ws, row)),
-    counts: await ws.goalCounts(row.id),
-    blocked: await ws.goalBlockedItems(row.id),
+    counts,
+    blocked,
   };
 }
 
@@ -2369,7 +2648,15 @@ async function renderPage(ws, url, ctx = {}) {
   }
   closedGoals.sort(compareGoalOrder);
   const allTasks = (await ws.listAllTasksOrdered()).slice().sort(compareTaskOrder);
-  const tasks = allTasks.filter((task) => !isSystemTask(task));
+  let tasks = allTasks.filter((task) => !isSystemTask(task));
+  const pageMine = parseMineParam(url);
+  if (pageMine) {
+    const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
+    if (!viewerId) {
+      throw new HttpError(400, 'mine=1 requires a signed-in session', undefined, 'mine_requires_session');
+    }
+    tasks = await filterTasksOnYou(ws, tasks, viewerId);
+  }
   const pfState = (modeGoalRow || (ctx.workspace && ctx.workspace.pull_forward_mode))
     ? await loadPullForwardState(ws, ctx)
     : null;
@@ -2722,7 +3009,18 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
   const goalTitle = new Map(goals.map((g) => [g.id, g.title]));
   const activeGoalId = url.searchParams.get('goal') || null;
   const flash = await flashHtml(ws, url);
-  const rows = (await nextWorkRows(ws, activeGoalId)).filter((row) => !isSystemTask(row));
+  let rows = (await nextWorkRows(ws, activeGoalId)).filter((row) => !isSystemTask(row));
+  const pageMine = parseMineParam(url);
+  if (pageMine) {
+    const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
+    if (!viewerId) {
+      throw new HttpError(400, 'mine=1 requires a signed-in session', undefined, 'mine_requires_session');
+    }
+    rows = rows.filter((row) => (
+      (row.state === 'scheduled' || row.state === 'waiting_on_condition')
+      && (row.owner_user_id ?? null) === viewerId
+    ));
+  }
   const pagePath = `${base}/next-work`;
 
   const rowsHtml = rows.length
@@ -2766,7 +3064,15 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
 async function renderDecisionsPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
   const hb = await ws.heartbeatStatus();
-  const queue = await ws.queueRows({ filter: 'all' });
+  let queue = await ws.queueRows({ filter: 'all' });
+  const pageMine = parseMineParam(url);
+  if (pageMine) {
+    const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
+    if (!viewerId) {
+      throw new HttpError(400, 'mine=1 requires a signed-in session', undefined, 'mine_requires_session');
+    }
+    queue = queue.filter((item) => (item.assignee_user_id ?? null) === viewerId);
+  }
   const goals = await ws.listGoals();
   const goalById = new Map(goals.map((g) => [g.id, g]));
   const tasks = await ws.listTasks({});
@@ -3066,7 +3372,26 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const flash = await flashHtml(ws, url);
   const errorBanner = opts.error ? `<div class="banner err">${esc(opts.error)}</div>` : '';
   const returnPath = `${base}/goals/${goal.id}`;
-  const taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
+  let taskRows = await ws.listTasksByGoal(goal.id, { mode: 'goalPage' });
+  const pageMine = parseMineParam(url);
+  if (pageMine) {
+    const viewerId = ctx && ctx.user && ctx.user.id ? ctx.user.id : null;
+    if (!viewerId) {
+      throw new HttpError(400, 'mine=1 requires a signed-in session', undefined, 'mine_requires_session');
+    }
+    const onYouItemTaskIds = new Set(
+      inlineItems
+        .filter((item) => (
+          (item.status === 'open' || item.status === 'deferred')
+          && (item.assignee_user_id ?? null) === viewerId
+        ))
+        .map((item) => item.task_id)
+    );
+    taskRows = taskRows.filter((task) => (
+      !TERMINAL_STATES.has(task.state)
+      && ((task.owner_user_id ?? null) === viewerId || onYouItemTaskIds.has(task.id))
+    ));
+  }
   const rollups = subtasksRollupsForTasks(taskRows);
   const allTasks = taskRows
     .map((row) => taskOut(row, rollups.get(row.id) || null))
@@ -3938,7 +4263,9 @@ function handleHealth(ws) {
   })();
 }
 
-async function handleListGoals(ws, url = null) {
+async function handleListGoals(ws, url = null, ctx = {}) {
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
   const system = url ? url.searchParams.get('system') : null;
   const filterMisc = system === 'misc';
   // Goal pickers exclude the locked Pull forward mode goal; list views still receive it
@@ -3948,13 +4275,25 @@ async function handleListGoals(ws, url = null) {
     let goals = await ws.listGoalsSummary();
     if (filterMisc) goals = goals.filter((g) => g.is_misc);
     if (picker) goals = goals.filter((g) => g.kind !== 'mode');
+    const allTasks = await ws.listAllTasksOrdered();
+    goals = await Promise.all(goals.map(async (goal) => {
+      const tasks = allTasks.filter((task) => task.goal_id === goal.id);
+      return {
+        ...goal,
+        counts: {
+          ...(goal.counts || {}),
+          tasks_unowned: countTasksUnowned(tasks, dir),
+        },
+        blocked: await decorateItems(resolver, goal.blocked || []),
+      };
+    }));
     return { goals, count: goals.length };
   }
   const rows = await ws.listGoals();
   let filtered = filterMisc ? rows.filter((row) => row.is_misc) : rows;
   if (picker) filtered = filtered.filter((row) => row.kind !== 'mode');
   const goals = [];
-  for (const row of filtered) goals.push(await goalWithRollup(ws, row));
+  for (const row of filtered) goals.push(await goalWithRollup(ws, row, resolver));
   return { goals, count: goals.length };
 }
 
@@ -4018,19 +4357,52 @@ async function handleCreateGoal(ws, body) {
   return { goal: await goalWithRollup(ws, row) };
 }
 
-async function handleGetGoal(ws, id) {
+async function handleGetGoal(ws, id, url = null, ctx = {}) {
   const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
+  const mineOn = parseMineParam(url);
+  const viewerId = viewerIdOf(ctx);
+  if (mineOn && !viewerId) {
+    throw new HttpError(
+      400,
+      'mine=1 requires a signed-in session',
+      undefined,
+      'mine_requires_session'
+    );
+  }
   const tasks = await ws.listTasksByGoal(id, { mode: 'detail' });
   const rollups = subtasksRollupsForTasks(tasks);
   const items = await ws.listActionItemsByGoal(id);
   const history = await ws.listGoalEvents(id, 200);
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  let visibleTasks = tasks;
+  if (mineOn) {
+    const onYouItemTaskIds = new Set(
+      items
+        .filter((item) => (
+          (item.status === 'open' || item.status === 'deferred')
+          && (item.assignee_user_id ?? null) === viewerId
+        ))
+        .map((item) => item.task_id)
+    );
+    visibleTasks = tasks.filter((task) => (
+      !TERMINAL_STATES.has(task.state)
+      && ((task.owner_user_id ?? null) === viewerId || onYouItemTaskIds.has(task.id))
+    ));
+  }
   return {
     goal: { ...goalOut(row), ...(await nextStepsFields(ws, row)) },
-    counts: await ws.goalCounts(id),
-    blocked: await ws.goalBlockedItems(id),
-    tasks: tasks.map((task) => taskOut(task, rollups.get(task.id) || null)),
-    action_items: items.map(actionItemOut),
+    counts: {
+      ...(await ws.goalCounts(id)),
+      tasks_unowned: countTasksUnowned(tasks, dir),
+    },
+    blocked: await decorateItems(resolver, await ws.goalBlockedItems(id)),
+    tasks: await decorateTasks(
+      resolver,
+      visibleTasks.map((task) => taskOut(task, rollups.get(task.id) || null))
+    ),
+    action_items: await decorateItems(resolver, items.map(actionItemOut)),
     history: history.map(goalEventOut),
   };
 }
@@ -4132,7 +4504,7 @@ async function handleCheckGoal(ws, id, body) {
   return { goal: await goalWithRollup(ws, goalRow), check: goalEventOut(checkRow) };
 }
 
-async function handleListTasks(ws, url) {
+async function handleListTasks(ws, url, ctx = {}) {
   const state = url.searchParams.get('state');
   const project = url.searchParams.get('project');
   const q = url.searchParams.get('q');
@@ -4140,12 +4512,44 @@ async function handleListTasks(ws, url) {
   const parentRaw = url.searchParams.get('parent_id');
   let parentId;
   if (parentRaw !== null) parentId = parentRaw === 'null' ? null : parentRaw;
-  const rows = await ws.listTasks({ state, project, goalId, q, parentId });
+  const mineOn = parseMineParam(url);
+  const ownerRaw = url.searchParams.get('owner_user_id');
+  const viewerId = viewerIdOf(ctx);
+  if ((mineOn || ownerRaw === 'me') && !viewerId) {
+    throw new HttpError(
+      400,
+      'mine=1 requires a signed-in session',
+      undefined,
+      'mine_requires_session'
+    );
+  }
+  if (mineOn && ownerRaw !== null && ownerRaw !== 'me') {
+    throw new HttpError(
+      400,
+      'mine=1 conflicts with owner_user_id',
+      undefined,
+      'filter_conflict'
+    );
+  }
+  const effectiveMine = mineOn || ownerRaw === 'me';
+  let rows = await ws.listTasks({ state, project, goalId, q, parentId });
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  if (effectiveMine) {
+    rows = await filterTasksOnYou(ws, rows, viewerId);
+  } else if (ownerRaw === 'null' || ownerRaw === 'unassigned') {
+    rows = filterTasksUnowned(rows, dir);
+  } else if (ownerRaw !== null) {
+    rows = rows.filter((row) => (row.owner_user_id ?? null) === ownerRaw);
+  }
   const rollups = typeof ws.listChildTasksForParents === 'function'
     ? await computeRollupsForTaskIds(ws, rows.map((r) => r.id))
     : new Map();
   return {
-    tasks: rows.map((row) => taskOut(row, rollups.get(row.id) || null)),
+    tasks: await decorateTasks(
+      resolver,
+      rows.map((row) => taskOut(row, rollups.get(row.id) || null))
+    ),
     count: rows.length,
   };
 }
@@ -4155,7 +4559,7 @@ async function computeRollupsForTaskIds(ws, ids) {
   return subtasksRollupsForTasks(children);
 }
 
-async function handleCreateTask(ws, body) {
+async function handleCreateTask(ws, body, ctx = {}) {
   const title = requiredString(body, 'title', 300);
   const state = body.state === undefined || body.state === null ? 'scheduled' : body.state;
   if (!STATES.includes(state)) {
@@ -4180,6 +4584,8 @@ async function handleCreateTask(ws, body) {
   const links = optionalArray(body, 'links');
   const createdBy = optionalString(body, 'created_by') || 'api';
   const priority = optionalPriority(body) ?? DEFAULT_PRIORITY;
+  const resolver = makeUserResolver(ws);
+  const owner = await resolveOwnerWrite(ws, body, ctx, resolver, { create: true });
   const row = await ws.createTask({
     id,
     fields: {
@@ -4193,6 +4599,8 @@ async function handleCreateTask(ws, body) {
       goal_id_provided: body.goal_id !== undefined,
       project_provided: body.project !== undefined,
       owner_agent: optionalString(body, 'owner_agent'),
+      owner_user_id: owner.value ?? null,
+      owner_actor: isSessionCtx(ctx) ? ctx.viewerId : undefined,
       priority,
       next_check_at: nextCheckAt,
       condition,
@@ -4205,30 +4613,32 @@ async function handleCreateTask(ws, body) {
     actor: createdBy,
     now,
   });
-  return { task: taskOut(row) };
+  return { task: await resolver.decorateTask(taskOut(row)) };
 }
 
-async function handleGetTask(ws, id) {
+async function handleGetTask(ws, id, ctx = {}) {
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
   const items = await ws.listActionItemsByTask(id);
   const history = await ws.listTaskEvents({ taskId: id, limit: 200 });
   const childRows = typeof ws.listChildTasks === 'function' ? await ws.listChildTasks(id) : [];
+  const resolver = makeUserResolver(ws);
   return {
-    task: taskOut(row, subtasksRollup(childRows)),
-    action_items: items.map(actionItemOut),
+    task: await resolver.decorateTask(taskOut(row, subtasksRollup(childRows))),
+    action_items: await decorateItems(resolver, items.map(actionItemOut)),
     history: history.map(eventOut),
-    children: childRows.map((child) => taskOut(child)),
+    children: await decorateTasks(resolver, childRows.map((child) => taskOut(child))),
   };
 }
 
-async function taskOutWithSubtasks(ws, row) {
+async function taskOutWithSubtasks(ws, row, resolver = null) {
   if (!row) return null;
   const childRows = typeof ws.listChildTasks === 'function' ? await ws.listChildTasks(row.id) : [];
-  return taskOut(row, subtasksRollup(childRows));
+  const userResolver = resolver || makeUserResolver(ws);
+  return userResolver.decorateTask(taskOut(row, subtasksRollup(childRows)));
 }
 
-async function handlePatchTask(ws, id, body) {
+async function handlePatchTask(ws, id, body, ctx = {}) {
   if (Object.prototype.hasOwnProperty.call(body, 'workspace_id')) {
     throw new HttpError(400, 'workspace_id cannot be changed');
   }
@@ -4242,6 +4652,8 @@ async function handlePatchTask(ws, id, body) {
   }
   const set = {};
   const changed = [];
+  const ownerProvided = hasOwn(body, 'owner_user_id') || hasOwn(body, 'owner_email');
+  const resolver = makeUserResolver(ws);
   const add = (col, value) => {
     set[col] = value;
     changed.push(col);
@@ -4280,16 +4692,48 @@ async function handlePatchTask(ws, id, body) {
   if (body.needs_by !== undefined) add('needs_by', toIso(body.needs_by, 'needs_by'));
   if (body.links !== undefined) add('links', JSON.stringify(optionalArray(body, 'links')));
   if (body.action_item_id !== undefined) add('action_item_id', optionalString(body, 'action_item_id'));
-  if (changed.length === 0) {
+  if (changed.length === 0 && !ownerProvided) {
     throw new HttpError(400, 'No updatable fields provided');
   }
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'api';
-  const updated = await ws.patchTask(id, { set, changedCols: changed, actor, now });
-  return { task: await taskOutWithSubtasks(ws, updated) };
+  let updated = row;
+  if (ownerProvided) {
+    const owner = await resolveOwnerWrite(ws, body, ctx, resolver, { create: false });
+    const selfHostedNoop = !AUTH_ON && owner.provided && owner.explicitNull;
+    if (!selfHostedNoop) {
+      const reason = optionalString(body, 'reason', 1000);
+      const dir = await resolver.dir();
+      const nextOwner = owner.value ?? null;
+      const guard = (currentRow, oldOwner) => {
+        if (!isSessionCtx(ctx) || isPrivilegedSession(ctx)) return;
+        const oldIsCurrent = oldOwner !== null && dir.has(oldOwner);
+        const unowned = oldOwner === null || !oldIsCurrent;
+        if (nextOwner === null) {
+          if (oldOwner !== ctx.viewerId) {
+            throw new HttpError(403, 'Forbidden', undefined, 'forbidden');
+          }
+        } else if (!(unowned && nextOwner === ctx.viewerId)) {
+          throw new HttpError(403, 'Forbidden', undefined, 'forbidden');
+        }
+      };
+      const result = await ws.patchTaskOwner(id, {
+        newOwnerId: nextOwner,
+        actor: isSessionCtx(ctx) ? ctx.viewerId : actor,
+        reason,
+        now,
+        guard,
+      });
+      updated = result.task;
+    }
+  }
+  if (changed.length > 0) {
+    updated = await ws.patchTask(id, { set, changedCols: changed, actor, now });
+  }
+  return { task: await taskOutWithSubtasks(ws, updated, resolver) };
 }
 
-async function handleTransition(ws, id, body) {
+async function handleTransition(ws, id, body, ctx = {}) {
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
   if (row.locked || row.recurring || row.system_key) {
@@ -4449,7 +4893,11 @@ async function handleListTaskActionItems(ws, id) {
   const row = await ws.getTaskRow(id);
   if (!row) throw new HttpError(404, 'Task not found');
   const items = await ws.listActionItemsByTask(id);
-  return { action_items: items.map(actionItemOut), count: items.length };
+  const resolver = makeUserResolver(ws);
+  return {
+    action_items: await decorateItems(resolver, items.map(actionItemOut)),
+    count: items.length,
+  };
 }
 
 function validateActionItemFields(body) {
@@ -4497,7 +4945,7 @@ function validateActionItemFields(body) {
   };
 }
 
-async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null } = {}) {
+async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null, ctx = {} } = {}) {
   const task = await ws.getTaskRow(taskId);
   if (!task) throw new HttpError(404, 'Task not found');
   if (TERMINAL_STATES.has(task.state)) {
@@ -4521,6 +4969,8 @@ async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null } 
   const now = nowIso();
   const id = forcedId || newId('act');
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
+  const resolver = makeUserResolver(ws);
+  const assignee = await resolveAssigneeWrite(ws, body, ctx, resolver, { create: true, task });
   const result = await ws.createActionItem(taskId, {
     id,
     headline,
@@ -4536,24 +4986,32 @@ async function handleCreateActionItem(ws, taskId, body, { id: forcedId = null } 
     dedupeKey,
     queue_task_id: fields.queue_task_id,
     source: fields.source,
+    assignee_user_id: assignee.value ?? null,
+    assign_actor: isSessionCtx(ctx) ? ctx.viewerId : undefined,
     actor,
     now,
   });
   if (result.deduped) {
-    return { status: 200, payload: { action_item: actionItemOut(result.action_item), deduped: true } };
+    return {
+      status: 200,
+      payload: {
+        action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+        deduped: true,
+      },
+    };
   }
   return {
     status: 201,
     payload: {
-      action_item: actionItemOut(result.action_item),
-      task: await taskOutWithSubtasks(ws, result.task),
+      action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+      task: await taskOutWithSubtasks(ws, result.task, resolver),
     },
   };
 }
 
 // One-call Misc ask: creates a task in the workspace Misc goal plus its open action
 // item in a single transaction. goal_id is required and must be the Misc goal.
-async function handleCreateMiscActionItem(ws, body) {
+async function handleCreateMiscActionItem(ws, body, ctx = {}) {
   const goalId = body.goal_id;
   if (goalId === undefined || goalId === null || goalId === '') {
     throw new HttpError(
@@ -4587,6 +5045,8 @@ async function handleCreateMiscActionItem(ws, body) {
   }
   const now = nowIso();
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
+  const resolver = makeUserResolver(ws);
+  const assignee = await resolveAssigneeWrite(ws, body, ctx, resolver, { create: true, task: null });
   const result = await ws.createTaskWithActionItem({
     taskId: newId('tsk'),
     itemId: newId('act'),
@@ -4620,6 +5080,8 @@ async function handleCreateMiscActionItem(ws, body) {
       dedupeKey,
       queue_task_id: fields.queue_task_id,
       source: fields.source,
+      assignee_user_id: assignee.value ?? null,
+      assign_actor: isSessionCtx(ctx) ? ctx.viewerId : undefined,
     },
     actor,
     now,
@@ -4629,8 +5091,8 @@ async function handleCreateMiscActionItem(ws, body) {
     return {
       status: 200,
       payload: {
-        action_item: actionItemOut(result.action_item),
-        task: await taskOutWithSubtasks(ws, result.task),
+        action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+        task: await taskOutWithSubtasks(ws, result.task, resolver),
         goal: goalSummary,
         deduped: true,
       },
@@ -4639,21 +5101,51 @@ async function handleCreateMiscActionItem(ws, body) {
   return {
     status: 201,
     payload: {
-      action_item: actionItemOut(result.action_item),
-      task: await taskOutWithSubtasks(ws, result.task),
+      action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+      task: await taskOutWithSubtasks(ws, result.task, resolver),
       goal: goalSummary,
     },
   };
 }
 
-async function handleQueue(ws, url) {
+async function handleQueue(ws, url, ctx = {}) {
   const project = url.searchParams.get('project') || null;
   const filter = url.searchParams.get('filter') || 'all';
   if (!['all', 'today', 'overdue'].includes(filter)) {
     throw new HttpError(400, 'filter must be one of: all, today, overdue');
   }
+  const mineOn = parseMineParam(url);
+  const assigneeRaw = url.searchParams.get('assignee_user_id');
+  const viewerId = viewerIdOf(ctx);
+  if ((mineOn || assigneeRaw === 'me') && !viewerId) {
+    throw new HttpError(
+      400,
+      'mine=1 requires a signed-in session',
+      undefined,
+      'mine_requires_session'
+    );
+  }
+  if (mineOn && assigneeRaw !== null && assigneeRaw !== 'me') {
+    throw new HttpError(
+      400,
+      'mine=1 conflicts with assignee_user_id',
+      undefined,
+      'filter_conflict'
+    );
+  }
+  const effectiveMine = mineOn || assigneeRaw === 'me';
   const summary = typeof ws.readSummary === 'function' ? await ws.readSummary() : null;
-  const items = await ws.queueRows({ project, filter, summary });
+  let items = await ws.queueRows({ project, filter, summary });
+  const resolver = makeUserResolver(ws);
+  const dir = await resolver.dir();
+  if (effectiveMine) {
+    items = items.filter((item) => (item.assignee_user_id ?? null) === viewerId);
+  } else if (assigneeRaw === 'null' || assigneeRaw === 'unassigned') {
+    items = items.filter((item) => itemIsUnassigned(item, dir));
+  } else if (assigneeRaw !== null) {
+    items = items.filter((item) => (item.assignee_user_id ?? null) === assigneeRaw);
+  }
+  items = await decorateItems(resolver, items);
   const hb = await ws.heartbeatStatus({ summary });
   return {
     generated_at: hb.now,
@@ -4670,7 +5162,7 @@ async function handleQueue(ws, url) {
   };
 }
 
-async function handleAnswerActionItem(ws, id, body) {
+async function handleAnswerActionItem(ws, id, body, ctx = {}) {
   const item = await ws.getActionItemRow(id);
   if (!item) throw new HttpError(404, 'Action item not found');
   if (item.status === 'answered') {
@@ -4756,13 +5248,14 @@ async function handleAnswerActionItem(ws, id, body) {
   const result = await ws.answerActionItem(id, {
     answerText, answerOption, note, answeredBy, now, kind,
   });
+  const resolver = makeUserResolver(ws);
   return {
-    action_item: actionItemOut(result.action_item),
-    task: await taskOutWithSubtasks(ws, result.task),
+    action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+    task: await taskOutWithSubtasks(ws, result.task, resolver),
   };
 }
 
-async function handleDeferActionItem(ws, id, body) {
+async function handleDeferActionItem(ws, id, body, ctx = {}) {
   const item = await ws.getActionItemRow(id);
   if (!item) throw new HttpError(404, 'Action item not found');
   if (item.status === 'answered') {
@@ -4776,10 +5269,11 @@ async function handleDeferActionItem(ws, id, body) {
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'owner';
   const result = await ws.deferActionItem(id, { until, actor, now });
-  return { action_item: actionItemOut(result.action_item) };
+  const resolver = makeUserResolver(ws);
+  return { action_item: await resolver.decorateItem(actionItemOut(result.action_item)) };
 }
 
-async function handleDropActionItem(ws, id, body) {
+async function handleDropActionItem(ws, id, body, ctx = {}) {
   const item = await ws.getActionItemRow(id);
   if (!item) throw new HttpError(404, 'Action item not found');
   if (item.status === 'answered') {
@@ -4799,10 +5293,68 @@ async function handleDropActionItem(ws, id, body) {
   const now = nowIso();
   const actor = optionalString(body, 'actor') || 'owner';
   const result = await ws.dropActionItem(id, { reason, actor, now });
+  const resolver = makeUserResolver(ws);
   return {
-    action_item: actionItemOut(result.action_item),
-    task: await taskOutWithSubtasks(ws, result.task),
+    action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
+    task: await taskOutWithSubtasks(ws, result.task, resolver),
   };
+}
+
+async function handleAssignActionItem(ws, id, body, ctx = {}) {
+  const item = await ws.getActionItemRow(id);
+  if (!item) throw new HttpError(404, 'Action item not found');
+  if (item.status !== 'open' && item.status !== 'deferred') {
+    throw new HttpError(409, 'Action item is closed', undefined, 'action_item_closed');
+  }
+  const resolver = makeUserResolver(ws);
+  const resolved = await resolveAssigneeWrite(ws, body, ctx, resolver, {
+    create: false,
+    required: true,
+  });
+  if (!AUTH_ON && resolved.explicitNull) {
+    return { action_item: await resolver.decorateItem(actionItemOut(item)) };
+  }
+  const reason = optionalString(body, 'reason', 1000);
+  const actor = optionalString(body, 'actor') || 'api';
+  const nextAssignee = resolved.value ?? null;
+  const guard = (currentItem, task) => {
+    if (!isSessionCtx(ctx) || isPrivilegedSession(ctx)) return;
+    const taskOwner = task && task.owner_user_id ? task.owner_user_id : null;
+    const currentAssignee = currentItem.assignee_user_id ?? null;
+    if (taskOwner !== ctx.viewerId && currentAssignee !== ctx.viewerId) {
+      throw new HttpError(403, 'Forbidden', undefined, 'forbidden');
+    }
+  };
+  const result = await ws.assignActionItem(id, {
+    newAssigneeId: nextAssignee,
+    actor: isSessionCtx(ctx) ? ctx.viewerId : actor,
+    reason,
+    now: nowIso(),
+    guard,
+  });
+  return { action_item: await resolver.decorateItem(actionItemOut(result.action_item)) };
+}
+
+async function handleListMembers(workspace) {
+  if (!AUTH_ON) return { members: [], count: 0 };
+  const rows = await store.listMembers(workspace.id);
+  const sorted = (rows || []).slice().sort((a, b) => {
+    const ac = String(a.created_at || '');
+    const bc = String(b.created_at || '');
+    if (ac !== bc) return ac < bc ? -1 : 1;
+    return String(a.user_id || '').localeCompare(String(b.user_id || ''));
+  });
+  const members = [];
+  for (const row of sorted) {
+    const user = await store.getUser(row.user_id);
+    members.push({
+      user_id: row.user_id,
+      email: user && user.email ? user.email : null,
+      name: user && user.name !== undefined ? user.name : null,
+      role: memberRoleOrDefault(row.role),
+    });
+  }
+  return { members, count: members.length };
 }
 
 async function handlePostHeartbeat(ws, body) {
@@ -6562,6 +7114,20 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
   }
   const needsBy = toIso(form.needs_by, 'needs_by');
   const priority = form.priority === undefined ? DEFAULT_PRIORITY : optionalPriority(form);
+  const resolver = makeUserResolver(ws);
+  const ownerBody = {};
+  if (hasOwn(form, 'owner_user_id')) {
+    ownerBody.owner_user_id = form.owner_user_id === '' ? null : form.owner_user_id;
+  }
+  if (hasOwn(form, 'owner_email')) {
+    ownerBody.owner_email = form.owner_email === '' ? null : form.owner_email;
+  }
+  const sessionCtx = {
+    kind: 'session',
+    viewerId: auth.user.id,
+    memberRole: 'member',
+  };
+  const owner = await resolveOwnerWrite(ws, ownerBody, sessionCtx, resolver, { create: true });
   const now = nowIso();
   const nextCheckAt = toIso(form.next_check_at, 'next_check_at') || now;
   const blocked = parseBlockedSection(form);
@@ -6620,6 +7186,8 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
         goal_id_provided: true,
         project_provided: false,
         owner_agent: ownerAgent,
+        owner_user_id: owner.value ?? null,
+        owner_actor: auth.user.id,
         priority,
         next_check_at: nextCheckAt,
         condition: null,
@@ -6633,7 +7201,12 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
       now,
     });
     if (blocked) {
-      await handleCreateActionItem(ws, id, { ...blocked, source: 'ui', actor }, { id: itemId });
+      await handleCreateActionItem(
+        ws,
+        id,
+        { ...blocked, source: 'ui', actor },
+        { id: itemId, ctx: sessionCtx }
+      );
       if (pending.length) {
         await ws.addAttachments(itemId, pending);
       }
@@ -7168,6 +7741,40 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       'Workspace API keys are managed in Spaces now.',
       { link: target, linkLabel: 'Open API keys in Spaces' },
     ));
+    return;
+  }
+
+  // /w/:slug/api/* — session-authenticated JSON for the UI: members picker and
+  // viewer-relative filters. Mutations require the session CSRF token.
+  if (seg[2] === 'api') {
+    const apiSeg = ['api', ...seg.slice(3)];
+    const sessionCtx = {
+      kind: 'session',
+      viewerId: auth.user.id,
+      memberRole: member.role,
+      actor: auth.user.id,
+    };
+    if (method === 'GET' || method === 'HEAD') {
+      await dispatchApi(req, res, url, apiSeg, method, {
+        ws,
+        workspace,
+        actorOverride: null,
+        ctx: sessionCtx,
+      });
+      return;
+    }
+    checkSameOrigin(req);
+    const csrfHeader = req.headers['x-csrf-token'] || req.headers['x-csrf'];
+    const csrfValue = typeof csrfHeader === 'string' ? csrfHeader : '';
+    if (csrfValue && !csrfMatches(auth.session.csrf_token, csrfValue)) {
+      throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+    }
+    await dispatchApi(req, res, url, apiSeg, method, {
+      ws,
+      workspace,
+      actorOverride: auth.user.id,
+      ctx: sessionCtx,
+    });
     return;
   }
 
@@ -7895,7 +8502,13 @@ async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) 
 
 async function handleHostedApi(req, res, url, seg, method) {
   const { key, ws, workspace, actorOverride } = await authorizeHostedApiRequest(req, res, method);
-  await dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride, key });
+  await dispatchApi(req, res, url, seg, method, {
+    ws,
+    workspace,
+    actorOverride,
+    key,
+    ctx: { kind: 'key', actor: actorOverride },
+  });
 }
 
 async function handleHostedMcp(req, res, method) {
@@ -8376,9 +8989,15 @@ async function handleMcpImportPublicCrew({ workspace, key }) {
 
 // Tools map 1:1 onto the REST core handlers; no business logic lives here.
 function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {}) {
+  const toolCtx = key
+    ? { kind: 'key', actor: actorOverride }
+    : { kind: 'self-hosted' };
+  const mineQuery = (value) => (
+    value === true ? '1' : value === false ? '0' : undefined
+  );
   return {
-    list_goals: (args) => handleListGoals(ws, mcpQueryUrl({ system: args.system })),
-    get_goal: (args) => handleGetGoal(ws, args.id),
+    list_goals: (args) => handleListGoals(ws, mcpQueryUrl({ system: args.system }), toolCtx),
+    get_goal: (args) => handleGetGoal(ws, args.id, null, toolCtx),
     create_goal: (args) => handleCreateGoal(ws, mcpApiBody(args, actorOverride)),
     patch_goal: (args) => {
       const { id, ...rest } = args;
@@ -8394,50 +9013,64 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
       q: args.q,
       goal_id: args.goal_id,
       parent_id: args.parent_id,
-    })),
-    get_task: (args) => handleGetTask(ws, args.id),
-    create_task: (args) => handleCreateTask(ws, mcpApiBody(args, actorOverride)),
+      owner_user_id: args.owner_user_id,
+      mine: mineQuery(args.mine),
+    }), toolCtx),
+    get_task: (args) => handleGetTask(ws, args.id, toolCtx),
+    create_task: (args) => handleCreateTask(ws, mcpApiBody(args, actorOverride), toolCtx),
     patch_task: (args) => {
       const { id, ...rest } = args;
-      return handlePatchTask(ws, id, mcpApiBody(rest, actorOverride));
+      return handlePatchTask(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     transition_task: (args) => {
       const { id, ...rest } = args;
-      return handleTransition(ws, id, mcpApiBody(rest, actorOverride));
+      return handleTransition(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     list_queue: (args) => handleQueue(ws, mcpQueryUrl({
       project: args.project,
       filter: args.filter,
-    })),
+      assignee_user_id: args.assignee_user_id,
+      mine: mineQuery(args.mine),
+    }), toolCtx),
     create_action_item: async (args) => {
       const { task_id: taskId, goal_id: goalId, ...rest } = args;
       if (taskId && goalId) {
         throw new HttpError(400, 'Provide task_id or goal_id, not both');
       }
       if (taskId) {
-        const result = await handleCreateActionItem(ws, taskId, mcpApiBody(rest, actorOverride));
+        const result = await handleCreateActionItem(
+          ws,
+          taskId,
+          mcpApiBody(rest, actorOverride),
+          { ctx: toolCtx }
+        );
         return result.payload;
       }
       if (goalId) {
         const result = await handleCreateMiscActionItem(
           ws,
-          mcpApiBody({ ...rest, goal_id: goalId }, actorOverride)
+          mcpApiBody({ ...rest, goal_id: goalId }, actorOverride),
+          toolCtx
         );
         return result.payload;
       }
       throw new HttpError(400, 'task_id or goal_id is required');
     },
+    assign_action_item: (args) => {
+      const { id, ...rest } = args;
+      return handleAssignActionItem(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
+    },
     answer_action_item: (args) => {
       const { id, ...rest } = args;
-      return handleAnswerActionItem(ws, id, mcpApiBody(rest, actorOverride));
+      return handleAnswerActionItem(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     defer_action_item: (args) => {
       const { id, ...rest } = args;
-      return handleDeferActionItem(ws, id, mcpApiBody(rest, actorOverride));
+      return handleDeferActionItem(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     drop_action_item: (args) => {
       const { id, ...rest } = args;
-      return handleDropActionItem(ws, id, mcpApiBody(rest, actorOverride));
+      return handleDropActionItem(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     post_heartbeat: (args) => handlePostHeartbeat(ws, mcpApiBody(args, actorOverride)),
     list_events: (args) => handleEvents(ws, mcpQueryUrl({
@@ -8475,7 +9108,9 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
   });
 }
 
-async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null, key = null }) {
+async function dispatchApi(req, res, url, seg, method, {
+  ws, workspace, actorOverride = null, key = null, ctx = { kind: 'self-hosted' },
+}) {
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
     || (seg[1] === 'action-items' && seg.length === 5
@@ -8581,7 +9216,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
   if (seg[1] === 'goals') {
     if (seg.length === 2) {
       if (method === 'GET') {
-        sendJson(res, 200, await handleListGoals(ws, url));
+        sendJson(res, 200, await handleListGoals(ws, url, ctx));
         return;
       }
       if (method === 'POST') {
@@ -8594,7 +9229,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     if (seg.length === 3) {
       const id = seg[2];
       if (method === 'GET') {
-        sendJson(res, 200, await handleGetGoal(ws, id));
+        sendJson(res, 200, await handleGetGoal(ws, id, url, ctx));
         return;
       }
       if (method === 'PATCH') {
@@ -8622,12 +9257,12 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
   if (seg[1] === 'tasks') {
     if (seg.length === 2) {
       if (method === 'GET') {
-        sendJson(res, 200, await handleListTasks(ws, url));
+        sendJson(res, 200, await handleListTasks(ws, url, ctx));
         return;
       }
       if (method === 'POST') {
         const body = await readApiBody(req, actorOverride);
-        sendJson(res, 201, await handleCreateTask(ws, body));
+        sendJson(res, 201, await handleCreateTask(ws, body, ctx));
         return;
       }
       throw new HttpError(405, 'Method not allowed');
@@ -8635,12 +9270,12 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     if (seg.length === 3) {
       const id = seg[2];
       if (method === 'GET') {
-        sendJson(res, 200, await handleGetTask(ws, id));
+        sendJson(res, 200, await handleGetTask(ws, id, ctx));
         return;
       }
       if (method === 'PATCH') {
         const body = await readApiBody(req, actorOverride);
-        sendJson(res, 200, await handlePatchTask(ws, id, body));
+        sendJson(res, 200, await handlePatchTask(ws, id, body, ctx));
         return;
       }
       throw new HttpError(405, 'Method not allowed');
@@ -8648,7 +9283,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     if (seg.length === 4 && seg[3] === 'transition') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
       const body = await readApiBody(req, actorOverride);
-      sendJson(res, 200, await handleTransition(ws, seg[2], body));
+      sendJson(res, 200, await handleTransition(ws, seg[2], body, ctx));
       return;
     }
     if (seg.length === 4 && seg[3] === 'action-items') {
@@ -8658,7 +9293,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       }
       if (method === 'POST') {
         const body = await readApiBody(req, actorOverride);
-        const result = await handleCreateActionItem(ws, seg[2], body);
+        const result = await handleCreateActionItem(ws, seg[2], body, { ctx });
         sendJson(res, result.status, result.payload);
         return;
       }
@@ -8721,14 +9356,20 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
 
   if (seg.length === 2 && seg[1] === 'queue') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
-    sendJson(res, 200, await handleQueue(ws, url));
+    sendJson(res, 200, await handleQueue(ws, url, ctx));
+    return;
+  }
+
+  if (seg.length === 2 && seg[1] === 'members') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleListMembers(workspace));
     return;
   }
 
   if (seg[1] === 'action-items' && seg.length === 2) {
     if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
     const body = await readApiBody(req, actorOverride);
-    const result = await handleCreateMiscActionItem(ws, body);
+    const result = await handleCreateMiscActionItem(ws, body, ctx);
     sendJson(res, result.status, result.payload);
     return;
   }
@@ -8759,15 +9400,19 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     const action = seg[3];
     const body = await readApiBody(req, actorOverride);
     if (action === 'answer') {
-      sendJson(res, 200, await handleAnswerActionItem(ws, id, body));
+      sendJson(res, 200, await handleAnswerActionItem(ws, id, body, ctx));
       return;
     }
     if (action === 'defer') {
-      sendJson(res, 200, await handleDeferActionItem(ws, id, body));
+      sendJson(res, 200, await handleDeferActionItem(ws, id, body, ctx));
       return;
     }
     if (action === 'drop') {
-      sendJson(res, 200, await handleDropActionItem(ws, id, body));
+      sendJson(res, 200, await handleDropActionItem(ws, id, body, ctx));
+      return;
+    }
+    if (action === 'assign') {
+      sendJson(res, 200, await handleAssignActionItem(ws, id, body, ctx));
       return;
     }
     throw new HttpError(404, 'Unknown action item action');
@@ -9272,7 +9917,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'api') {
-      await dispatchApi(req, res, url, seg, method, { ws, workspace });
+      await dispatchApi(req, res, url, seg, method, {
+        ws,
+        workspace,
+        ctx: { kind: 'self-hosted' },
+      });
       return;
     }
 

@@ -152,6 +152,8 @@ Start of every run, in order: `GET /health`; `GET /api/goals`; `GET /api/tasks?s
 2. Pick due work: `scheduled` with `next_check_at <= now`; `waiting_on_condition` where the condition is true or `timeout_at` has passed. A task with no start is not due.
 3. Create work with `POST /api/tasks` when none fits: `title`, `goal_id`, `acceptance`, `owner_agent`, `state: scheduled`, `next_check_at`, optional `needs_by`, `priority` (`high|medium|low`, default `medium`) and `parent_id`. Search `GET /api/tasks?q=<words>` first.
 
+**Owner** is the human (`owner_user_id` / `owner_email`); **Agent** is `owner_agent`. Action items carry an assignee (`assignee_user_id` / `assignee_email`). List current members with `GET /api/members`; `GET /api/tasks?mine=1` and `GET /api/queue?mine=1` are viewer-relative and need a UI session (the bearer API returns `400 mine_requires_session`).
+
 If no active goal fits, do not invent one and do not omit `goal_id`: look up the workspace Misc goal with `GET /api/goals` (`is_misc: true`) and attach the ask there. `POST /api/action-items` with `goal_id` = Misc id, `headline`, `question`, `kind`, options, `recommendation`, `needs_by`, `if_missed`, `dedupe_key`, and `source` creates the task and its action item in one call; `POST /api/tasks` with the Misc id creates non-question work. Misc is a normal goal in the UI, filters, and counts.
 
 4. Do the work. Update fields with `PATCH /api/tasks/:id` (`next_check_at`, `last_checked_at`, `condition`, `timeout_at`, `links`, `acceptance`, `needs_by`, `priority`). `PATCH` never changes state; sending `state` is a 400. Always set `last_checked_at` when you evaluate a task, even if nothing changes.

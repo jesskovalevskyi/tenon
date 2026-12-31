@@ -130,12 +130,25 @@ test('queue, goals, and health GET read only state/summary', async () => {
   });
   await api('POST', '/api/heartbeat', { tasks_checked: 1, transitions: 0, items_created: 0, errors: 0 });
 
-  for (const pathname of ['/api/queue', '/api/goals', '/health']) {
+  for (const pathname of ['/api/queue', '/health']) {
     fake.__clearReads();
     const res = await api('GET', pathname);
     assert.equal(res.status, 200, pathname);
     const reads = fake.__reads.map((r) => (r.kind === 'doc' ? r.path : `QUERY:${r.collection}`));
     assert.deepEqual(reads, ['workspaces/ws_default/state/summary'], `${pathname} reads: ${reads.join(', ')}`);
+  }
+  // /api/goals also reads task rows once to compute counts.tasks_unowned live
+  // (contract §4.8: former-member owners count without a write).
+  fake.__clearReads();
+  const goalsRes = await api('GET', '/api/goals');
+  assert.equal(goalsRes.status, 200);
+  const goalReads = fake.__reads.map((r) => (r.kind === 'doc' ? r.path : `QUERY:${r.collection}`));
+  assert.deepEqual(goalReads, [
+    'workspaces/ws_default/state/summary',
+    'QUERY:workspaces/ws_default/tasks',
+  ]);
+  for (const goal of goalsRes.json.goals) {
+    assert.equal(typeof goal.counts.tasks_unowned, 'number');
   }
 });
 
