@@ -1355,4 +1355,9 @@ test('SQLite auth: /reports/:id requires a signed-in workspace member', async ()
 
   const missing = await req('GET', '/reports/rr_missing', { cookie: aliceCookie });
   assert.equal(missing.status, 404);
+
+  const settings = await req('GET', '/w/acme/settings', { cookie: aliceCookie });
+  assert.equal(settings.status, 200, settings.text);
+  assert.match(settings.text, /Work log reports/);
+  assert.match(settings.text, /\/reports\/rr_auth_page/);
 });

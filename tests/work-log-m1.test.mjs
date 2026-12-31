@@ -16,6 +16,8 @@ process.env.TENON_DEV_INSECURE = '1';
 
 const { server, store } = await import('../server.mjs');
 if (!server.listening) await once(server, 'listening');
+server.keepAliveTimeout = 120000;
+server.headersTimeout = 125000;
 const base = `http://127.0.0.1:${server.address().port}`;
 const ws = store.forWorkspace('ws_default');
 

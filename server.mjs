@@ -145,6 +145,7 @@ import {
   normalizeReportRunRow,
   validateReportNarrative,
   buildFallbackNarrative,
+  buildChatReportMessages,
   REPORT_RETRY_WINDOW_MS,
   validateCadence,
   validateTimezone,
@@ -5086,9 +5087,35 @@ ${CONSENT_BANNER_HTML}
 </html>`;
 }
 
-function renderSettingsPage(workspace, ctx, { error = null, values = null } = {}) {
+function renderSettingsPage(workspace, ctx, { error = null, values = null, runs = [] } = {}) {
   const v = values || { name: workspace.name, slug: workspace.slug };
   const errBanner = error ? `<div class="banner err">${esc(error)}</div>` : '';
+  const runRows = runs.map((run) => {
+    const delivery = [];
+    if (run.delivered_mail_at) delivery.push('mail');
+    if (run.delivered_chat_at) delivery.push('chat');
+    const labels = [];
+    if (run.first_report) labels.push('first report');
+    if (run.quiet) labels.push('quiet');
+    if (run.fallback) labels.push('fallback');
+    if (run.force) labels.push('forced');
+    return `<tr>
+      <td>${esc(run.period_start)} → ${esc(run.period_end)}</td>
+      <td>${esc(run.status)}${labels.length ? ` (${esc(labels.join(', '))})` : ''}</td>
+      <td>${delivery.length ? esc(delivery.join(', ')) : '—'}</td>
+      <td>${run.error ? esc(run.error) : '—'}</td>
+      <td><a href="/reports/${encodeURIComponent(run.id)}">Open</a></td>
+    </tr>`;
+  }).join('');
+  const runsCard = `<div class="card">
+    <h2>Work log reports</h2>
+    ${runs.length
+      ? `<div class="table-wrap"><table class="task-table">
+          <thead><tr><th>Period</th><th>Status</th><th>Delivered</th><th>Error</th><th></th></tr></thead>
+          <tbody>${runRows}</tbody>
+        </table></div>`
+      : '<div class="empty">No work log reports yet.</div>'}
+  </div>`;
   return hostedPageShell('Workspace settings', `
     <h1>Workspace settings</h1>
     <div class="sub">Workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div>
@@ -5106,6 +5133,7 @@ function renderSettingsPage(workspace, ctx, { error = null, values = null } = {}
       </form>
       <p class="meta">Changing the slug changes the workspace URL. Existing links to the old slug will stop working.</p>
     </div>
+    ${runsCard}
   `, ctx, { active: 'settings' });
 }
 
@@ -6247,7 +6275,8 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       return;
     }
     if (method === 'GET' || method === 'HEAD') {
-      const html = renderSettingsPage(workspace, ctx);
+      const runs = await ws.listReportRuns({ limit: 20 });
+      const html = renderSettingsPage(workspace, ctx, { runs });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end();
@@ -6273,6 +6302,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         const html = renderSettingsPage(workspace, ctx, {
           error: err.message,
           values: { name: String(submittedName ?? ''), slug: String(submittedSlug ?? '') },
+          runs: await ws.listReportRuns({ limit: 20 }),
         });
         sendHtml(res, 400, html);
         return;
@@ -6287,7 +6317,11 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     } catch (err) {
       if (err instanceof HttpError && err.status === 409 && err.code === 'slug_taken') {
         setRequestErrorCode(res, err.code || 'slug_taken');
-        sendHtml(res, 409, renderSettingsPage(workspace, ctx, { error: err.message, values: norm }));
+        sendHtml(res, 409, renderSettingsPage(workspace, ctx, {
+          error: err.message,
+          values: norm,
+          runs: await ws.listReportRuns({ limit: 20 }),
+        }));
         return;
       }
       throw err;
@@ -7105,6 +7139,9 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
       const { run_id: runId, ...rest } = args;
       return handleReportDeliveryFailed(ws, runId, mcpApiBody(rest, actorOverride));
     },
+    list_report_runs: (args) => handleListReportRuns(ws, mcpQueryUrl({ limit: args.limit })),
+    send_report_now: (args) => handleSendReportNow(ws, workspace, mcpApiBody(args, actorOverride)),
+    get_report_chat_messages: (args) => handleGetReportRunChat(ws, args.run_id),
     list_events: (args) => handleEvents(ws, mcpQueryUrl({
       task_id: args.task_id,
       type: args.type,
@@ -7511,6 +7548,24 @@ async function createReportRunForPeriod(ws, workspace, { schedule, period, nowMs
   });
   const priorRuns = await ws.listReportRuns({ scheduleId: schedule.id, limit: 500 });
   const firstReport = !priorRuns.some((r) => r.status !== 'skipped_no_goals');
+  let status = 'due';
+  let quiet = false;
+  let bodyMd = null;
+  let bodyHtml = null;
+  if (pack.scope.count === 0) {
+    status = 'skipped_no_goals';
+  } else if (pack.quiet) {
+    status = 'rendered';
+    quiet = true;
+    const nextSend = nextSendAt(schedule.cadence, schedule.send_time, schedule.timezone, nowMs, { strict: true });
+    const rendered = renderWorkLog(pack, {
+      firstReport,
+      quiet: true,
+      nextSendAt: nextSend,
+    });
+    bodyMd = rendered.body_md;
+    bodyHtml = rendered.body_html;
+  }
   const row = {
     id: newId('rr'),
     schedule_id: schedule.id,
@@ -7520,14 +7575,16 @@ async function createReportRunForPeriod(ws, workspace, { schedule, period, nowMs
     timezone: pack.timezone,
     goal_scope: schedule.goal_scope,
     channels: schedule.channels,
-    status: 'due',
+    status,
     force: Boolean(force),
     first_report: firstReport,
-    quiet: false,
+    quiet,
     fallback: false,
     narrative_json: null,
     pack_json: pack,
     data_pack_hash: pack.pack_hash,
+    body_md: bodyMd,
+    body_html: bodyHtml,
     created_at: now,
     updated_at: now,
   };
@@ -7605,6 +7662,14 @@ async function handleGetReportRunPack(ws, workspace, id) {
 
 async function handlePostReportNarrative(ws, workspace, id, body) {
   const run = await requireReportRun(ws, id);
+  if (run.quiet) {
+    throw new HttpError(
+      409,
+      'Quiet report runs are already rendered; deliver them without a narrative',
+      undefined,
+      'quiet_report',
+    );
+  }
   if (!['due', 'rendered'].includes(run.status)) {
     throw new HttpError(
       409,
@@ -7731,6 +7796,83 @@ async function handleReportDeliveryFailed(ws, id, body) {
   return { run: publicReportRun(updated) };
 }
 
+async function handleListReportRuns(ws, url) {
+  const limitRaw = Number(url.searchParams.get('limit') || 50);
+  const limit = Number.isFinite(limitRaw) ? limitRaw : 50;
+  const runs = await ws.listReportRuns({ limit });
+  const out = runs.map((run) => ({
+    ...publicReportRun(run, { includeBody: false }),
+    report_url: `/reports/${run.id}`,
+  }));
+  return { runs: out, count: out.length };
+}
+
+async function handleSendReportNow(ws, workspace, body) {
+  const schedule = await ws.getReportSchedule();
+  if (!schedule) {
+    throw new HttpError(400, 'No report schedule exists yet', undefined, 'schedule_required');
+  }
+  if (!schedule.enabled) {
+    throw new HttpError(409, 'Enable the report schedule before sending', undefined, 'schedule_disabled');
+  }
+  const enabledChannels = ['mail', 'chat'].filter((ch) => schedule.channels?.[ch]?.enabled);
+  if (enabledChannels.length === 0) {
+    throw new HttpError(400, 'enabled requires at least one enabled channel', undefined, 'channel_required');
+  }
+  const nowMs = body.now ? Date.parse(toIso(body.now, 'now')) : Date.now();
+  if (!Number.isFinite(nowMs)) {
+    throw new HttpError(400, 'now must be an ISO timestamp', undefined, 'invalid_now');
+  }
+  const period = lastCompletedPeriod(schedule.cadence, schedule.timezone, nowMs);
+  const force = body.force === true || body.force === 1 || body.force === '1' || body.force === 'true';
+  const existing = await ws.getReportRunForPeriod(schedule.id, period.period_start, { force: false });
+  if (existing && !force) {
+    const sentish = ['sent', 'partial', 'failed'].includes(existing.status)
+      || Boolean(existing.delivered_mail_at) || Boolean(existing.delivered_chat_at);
+    if (sentish) {
+      throw new HttpError(
+        409,
+        'A report for this period was already sent; resend with force=1',
+        {
+          existing_run_id: existing.id,
+          existing_run: publicReportRun(existing, { includeBody: false }),
+        },
+        'duplicate_warning',
+      );
+    }
+    return {
+      run: publicReportRun(existing),
+      existing: true,
+      created: false,
+      duplicate_of: null,
+      forced: false,
+    };
+  }
+  const result = await createReportRunForPeriod(ws, workspace, {
+    schedule,
+    period,
+    nowMs,
+    force,
+  });
+  return {
+    run: publicReportRun(result.run),
+    existing: false,
+    created: result.created,
+    duplicate_of: existing ? existing.id : null,
+    forced: force,
+  };
+}
+
+async function handleGetReportRunChat(ws, id) {
+  const run = await requireReportRun(ws, id);
+  if (!run.body_md) {
+    throw new HttpError(409, 'Report run has not been rendered yet', undefined, 'not_rendered');
+  }
+  const reportUrl = `/reports/${run.id}`;
+  const messages = buildChatReportMessages(run.body_md, { reportUrl });
+  return { run_id: run.id, report_url: reportUrl, messages, count: messages.length };
+}
+
 async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null }) {
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
@@ -7849,6 +7991,18 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       sendJson(res, 200, await handleGetReportRun(ws, seg[3]));
       return;
     }
+    if (seg.length === 3 && seg[2] === 'runs') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      sendJson(res, 200, await handleListReportRuns(ws, url));
+      return;
+    }
+    if (seg.length === 3 && seg[2] === 'send-now') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      const result = await handleSendReportNow(ws, workspace, body);
+      sendJson(res, result.created ? 201 : 200, result);
+      return;
+    }
     if (seg.length === 5 && seg[2] === 'runs') {
       const runId = seg[3];
       if (seg[4] === 'pack') {
@@ -7872,6 +8026,11 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
         if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
         const body = await readApiBody(req, actorOverride);
         sendJson(res, 200, await handleReportDeliveryFailed(ws, runId, body));
+        return;
+      }
+      if (seg[4] === 'chat') {
+        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+        sendJson(res, 200, await handleGetReportRunChat(ws, runId));
         return;
       }
       throw new HttpError(404, 'Not found');
