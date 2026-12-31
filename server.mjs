@@ -161,6 +161,7 @@ import {
   parseCheckEvidence,
   parseCheckNote,
   parseCheckCheckedAt,
+  parseCheckError,
   priorityOf,
   optionalParentId,
   nonNegativeInt,
@@ -1412,7 +1413,7 @@ async function loadPullForwardState(ws, ctx = {}) {
   const goals = await ws.listGoals();
   const modeGoal = goals.find((goal) => isModeGoal(goal)) || null;
   const tasks = await ws.listAllTasksOrdered();
-  const hb = await ws.heartbeatStatus();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const activeAgentCount = countActiveAgents(tasks, hb);
   const standingTask = tasks.find((task) => task && task.system_key === 'pull_forward_scan') || null;
   return normalizePullForwardState({
@@ -2349,7 +2350,7 @@ function heartbeatBanner(hb) {
 
 async function renderPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
-  const hb = await ws.heartbeatStatus();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const queue = await ws.queueRows({ filter: 'all' });
   const flash = await flashHtml(ws, url);
   const allGoalRows = await ws.listGoals();
@@ -2765,7 +2766,7 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
 
 async function renderDecisionsPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
-  const hb = await ws.heartbeatStatus();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const queue = await ws.queueRows({ filter: 'all' });
   const goals = await ws.listGoals();
   const goalById = new Map(goals.map((g) => [g.id, g]));
@@ -3062,7 +3063,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const counts = await ws.goalCounts(goal.id);
   const closed = await ws.goalClosedItems(goal.id);
   const inlineItems = await ws.goalInlineItems(goal.id);
-  const hb = await ws.heartbeatStatus();
+  const hb = await ws.heartbeatStatus({ includeDue: false });
   const flash = await flashHtml(ws, url);
   const errorBanner = opts.error ? `<div class="banner err">${esc(opts.error)}</div>` : '';
   const returnPath = `${base}/goals/${goal.id}`;
@@ -3923,7 +3924,7 @@ function uiRedirect(res, returnPath, flash, itemId, taskId) {
 function handleHealth(ws) {
   return (async () => {
     const summary = typeof ws.readSummary === 'function' ? await ws.readSummary() : null;
-    const hb = await ws.heartbeatStatus({ summary });
+    const hb = await ws.heartbeatStatus({ summary, includeDue: false });
     const counts = await ws.healthCounts({ summary });
     return {
       ok: true,
@@ -3958,6 +3959,12 @@ async function handleListGoals(ws, url = null) {
   return { goals, count: goals.length };
 }
 
+const CHECK_READ_ONLY_FIELDS = [
+  'last_checked_at', 'last_result', 'last_check_note',
+  'last_check_error', 'last_check_error_at', 'consecutive_check_errors',
+  'broken_task_id', 'broken_action_item_id',
+];
+
 async function handleCreateGoal(ws, body) {
   const title = requiredString(body, 'title', 300);
   const outcome = requiredString(body, 'outcome', 4000);
@@ -3969,11 +3976,10 @@ async function handleCreateGoal(ws, body) {
     throw new HttpError(400, `state must be one of: ${GOAL_STATES.join(', ')}`);
   }
   const ownerAgent = optionalString(body, 'owner_agent', 300);
-  if (body.last_checked_at !== undefined || body.last_result !== undefined
-      || body.last_check_note !== undefined) {
+  if (CHECK_READ_ONLY_FIELDS.some((field) => body[field] !== undefined)) {
     throw new HttpError(
       400,
-      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      'check state fields are set by the check/check-error endpoints',
       undefined,
       'check_fields_read_only',
     );
@@ -4051,11 +4057,10 @@ async function handlePatchGoal(ws, id, body) {
       throw new HttpError(400, 'kind cannot be changed', undefined, 'kind_immutable');
     }
   }
-  if (body.last_checked_at !== undefined || body.last_result !== undefined
-      || body.last_check_note !== undefined) {
+  if (CHECK_READ_ONLY_FIELDS.some((field) => body[field] !== undefined)) {
     throw new HttpError(
       400,
-      'last_checked_at, last_result and last_check_note are set by the check endpoint',
+      'check state fields are set by the check/check-error endpoints',
       undefined,
       'check_fields_read_only',
     );
@@ -4130,6 +4135,27 @@ async function handleCheckGoal(ws, id, body) {
     goalId: id, result, note, evidence, checkedAt, actor, now,
   });
   return { goal: await goalWithRollup(ws, goalRow), check: goalEventOut(checkRow) };
+}
+
+async function handleCheckGoalError(ws, id, body) {
+  const row = await ws.getGoalRow(id);
+  if (!row) throw new HttpError(404, 'Goal not found');
+  if ((row.kind || 'dated') !== 'standing') {
+    throw new HttpError(
+      400,
+      'Check errors are only supported for standing goals',
+      undefined,
+      'not_standing_goal',
+    );
+  }
+  const error = parseCheckError(body);
+  const now = nowIso();
+  const checkedAt = parseCheckCheckedAt(body, now);
+  const actor = optionalString(body, 'actor') || 'api';
+  const { goalRow, eventRow } = await ws.recordGoalCheckError({
+    goalId: id, error, checkedAt, actor, now,
+  });
+  return { goal: await goalWithRollup(ws, goalRow), event: goalEventOut(eventRow) };
 }
 
 async function handleListTasks(ws, url) {
@@ -4654,7 +4680,7 @@ async function handleQueue(ws, url) {
   }
   const summary = typeof ws.readSummary === 'function' ? await ws.readSummary() : null;
   const items = await ws.queueRows({ project, filter, summary });
-  const hb = await ws.heartbeatStatus({ summary });
+  const hb = await ws.heartbeatStatus({ summary, includeDue: false });
   return {
     generated_at: hb.now,
     count: items.length,
@@ -4827,7 +4853,7 @@ async function handlePostHeartbeat(ws, body) {
     note: optionalString(body, 'note'),
     source: optionalString(body, 'source') || 'openclaw-cron',
   });
-  const status = await ws.heartbeatStatus();
+  const status = await ws.heartbeatStatus({ includeDue: false });
   return { heartbeat: heartbeatOut(row), stale: status.stale, age_seconds: status.age_seconds };
 }
 
@@ -8615,6 +8641,12 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
       const body = await readApiBody(req, actorOverride);
       sendJson(res, 201, await handleCheckGoal(ws, seg[2], body));
+      return;
+    }
+    if (seg.length === 4 && seg[3] === 'check-error') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      sendJson(res, 201, await handleCheckGoalError(ws, seg[2], body));
       return;
     }
   }
