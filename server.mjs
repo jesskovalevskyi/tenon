@@ -108,9 +108,12 @@ import {
 import {
   FLOWS_CSS,
   FLOWS_UI_JS,
+  FLOWS_RUN_JS,
   renderFlowsListBody,
   renderNewFlowBody,
   renderFlowEditorBody,
+  renderFlowRunsBody,
+  renderRunDetailBody,
   validateFlow,
   validateScheduleInput,
   requestStateText,
@@ -5799,6 +5802,7 @@ ${ANALYTICS_BODY_HTML}
 ${CONSENT_BANNER_HTML}
 <script src="/assets/tenon-ui.js" defer></script>
 <script src="/assets/flows-ui.js" defer></script>
+<script src="/assets/flows-run.js" defer></script>
 </body>
 </html>`;
 }
@@ -5901,24 +5905,46 @@ async function renderFlowEditorPage(ws, id, url, ctx = {}, opts = {}) {
   return flowsShell(flow.name || 'Flow', body, ctx, { wide: true });
 }
 
-async function renderFlowRunsPlaceholder(ws, id, url, ctx = {}) {
+async function renderFlowRunsPage(ws, id, url, ctx = {}) {
   const adapter = flowsAdapter(ws);
   const flow = await adapter.getFlow(id);
   if (!flow || flow.archived_at) return null;
-  const base = ctx.base || '';
-  const body = `<div class="flows-editor-header">
-    <a class="flows-back" href="${esc(base)}/flows">← Flows</a>
-    <strong class="flows-row-name">${esc(flow.name || 'Untitled flow')}</strong>
-    <div class="flows-tabs" role="tablist" aria-label="Flow views">
-      <a class="flows-tab" href="${esc(base)}/flows/${encodeURIComponent(flow.id)}">Editor</a>
-      <a class="flows-tab" href="${esc(base)}/flows/${encodeURIComponent(flow.id)}/runs" aria-current="page">Runs</a>
-    </div>
-  </div>
-  <div class="flows-empty" style="margin-top:12px">
-    <strong>No runs reported yet.</strong>
-    Ask ${esc(flow.runner_agent || 'the runner')} to run this flow or register a schedule.
-  </div>`;
+  const state = url.searchParams.get('state');
+  const loading = state === 'loading';
+  const error = state === 'error';
+  let executions = [];
+  let nextCursor = null;
+  if (!loading && !error) {
+    try {
+      const page = await adapter.listExecutions(id, {
+        limit: 30,
+        cursor: url.searchParams.get('cursor') || null,
+      });
+      executions = page.executions || [];
+      nextCursor = page.next_cursor || null;
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 404) return null;
+      executions = [];
+    }
+  }
+  const body = renderFlowRunsBody({ ctx, flow, executions, nextCursor, loading, error });
   return flowsShell(`${flow.name || 'Flow'} — Runs`, body, ctx, { wide: true });
+}
+
+async function renderRunDetailPage(ws, id, executionId, url, ctx = {}) {
+  const adapter = flowsAdapter(ws);
+  const flow = await adapter.getFlow(id);
+  if (!flow || flow.archived_at) return null;
+  let detail = null;
+  try {
+    detail = await adapter.getExecution(id, executionId);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 404) return null;
+    throw err;
+  }
+  if (!detail || !detail.execution) return null;
+  const body = renderRunDetailBody({ ctx, flow, detail });
+  return flowsShell(`${flow.name || 'Flow'} — Run`, body, ctx, { wide: true });
 }
 
 async function renderChooserPage(auth) {
@@ -7269,9 +7295,20 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     }
     if (seg.length === 5 && seg[4] === 'runs') {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-      const html = await renderFlowRunsPlaceholder(ws, flowId, url, ctx);
+      const html = await renderFlowRunsPage(ws, flowId, url, ctx);
       if (!html) {
         sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${flowId}".`, { link: `${base}/flows`, linkLabel: 'Back to Flows' }));
+        return;
+      }
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    if (seg.length === 6 && seg[4] === 'runs') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = await renderRunDetailPage(ws, flowId, seg[5], url, ctx);
+      if (!html) {
+        sendHtml(res, 404, renderMessagePage('Not found', `No run with id "${seg[5]}".`, { link: `${base}/flows/${encodeURIComponent(flowId)}/runs`, linkLabel: 'Back to Runs' }));
         return;
       }
       if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
@@ -8806,6 +8843,19 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Flows run-detail behaviour: same-origin, no auth.
+    if (seg.length === 2 && seg[0] === 'assets' && seg[1] === 'flows-run.js') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const headers = {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': Buffer.byteLength(FLOWS_RUN_JS),
+      };
+      res.writeHead(200, headers);
+      res.end(method === 'HEAD' ? undefined : FLOWS_RUN_JS);
+      return;
+    }
+
     // Public legal pages: no auth, available on every surface/mode.
     if (seg.length === 1 && (seg[0] === 'privacy' || seg[0] === 'privacy.md' || seg[0] === 'terms' || seg[0] === 'terms.md')) {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -9023,9 +9073,20 @@ const server = http.createServer(async (req, res) => {
       }
       if (seg.length === 3 && seg[2] === 'runs') {
         if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
-        const html = await renderFlowRunsPlaceholder(ws, flowId, url, ctx);
+        const html = await renderFlowRunsPage(ws, flowId, url, ctx);
         if (!html) {
           sendHtml(res, 404, renderMessagePage('Not found', `No flow with id "${flowId}".`, { link: '/flows', linkLabel: 'Back to Flows' }));
+          return;
+        }
+        if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+        else sendHtml(res, 200, html);
+        return;
+      }
+      if (seg.length === 4 && seg[2] === 'runs') {
+        if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+        const html = await renderRunDetailPage(ws, flowId, seg[3], url, ctx);
+        if (!html) {
+          sendHtml(res, 404, renderMessagePage('Not found', `No run with id "${seg[3]}".`, { link: `/flows/${encodeURIComponent(flowId)}/runs`, linkLabel: 'Back to Runs' }));
           return;
         }
         if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
