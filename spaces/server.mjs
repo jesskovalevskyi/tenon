@@ -3944,6 +3944,39 @@ async function handleWorkspaceKeys(req, res, url, seg, auth) {
   throw new HttpError(404, 'Not found');
 }
 
+// Keys M0: the old Spaces /w/:slug/settings/keys page (M0.6 proxy to tenon's
+// legacy keys) is retired. Reads redirect to the unified Keys page; POSTs do
+// not act and point at the new page.
+async function handleLegacyKeysRedirect(req, res, url, seg, auth) {
+  const method = req.method || 'GET';
+  const workspace = await store.resolveWorkspace(seg[1]);
+  if (!workspace) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That workspace does not exist.',
+      ctx: auth ? pageCtx(auth) : {},
+    }));
+    return;
+  }
+  const target = `/w/${encodeURIComponent(workspace.slug)}/keys`;
+  if (method === 'GET' || method === 'HEAD') {
+    if (!auth) {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(target)}`, 303);
+      return;
+    }
+    sendRedirect(res, target, 303);
+    return;
+  }
+  res.setHeader('location', target);
+  sendHtml(res, 409, messagePage({
+    title: 'API keys moved',
+    message: 'Workspace keys are managed on the Keys page.',
+    ctx: auth ? pageCtx(auth) : {},
+    link: target,
+    linkLabel: 'Open Keys',
+  }));
+}
+
 // --- Static assets ----------------------------------------------------------
 
 
@@ -4076,7 +4109,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (seg.length >= 4 && seg[0] === 'w' && seg[2] === 'settings' && seg[3] === 'keys') {
-      await handleKeys(req, res, url, seg, auth);
+      await handleLegacyKeysRedirect(req, res, url, seg, auth);
       return;
     }
     if (seg.length >= 3 && seg[0] === 'w' && seg[2] === 'keys') {
