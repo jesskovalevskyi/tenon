@@ -3211,7 +3211,7 @@ async function renderEmployeeEditForm(wf, ctx, employeeId, { values = null, erro
   if (!detail) return null;
   const v = values || employeeFormValues(detail);
   const [teams, positions, employees] = await Promise.all([wf.listTeams(), wf.listPositions(), wf.listEmployees()]);
-  const teamOptions = optionsHtml(teams.map((t) => ({ value: t.id, label: t.name })), v.team_id, { empty: 'No team' });
+  const teamOptions = optionsHtml(teams.map((t) => ({ value: t.id, label: t.name })), v.team_id, { empty: 'Select a team…' });
   // Keep the agent's current position selectable even if it was closed; otherwise
   // saving any edit would silently clear position_id.
   const selectablePositions = positions.filter((p) => p.status !== 'closed' || p.id === v.position_id);
@@ -3244,7 +3244,7 @@ async function renderEmployeeEditForm(wf, ctx, employeeId, { values = null, erro
       <div class="field"><label for="agent_handle">Agent handle</label><input id="agent_handle" name="agent_handle" type="text" maxlength="80" placeholder="researcher-1" value="${esc(v.agent_handle || '')}"><div class="hint">Join key the chief of staff uses; unique per workspace.</div></div>
     </div>
     <div class="grid-2">
-      <div class="field"><label for="team_id">Team</label><select id="team_id" name="team_id">${teamOptions}</select></div>
+      <div class="field"><label for="team_id">Team</label><select id="team_id" name="team_id" required>${teamOptions}</select></div>
       <div class="field"><label for="position_id">Position</label><select id="position_id" name="position_id">${positionOptions}</select></div>
     </div>
     <div class="field"><label for="reports_to_employee_id">Reports to</label><select id="reports_to_employee_id" name="reports_to_employee_id">${managerOptions}</select></div>
@@ -4129,6 +4129,9 @@ async function handleLocal(req, res, url, seg, method) {
     checkSameOrigin(req);
     const form = await readFormBody(req);
     try {
+      if (!form.team_id || !String(form.team_id).trim()) {
+        throw new HttpError(400, 'Team is required: every agent belongs to a team.', undefined, 'team_required');
+      }
       const employee = await wf.updateEmployee(seg[1], employeeBodyFromForm(form), { actor: 'local' });
       sendRedirect(res, `/employees/${encodeURIComponent(employee.id)}?flash=employee_updated`);
     } catch (err) {

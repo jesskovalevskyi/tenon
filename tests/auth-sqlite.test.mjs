@@ -1324,3 +1324,44 @@ test('SQLite auth: failed bearer auth is rate limited per IP before store lookup
   assert.ok(Number(limited.headers.get('retry-after')) >= 1);
   assert.match(limited.json.error, /failed authentication/i);
 });
+
+test('SQLite auth: /reports/:id requires a signed-in workspace member', async () => {
+  const acmeWs = store.forWorkspace('ws_acme');
+  await acmeWs.createReportRunIfAbsent({
+    id: 'rr_auth_page',
+    schedule_id: 'rs_auth',
+    period_start: '2026-12-01T00:00:00.000Z',
+    period_end: '2027-01-01T00:00:00.000Z',
+    cadence: 'monthly',
+    timezone: 'UTC',
+    goal_scope: { mode: 'all', goal_ids: [] },
+    channels: { mail: { enabled: true, to: ['alice@example.com'] }, chat: { enabled: false, target: null } },
+    status: 'rendered',
+    first_report: true,
+    body_md: '# Tenon work log',
+    body_html: '<h1>Tenon work log — Acme</h1><p>Auth page body</p>',
+    created_at: '2027-01-01T09:00:00.000Z',
+    updated_at: '2027-01-01T09:05:00.000Z',
+  });
+
+  const anon = await req('GET', '/reports/rr_auth_page');
+  assert.equal(anon.status, 303);
+  assert.match(anon.location, /^\/login\?redirect_to=/);
+
+  const nonMember = await req('GET', '/reports/rr_auth_page', { cookie: bobCookie });
+  assert.equal(nonMember.status, 404);
+  assert.doesNotMatch(nonMember.text, /Auth page body/);
+
+  const member = await req('GET', '/reports/rr_auth_page', { cookie: aliceCookie });
+  assert.equal(member.status, 200, member.text);
+  assert.match(member.text, /Auth page body/);
+  assert.doesNotMatch(member.text, /<form[^>]+action="[^"]*reports/);
+
+  const missing = await req('GET', '/reports/rr_missing', { cookie: aliceCookie });
+  assert.equal(missing.status, 404);
+
+  const settings = await req('GET', '/w/acme/settings', { cookie: aliceCookie });
+  assert.equal(settings.status, 200, settings.text);
+  assert.match(settings.text, /Work log reports/);
+  assert.match(settings.text, /\/reports\/rr_auth_page/);
+});

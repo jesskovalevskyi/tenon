@@ -221,3 +221,25 @@ test('edit agent form keeps a closed current position selectable instead of sile
   assert.equal(employee.json.position_id, position.id);
   assert.equal(employee.json.instructions, 'Updated instructions.');
 });
+
+test('edit agent form keeps Team required and rejects clearing the team (P0QA-01)', async () => {
+  const list = await req('GET', '/api/employees');
+  const employee = list.json.employees.find((e) => e.team_id);
+  assert.ok(employee, 'an employee with a team exists');
+
+  const form = await req('GET', `/employees/${employee.id}/edit`);
+  assert.equal(form.status, 200, form.text);
+  assert.match(form.text, /<select id="team_id" name="team_id" required>/);
+  assert.ok(!form.text.includes('>No team<'), 'edit form has no empty No team option');
+
+  const cleared = await formPost(`/employees/${employee.id}`, {
+    display_name: employee.display_name,
+    team_id: '',
+    instructions: 'keep me',
+  });
+  assert.equal(cleared.status, 400, cleared.text);
+  assert.match(cleared.text, /Team is required/);
+
+  const after = await req('GET', `/api/employees/${employee.id}`);
+  assert.equal(after.json.team_id, employee.team_id, 'team unchanged after rejected save');
+});
