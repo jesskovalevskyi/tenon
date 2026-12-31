@@ -240,3 +240,37 @@ Exact call:
 - Do not change `owner_agent`, `goal_id`, `created_by`, `action_item_id`, or another agent's task.
 - On 409, fetch the task and recompute; do not retry blindly. On 429, wait `Retry-After`. Limits per key: 600 reads/minute, 60 writes/minute.
 - 401: mint a new key at `/w/<slug>/settings/keys`, update the env file, then revoke the old key.
+
+## 5. Flows (run and report)
+
+Flows are agent-side runs that Tenon records. Tenon never starts, schedules, retries or cancels a
+run. A run exists only when you report it with the workspace key. The key needs `flows:read` and
+`flows:write` (or no scope list, which keeps full access).
+
+- Read: `GET /api/flows/:id` returns `{flow: {id, name, runner_agent, version, definition: {steps, edges}, desired_schedule, schedules, archived_at}}`.
+  Only the flow's `runner_agent` runs it; if you are not the runner, exit 0 with a note.
+- Run: `node scripts/flows-runner.mjs --flow <flow_id> [--trigger manual|schedule] [--request-task-id tsk_...]`.
+  It topologically sorts the steps, calls each step's agent with `openclaw agent --agent <agent_handle> -m <prompt + predecessor output> --json`
+  (timeout = `timeout_hours`, default 24h), and reports the full snapshot to
+  `PUT /api/flows/:id/executions/<agent_execution_id>` (start `running`, after each step, final
+  `done` or `failed`). Use a stable `agent_execution_id` per run (e.g. `flw_<flow_id>_<started_ms>`).
+- Report rules: `reported_at` must increase strictly (an older report returns 200 `{applied:false}`
+  and changes nothing); `flow_version` and every `step_id` must exist in that version (422 lists the
+  unknown ids); a terminal state needs `finished_at`; `failed` needs `error`; output over 20,000
+  chars is capped with `output_chars` = full length and `output_truncated: true`; `agent_handle`
+  must equal `flow.runner_agent` (`422 not_runner`). On 422 log the response body and fix the
+  runner; do not retry blindly.
+- Register a schedule: `node scripts/flows-runner.mjs --flow <flow_id> --register-schedule "Daily 09:00 America/Los_Angeles" --next-run-at <iso>`.
+  It creates the agent-owned automation (`openclaw automations add`, or adapt the command to your
+  runtime) and registers its id with `POST /api/flows/:id/schedules` (`agent_handle`,
+  `agent_schedule_id`, `cadence_text`, `timezone`, `next_run_at`). A new registration supersedes the
+  previous active row; the old id stays for history. Revoke with
+  `DELETE /api/flows/:id/schedules/:scheduleId` (sets `revoked`, never deletes).
+- On each scheduled fire, re-read the flow first: if `desired_schedule.enabled` is false, report
+  nothing and pause the automation; if the flow is archived or 404, stop and revoke the schedule
+  registration. If a run is already active for the flow, report `skipped`.
+- Run history: `GET /api/flows/:id/executions?limit=30&cursor=`; one run:
+  `GET /api/flows/:id/executions/:executionId`. The run detail carries the pinned version's
+  definition so it renders the graph the agent actually ran.
+- Trust: Tenon records what you report and cannot verify it. Report honestly, including empty
+  outputs and failures. Do not report a run you did not execute.
