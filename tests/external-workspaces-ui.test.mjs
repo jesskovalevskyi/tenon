@@ -27,9 +27,10 @@ setOidcProviderFactory(async () => fake.provider);
 const { server, store } = await import('../server.mjs');
 if (!server.listening) await once(server, 'listening');
 const base = `http://127.0.0.1:${server.address().port}`;
+const realGetExternalWorkspacesMetric = store.getExternalWorkspacesMetric;
 
 after(async () => {
-  delete store.getExternalWorkspacesMetric;
+  store.getExternalWorkspacesMetric = realGetExternalWorkspacesMetric;
   server.closeAllConnections?.();
   await new Promise((resolve) => server.close(resolve));
   await store.close();
@@ -202,4 +203,29 @@ test('loading, empty and error states render explicitly', async () => {
   const goalError = await req('GET', '/w/main/goals/goal_1255969faada', { cookie: aliceCookie });
   assert.equal(goalError.status, 200, goalError.text);
   assert.match(goalError.text, /External workspaces: <strong>— \/ 100<\/strong>/);
+});
+
+test('real store accessor feeds the card end-to-end with the backend metric shape', async () => {
+  store.getExternalWorkspacesMetric = realGetExternalWorkspacesMetric;
+  assert.equal(typeof realGetExternalWorkspacesMetric, 'function', 'backend accessor must exist on the store');
+  await store.createWorkspace({
+    id: 'ws_ext_ui', name: 'External UI', slug: 'external-ui', ownerUserId: 'usr_ext_ui',
+    createdBy: 'cli', now: new Date().toISOString(),
+  });
+  const metric = await store.getExternalWorkspacesMetric();
+  assert.equal(typeof metric.count, 'number');
+  assert.equal(typeof metric.live_workspaces, 'number');
+  assert.ok(metric.computed_at, 'computed_at must be present');
+  // alice owns ws_main and carol owns ws_other via accepted owner invites; usr_ext_ui owns ws_ext_ui.
+  assert.equal(metric.count, 3, 'three external owners across the fixture');
+  assert.equal(metric.live_workspaces, 3);
+
+  const page = await req('GET', '/w/main/', { cookie: aliceCookie });
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, new RegExp(`<div class="ext-number">${metric.count} / 100</div>`));
+  assert.match(page.text, new RegExp(`${metric.count} unique external owners · ${metric.live_workspaces} live workspaces · updated \\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2} UTC`));
+
+  const goal = await req('GET', '/w/main/goals/goal_1255969faada', { cookie: aliceCookie });
+  assert.equal(goal.status, 200, goal.text);
+  assert.match(goal.text, new RegExp(`External workspaces: <strong>${metric.count} / 100</strong>`));
 });
