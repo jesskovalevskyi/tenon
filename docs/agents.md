@@ -65,19 +65,25 @@ Tools map 1:1 onto the REST handlers:
 | `get_goal` | `GET /api/goals/:id` |
 | `create_goal` | `POST /api/goals` |
 | `patch_goal` | `PATCH /api/goals/:id` |
-| `list_tasks` | `GET /api/tasks` (`state`, `project`, `q`, `goal_id`, `parent_id`) |
+| `list_tasks` | `GET /api/tasks` (`state`, `project`, `q`, `goal_id`, `parent_id`, `owner_user_id`, `mine`) |
 | `get_task` | `GET /api/tasks/:id` |
-| `create_task` | `POST /api/tasks` (accepts `priority`) |
-| `patch_task` | `PATCH /api/tasks/:id` (accepts `priority`) |
+| `create_task` | `POST /api/tasks` (accepts `priority`, `owner_user_id`, `owner_email`) |
+| `patch_task` | `PATCH /api/tasks/:id` (accepts `priority`, `owner_user_id`, `owner_email`, `reason`) |
 | `transition_task` | `POST /api/tasks/:id/transition` |
-| `list_queue` | `GET /api/queue` |
-| `create_action_item` | `POST /api/tasks/:id/action-items` (with `task_id`) or `POST /api/action-items` (with Misc `goal_id`) |
+| `list_queue` | `GET /api/queue` (`assignee_user_id`, `mine`) |
+| `create_action_item` | `POST /api/tasks/:id/action-items` (with `task_id`) or `POST /api/action-items` (with Misc `goal_id`); accepts `assignee_user_id`, `assignee_email` |
+| `assign_action_item` | `POST /api/action-items/:id/assign` |
 | `answer_action_item` | `POST /api/action-items/:id/answer` |
 | `defer_action_item` | `POST /api/action-items/:id/defer` |
 | `drop_action_item` | `POST /api/action-items/:id/drop` |
 | `post_heartbeat` | `POST /api/heartbeat` |
 | `list_events` | `GET /api/events` |
 | `import_public_crew` | — (copies the public crew into this workspace; same flow as the Spaces import) |
+
+**Owner** is the human (`owner_user_id` / `owner_email`); **Agent** is `owner_agent`.
+Action items carry an assignee (`assignee_user_id` / `assignee_email`). Members come from
+`GET /api/members`. `mine=1` and `owner_user_id=me` are viewer-relative and require a UI
+session; on the bearer API they return `400 mine_requires_session`.
 
 Use MCP for interactive agents. The REST API below is still supported for cron heartbeats and existing agents.
 

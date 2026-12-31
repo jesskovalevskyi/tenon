@@ -6,6 +6,8 @@
 //   node scripts/admin.mjs reconcile --workspace ws_default
 //   node scripts/admin.mjs delete-workspace --workspace acme --confirm acme --actor ops@example.com
 //   node scripts/admin.mjs delete-workspace --workspace acme --dry-run
+//   node scripts/admin.mjs assign-unowned --workspace acme --to owner@example.com [--actor ops@example.com] [--dry-run]
+//   node scripts/admin.mjs backfill-task-owners [--workspace acme] [--dry-run]
 //
 // Store is selected by TENON_STORE (sqlite default, or firestore with TENON_FIRESTORE_PROJECT).
 // Arguments are validated before opening the store.
@@ -128,6 +130,55 @@ export async function runReconcile(store, opts = {}) {
   throw new Error('reconcile requires TENON_STORE=firestore');
 }
 
+export function validateAssignUnownedArgs(opts = {}) {
+  const workspace = String(opts.workspace || '').trim();
+  if (!workspace) throw new Error('--workspace is required (slug or id)');
+  const email = String(opts.to || '').trim().toLowerCase();
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    throw new Error('--to is required and must be a valid email');
+  }
+  return { workspace, email };
+}
+
+export async function runAssignUnowned(store, opts = {}) {
+  const { workspace: workspaceRef, email } = validateAssignUnownedArgs(opts);
+  const workspace = await store.resolveWorkspace(workspaceRef);
+  if (!workspace) throw new Error(`Workspace not found: ${workspaceRef}`);
+  const user = await store.getUserByEmail(email);
+  if (!user) throw new Error(`No user with email: ${email}`);
+  const member = await store.getMembership(workspace.id, user.id);
+  if (!member) throw new Error(`User ${email} is not a current member of ${workspace.slug}`);
+  const ws = store.forWorkspace(workspace.id);
+  const result = await ws.assignUnowned({
+    toUserId: user.id,
+    actor: opts.actor ? String(opts.actor).trim() : 'admin-cli',
+    now: nowIso(),
+    dryRun: Boolean(opts.dryRun),
+  });
+  return {
+    workspace: { id: workspace.id, slug: workspace.slug },
+    to: { user_id: user.id, email: user.email, name: user.name ?? null },
+    dry_run: Boolean(opts.dryRun),
+    ...result,
+  };
+}
+
+export async function runBackfillTaskOwners(store, opts = {}) {
+  let workspaceId = null;
+  if (opts.workspace) {
+    const workspace = await store.resolveWorkspace(String(opts.workspace).trim());
+    if (!workspace) throw new Error(`Workspace not found: ${opts.workspace}`);
+    workspaceId = workspace.id;
+  }
+  const result = await store.backfillTaskOwners({
+    workspaceId,
+    actor: opts.actor ? String(opts.actor).trim() : 'system:backfill',
+    now: nowIso(),
+    dryRun: Boolean(opts.dryRun),
+  });
+  return { dry_run: Boolean(opts.dryRun), ...result };
+}
+
 export function validateDeleteWorkspaceArgs(opts = {}) {
   const workspace = String(opts.workspace || '').trim();
   if (!workspace) throw new Error('--workspace is required (slug or id)');
@@ -193,6 +244,7 @@ function parseArgs(argv) {
     else if (a === '--dry-run') args.dryRun = true;
     else if (a === '--allow-default') args.allowDefault = true;
     else if (a === '--actor') args.actor = rest[++i];
+    else if (a === '--to') args.to = rest[++i];
     else if (a === '--request-id') args.requestId = rest[++i];
     else if (a === '--help' || a === '-h') args.help = true;
     else throw new Error(`Unknown argument: ${a}`);
@@ -206,7 +258,9 @@ const USAGE = `Usage:
   admin.mjs ensure-workspace [--id ws_default] [--name Default] [--slug default]
   admin.mjs reconcile --workspace ws_default
   admin.mjs delete-workspace --workspace SLUG_OR_ID --confirm SLUG_OR_ID --actor ACTOR [--request-id ID]
-  admin.mjs delete-workspace --workspace SLUG_OR_ID --dry-run`;
+  admin.mjs delete-workspace --workspace SLUG_OR_ID --dry-run
+  admin.mjs assign-unowned --workspace SLUG_OR_ID --to EMAIL [--actor ACTOR] [--dry-run]
+  admin.mjs backfill-task-owners [--workspace SLUG_OR_ID] [--actor ACTOR] [--dry-run]`;
 
 async function createStore() {
   const kind = String(process.env.TENON_STORE || 'sqlite').toLowerCase();
@@ -230,7 +284,7 @@ async function createStore() {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (args.help || !['create-workspace', 'create-invite', 'ensure-workspace', 'reconcile', 'delete-workspace'].includes(args.command)) {
+  if (args.help || !['create-workspace', 'create-invite', 'ensure-workspace', 'reconcile', 'delete-workspace', 'assign-unowned', 'backfill-task-owners'].includes(args.command)) {
     console.log(USAGE);
     process.exit(args.help ? 0 : 1);
   }
@@ -240,6 +294,7 @@ async function main() {
   else if (args.command === 'ensure-workspace') validateEnsureWorkspaceArgs(args);
   else if (args.command === 'reconcile') validateReconcileArgs(args);
   else if (args.command === 'delete-workspace') validateDeleteWorkspaceArgs(args);
+  else if (args.command === 'assign-unowned') validateAssignUnownedArgs(args);
 
   const store = await createStore();
   try {
@@ -248,7 +303,9 @@ async function main() {
     else if (args.command === 'create-invite') result = await runCreateInvite(store, args);
     else if (args.command === 'ensure-workspace') result = await runEnsureWorkspace(store, args);
     else if (args.command === 'reconcile') result = await runReconcile(store, args);
-    else result = await runDeleteWorkspace(store, args);
+    else if (args.command === 'delete-workspace') result = await runDeleteWorkspace(store, args);
+    else if (args.command === 'assign-unowned') result = await runAssignUnowned(store, args);
+    else result = await runBackfillTaskOwners(store, args);
     console.log(JSON.stringify(result, null, 2));
   } finally {
     await store.close();
