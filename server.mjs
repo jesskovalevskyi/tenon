@@ -6783,22 +6783,13 @@ ${CONSENT_BANNER_HTML}
 }
 
 async function renderSettingsPage(workspace, ctx, { error = null, values = null, pullForward = null, confirm = null, flash = '' } = {}) {
-  const v = values || { name: workspace.name, slug: workspace.slug };
   const errBanner = error ? `<div class="banner err">${esc(error)}</div>` : '';
   const pf = pullForward || await loadPullForwardState(store.forWorkspace(workspace.id), ctx);
-  const workspaceForm = ctx.hosted
+  const spacesSettingsHref = `/auth/spaces?redirect_to=${encodeURIComponent(`/w/${workspace.slug}/settings`)}`;
+  const workspaceCard = ctx.hosted
     ? `<div class="card">
-      <form method="post" action="${ctx.base}/settings" style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
-        ${hiddenCsrf(ctx)}
-        <label style="display:flex;flex-direction:column;gap:4px">Workspace name
-          <input type="text" name="name" value="${esc(v.name || '')}" required maxlength="${WORKSPACE_NAME_MAX}">
-        </label>
-        <label style="display:flex;flex-direction:column;gap:4px">Workspace slug
-          <input type="text" name="slug" value="${esc(v.slug || '')}" required maxlength="${WORKSPACE_SLUG_MAX}" pattern="[a-z0-9][a-z0-9-]*" title="Lowercase letters, digits, and hyphens; must start with a letter or digit">
-        </label>
-        <button type="submit" class="btn primary">Save changes</button>
-      </form>
-      <p class="meta">Changing the slug changes the workspace URL. Existing links to the old slug will stop working.</p>
+      <p class="meta" style="margin:0 0 8px">Workspace name and slug are managed in Spaces.</p>
+      <a class="btn" href="${esc(spacesSettingsHref)}">Workspace settings in Spaces</a>
     </div>`
     : `<div class="card"><div class="meta">Local workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div></div>`;
   return hostedPageShell('Workspace settings', `
@@ -6806,7 +6797,7 @@ async function renderSettingsPage(workspace, ctx, { error = null, values = null,
     <div class="sub">Workspace ${esc(workspace.name)} · ${esc(workspace.slug)}</div>
     ${errBanner}
     ${flash}
-    ${workspaceForm}
+    ${workspaceCard}
     ${renderPullForwardSettingsCard(pf, ctx, confirm)}
   `, ctx, { active: 'settings' });
 }
@@ -7973,16 +7964,15 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     ));
     return;
   }
-  if (SPACES_MEMBERS_ON && seg.length === 3 && seg[2] === 'settings') {
+  // Tasks settings stays on Tasks (Experiments switch); only the workspace
+  // name/slug write moved to Spaces, so freeze POST /settings and let GET render.
+  if (SPACES_MEMBERS_ON && seg.length === 3 && seg[2] === 'settings'
+      && method !== 'GET' && method !== 'HEAD') {
     const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/settings`;
-    if (method === 'GET' || method === 'HEAD') {
-      sendRedirect(res, target, 303);
-      return;
-    }
     res.setHeader('location', target);
     sendHtml(res, 409, renderMessagePage(
-      'Workspace settings moved to Spaces',
-      'Workspace settings, archive and delete are managed in Spaces now.',
+      'Workspace name and slug moved to Spaces',
+      'Workspace name, slug, archive and delete are managed in Spaces now. Experiments stay in Tasks settings.',
       { link: target, linkLabel: 'Open settings in Spaces' },
     ));
     return;
