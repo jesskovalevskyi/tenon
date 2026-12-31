@@ -4,6 +4,8 @@ import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { once } from 'node:events';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { createLandingServer, buildConfig } from '../landing/server.mjs';
 
 let server;
@@ -106,7 +108,7 @@ test('GET /health returns 200 JSON', async () => {
   assert.deepEqual(JSON.parse(res.text), { ok: true });
 });
 
-test('landing page has v2 metadata, OG/Twitter, canonical, security headers, and section order', async () => {
+test('landing page has v3 metadata, OG/Twitter, canonical, security headers, and section order', async () => {
   const res = await req('GET', '/');
   assert.equal(res.status, 200);
   assert.equal(res.location, null);
@@ -131,12 +133,11 @@ test('landing page has v2 metadata, OG/Twitter, canonical, security headers, and
   const markers = [
     '<header class="site-header"',
     'id="hero-title"',
-    'class="proof-strip"',
     'id="why-title"',
-    'id="pillars-title"',
+    'class="proof-strip"',
+    'class="engines"',
     'id="import"',
     'id="proof-title"',
-    'class="engines"',
     'id="closing-title"',
     '<footer class="site-footer"',
   ];
@@ -148,6 +149,7 @@ test('landing page has v2 metadata, OG/Twitter, canonical, security headers, and
   }
   assert.doesNotMatch(html, /\son[a-z]+\s*=/i, 'no inline event handlers');
   assert.doesNotMatch(html, /Your own company of agents|Why a company|Four parts\. One company|Your company is one import away/);
+  assert.doesNotMatch(html, /WHY A STAFF|THE PILLARS|pillars-title|Why a staff, not a chat|Four parts\. One staff\./);
 });
 
 test('header has Crew/Tasks/Context/Docs, Sign in, no Start free, and a mobile disclosure without Flows', async () => {
@@ -171,7 +173,7 @@ test('header has Crew/Tasks/Context/Docs, Sign in, no Start free, and a mobile d
   assert.doesNotMatch(html, /\.signin \{ display: none; \}/);
 });
 
-test('hero delivers headline B, sub, micro, CTAs, and the three-column staff window', async () => {
+test('hero is text only with headline, sub, micro and CTAs; old staff visual is gone', async () => {
   const res = await req('GET', '/');
   const html = res.text;
   assert.match(html, /<h1 id="hero-title">Your own workforce of agents\.<\/h1>/);
@@ -181,35 +183,10 @@ test('hero delivers headline B, sub, micro, CTAs, and the three-column staff win
   assert.match(html, /<a class="btn btn-secondary" href="#import" data-cta="cta_import_crew">Import the public crew<\/a>/);
   assert.match(html, /Free to start\. Sign in with Google\.<br>Sign in to browse the crew; your agent imports it in three steps\.<\/p>/);
 
-  assert.match(html, /class="company-frame"/);
-  assert.match(html, /aria-label="Your staff: the public crew of 14 agents across 6 teams/);
-  assert.match(html, /Your staff/);
-  assert.doesNotMatch(html, /Your company/);
-  assert.match(html, /<span class="public-pill">Public crew<\/span>/);
-  assert.match(html, /<div class="frame-meta">14 agents · 6 teams<\/div>/);
-  assert.equal((html.match(/class="crew-row/g) || []).length, 6, 'six team rows');
-  for (const team of ['Leadership', 'Product', 'Engineering', 'Research', 'Operations', 'Quality']) {
-    assert.match(html, new RegExp(`<span class="crew-team">${team}</span>`));
-  }
-  for (const lead of ['Jessica', 'Suds', 'Quinn', 'Researcher', 'Marlow', 'Vera']) {
-    assert.match(html, new RegExp(`<b>${lead}</b>`));
-  }
-  assert.match(html, /<span class="col-label">Tasks<\/span>/);
-  assert.match(html, /Launch pricing page/);
-  assert.match(html, /Needs you/);
-  assert.match(html, /Draft launch email/);
-  assert.match(html, /Q3 books/);
-  assert.match(html, /In progress/);
-  assert.match(html, /<span class="col-label">Your queue<\/span>/);
-  assert.match(html, /Which pricing do we launch\?/);
-  assert.match(html, /<div class="option">A<span>\$29<\/span><\/div>/);
-  assert.match(html, /<div class="option is-rec">B<span>\$39<\/span><\/div>/);
-  assert.match(html, /<div class="option">C<span>\$49<\/span><\/div>/);
-  assert.match(html, /Recommended: B · \$39/);
-  assert.match(html, /from Suds · Product/);
-  assert.match(html, /due Fri, 3:00 pm/);
-  assert.match(html, /Answer →/);
-  assert.match(html, /The public crew, 14 agents across 6 teams\. Example tasks and queue\./);
+  assert.doesNotMatch(html, /class="company-frame"/);
+  assert.doesNotMatch(html, /aria-label="Your staff: the public crew/);
+  assert.doesNotMatch(html, /The public crew, 14 agents across 6 teams\. Example tasks and queue\./);
+  assert.doesNotMatch(html, /Which pricing do we launch\?/);
 });
 
 test('proof strip shows the public crew is real with configured stats and live links', async () => {
@@ -228,51 +205,80 @@ test('proof strip shows the public crew is real with configured stats and live l
   assert.match(strip, /<a href="https:\/\/context4\.tenon\.page">context4\.tenon\.page<\/a>/);
 });
 
-test('why a staff, not a chat copy matches v2 §2.4', async () => {
+test('why band has the four acts with screenshots, captions, alts and note', async () => {
   const res = await req('GET', '/');
   const html = res.text;
-  assert.match(html, /WHY A STAFF/);
-  assert.match(html, /<h2 id="why-title">Why a staff, not a chat\.<\/h2>/);
-  assert.match(html, /<span>01<\/span><p>A chat remembers the conversation\. A staff remembers the work\.<\/p>/);
-  assert.match(html, /<span>02<\/span><p>Work lives in tasks with an owner, a state, and a next step\.<\/p>/);
-  assert.match(html, /<span>03<\/span><p>You answer the few decisions only you can make, not prompts\.<\/p>/);
-  assert.doesNotMatch(html, /A company remembers/);
+  const bandStart = html.indexOf('<section class="why-band"');
+  assert.ok(bandStart > 0, 'why band present');
+  const band = html.slice(bandStart, html.indexOf('</section>', bandStart));
+  assert.match(band, /WHY IT WORKS/);
+  assert.match(band, /<h2 id="why-title">From a goal to a result\.<\/h2>/);
+  assert.match(band, /One goal\. Four real screens\. Start to finish\./);
+  assert.match(band, /Real Tenon UI\. Example workspace and data\./);
+  assert.equal((band.match(/class="act"/g) || []).length, 4, 'four acts');
+  for (const num of ['01', '02', '03', '04']) {
+    assert.match(band, new RegExp(`<span class="act-num" aria-hidden="true">${num}<\\/span>`));
+  }
+  const acts = [
+    ['SET THE GOAL', 'It starts with a goal.', 'One outcome, an owner, and a date. The crew turns it into tasks.', 'Goal detail, example workspace.', 'act-1-goal', 'Tenon goal detail for Get 2,000 customers by end of year: target 2026-12-31, owner Jessica, active; 18 tasks across six teams; 0 of 18 done.'],
+    ['THE WORK', 'The work log fills up.', 'Every task has an owner, a state, and a next step. Finished work stays on the record.', 'Work log, example workspace.', 'act-2-work', 'Tenon work log for 16 Dec 2026: completed tasks grouped by day, each with its goal and owner.'],
+    ['YOUR DECISION', 'One decision waits on you.', 'Only what needs a human reaches the queue. Pick an option and the work resumes.', 'Decision queue, example workspace.', 'act-3-decision', 'Tenon decision card for Approve the launch channel mix with three options: Reddit and warm intros (Recommended), Show HN first, Product Hunt first; due 31 Dec 2026.'],
+    ['THE RESULT', 'The goal closes at 2,000.', 'The same goal page shows the outcome against the target. No report to assemble.', 'Example workspace. 2,000 customers is example data, not a real count.', 'act-4-result', 'Tenon goal detail, done: Result 2,000 customers, target 2,000, reached 18 Dec 2026.'],
+  ];
+  const actsDir = fileURLToPath(new URL('../assets/acts/', import.meta.url));
+  for (const [label, h3, body, caption, slug, alt] of acts) {
+    assert.ok(band.includes(label), `missing act label ${label}`);
+    assert.ok(band.includes(`<h3>${h3}</h3>`), `missing act h3 ${h3}`);
+    assert.ok(band.includes(body), `missing act body ${body}`);
+    const shotOnDisk = fs.existsSync(`${actsDir}${slug}.png`) && fs.existsSync(`${actsDir}${slug}-mobile.png`);
+    if (!shotOnDisk) {
+      // Not captured yet: the act renders without the frame, never a broken <img>.
+      assert.ok(!band.includes(`src="/assets/acts/${slug}.png"`), `act ${slug} has no files on disk, so it must not reference an image`);
+      continue;
+    }
+    assert.ok(band.includes(caption), `missing caption ${caption}`);
+    assert.ok(band.includes(`src="/assets/acts/${slug}.png"`), `missing desktop image ${slug}`);
+    assert.ok(band.includes(`srcset="/assets/acts/${slug}-mobile.png"`), `missing mobile image ${slug}`);
+    assert.ok(band.includes(`alt="${alt}"`), `missing alt ${slug}`);
+  }
+  assert.match(html, /\.why-band \{ background: var\(--paper\); border-top: 1px solid var\(--line\); padding: 88px 0 96px; \}/);
+  assert.match(html, /\.act \{ display: grid; grid-template-columns: 24px 276px 768px; column-gap: 26px;/);
+  // LANDING-V3-02: the import screenshot fits its 560px column; the step body can shrink (V3-03).
+  assert.match(html, /\.import-shot \.act-shot \{ width: 100%; height: auto; aspect-ratio: 768 \/ 420; \}/);
+  assert.match(html, /\.import-step-body \{ min-width: 0; \}/);
+  // LANDING-V3-02 residual: the fixed four-act grid only fits from 1200px up.
+  assert.match(html, /@media \(max-width: 1200px\) \{\n  \.act \{ grid-template-columns: 24px minmax\(0, 1fr\); \}/);
+  assert.match(html, /@media \(max-width: 767px\)[\s\S]*?\.act \{ display: block; \}/);
 });
 
-test('four pillars match spec 4.5 and Flows is a quiet non-link card', async () => {
+test('every act image referenced by the landing page exists and is served', async () => {
   const res = await req('GET', '/');
-  const html = res.text;
-  assert.match(html, /THE PILLARS/);
-  assert.match(html, /<h2 id="pillars-title">Four parts\. One staff\.<\/h2>/);
-  assert.match(html, /Crew, tasks, and context are live today\. Flows are next\./);
+  assert.equal(res.status, 200);
+  const refs = new Set();
+  for (const m of res.text.matchAll(/(?:src|srcset)="(\/assets\/acts\/[^"]+)"/g)) refs.add(m[1]);
+  assert.ok(refs.size >= 7, `expected desktop + mobile act images, got ${refs.size}`);
+  for (const ref of refs) {
+    const file = fileURLToPath(new URL(`../assets/acts/${ref.split('/').pop()}`, import.meta.url));
+    assert.ok(fs.existsSync(file), `missing act image on disk: ${ref}`);
+    const img = await req('GET', ref);
+    assert.equal(img.status, 200, `act image not served: ${ref}`);
+    assert.match(img.headers.get('content-type') || '', /image\/png/, `content-type for ${ref}`);
+  }
+  // Missing / invalid act names are a clean 404, not a 500.
+  for (const bad of ['/assets/acts/act-9-missing.png', '/assets/acts/not-a-shot.png', '/assets/acts/..%2f..%2fpackage.json']) {
+    const missing = await req('GET', bad);
+    assert.equal(missing.status, 404, `expected 404 for ${bad}`);
+  }
+});
 
-  assert.match(html, /01 · WHO DOES THE WORK/);
-  assert.match(html, /<h3>Crew<\/h3>/);
-  assert.match(html, /A chief of staff, specialists, and a reporting line for every role\. Import the public crew or build your own\./);
-  assert.match(html, /<a class="pillar" id="crew" href="https:\/\/crew\.tenon\.page">/);
-  assert.match(html, /<span class="pillar-foot">crew\.tenon\.page<\/span>/);
-
-  assert.match(html, /02 · WHERE THE WORK LIVES/);
-  assert.match(html, /<h3>Tasks<\/h3>/);
-  assert.match(html, /Every task has an owner, a state, and a next step\. The few that need you become one decision in your queue\./);
-  assert.match(html, /<a class="pillar" id="tasks" href="https:\/\/tasks\.tenon\.page">/);
-  assert.match(html, /<span class="pillar-foot">Open the queue<\/span>/);
-
-  assert.match(html, /03 · WHAT THEY KNOW/);
-  assert.match(html, /<h3>Context<\/h3>/);
-  assert.match(html, /Your docs, voice, and rules, loaded into every agent through one context pack\./);
-  assert.match(html, /<a class="pillar" id="context" href="https:\/\/context4\.tenon\.page">/);
-  assert.match(html, /<span class="pillar-foot">context4\.tenon\.page<\/span>/);
-
-  assert.match(html, /<div class="pillar pillar-quiet" id="flows" aria-disabled="true">/);
-  assert.match(html, /04 · HOW IT RUNS/);
-  assert.match(html, /<h3>Flows <span class="soon">Coming soon<\/span><\/h3>/);
-  assert.match(html, /Repeatable processes, run the same way every time\. Not live yet\./);
-  const flowsStart = html.indexOf('<div class="pillar pillar-quiet"');
-  const flows = html.slice(flowsStart, html.indexOf('</div>', flowsStart));
-  assert.doesNotMatch(flows, /<a\b/, 'Flows has no href');
-  assert.doesNotMatch(flows, /pillar-foot/, 'Flows has no duplicate Not live yet foot');
-  assert.equal((html.match(/Not live yet/g) || []).length, 1, 'Not live yet appears once');
+test('all four acts have desktop and mobile screenshots on disk', () => {
+  // Gate: the band references four real screens; this fails until Nimbus's capture lands.
+  for (const slug of ['act-1-goal', 'act-2-work', 'act-3-decision', 'act-4-result']) {
+    for (const name of [`${slug}.png`, `${slug}-mobile.png`]) {
+      const file = fileURLToPath(new URL(`../assets/acts/${name}`, import.meta.url));
+      assert.ok(fs.existsSync(file), `missing act image on disk: assets/acts/${name}`);
+    }
+  }
 });
 
 test('import how-to has the #import anchor, two-column layout, three steps, code blocks, and Copy buttons', async () => {
@@ -306,6 +312,9 @@ test('import how-to has the #import anchor, two-column layout, three steps, code
   assert.match(html, /<pre id="import-code-prompt"><code>Import the public crew into my workspace\.<\/code><\/pre>/);
   assert.match(html, /It copies 14 agents, 6 teams, and 13 reporting lines into your workspace\./);
   assert.match(html, /<a class="import-link" href="https:\/\/tenon\.page\/agents\.md">Agent docs →<\/a>/);
+  assert.match(html, /<figure class="import-shot">/);
+  assert.match(html, /src="\/assets\/acts\/act-5-crew\.png"/);
+  assert.match(html, /<figcaption>Imported crew, example workspace\.<\/figcaption>/);
 
   assert.equal((html.match(/class="copy-btn"/g) || []).length, 3, 'three Copy buttons');
   assert.match(html, /data-copy="import-code-mcp"/);
@@ -421,7 +430,7 @@ test('engines band matches v2 §2.8: label, H2, sub, three official marks, names
 test('closing and footer match v2 §2.9 and §2.10', async () => {
   const res = await req('GET', '/');
   const html = res.text;
-  assert.match(html, /<h2 id="closing-title">Your staff is one import away\.<\/h2>/);
+  assert.match(html, /<h2 id="closing-title">Your workforce is one import away\.<\/h2>/);
   assert.match(html, /Free to start\. Sign in with Google\. Bring the public crew or build your own\./);
   assert.match(html, /<a class="btn btn-primary" href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Start free<\/a>/);
   assert.match(html, /<a class="btn btn-ghost-light" href="#import" data-cta="cta_import_crew">Import the public crew<\/a>/);

@@ -74,7 +74,7 @@ Check the JSON:
 
 - `workspace.id` / `workspace.slug` are the intended workspace.
 - `deleted` counts match what you expect (tasks, goals, action_items, task_events, goal_events,
-  heartbeats, members, invites, api_keys, attachments, locks, summary). A zero count is fine for an empty
+  heartbeats, members, invites, api_keys, attachments, metrics, locks, summary). A zero count is fine for an empty
   workspace.
 - `dry_run: true`, `audit_event_id: null`. Nothing was changed.
 
@@ -121,7 +121,7 @@ The command prints one JSON object:
 {
   "workspace": { "id": "ws_…", "name": "…", "slug": "…" },
   "dry_run": false,
-  "deleted": { "tasks": 0, "goals": 0, "action_items": 0, "task_events": 0, "goal_events": 0, "heartbeats": 0, "members": 0, "invites": 0, "api_keys": 0, "locks": 0, "summary": 1 },
+  "deleted": { "tasks": 0, "goals": 0, "action_items": 0, "task_events": 0, "goal_events": 0, "heartbeats": 0, "members": 0, "invites": 0, "api_keys": 0, "metrics": 0, "locks": 0, "summary": 1 },
   "audit_event_id": "aud_…",
   "deleted_at": "2026-12-24T…Z"
 }
