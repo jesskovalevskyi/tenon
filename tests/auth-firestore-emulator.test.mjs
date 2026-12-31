@@ -888,10 +888,15 @@ test('Firestore auth: workspace settings rename (owner-only, CSRF, validation, c
 
   const page = await req('GET', '/w/old-name/settings', { cookie: ownerCookie });
   assert.equal(page.status, 200, page.text);
-  const csrf = csrfFrom(page.text);
-  assert.match(page.text, /action="\/w\/old-name\/settings"/);
+  assert.doesNotMatch(page.text, /action="\/w\/old-name\/settings"/);
+  assert.doesNotMatch(page.text, /name="name"/);
+  assert.doesNotMatch(page.text, /name="slug"/);
+  assert.doesNotMatch(page.text, /Save changes/);
+  assert.match(page.text, /Workspace name and slug are managed in Spaces\./);
+  assert.match(page.text, /href="\/auth\/spaces\?redirect_to=%2Fw%2Fold-name%2Fsettings"/);
   const home = await req('GET', '/w/old-name/', { cookie: ownerCookie });
   assert.match(home.text, /href="\/w\/old-name\/settings"/);
+  const csrf = csrfFrom(home.text);
 
   // Non-owner: 403 on GET and POST, no owner nav link.
   const memberHome = await req('GET', '/w/old-name/', { cookie: memberCookie });

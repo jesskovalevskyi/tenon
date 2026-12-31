@@ -43,6 +43,7 @@ function assertGaPage(res, label) {
   assert.doesNotMatch(scriptSrc, /unsafe-inline/, `${label}: no unsafe-inline`);
 
   const connectSrc = directive(csp, 'connect-src');
+  assert.ok(connectSrc.includes("'self'"), `${label}: connect-src keeps self (Flows UI fetches)`);
   assert.ok(connectSrc.includes('https://*.google-analytics.com'), `${label}: connect-src GA`);
   assert.ok(connectSrc.includes('https://*.analytics.google.com'), `${label}: connect-src GA analytics`);
   const imgSrc = directive(csp, 'img-src');
