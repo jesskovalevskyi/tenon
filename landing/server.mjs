@@ -31,7 +31,8 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { esc } from './markdown.mjs';
-import { renderLandingPage, renderDocPage } from './page.mjs';
+import { renderLandingPage, renderDocPage, renderChangelogPage } from './page.mjs';
+import { filterChangelogEntries, normalizeChangelogEntries, normalizeProductFilter } from './changelog.mjs';
 import { newId } from '../lib/core.mjs';
 import { startRequestLog, setRequestErrorCode } from '../lib/request-log.mjs';
 
@@ -79,6 +80,9 @@ export function buildConfig(env = process.env) {
   const contextUrl = stripSlash(envValue(env, 'CONTEXT_URL', 'https://context4.tenon.page'));
   const signupUrl = envValue(env, 'SIGNUP_URL', `${tasksUrl}/signup`);
   const signinUrl = envValue(env, 'SIGNIN_URL', `${tasksUrl}/login`);
+  const changelogApiUrl = envValue(env, 'CHANGELOG_API_URL', `${tasksUrl}/api/changelog`);
+  const changelogTtlRaw = Number(envValue(env, 'CHANGELOG_CACHE_TTL_MS', '60000'));
+  const changelogCacheTtlMs = Number.isFinite(changelogTtlRaw) && changelogTtlRaw >= 0 ? changelogTtlRaw : 60000;
   const importCrewOneClick = !/^(0|false|no|off)$/i.test(envValue(env, 'IMPORT_CREW_ONE_CLICK', '1'));
   const mcpImportAvailable = !/^(0|false|no|off)$/i.test(envValue(env, 'MCP_IMPORT_AVAILABLE', '1'));
   const importAvailable = importCrewOneClick && mcpImportAvailable;
@@ -99,6 +103,8 @@ export function buildConfig(env = process.env) {
     contextUrl,
     signupUrl,
     signinUrl,
+    changelogApiUrl,
+    changelogCacheTtlMs,
     importCrewUrl: importAvailable
       ? '#import'
       : envValue(env, 'IMPORT_CREW_URL', `${tasksUrl}/w/public`),
@@ -289,7 +295,7 @@ function appendQuery(target, searchParams) {
 }
 
 function renderSitemap(config) {
-  const paths = ['/', '/privacy', '/terms', '/support', '/agents.md', '/skill.md'];
+  const paths = ['/', '/changelog', '/privacy', '/terms', '/support', '/agents.md', '/skill.md'];
   const urls = paths.map((p) => [
     '  <url>',
     `    <loc>${esc(`${config.siteUrl}${p}`)}</loc>`,
@@ -406,7 +412,45 @@ const LANDING_JS = `(function () {
 })();
 `;
 
-async function handleRequest(req, res, config, analytics, headers) {
+function createChangelogLoader(config) {
+  let cache = null;
+  let inflight = null;
+  async function fetchEntries() {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(config.changelogApiUrl, {
+        headers: { accept: 'application/json' },
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`changelog api ${res.status}`);
+      const data = await res.json();
+      return normalizeChangelogEntries(data);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function load() {
+    const now = Date.now();
+    if (cache && now - cache.fetchedAt < config.changelogCacheTtlMs) {
+      return { entries: cache.entries, error: false, stale: false };
+    }
+    if (!inflight) {
+      inflight = fetchEntries().finally(() => { inflight = null; });
+    }
+    try {
+      const entries = await inflight;
+      cache = { entries, fetchedAt: Date.now() };
+      return { entries, error: false, stale: false };
+    } catch (err) {
+      if (cache) return { entries: cache.entries, error: true, stale: true };
+      return { entries: [], error: true, stale: false };
+    }
+  }
+  return { load };
+}
+
+async function handleRequest(req, res, config, analytics, headers, changelogLoader) {
   applySecurityHeaders(res, headers);
   const method = req.method || 'GET';
   const hostHeader = String(req.headers.host || '').toLowerCase();
@@ -448,6 +492,37 @@ async function handleRequest(req, res, config, analytics, headers) {
       return;
     }
     sendHtml(res, 200, renderLandingPage(config, analytics), method);
+    return;
+  }
+
+  if (pathname === '/changelog') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendHtml(res, 405, '<!doctype html><title>Method not allowed</title><h1>Method not allowed</h1>', method);
+      return;
+    }
+    const state = url.searchParams.get('state');
+    const product = normalizeProductFilter(url.searchParams.get('product'));
+    let loaded = { entries: [], error: false, stale: false };
+    if (state === 'loading') {
+      loaded = { entries: [], error: false, stale: false };
+    } else if (state === 'error') {
+      loaded = { entries: [], error: true, stale: false };
+    } else if (state === 'empty') {
+      loaded = { entries: [], error: false, stale: false };
+    } else {
+      loaded = await changelogLoader.load();
+    }
+    const entries = filterChangelogEntries(loaded.entries, product);
+    const html = renderChangelogPage(config, {
+      entries,
+      product,
+      loading: state === 'loading',
+      error: loaded.error,
+      stale: loaded.stale,
+      analytics,
+    });
+    res.setHeader('cache-control', 'public, max-age=60');
+    sendHtml(res, 200, html, method);
     return;
   }
 
@@ -598,12 +673,13 @@ export function createLandingServer(overrides = {}) {
   const env = { ...process.env, ...overrides };
   const config = buildConfig(env);
   const analytics = buildAnalytics(config);
+  const changelogLoader = createChangelogLoader(config);
   const headers = securityHeaders(analytics);
   const server = http.createServer((req, res) => {
     const requestId = newId('req');
     res.setHeader('x-request-id', requestId);
     startRequestLog(req, res, { requestId });
-    handleRequest(req, res, config, analytics, headers).catch((err) => {
+    handleRequest(req, res, config, analytics, headers, changelogLoader).catch((err) => {
       setRequestErrorCode(res, 'internal_error');
       console.error('[tenon-landing] request error:', err && err.stack ? err.stack : String(err));
       if (!res.headersSent) {
