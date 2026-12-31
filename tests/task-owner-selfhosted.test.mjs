@@ -148,3 +148,15 @@ test('self-hosted: mine/me filters require a session', async () => {
   const ok = await api('GET', '/api/tasks?owner_user_id=usr_abc');
   assert.equal(ok.status, 200, ok.text);
 });
+
+test('self-hosted UI hides human-owner controls and counts', async () => {
+  const res = await fetch(`${base}/`);
+  const text = await res.text();
+  assert.equal(res.status, 200, text.slice(0, 200));
+  assert.doesNotMatch(text, /Only mine/);
+  assert.doesNotMatch(text, /data-mine-toggle/);
+  assert.doesNotMatch(text, /name="owner_email"/);
+  assert.doesNotMatch(text, />Unassigned</);
+  assert.doesNotMatch(text, /Human owners/);
+  assert.doesNotMatch(text, />\d+ unowned/);
+});

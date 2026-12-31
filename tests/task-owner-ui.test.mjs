@@ -41,7 +41,15 @@ async function req(method, pathname, { cookie, headers = {}, form, json } = {}) 
   let body;
   if (json !== undefined) { h['content-type'] = 'application/json'; body = JSON.stringify(json); }
   else if (form !== undefined) { h['content-type'] = 'application/x-www-form-urlencoded'; body = new URLSearchParams(form).toString(); }
-  const res = await fetch(base + pathname, { method, headers: h, body, redirect: 'manual' });
+  let res;
+  try {
+    res = await fetch(base + pathname, { method, headers: h, body, redirect: 'manual' });
+  } catch (err) {
+    // A loaded host can leave an idle keep-alive socket closed under the first
+    // request; retry idempotent requests once.
+    if (method !== 'GET' && method !== 'HEAD') throw err;
+    res = await fetch(base + pathname, { method, headers: h, body, redirect: 'manual' });
+  }
   const text = await res.text();
   let parsed = null;
   try { parsed = JSON.parse(text); } catch { /* html */ }
@@ -219,6 +227,8 @@ test('Only mine filters task list, goal detail, next work and Decisions', async 
   assert.equal(bobGoal.status, 200, bobGoal.text);
   assert.match(bobGoal.text, /Bob task/);
   assert.match(bobGoal.text, /Alice task/);
+  assert.match(bobGoal.text, /Human owners \(all\):/);
+  assert.match(bobGoal.text, /In progress \(\d+, all\)/);
 
   const bobDecisions = await req('GET', '/w/ui/decisions?mine=1', { cookie: bobCookie });
   assert.equal(bobDecisions.status, 200, bobDecisions.text);
@@ -230,4 +240,20 @@ test('Only mine filters task list, goal detail, next work and Decisions', async 
   assert.match(aliceDecisionsMine.text, /Nothing is on you right now\./);
   assert.match(aliceDecisionsMine.text, /Show all work/);
   assert.match(aliceDecisionsMine.text, /unassigned items/);
+  assert.match(aliceDecisionsMine.text, /href="\/w\/ui\/decisions\?assignee_user_id=unassigned"/);
+  assert.doesNotMatch(aliceDecisionsMine.text, /decisions\?mine=1&assignee_user_id=unassigned/);
+});
+
+test('G1 UI: a member creates a task owned by another current member via the form', async () => {
+  const goalPage = await req('GET', '/w/ui/goals/goal_ui', { cookie: bobCookie });
+  const csrf = csrfFrom(goalPage.text);
+  const res = await req('POST', '/w/ui/goals/goal_ui/tasks', {
+    cookie: bobCookie,
+    form: { _csrf: csrf, title: 'Member-created for Alice', owner_email: 'alice@example.com' },
+  });
+  assert.equal(res.status, 303, res.text);
+  const rows = await ws.listTasksByGoal('goal_ui');
+  const created = rows.find((r) => r.title === 'Member-created for Alice');
+  assert.ok(created, 'task should be created');
+  assert.equal(created.owner_user_id, alice.id);
 });

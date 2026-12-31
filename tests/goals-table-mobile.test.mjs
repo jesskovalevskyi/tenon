@@ -76,11 +76,11 @@ test('goals-page task table carries mobile data labels and scoped stacking CSS',
   assert.match(html, /<div class="table-wrap goal-task-wrap"><table class="task-table">/);
   assert.match(
     html,
-    /<th>Task<\/th><th>State<\/th><th>Priority<\/th><th>Owner<\/th><th>Needs by<\/th><th>Next check<\/th><th>Updated<\/th>/
+    /<th>Task<\/th><th>State<\/th><th>Priority<\/th><th>Agent<\/th><th>Needs by<\/th><th>Next check<\/th><th>Updated<\/th>/
   );
   assert.match(html, new RegExp(`id="task-${task.id}"`));
   assert.match(html, new RegExp(`<td class="task-title" data-label="Task">${title}</td>`));
-  for (const label of ['State', 'Priority', 'Owner', 'Needs by', 'Next check', 'Updated']) {
+  for (const label of ['State', 'Priority', 'Agent', 'Needs by', 'Next check', 'Updated']) {
     assert.match(html, new RegExp(`<td data-label="${label}">`), `missing data-label for ${label}`);
   }
 
@@ -170,7 +170,7 @@ test('long unbroken owner value can wrap inside its mobile chip', async () => {
   const pageRes = await fetch(`${base}/goals/${goal.id}`);
   assert.equal(pageRes.status, 200);
   const html = await pageRes.text();
-  assert.match(html, new RegExp(`<td data-label="Owner">${owner}</td>`));
+  assert.match(html, new RegExp(`<td data-label="Agent"><span class="chip agent-chip">Agent: ${owner}</span></td>`));
 
   const css = /<style>([\s\S]*?)<\/style>/.exec(html)[1];
   const mediaStart = css.indexOf('@media (max-width: 767px)');
