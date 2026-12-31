@@ -2301,7 +2301,7 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
 function renderReportPage(run, { ctx = {}, workspace = null } = {}) {
   const base = ctx.base || '';
   const workspaceName = workspace?.name || run.workspace_id;
-  const statusLine = `Status: ${run.status}${run.fallback ? ' (fallback narrative)' : ''}`;
+  const statusLine = `Status: ${workLogRunStatusLabel(run)}${run.fallback ? ' (fallback narrative)' : ''}`;
   const delivery = [];
   if (run.delivered_mail_at) delivery.push(`mail ${run.delivered_mail_at}`);
   if (run.delivered_chat_at) delivery.push(`chat ${run.delivered_chat_at}`);
@@ -2614,6 +2614,17 @@ function workLogFieldError(errors, key) {
   return errors[key] ? `<span class="field-error">${esc(errors[key])}</span>` : '';
 }
 
+function workLogRunStatusLabel(run) {
+  if (run.status === 'skipped_no_goals') return 'Skipped — no goals in scope';
+  if (run.quiet) return 'Quiet report — no recorded activity';
+  if (run.status === 'rendered') return 'Rendered, not delivered';
+  if (run.status === 'partial') return 'Partial delivery';
+  if (run.status === 'sent') return 'Sent';
+  if (run.status === 'failed') return 'Failed';
+  if (run.status === 'due') return 'Due';
+  return run.status || 'Unknown';
+}
+
 function workLogRunStatusHtml(run, base = '') {
   const channels = [];
   for (const ch of ['mail', 'chat']) {
@@ -2630,7 +2641,7 @@ function workLogRunStatusHtml(run, base = '') {
   const error = run.error ? `<div class="meta field-error">Error: ${esc(run.error)}</div>` : '';
   const fallback = run.fallback ? ' · fallback narrative' : '';
   return `<li class="work-log-run" data-run-id="${esc(run.id)}" data-run-status="${esc(run.status)}">
-    <div><strong>${esc(run.period_start)} to ${esc(run.period_end)}</strong> · <span class="badge state-${esc(run.status)}">${esc(run.status)}</span>${esc(fallback)}${retry}${link}</div>
+    <div><strong>${esc(run.period_start)} to ${esc(run.period_end)}</strong> · <span class="badge state-${esc(run.status)}">${esc(workLogRunStatusLabel(run))}</span>${esc(fallback)}${retry}${link}</div>
     <div class="meta">${channels.join(' · ')}</div>
     ${error}
   </li>`;
