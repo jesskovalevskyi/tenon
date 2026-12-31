@@ -260,7 +260,7 @@ test('every act image referenced by the landing page exists and is served', asyn
     assert.match(img.headers.get('content-type') || '', /image\/png/, `content-type for ${ref}`);
   }
   // Missing / invalid act names are a clean 404, not a 500.
-  for (const bad of ['/assets/acts/act-4-result.png', '/assets/acts/not-a-shot.png', '/assets/acts/..%2f..%2fpackage.json']) {
+  for (const bad of ['/assets/acts/act-9-missing.png', '/assets/acts/not-a-shot.png', '/assets/acts/..%2f..%2fpackage.json']) {
     const missing = await req('GET', bad);
     assert.equal(missing.status, 404, `expected 404 for ${bad}`);
   }
