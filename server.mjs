@@ -6675,16 +6675,15 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     ));
     return;
   }
-  if (SPACES_MEMBERS_ON && seg.length === 3 && seg[2] === 'settings') {
+  // Tasks settings stays on Tasks (Experiments switch); only the workspace
+  // name/slug write moved to Spaces, so freeze POST /settings and let GET render.
+  if (SPACES_MEMBERS_ON && seg.length === 3 && seg[2] === 'settings'
+      && method !== 'GET' && method !== 'HEAD') {
     const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/settings`;
-    if (method === 'GET' || method === 'HEAD') {
-      sendRedirect(res, target, 303);
-      return;
-    }
     res.setHeader('location', target);
     sendHtml(res, 409, renderMessagePage(
-      'Workspace settings moved to Spaces',
-      'Workspace settings, archive and delete are managed in Spaces now.',
+      'Workspace name and slug moved to Spaces',
+      'Workspace name, slug, archive and delete are managed in Spaces now. Experiments stay in Tasks settings.',
       { link: target, linkLabel: 'Open settings in Spaces' },
     ));
     return;
