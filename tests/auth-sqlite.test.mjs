@@ -354,7 +354,7 @@ test('public agent onboarding doc is unauthenticated; hosted UI links docs and f
   assert.match(doc.headers.get('cache-control'), /public/);
   assert.match(doc.text, /https:\/\/api\.tenon\.page/);
   assert.match(doc.text, /https:\/\/tenon\.page/);
-  assert.match(doc.text, /\/w\/<slug>\/settings\/keys/);
+  assert.match(doc.text, /https:\/\/spaces\.tenon\.page\/w\/<slug>\/keys/);
   assert.match(doc.text, /Authorization: Bearer/);
   assert.match(doc.text, /X-Tenon-Workspace/);
   assert.match(doc.text, /workspace_mismatch/);

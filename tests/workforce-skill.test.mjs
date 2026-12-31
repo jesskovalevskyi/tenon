@@ -103,13 +103,13 @@ test('served /skill.md walks through key creation with exact URL and fields, no 
   const res = await req('GET', '/skill.md');
   assert.equal(res.status, 200);
   for (const needle of [
-    'https://crew.tenon.page/w/workforce/keys',
+    'https://spaces.tenon.page/w/workforce/keys',
     'Tenon Crew',
     'Label',
     'slava-work-agent',
     'workforce:read',
     'workforce:sync',
-    'Generate key',
+    'Create key',
     'tnn_<8>_<32>',
   ]) {
     assert.ok(res.text.includes(needle), `skill.md must include ${needle}`);

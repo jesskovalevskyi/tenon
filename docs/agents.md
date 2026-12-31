@@ -91,8 +91,8 @@ workspace owner or admin.
 The hosted API and MCP endpoint require a workspace bearer key on **every** `/api/*` and `/mcp` call.
 
 1. The workspace owner (or a member) signs in at `https://tasks.tenon.page`.
-2. Open `https://tasks.tenon.page/w/<slug>/settings/keys` (replace `<slug>` with the workspace slug).
-3. Create a key with a descriptive **label** (for example `chief-of-staff` or `my-agent`). The label is metadata only: writes are attributed to the stable key identity `key:<prefix>`, and a body `actor` field does not override it.
+2. Open the workspace **Keys** page (owner or admin only): `https://spaces.tenon.page/w/<slug>/keys` (replace `<slug>` with the workspace slug).
+3. Enter a descriptive **label** (for example `chief-of-staff` or `my-agent`), tick **`tasks:read`** (checked by default) and **`tasks:write`** if the agent will write, then click **Create key**. The label is metadata only: writes are attributed to the stable key identity `key:<prefix>`, and a body `actor` field does not override it.
 4. Copy the key immediately: it is shown once (`tnn_<8>_<32>`), stored only as a SHA-256 hash, and can be revoked from the same page.
 
 Store the key in an environment variable or secret — never in task text, links, commits, or logs.
@@ -294,7 +294,7 @@ Make it executable and test it once. If the scheduler is an LLM run, have the ru
 
 If your scheduler is OpenClaw cron, point the job at the same runner script (or call the API with the `Authorization` header from the secret store) and keep the same 5–15 minute cadence.
 
-**Updating the heartbeat:** change the schedule in the same crontab (or cron job), edit the runner to change counts/notes, and rotate keys by minting a new key at `/w/<slug>/settings/keys`, updating `TENON_API_KEY` in the env file/secret, then revoking the old key in the UI. After a change, run the script once and check `GET /api/heartbeat` for `stale: false`.
+**Updating the heartbeat:** change the schedule in the same crontab (or cron job), edit the runner to change counts/notes, and rotate keys by minting a new key at `https://spaces.tenon.page/w/<slug>/keys`, updating `TENON_API_KEY` in the env file/secret, then revoking the old key in the UI. After a change, run the script once and check `GET /api/heartbeat` for `stale: false`.
 
 **Handling responses:** `401` means the key is missing, revoked, or mistyped — mint a new one; `403 workspace_mismatch` means `X-Tenon-Workspace` disagrees with the key's workspace — fix or remove the header; `429` means you hit a rate limit — wait `Retry-After` seconds before the next call and don't hammer retries.
 
@@ -363,7 +363,7 @@ Errors are `{ "error": "..." }`, with `details` on `409` conflicts.
 
 ```bash
 export TENON_API_URL="https://api.tenon.page"
-: "${TENON_API_KEY:?mint a key at https://tasks.tenon.page/w/<slug>/settings/keys}"
+: "${TENON_API_KEY:?mint a key at https://spaces.tenon.page/w/<slug>/keys}"
 AUTH=(-H "Authorization: Bearer $TENON_API_KEY")
 
 curl -s "$TENON_API_URL/health"
