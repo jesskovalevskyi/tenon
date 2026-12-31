@@ -133,7 +133,11 @@ function payloadOf(result) {
 const TOOL_NAMES = [
   'list_goals', 'get_goal', 'create_goal', 'patch_goal', 'check_goal', 'list_tasks', 'get_task', 'create_task', 'patch_task',
   'transition_task', 'list_queue', 'create_action_item', 'assign_action_item', 'answer_action_item',
-  'defer_action_item', 'drop_action_item', 'post_heartbeat', 'list_events', 'import_public_crew',
+  'defer_action_item', 'drop_action_item', 'post_heartbeat', 'list_events',
+  'list_goal_kpis', 'create_goal_kpi', 'record_goal_kpi_value',
+  'get_report_run', 'get_report_run_pack', 'post_report_narrative',
+  'mark_report_delivered', 'report_delivery_failed', 'list_report_runs',
+  'send_report_now', 'get_report_chat_messages', 'import_public_crew',
 ];
 
 test('POST /mcp requires a workspace bearer key and GET is 405', async () => {
