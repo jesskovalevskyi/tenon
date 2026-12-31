@@ -134,7 +134,9 @@ const TOOL_NAMES = [
   'list_goals', 'get_goal', 'create_goal', 'patch_goal', 'list_tasks', 'get_task', 'create_task', 'patch_task',
   'transition_task', 'list_queue', 'create_action_item', 'answer_action_item',
   'defer_action_item', 'drop_action_item', 'post_heartbeat', 'list_events',
-  'list_goal_kpis', 'create_goal_kpi', 'record_goal_kpi_value', 'import_public_crew',
+  'list_goal_kpis', 'create_goal_kpi', 'record_goal_kpi_value',
+  'get_report_run', 'get_report_run_pack', 'post_report_narrative',
+  'mark_report_delivered', 'report_delivery_failed', 'import_public_crew',
 ];
 
 test('POST /mcp requires a workspace bearer key and GET is 405', async () => {

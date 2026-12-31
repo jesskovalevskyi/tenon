@@ -77,6 +77,11 @@ Tools map 1:1 onto the REST handlers:
 | `drop_action_item` | `POST /api/action-items/:id/drop` |
 | `post_heartbeat` | `POST /api/heartbeat` |
 | `list_events` | `GET /api/events` |
+| `get_report_run` | `GET /api/reports/runs/:id` |
+| `get_report_run_pack` | `GET /api/reports/runs/:id/pack` |
+| `post_report_narrative` | `POST /api/reports/runs/:id/narrative` |
+| `mark_report_delivered` | `POST /api/reports/runs/:id/delivered` |
+| `report_delivery_failed` | `POST /api/reports/runs/:id/delivery-failed` |
 | `import_public_crew` | — (copies the public crew into this workspace; same flow as the Spaces import) |
 
 Use MCP for interactive agents. The REST API below is still supported for cron heartbeats and existing agents.

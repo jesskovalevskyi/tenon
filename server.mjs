@@ -139,8 +139,13 @@ import {
   parseKpiSource,
   lastCompletedPeriod,
   nextSendAt,
+  lastSendSlotBefore,
   buildWorkLogDataPack,
   renderWorkLog,
+  normalizeReportRunRow,
+  validateReportNarrative,
+  buildFallbackNarrative,
+  REPORT_RETRY_WINDOW_MS,
   validateCadence,
   validateTimezone,
 } from './lib/work-log.mjs';
@@ -2269,6 +2274,33 @@ async function renderWorkLogPage(ws, url, ctx = {}) {
   });
 }
 
+function renderReportPage(run, { ctx = {}, workspace = null } = {}) {
+  const base = ctx.base || '';
+  const workspaceName = workspace?.name || run.workspace_id;
+  const statusLine = `Status: ${run.status}${run.fallback ? ' (fallback narrative)' : ''}`;
+  const delivery = [];
+  if (run.delivered_mail_at) delivery.push(`mail ${run.delivered_mail_at}`);
+  if (run.delivered_chat_at) delivery.push(`chat ${run.delivered_chat_at}`);
+  const meta = [
+    `${run.period_start} to ${run.period_end}`,
+    statusLine,
+    delivery.length ? `Delivered: ${delivery.join(', ')}` : 'Not delivered',
+  ].join(' · ');
+  const body = run.body_html
+    ? run.body_html
+    : '<p>This report has not been rendered yet.</p>';
+  const errorLine = run.error ? `<div class="banner err">${esc(run.error)}</div>` : '';
+  return renderWorkspaceListPage({
+    title: 'Work log report',
+    ctx,
+    heading: 'Work log report',
+    sub: `${workspaceName} · ${meta}`,
+    bodyHtml: `${errorLine}<div class="card report-body">${body}</div>
+      <p class="meta"><a href="${esc(base || '/')}">Back to workspace</a></p>`,
+    active: '',
+  });
+}
+
 async function renderNextWorkPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
   const goals = await ws.listGoals();
@@ -4131,7 +4163,7 @@ async function handleDropActionItem(ws, id, body) {
   };
 }
 
-async function handlePostHeartbeat(ws, body) {
+async function handlePostHeartbeat(ws, body, workspace = null) {
   const now = nowIso();
   let errors = 0;
   let detail = null;
@@ -4152,12 +4184,25 @@ async function handlePostHeartbeat(ws, body) {
     note: optionalString(body, 'note'),
     source: optionalString(body, 'source') || 'openclaw-cron',
   });
+  const hbMs = Date.parse(ranAt);
+  const nowMs = Number.isFinite(hbMs) ? hbMs : Date.now();
+  const reportWorkspace = workspace || await store.resolveWorkspace(ws.workspaceId)
+    || { id: ws.workspaceId, name: 'Workspace', slug: null };
+  const dueRuns = await processReportHeartbeat(ws, reportWorkspace, nowMs);
   const status = await ws.heartbeatStatus();
-  return { heartbeat: heartbeatOut(row), stale: status.stale, age_seconds: status.age_seconds };
+  return {
+    heartbeat: heartbeatOut(row),
+    stale: status.stale,
+    age_seconds: status.age_seconds,
+    due_run_ids: dueRuns.map((r) => r.id),
+    due_runs: dueRuns,
+  };
 }
 
 async function handleGetHeartbeat(ws) {
-  return ws.heartbeatStatus();
+  const status = await ws.heartbeatStatus();
+  const dueRuns = await collectReportDueRuns(ws, Date.now());
+  return { ...status, due_run_ids: dueRuns.map((r) => r.id), due_runs: dueRuns };
 }
 
 async function handleEvents(ws, url) {
@@ -6731,6 +6776,48 @@ async function handleHosted(req, res, url, seg, method) {
 
   const auth = await loadSessionAuth(req);
 
+  // Read-only work-log report page; workspace membership is required.
+  if (seg.length === 2 && seg[0] === 'reports') {
+    if (!auth) {
+      if (method === 'POST') {
+        sendHtml(res, 401, renderSessionExpiredPage());
+        return;
+      }
+      const next = validateRedirectTo(url.pathname);
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(next)}`, 303);
+      return;
+    }
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    const run = await store.getReportRunById(seg[1]);
+    if (!run) {
+      sendHtml(res, 404, renderMessagePage('Not found', 'That report does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
+      return;
+    }
+    const member = await store.getMembership(run.workspace_id, auth.user.id);
+    if (!member) {
+      sendHtml(res, 404, renderMessagePage('Not found', 'That report does not exist.', { link: '/', linkLabel: 'Your workspaces' }));
+      return;
+    }
+    const workspace = await store.resolveWorkspace(run.workspace_id);
+    const base = `/w/${encodeURIComponent(workspace?.slug || run.workspace_id)}`;
+    const ctx = {
+      hosted: true,
+      base,
+      user: auth.user,
+      workspace,
+      isOwner: member.role === 'owner',
+      member,
+    };
+    const html = renderReportPage(run, { ctx, workspace });
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
+
   // Private attachment reads for the UI: session + workspace membership.
   if (seg[0] === 'attachments' && seg.length === 2) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -6994,7 +7081,7 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
       const { id, ...rest } = args;
       return handleDropActionItem(ws, id, mcpApiBody(rest, actorOverride));
     },
-    post_heartbeat: (args) => handlePostHeartbeat(ws, mcpApiBody(args, actorOverride)),
+    post_heartbeat: (args) => handlePostHeartbeat(ws, mcpApiBody(args, actorOverride), workspace),
     list_goal_kpis: (args) => handleListGoalKpis(ws, args.goal_id),
     create_goal_kpi: (args) => {
       const { goal_id: goalId, ...rest } = args;
@@ -7003,6 +7090,20 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
     record_goal_kpi_value: (args) => {
       const { goal_id: goalId, kpi_id: kpiId, ...rest } = args;
       return handleRecordGoalKpiValue(ws, goalId, kpiId, mcpApiBody(rest, actorOverride), actorOverride);
+    },
+    get_report_run: (args) => handleGetReportRun(ws, args.run_id),
+    get_report_run_pack: (args) => handleGetReportRunPack(ws, workspace, args.run_id),
+    post_report_narrative: (args) => {
+      const { run_id: runId, ...rest } = args;
+      return handlePostReportNarrative(ws, workspace, runId, mcpApiBody(rest, actorOverride));
+    },
+    mark_report_delivered: (args) => {
+      const { run_id: runId, ...rest } = args;
+      return handleMarkReportDelivered(ws, runId, mcpApiBody(rest, actorOverride));
+    },
+    report_delivery_failed: (args) => {
+      const { run_id: runId, ...rest } = args;
+      return handleReportDeliveryFailed(ws, runId, mcpApiBody(rest, actorOverride));
     },
     list_events: (args) => handleEvents(ws, mcpQueryUrl({
       task_id: args.task_id,
@@ -7333,6 +7434,303 @@ async function handleGetReportPreview(ws, workspace, url) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Work-log report M1: runs, heartbeat due list, narrative, delivery state
+// ---------------------------------------------------------------------------
+
+function publicReportRun(run, { includeBody = true, includePack = false } = {}) {
+  if (!run) return null;
+  const out = { ...run };
+  if (!includePack) delete out.pack;
+  if (!includeBody) {
+    delete out.body_md;
+    delete out.body_html;
+  }
+  return out;
+}
+
+function reportRunPendingChannels(run) {
+  const channels = run.channels || {};
+  const pending = [];
+  for (const channel of ['mail', 'chat']) {
+    if (!channels?.[channel]?.enabled) continue;
+    if (run[`delivered_${channel}_at`]) continue;
+    pending.push(channel);
+  }
+  return pending;
+}
+
+function reportRunNeedsAction(run) {
+  if (run.status === 'due') return true;
+  if (run.status === 'rendered' || run.status === 'partial') {
+    return reportRunPendingChannels(run).length > 0;
+  }
+  return false;
+}
+
+async function collectReportDueRuns(ws) {
+  const runs = await ws.listReportRuns({ limit: 200 });
+  const due = [];
+  for (const run of runs) {
+    if (!reportRunNeedsAction(run)) continue;
+    const pending = reportRunPendingChannels(run);
+    const failedPending = pending.filter((channel) => run[`failed_${channel}_at`]);
+    let needs = 'delivery';
+    if (run.status === 'due') needs = 'narrative';
+    else if (failedPending.length > 0) needs = 'retry';
+    due.push({
+      id: run.id,
+      schedule_id: run.schedule_id,
+      period_start: run.period_start,
+      period_end: run.period_end,
+      status: run.status,
+      force: run.force,
+      first_report: run.first_report,
+      quiet: run.quiet,
+      needs,
+      pending_channels: pending,
+      failed_channels: failedPending,
+      report_url: `/reports/${run.id}`,
+    });
+  }
+  return due;
+}
+
+async function createReportRunForPeriod(ws, workspace, { schedule, period, nowMs, force = false }) {
+  const now = new Date(nowMs).toISOString();
+  const pack = await buildWorkLogDataPack({
+    ws,
+    workspace,
+    cadence: schedule.cadence,
+    timezone: schedule.timezone,
+    goalScope: schedule.goal_scope,
+    periodStartMs: period.start_ms ?? Date.parse(period.period_start),
+    periodEndMs: period.end_ms ?? Date.parse(period.period_end),
+    nowMs,
+    generatedAt: now,
+  });
+  const priorRuns = await ws.listReportRuns({ scheduleId: schedule.id, limit: 500 });
+  const firstReport = !priorRuns.some((r) => r.status !== 'skipped_no_goals');
+  const row = {
+    id: newId('rr'),
+    schedule_id: schedule.id,
+    period_start: pack.period_start,
+    period_end: pack.period_end,
+    cadence: pack.cadence,
+    timezone: pack.timezone,
+    goal_scope: schedule.goal_scope,
+    channels: schedule.channels,
+    status: 'due',
+    force: Boolean(force),
+    first_report: firstReport,
+    quiet: false,
+    fallback: false,
+    narrative_json: null,
+    pack_json: pack,
+    data_pack_hash: pack.pack_hash,
+    created_at: now,
+    updated_at: now,
+  };
+  return ws.createReportRunIfAbsent(row);
+}
+
+async function processReportHeartbeat(ws, workspace, nowMs) {
+  const now = new Date(nowMs).toISOString();
+  const runs = await ws.listReportRuns({ limit: 200 });
+  for (const run of runs) {
+    if (run.status !== 'rendered' && run.status !== 'partial') continue;
+    for (const channel of reportRunPendingChannels(run)) {
+      const failedAt = run[`failed_${channel}_at`];
+      if (!failedAt) continue;
+      const failedMs = Date.parse(failedAt);
+      if (!Number.isFinite(failedMs) || nowMs - failedMs < REPORT_RETRY_WINDOW_MS) continue;
+      const err = run.error || `${channel} delivery failed`;
+      await ws.updateReportRun(run.id, {
+        set: {
+          status: 'failed',
+          failed_channel: channel,
+          error: err.includes(channel) ? err : `${channel}: ${err}`,
+        },
+        now,
+      });
+      break;
+    }
+  }
+  const schedule = await ws.getReportSchedule();
+  if (schedule && schedule.enabled) {
+    const slot = lastSendSlotBefore(schedule.cadence, schedule.send_time, schedule.timezone, nowMs);
+    const enabledMs = Date.parse(schedule.enabled_at || schedule.created_at || 0);
+    if (slot && Number.isFinite(enabledMs) && slot.slot_ms > enabledMs && slot.slot_ms <= nowMs
+      && slot.end_ms > enabledMs) {
+      const existing = await ws.getReportRunForPeriod(schedule.id, slot.period_start, { force: false });
+      if (!existing) {
+        await createReportRunForPeriod(ws, workspace, { schedule, period: slot, nowMs });
+      }
+    }
+  }
+  return collectReportDueRuns(ws);
+}
+
+async function requireReportRun(ws, id) {
+  const run = await ws.getReportRun(id);
+  if (!run) throw new HttpError(404, 'Report run not found');
+  return run;
+}
+
+async function reportPackForRun(ws, workspace, run) {
+  if (run.pack) return run.pack;
+  return buildWorkLogDataPack({
+    ws,
+    workspace,
+    cadence: run.cadence,
+    timezone: run.timezone,
+    goalScope: run.goal_scope,
+    periodStartMs: Date.parse(run.period_start),
+    periodEndMs: Date.parse(run.period_end),
+    nowMs: Date.parse(run.created_at) || Date.now(),
+    generatedAt: run.created_at || nowIso(),
+  });
+}
+
+async function handleGetReportRun(ws, id) {
+  const run = await requireReportRun(ws, id);
+  return { run: publicReportRun(run) };
+}
+
+async function handleGetReportRunPack(ws, workspace, id) {
+  const run = await requireReportRun(ws, id);
+  const pack = await reportPackForRun(ws, workspace, run);
+  return { run: publicReportRun(run, { includeBody: false }), pack };
+}
+
+async function handlePostReportNarrative(ws, workspace, id, body) {
+  const run = await requireReportRun(ws, id);
+  if (!['due', 'rendered'].includes(run.status)) {
+    throw new HttpError(
+      409,
+      `Cannot attach narrative to a run in status ${run.status}`,
+      undefined,
+      'invalid_run_state',
+    );
+  }
+  const pack = await reportPackForRun(ws, workspace, run);
+  const input = body && typeof body.narrative === 'object' && body.narrative !== null
+    ? body.narrative
+    : body;
+  const validation = validateReportNarrative(input, pack);
+  const narrative = validation.ok ? validation.narrative : buildFallbackNarrative(pack);
+  const fallback = !validation.ok;
+  const fallbackReason = fallback ? validation.errors.join('; ') : null;
+  const rendered = renderWorkLog(pack, { firstReport: run.first_report, narrative });
+  const updated = await ws.updateReportRun(run.id, {
+    set: {
+      narrative_json: narrative,
+      fallback,
+      fallback_reason: fallbackReason,
+      body_md: rendered.body_md,
+      body_html: rendered.body_html,
+      data_pack_hash: pack.pack_hash,
+      status: 'rendered',
+    },
+    now: nowIso(),
+  });
+  return {
+    run: publicReportRun(updated),
+    fallback,
+    validation_errors: validation.errors,
+  };
+}
+
+async function handleMarkReportDelivered(ws, id, body) {
+  const run = await requireReportRun(ws, id);
+  if (!['rendered', 'partial'].includes(run.status)) {
+    throw new HttpError(
+      409,
+      `Cannot mark a run in status ${run.status} as delivered`,
+      undefined,
+      'invalid_run_state',
+    );
+  }
+  const channel = body.channel;
+  if (!['mail', 'chat'].includes(channel)) {
+    throw new HttpError(400, 'channel must be "mail" or "chat"', undefined, 'invalid_channel');
+  }
+  if (!run.channels?.[channel]?.enabled) {
+    throw new HttpError(400, `Channel ${channel} is not enabled for this run`, undefined, 'channel_not_enabled');
+  }
+  const ids = [];
+  if (typeof body.message_id === 'string' && body.message_id.trim()) ids.push(body.message_id.trim());
+  if (Array.isArray(body.message_ids)) {
+    for (const value of body.message_ids) {
+      if (typeof value === 'string' && value.trim() && !ids.includes(value.trim())) ids.push(value.trim());
+    }
+  }
+  if (ids.length === 0 && typeof body.id === 'string' && body.id.trim()) ids.push(body.id.trim());
+  if (ids.length === 0) {
+    throw new HttpError(400, 'message_id is required', undefined, 'message_id_required');
+  }
+  const existingId = run[`delivered_${channel}_id`];
+  if (existingId) {
+    if (existingId === ids[0]) return { run: publicReportRun(run) };
+    throw new HttpError(409, `Channel ${channel} was already marked delivered`, undefined, 'already_delivered');
+  }
+  const deliveredAt = body.delivered_at ? toIso(body.delivered_at, 'delivered_at') : nowIso();
+  const set = {
+    [`delivered_${channel}_at`]: deliveredAt,
+    [`delivered_${channel}_id`]: ids[0],
+  };
+  if (channel === 'chat') set.delivered_chat_ids = ids;
+  const enabled = ['mail', 'chat'].filter((ch) => run.channels?.[ch]?.enabled);
+  const deliveredCount = enabled.filter((ch) => ch === channel || run[`delivered_${ch}_at`]).length;
+  set.status = deliveredCount === enabled.length ? 'sent' : (deliveredCount > 0 ? 'partial' : 'rendered');
+  const stillFailed = enabled.filter((ch) => ch !== channel && !run[`delivered_${ch}_at`] && run[`failed_${ch}_at`]);
+  if (run.failed_channel === channel && stillFailed.length === 0) {
+    set.failed_channel = null;
+    set.error = null;
+  }
+  const updated = await ws.updateReportRun(run.id, { set, now: nowIso() });
+  return { run: publicReportRun(updated) };
+}
+
+async function handleReportDeliveryFailed(ws, id, body) {
+  const run = await requireReportRun(ws, id);
+  if (!['rendered', 'partial'].includes(run.status)) {
+    throw new HttpError(
+      409,
+      `Cannot record a delivery failure for a run in status ${run.status}`,
+      undefined,
+      'invalid_run_state',
+    );
+  }
+  const channel = body.channel;
+  if (!['mail', 'chat'].includes(channel)) {
+    throw new HttpError(400, 'channel must be "mail" or "chat"', undefined, 'invalid_channel');
+  }
+  if (!run.channels?.[channel]?.enabled) {
+    throw new HttpError(400, `Channel ${channel} is not enabled for this run`, undefined, 'channel_not_enabled');
+  }
+  if (run[`delivered_${channel}_at`]) {
+    throw new HttpError(409, `Channel ${channel} was already delivered`, undefined, 'already_delivered');
+  }
+  const message = typeof body.error === 'string' ? body.error.trim() : '';
+  if (!message) throw new HttpError(400, 'error is required', undefined, 'error_required');
+  const failedAt = body.failed_at ? toIso(body.failed_at, 'failed_at') : nowIso();
+  const firstFailure = run[`failed_${channel}_at`] || failedAt;
+  const enabled = ['mail', 'chat'].filter((ch) => run.channels?.[ch]?.enabled);
+  const anyDelivered = enabled.some((ch) => run[`delivered_${ch}_at`]);
+  const updated = await ws.updateReportRun(run.id, {
+    set: {
+      [`failed_${channel}_at`]: firstFailure,
+      failed_channel: channel,
+      error: `${channel}: ${message}`,
+      delivery_attempts: (run.delivery_attempts || 0) + 1,
+      status: anyDelivered ? 'partial' : 'rendered',
+    },
+    now: nowIso(),
+  });
+  return { run: publicReportRun(updated) };
+}
+
 async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOverride = null }) {
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
@@ -7445,6 +7843,38 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
       }
       sendJson(res, 200, result);
       return;
+    }
+    if (seg.length === 4 && seg[2] === 'runs') {
+      if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+      sendJson(res, 200, await handleGetReportRun(ws, seg[3]));
+      return;
+    }
+    if (seg.length === 5 && seg[2] === 'runs') {
+      const runId = seg[3];
+      if (seg[4] === 'pack') {
+        if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
+        sendJson(res, 200, await handleGetReportRunPack(ws, workspace, runId));
+        return;
+      }
+      if (seg[4] === 'narrative') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handlePostReportNarrative(ws, workspace, runId, body));
+        return;
+      }
+      if (seg[4] === 'delivered') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handleMarkReportDelivered(ws, runId, body));
+        return;
+      }
+      if (seg[4] === 'delivery-failed') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        const body = await readApiBody(req, actorOverride);
+        sendJson(res, 200, await handleReportDeliveryFailed(ws, runId, body));
+        return;
+      }
+      throw new HttpError(404, 'Not found');
     }
     throw new HttpError(404, 'Not found');
   }
@@ -7577,7 +8007,7 @@ async function dispatchApi(req, res, url, seg, method, { ws, workspace, actorOve
     }
     if (method === 'POST') {
       const body = await readApiBody(req, actorOverride);
-      sendJson(res, 201, await handlePostHeartbeat(ws, body));
+      sendJson(res, 201, await handlePostHeartbeat(ws, body, workspace));
       return;
     }
     throw new HttpError(405, 'Method not allowed');
@@ -7824,6 +8254,23 @@ const server = http.createServer(async (req, res) => {
     if (seg.length === 1 && seg[0] === 'health') {
       if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
       sendJson(res, 200, await handleHealth(ws));
+      return;
+    }
+
+    if (seg.length === 2 && seg[0] === 'reports') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const run = await store.getReportRunById(seg[1]);
+      if (!run || run.workspace_id !== workspace.id) {
+        sendHtml(res, 404, renderNotFoundPage('That report does not exist.'));
+        return;
+      }
+      const html = renderReportPage(run, { ctx: { base: '' }, workspace });
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end();
+      } else {
+        sendHtml(res, 200, html);
+      }
       return;
     }
 

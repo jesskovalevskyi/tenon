@@ -132,3 +132,84 @@ test('SQLite and Firestore produce identical schedules, KPIs and report packs', 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('SQLite and Firestore produce identical report runs, delivery state and lookup by id', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-work-log-run-parity-'));
+  try {
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    await sqlite.createWorkspace({ id: 'ws_parity', name: 'Parity', slug: 'parity', now: '2026-10-01T00:00:00.000Z' });
+    const sqliteWs = sqlite.forWorkspace('ws_parity');
+
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+    await firestore.createWorkspace({ id: 'ws_parity', name: 'Parity', slug: 'parity', now: '2026-10-01T00:00:00.000Z' });
+    const fsWs = firestore.forWorkspace('ws_parity');
+
+    const row = {
+      id: 'rr_parity1',
+      schedule_id: 'rs1',
+      period_start: '2026-12-01T00:00:00.000Z',
+      period_end: '2027-01-01T00:00:00.000Z',
+      cadence: 'monthly',
+      timezone: 'UTC',
+      goal_scope: { mode: 'all', goal_ids: [] },
+      channels: {
+        mail: { enabled: true, to: ['owner@example.com'] },
+        chat: { enabled: true, target: 'thread' },
+      },
+      status: 'due',
+      force: false,
+      first_report: true,
+      quiet: false,
+      fallback: false,
+      narrative_json: null,
+      pack_json: { version: 1, pack_hash: 'abc' },
+      data_pack_hash: 'abc',
+      created_at: '2027-01-01T09:00:00.000Z',
+      updated_at: '2027-01-01T09:00:00.000Z',
+    };
+    for (const storeWs of [sqliteWs, fsWs]) {
+      const created = await storeWs.createReportRunIfAbsent(row);
+      assert.equal(created.created, true);
+      const dup = await storeWs.createReportRunIfAbsent({ ...row, id: 'rr_other' });
+      assert.equal(dup.created, false);
+      assert.equal(dup.run.id, 'rr_parity1');
+      await storeWs.updateReportRun('rr_parity1', {
+        set: {
+          status: 'rendered',
+          narrative_json: { intro: 'hi', highlights: [], lowlights: [] },
+          body_md: '# md',
+          body_html: '<h1>html</h1>',
+        },
+        now: '2027-01-01T09:05:00.000Z',
+      });
+      await storeWs.updateReportRun('rr_parity1', {
+        set: {
+          status: 'partial',
+          delivered_mail_at: '2027-01-01T09:10:00.000Z',
+          delivered_mail_id: 'mail-1',
+        },
+        now: '2027-01-01T09:10:00.000Z',
+      });
+    }
+    const a = await sqliteWs.getReportRun('rr_parity1');
+    const b = await fsWs.getReportRun('rr_parity1');
+    assert.deepEqual(b, a);
+    assert.equal(a.status, 'partial');
+    assert.equal(a.narrative_json.intro, 'hi');
+    assert.equal(a.pack.version, 1);
+    assert.deepEqual(await fsWs.listReportRuns({ scheduleId: 'rs1' }), await sqliteWs.listReportRuns({ scheduleId: 'rs1' }));
+    assert.deepEqual(await fsWs.getReportRunForPeriod('rs1', row.period_start), await sqliteWs.getReportRunForPeriod('rs1', row.period_start));
+    const rootA = await sqlite.getReportRunById('rr_parity1');
+    const rootB = await firestore.getReportRunById('rr_parity1');
+    assert.deepEqual(rootB, rootA);
+    assert.equal(rootA.id, 'rr_parity1');
+
+    await sqlite.close();
+    await firestore.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
