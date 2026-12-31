@@ -284,6 +284,8 @@ const TENON_URL = 'https://tenon.page';
 const CONTEXT4_URL = 'https://context4.tenon.page';
 const CREW_URL = 'https://crew.tenon.page';
 const SPACES_URL = (process.env.SPACES_PUBLIC_URL || 'https://spaces.tenon.page').replace(/\/+$/, '');
+const FLOWS_HOST = 'flows.tenon.page';
+const FLOWS_URL = `https://${FLOWS_HOST}`;
 const SPACES_SSO_KEY = process.env.SPACES_SSO_KEY || null;
 // Cutover flag for the members/invites pages (Spaces M0.3). Off keeps tenon.page's
 // legacy pages and writes; on redirects GET/HEAD to Spaces and freezes the tenon
@@ -1628,19 +1630,24 @@ async function handlePullForwardToggleForm(res, { ws, workspace, ctx, action, fo
   sendRedirect(res, `${ctx.base || ''}/settings?flash=${flash}`, 303);
 }
 
-function productSwitcherHtml(hosted = false) {
+function productSwitcherHtml(hosted = false, current = 'tasks') {
   if (!hosted) return '';
+  const link = (id, href, label) => (
+    `<a href="${esc(href)}"${id === current ? ' aria-current="page"' : ''}>${esc(label)}</a>`
+  );
   return `<details class="product-menu">
     <summary class="product-toggle">Products</summary>
     <div class="product-panel">
-      <a href="https://${TASKS_HOST}" aria-current="page">Tasks</a>
-      <a href="${CONTEXT4_URL}">Context4</a>
-      <a href="${CREW_URL}">Tenon Crew</a>
+      ${link('tasks', `https://${TASKS_HOST}`, 'Tasks')}
+      ${link('crew', CREW_URL, 'Crew')}
+      ${link('spaces', SPACES_URL, 'Spaces')}
+      ${link('context', CONTEXT4_URL, 'Context')}
+      ${link('flows', FLOWS_URL, 'Flows')}
     </div>
   </details>`;
 }
 
-function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false }) {
+function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false, currentProduct = 'tasks' }) {
   const tabHtml = tabs.map((tab) => (
     `<a href="${esc(tab.href)}"${tab.id === active ? ' aria-current="page"' : ''}>${esc(tab.label)}</a>`
   )).join('\n    ');
@@ -1652,7 +1659,7 @@ function siteHeaderHtml({ tabs, active = '', menu = '', hosted = false }) {
     </div>
   </details>`
     : '';
-  const productsHtml = productSwitcherHtml(hosted);
+  const productsHtml = productSwitcherHtml(hosted, currentProduct);
   const actionsHtml = productsHtml || menuHtml
     ? `<div class="header-actions">
     ${productsHtml}
@@ -1675,7 +1682,6 @@ function hostedNavHtml(ctx, active = '') {
     { id: 'decisions', href: `${base}/decisions`, label: 'Decisions' },
     { id: 'work-log', href: `${base}/work-log`, label: 'Work log' },
     { id: 'next-work', href: `${base}/next-work`, label: 'Next work' },
-    { id: 'flows', href: `${base}/flows`, label: 'Flows' },
   ];
   if (ctx?.hosted) {
     tabs.push({
@@ -1705,7 +1711,26 @@ function hostedNavHtml(ctx, active = '') {
       ${hiddenCsrf(ctx)}
       <button type="submit" class="menu-button">Sign out</button>
     </form>`;
-  return siteHeaderHtml({ tabs, active, menu, hosted: true });
+  return siteHeaderHtml({ tabs, active, menu, hosted: true, currentProduct: ctx?.product === 'flows' ? 'flows' : 'tasks' });
+}
+
+function flowsProductNavHtml(ctx, active = 'flows') {
+  const base = ctx?.base || '';
+  const tabs = [
+    { id: 'flows', href: `${base}/flows`, label: 'Flows' },
+    { id: 'runs', href: `${base}/flows/runs`, label: 'Runs' },
+  ];
+  if (!ctx?.hosted) return siteHeaderHtml({ tabs, active });
+  const who = ctx.user ? esc(ctx.user.email || '') : '';
+  const menu = `<a href="${base}/settings/keys">API keys</a>
+    <a href="/agents.md">Agent docs</a>
+    <span class="menu-workspace">${esc(ctx.workspace?.name || 'Workspace')}</span>
+    <span class="menu-user">${who}</span>
+    <form method="post" action="/logout" class="menu-form">
+      ${hiddenCsrf(ctx)}
+      <button type="submit" class="menu-button">Sign out</button>
+    </form>`;
+  return siteHeaderHtml({ tabs, active, menu, hosted: true, currentProduct: 'flows' });
 }
 
 function actionControls(item, returnPath, ctx = {}) {
@@ -5789,7 +5814,7 @@ ${ANALYTICS_HEAD_HTML}
 <body>
 ${ANALYTICS_BODY_HTML}
 <main class="flows-main${wide ? ' wide' : ''}">
-  ${hostedNavHtml(ctx, active)}
+  ${ctx?.product === 'flows' ? flowsProductNavHtml(ctx, active) : hostedNavHtml(ctx, active)}
   ${bodyHtml}
   <footer>
     <a href="/privacy">Privacy</a>
@@ -5928,7 +5953,7 @@ async function renderFlowRunsPage(ws, id, url, ctx = {}) {
     }
   }
   const body = renderFlowRunsBody({ ctx, flow, executions, nextCursor, loading, error });
-  return flowsShell(`${flow.name || 'Flow'} — Runs`, body, ctx, { wide: true });
+  return flowsShell(`${flow.name || 'Flow'} — Runs`, body, ctx, { wide: true, active: 'runs' });
 }
 
 async function renderRunDetailPage(ws, id, executionId, url, ctx = {}) {
@@ -5944,7 +5969,35 @@ async function renderRunDetailPage(ws, id, executionId, url, ctx = {}) {
   }
   if (!detail || !detail.execution) return null;
   const body = renderRunDetailBody({ ctx, flow, detail });
-  return flowsShell(`${flow.name || 'Flow'} — Run`, body, ctx, { wide: true });
+  return flowsShell(`${flow.name || 'Flow'} — Run`, body, ctx, { wide: true, active: 'runs' });
+}
+
+async function renderAllFlowRunsPage(ws, url, ctx = {}) {
+  const adapter = flowsAdapter(ws);
+  const flows = await adapter.listFlows();
+  const rows = [];
+  for (const flow of flows) {
+    try {
+      const page = await adapter.listExecutions(flow.id, { limit: 10 });
+      for (const ex of page.executions || []) rows.push({ flow, ex });
+    } catch (err) { /* skip a flow that fails to list */ }
+  }
+  rows.sort((a, b) => String(b.ex.received_at || '').localeCompare(String(a.ex.received_at || '')));
+  const base = ctx.base || '';
+  const body = `<div class="flows-editor-header">
+    <a class="flows-back" href="${esc(base)}/flows">← Flows</a>
+    <strong class="flows-row-name">Runs</strong>
+    <div class="flows-tabs" role="tablist" aria-label="Flows views">
+      <a class="flows-tab" href="${esc(base)}/flows">Flows</a>
+      <a class="flows-tab" href="${esc(base)}/flows/runs" aria-current="page">Runs</a>
+    </div>
+  </div>
+  <div class="flows-head"><div><h1>Runs</h1><div class="flows-sub">Reported by your agents across every flow. Tenon did not run these.</div></div></div>
+  ${rows.length ? `<table class="flows-runs-table"><thead><tr><th scope="col">Flow</th><th scope="col">Started</th><th scope="col">Trigger</th><th scope="col">Status</th><th scope="col">Steps</th><th scope="col">Reported by</th></tr></thead><tbody>${rows.slice(0, 100).map(({ flow, ex }) => {
+    const href = `${base}/flows/${encodeURIComponent(flow.id)}/runs/${encodeURIComponent(ex.id)}`;
+    return `<tr><td><a href="${esc(href)}">${esc(flow.name || flow.id)}</a></td><td>${esc(fmtShort(ex.started_at))}</td><td>${esc(ex.trigger || '—')}</td><td>${esc(ex.state || ex.status || 'reported')}</td><td>${esc(String(ex.steps_done ?? 0))}/${esc(String(ex.steps_total ?? 0))}</td><td>${esc(ex.reported_by || '—')}</td></tr>`;
+  }).join('')}</tbody></table>` : '<div class="flows-empty"><strong>No runs reported yet.</strong>Ask your agent to run a flow or register a schedule.</div>'}`;
+  return flowsShell('Runs', body, ctx, { wide: true, active: 'runs' });
 }
 
 async function renderChooserPage(auth) {
@@ -7097,8 +7150,13 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     workspace,
     isOwner,
     member,
+    product: hostOnly(req.headers.host) === FLOWS_HOST ? 'flows' : 'tasks',
   };
   const ws = store.forWorkspace(workspace.id);
+  if (ctx.product === 'flows' && seg.length === 2) {
+    sendRedirect(res, `${base}/flows`, 303);
+    return;
+  }
 
   // Spaces owns workspace members and invites (outline §7). With the cutover flag
   // on, the old tenon pages redirect to Spaces and the tenon write paths are frozen
@@ -7267,6 +7325,13 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       }
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
       const html = await renderNewFlowPage(ws, url, ctx);
+      if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+      else sendHtml(res, 200, html);
+      return;
+    }
+    if (seg.length === 4 && seg[3] === 'runs') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      const html = await renderAllFlowRunsPage(ws, url, ctx);
       if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
       else sendHtml(res, 200, html);
       return;
@@ -8067,6 +8132,18 @@ async function handleTenonServicePurge(req, res, method) {
 }
 
 async function handleHosted(req, res, url, seg, method) {
+  // Flows is its own product host. Deep links on the tasks host redirect there
+  // with the workspace slug preserved.
+  if (hostOnly(req.headers.host) === TASKS_HOST && seg[0] === 'w' && seg.length >= 3 && seg[2] === 'flows') {
+    const status = (method === 'GET' || method === 'HEAD') ? 302 : 308;
+    res.writeHead(status, {
+      location: `${FLOWS_URL}${url.pathname}${url.search}`,
+      'cache-control': 'no-store',
+      'content-length': 0,
+    });
+    res.end();
+    return;
+  }
   // Public crew preview/import lives in Spaces. Redirect before any session or
   // workspace membership check so the spec CTA works for signed-out visitors.
   const publicCrewTarget = tasksPublicCrewRedirect(req.headers.host, url);
@@ -8161,6 +8238,32 @@ async function handleHosted(req, res, url, seg, method) {
   }
 
   const auth = await loadSessionAuth(req);
+
+  // flows.tenon.page root: send signed-in users to their workspace's Flows list.
+  if (hostOnly(req.headers.host) === FLOWS_HOST && seg.length === 0) {
+    if (!auth) {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent('/')}`, 303);
+      return;
+    }
+    const memberships = await store.listUserWorkspaces(auth.user.id);
+    if (memberships.length === 1) {
+      sendRedirect(res, `/w/${encodeURIComponent(memberships[0].workspace.slug)}/flows`, 303);
+      return;
+    }
+    if (memberships.length === 0) {
+      if (SPACES_MEMBERS_ON) sendRedirect(res, '/auth/spaces?redirect_to=%2Fnew', 303);
+      else sendHtml(res, 403, renderNotInvitedPage());
+      return;
+    }
+    const html = await renderChooserPage(auth);
+    if (method === 'HEAD') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 200, html);
+    }
+    return;
+  }
 
   // Private attachment reads for the UI: session + workspace membership.
   if (seg[0] === 'attachments' && seg.length === 2) {
@@ -9117,7 +9220,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (seg[0] === 'flows') {
-      const ctx = { base: '', workspaceSlug: workspace?.slug || null };
+      const ctx = { base: '', workspaceSlug: workspace?.slug || null, product: 'flows' };
       if (seg.length === 1) {
         if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
         const html = await renderFlowsListPage(ws, url, ctx);
