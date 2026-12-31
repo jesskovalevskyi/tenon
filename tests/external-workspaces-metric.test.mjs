@@ -37,7 +37,7 @@ async function freshSqlite() {
     async refresh(now) { return store.refreshExternalWorkspacesMetric({ now }); },
     async get(now) { return store.getExternalWorkspacesMetric({ now }); },
     async readMetric() {
-      const row = store.db.prepare("SELECT data FROM metrics WHERE key = 'external_workspaces'").get();
+      const row = store.db.prepare("SELECT data FROM root_metrics WHERE metric_key = 'external_workspaces'").get();
       return row ? JSON.parse(row.data) : null;
     },
   };

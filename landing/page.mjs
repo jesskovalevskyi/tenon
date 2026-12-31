@@ -3,8 +3,28 @@
 // engines band, proof roster, closing, footer, metadata/OG.
 // Design follows Mira's 2026-12-29 v2 mocks (engines + import how-to).
 
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { esc, renderMarkdown } from './markdown.mjs';
 import { CHANGELOG_PRODUCTS, CHANGELOG_PRODUCT_LABELS, normalizeProductFilter } from './changelog.mjs';
+
+const ACTS_DIR = fileURLToPath(new URL('../assets/acts/', import.meta.url));
+
+// Each act shows a captured screenshot. Until both the desktop and mobile files
+// are on disk the act renders without the frame, so a not-yet-captured act
+// never ships a broken <img>. The asset-existence test is the gate for landing.
+function actShotHtml(act) {
+  if (!fs.existsSync(`${ACTS_DIR}${act.slug}.png`) || !fs.existsSync(`${ACTS_DIR}${act.slug}-mobile.png`)) return '';
+  return `<figure class="act-figure">
+            <div class="act-shot">
+              <picture>
+                <source media="(max-width: 767px)" srcset="/assets/acts/${act.slug}-mobile.png">
+                <img src="/assets/acts/${act.slug}.png" width="768" height="420" alt="${esc(act.alt)}" loading="lazy">
+              </picture>
+            </div>
+            <figcaption>${esc(act.caption)}</figcaption>
+          </figure>`;
+}
 
 export const SITE_TITLE = 'Tenon: your own workforce of agents';
 export const SITE_DESCRIPTION = 'Every role you need, working around the clock. Tasks are the interface: work lives in tasks, and the few that need you arrive in one decision in one queue.';
@@ -212,6 +232,12 @@ export function renderLandingPage(config, analytics = {}) {
             </div>
             <p class="code-hint">It copies ${agents} agents, ${teams} teams, and ${reportingLines} reporting lines into your workspace.</p>
             <a class="import-link" href="${esc(agentDocsUrl)}">Agent docs →</a>
+            <figure class="import-shot">
+              <div class="act-shot">
+                <img src="/assets/acts/act-5-crew.png" width="768" height="420" alt="Tenon Crew org graph for the imported public crew: 14 agents, 6 teams, 13 reporting lines." loading="lazy">
+              </div>
+              <figcaption>Imported crew, example workspace.</figcaption>
+            </figure>
           </div>
         </div>
       </div>
@@ -271,6 +297,67 @@ export function renderLandingPage(config, analytics = {}) {
     </div>
   </section>` : '';
 
+  const acts = [
+    {
+      num: '01',
+      label: 'SET THE GOAL',
+      h3: 'It starts with a goal.',
+      body: 'One outcome, an owner, and a date. The crew turns it into tasks.',
+      caption: 'Goal detail, example workspace.',
+      alt: 'Tenon goal detail for Get 2,000 customers by end of year: target 2026-12-31, owner Jessica, active; 18 tasks across six teams; 0 of 18 done.',
+      slug: 'act-1-goal',
+    },
+    {
+      num: '02',
+      label: 'THE WORK',
+      h3: 'The work log fills up.',
+      body: 'Every task has an owner, a state, and a next step. Finished work stays on the record.',
+      caption: 'Work log, example workspace.',
+      alt: 'Tenon work log for 16 Dec 2026 showing six completed tasks with owners.',
+      slug: 'act-2-work',
+    },
+    {
+      num: '03',
+      label: 'YOUR DECISION',
+      h3: 'One decision waits on you.',
+      body: 'Only what needs a human reaches the queue. Pick an option and the work resumes.',
+      caption: 'Decision queue, example workspace.',
+      alt: 'Tenon decision card for Approve the launch channel mix with three options: Reddit and warm intros (Recommended), Show HN first, Product Hunt first; due 31 Dec 2026.',
+      slug: 'act-3-decision',
+    },
+    {
+      num: '04',
+      label: 'THE RESULT',
+      h3: 'The goal closes at 2,000.',
+      body: 'The same goal page shows the outcome against the target. No report to assemble.',
+      caption: 'Example workspace. 2,000 customers is example data, not a real count.',
+      alt: 'Tenon goal detail, done: Result 2,000 customers, target 2,000, reached 18 Dec 2026.',
+      slug: 'act-4-result',
+    },
+  ];
+  const whyBand = `
+  <section class="why-band" id="why" aria-labelledby="why-title">
+    <div class="wrap">
+      <div class="why-head">
+        <span class="label">WHY IT WORKS</span>
+        <h2 id="why-title">From a goal to a result.</h2>
+        <p class="why-sub">One goal. Four real screens. Start to finish.</p>
+        <p class="why-note">Real Tenon UI. Example workspace and data.</p>
+      </div>
+      <ol class="acts" role="list">
+        ${acts.map((act) => `<li class="act">
+          <span class="act-num" aria-hidden="true">${act.num}</span>
+          <div class="act-copy">
+            <span class="act-label">${esc(act.label)}</span>
+            <h3>${esc(act.h3)}</h3>
+            <p>${esc(act.body)}</p>
+          </div>
+          ${actShotHtml(act)}
+        </li>`).join('\n        ')}
+      </ol>
+    </div>
+  </section>`;
+
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -311,69 +398,17 @@ ${renderHeader(config)}
         <a class="btn btn-secondary" href="${esc(secondaryCta.href)}"${secondaryCta.cta}>${secondaryCta.label}</a>
       </div>
       <p class="micro">Free to start. Sign in with Google.${crewAvailable ? `<br>${heroNote}` : ''}</p>
-      ${renderHeroVisual(config)}
     </div>
   </section>
+${whyBand}
 ${proofStrip}
-
-  <section class="why" id="why" aria-labelledby="why-title">
-    <div class="wrap why-grid">
-      <div>
-        <span class="label">WHY A STAFF</span>
-        <h2 id="why-title">Why a staff, not a chat.</h2>
-      </div>
-      <div class="why-lines">
-        <div class="why-line"><span>01</span><p>A chat remembers the conversation. A staff remembers the work.</p></div>
-        <div class="why-line"><span>02</span><p>Work lives in tasks with an owner, a state, and a next step.</p></div>
-        <div class="why-line"><span>03</span><p>You answer the few decisions only you can make, not prompts.</p></div>
-      </div>
-    </div>
-  </section>
-
-  <section class="pillars" id="pillars" aria-labelledby="pillars-title">
-    <div class="wrap">
-      <div class="section-head">
-        <div>
-          <span class="label">THE PILLARS</span>
-          <h2 id="pillars-title">Four parts. One staff.</h2>
-        </div>
-        <p class="section-sub">Crew, tasks, and context are live today. Flows are next.</p>
-      </div>
-      <div class="pillar-grid">
-        <a class="pillar" id="crew" href="${esc(config.crewUrl)}">
-          <span class="pillar-kicker">01 · WHO DOES THE WORK</span>
-          <h3>Crew</h3>
-          <p>A chief of staff, specialists, and a reporting line for every role. Import the public crew or build your own.</p>
-          <span class="pillar-foot">crew.tenon.page</span>
-        </a>
-        <a class="pillar" id="tasks" href="${esc(config.tasksUrl)}">
-          <span class="pillar-kicker">02 · WHERE THE WORK LIVES</span>
-          <h3>Tasks</h3>
-          <p>Every task has an owner, a state, and a next step. The few that need you become one decision in your queue.</p>
-          <span class="pillar-foot">Open the queue</span>
-        </a>
-        <a class="pillar" id="context" href="${esc(config.contextUrl)}">
-          <span class="pillar-kicker">03 · WHAT THEY KNOW</span>
-          <h3>Context</h3>
-          <p>Your docs, voice, and rules, loaded into every agent through one context pack.</p>
-          <span class="pillar-foot">context4.tenon.page</span>
-        </a>
-        <div class="pillar pillar-quiet" id="flows" aria-disabled="true">
-          <span class="pillar-kicker">04 · HOW IT RUNS</span>
-          <h3>Flows <span class="soon">Coming soon</span></h3>
-          <p>Repeatable processes, run the same way every time. Not live yet.</p>
-        </div>
-      </div>
-    </div>
-  </section>
+${enginesSection}
 ${importSection}
 ${proofRoster}
-${enginesSection}
-
   <section class="cta-band" aria-labelledby="closing-title">
     <div class="wrap cta-inner">
       <div>
-        <h2 id="closing-title">Your staff is one import away.</h2>
+        <h2 id="closing-title">Your workforce is one import away.</h2>
         <p>Free to start. Sign in with Google. Bring the public crew or build your own.</p>
       </div>
       <div class="cta-actions">
@@ -928,6 +963,45 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
 @media (prefers-reduced-motion: reduce) {
   html { scroll-behavior: auto; }
   *, *::before, *::after { animation: none !important; transition: none !important; transform: none !important; }
+}
+
+/* ---------- landing v3: why band + four acts ---------- */
+.why-band { background: var(--paper); border-top: 1px solid var(--line); padding: 88px 0 96px; }
+.why-head { margin-bottom: 64px; max-width: 720px; }
+.why-head .label { margin-bottom: 12px; }
+.why-head h2 { margin: 0 0 12px; font-size: 40px; line-height: 1.06; letter-spacing: -.03em; font-weight: 800; }
+.why-sub { margin: 0; max-width: 620px; font-size: 16px; line-height: 1.5; color: var(--muted); }
+.why-note { margin: 10px 0 0; font-size: 13px; color: var(--muted-2); }
+.acts { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 72px; position: relative; }
+.acts::before { content: ""; position: absolute; left: 11px; top: 6px; bottom: 6px; width: 1px; background: var(--line-2); }
+.act { display: grid; grid-template-columns: 24px 276px 768px; column-gap: 26px; align-items: start; position: relative; }
+.act-num { padding-top: 6px; font-size: 11px; font-weight: 800; color: var(--muted-2); background: var(--paper); position: relative; z-index: 1; }
+.act-copy .act-label { display: block; font-size: 11px; font-weight: 800; letter-spacing: .1em; color: var(--ink); margin-bottom: 12px; }
+.act-copy h3 { margin: 0 0 12px; font-size: 26px; line-height: 1.12; letter-spacing: -.02em; font-weight: 800; }
+.act-copy p { margin: 0; font-size: 15px; line-height: 1.55; color: var(--body); }
+.act-figure { margin: 0; }
+.act-shot { width: 768px; height: 420px; border: 1px solid var(--line-2); border-radius: 8px; overflow: hidden; background: var(--surface); box-shadow: 0 1px 2px rgba(15,23,42,.06); }
+.act-shot picture, .act-shot img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.act-figure figcaption, .import-shot figcaption { margin-top: 10px; font-size: 12px; line-height: 1.4; color: var(--muted-2); }
+.import-shot { margin: 20px 0 0; }
+.import-shot .act-shot { max-width: 768px; }
+@media (max-width: 1100px) {
+  .act { grid-template-columns: 24px minmax(0, 1fr); }
+  .act-copy { grid-column: 2; }
+  .act-figure { grid-column: 2; margin-top: 24px; }
+  .act-shot { width: 100%; height: auto; aspect-ratio: 768 / 420; }
+}
+@media (max-width: 767px) {
+  .why-band { padding: 56px 0 64px; }
+  .why-head { margin-bottom: 40px; }
+  .why-head h2 { font-size: 30px; }
+  .acts { gap: 48px; }
+  .acts::before { display: none; }
+  .act { display: block; }
+  .act-num { display: block; padding: 0 0 8px; }
+  .act-figure { margin-top: 20px; }
+  .act-shot { aspect-ratio: 350 / 240; }
+  .import-shot { display: none; }
 }
 `;
 
