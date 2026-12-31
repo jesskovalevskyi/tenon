@@ -163,6 +163,8 @@ import {
   optionalDate,
   optionalPriority,
   parseGoalKind,
+  parseMetricBindingCreate,
+  parseMetricBindingPatch,
   requiredGoalCondition,
   requiredCadenceDays,
   parseCheckResult,
@@ -190,6 +192,7 @@ import {
   WORKSPACE_NAME_MAX,
   WORKSPACE_SLUG_MAX,
 } from './lib/core.mjs';
+import { resolveGoalResult, resultStaleLevel } from './lib/result.mjs';
 import {
   PF_SWITCH_LABEL,
   PF_BLAST_RADIUS,
@@ -678,6 +681,41 @@ async function goalWithRollup(ws, row, resolver = null) {
     counts,
     blocked,
   };
+}
+
+// Result block logging (handoff §5.3): result_missing once per goal per hour; a warning
+// when a goal is reached but metric_reached_at is still null.
+const resultMissingLogged = new Map();
+const resultReachedNoDateLogged = new Map();
+function logOncePerHour(map, goalId, label, nowMs = Date.now()) {
+  const last = map.get(goalId);
+  if (last && nowMs - last < 60 * 60 * 1000) return;
+  map.set(goalId, nowMs);
+  if (map.size > 1000) {
+    for (const [key, ts] of map) {
+      if (nowMs - ts >= 60 * 60 * 1000) map.delete(key);
+    }
+  }
+  console.warn(`[${label}] goal=${goalId}`);
+}
+
+async function resolveGoalResultView(ws, goal, workspace = null) {
+  let resolvedWorkspace = workspace;
+  if (!resolvedWorkspace && typeof ws.getWorkspace === 'function') {
+    try { resolvedWorkspace = await ws.getWorkspace(); } catch { resolvedWorkspace = null; }
+  }
+  const result = await resolveGoalResult(ws, goal, { workspace: resolvedWorkspace });
+  if (!result) {
+    // Only log when the goal is bound but the metric is empty.
+    if (goal && goal.metric_key && goal.metric_label && goal.metric_target) {
+      logOncePerHour(resultMissingLogged, goal.id, 'result_missing');
+    }
+    return null;
+  }
+  if (result.state === 'reached' && !result.reached_at) {
+    logOncePerHour(resultReachedNoDateLogged, goal.id, 'result_reached_no_date');
+  }
+  return result;
 }
 
 async function requireGoalExists(ws, goalId) {
@@ -1202,6 +1240,18 @@ const PAGE_CSS = `
   .status-note { margin: 8px 0 6px; white-space: pre-line; word-break: break-word; overflow-wrap: anywhere; }
   .next-steps { margin: 6px 0 4px; white-space: pre-line; color: #374151; word-break: break-word; overflow-wrap: anywhere; }
   .progress { font-size: .85rem; color: #374151; margin-top: 4px; }
+  .result-block { border-bottom: 1px solid #E5E7EB; padding: 0 0 14px; margin: 0 0 14px; }
+  .result-label { font-size: 10px; font-weight: 800; letter-spacing: .1em; color: #6B7280; }
+  .result-row { display: flex; align-items: baseline; gap: 6px; }
+  .result-value { font-size: 32px; font-weight: 800; color: #0F172A; line-height: 1.1; }
+  .result-unit { font-size: 15px; font-weight: 600; color: #374151; }
+  .result-meta { font-size: 13px; line-height: 1.4; color: #4B5563; margin-top: 2px; }
+  .result-reached { color: #166534; }
+  .result-stale-2h { color: #B45309; }
+  .result-stale-24h { color: #B91C1C; }
+  .result-spark { margin-left: auto; flex: 0 0 auto; }
+  @media(max-width:767px) { .result-spark { display: none; } }
+  @media(max-width:480px) { .result-value { font-size: 28px; } }
   .goal-blocked { margin: 8px 0 0; padding-left: 18px; font-size: .88rem; }
   .goal-blocked li { margin-top: 3px; }
   .goal-blocked-headline { font-weight: 600; }
@@ -3734,6 +3784,77 @@ ${REFRESH_SCRIPT}
 </html>`;
 }
 
+function fmtResultNumber(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return String(value);
+  return new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 }).format(n);
+}
+
+function fmtResultDate(dateStr) {
+  if (typeof dateStr !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return String(dateStr ?? '');
+  const d = new Date(`${dateStr}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return dateStr;
+  return `${d.getUTCDate()} ${MONTHS_SHORT[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+}
+
+function resultSparklineHtml(result) {
+  const daily = result && Array.isArray(result.daily) ? result.daily : null;
+  if (!daily || daily.length < 30) return '';
+  const points = daily.slice(-30);
+  const computedMs = Date.parse(result.computed_at);
+  const endDate = Number.isNaN(computedMs)
+    ? points[points.length - 1].date
+    : new Date(computedMs).toISOString().slice(0, 10);
+  const endMs = Date.parse(`${endDate}T00:00:00Z`);
+  if (Number.isNaN(endMs)) return '';
+  for (let i = 0; i < 30; i += 1) {
+    const expected = new Date(endMs - (29 - i) * 86400000).toISOString().slice(0, 10);
+    if (points[i].date !== expected) return '';
+  }
+  const values = points.map((p) => Number(p.value));
+  if (values.some((v) => !Number.isFinite(v))) return '';
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const span = max - min;
+  const coords = values.map((v, i) => {
+    const x = (i / 29) * 72;
+    const y = span === 0 ? 12 : 22 - ((v - min) / span) * 20;
+    return `${x.toFixed(2)},${y.toFixed(2)}`;
+  }).join(' ');
+  return `<svg class="result-spark" width="72" height="24" viewBox="0 0 72 24" aria-hidden="true" focusable="false">
+          <title>Last 30 days</title>
+          <polyline fill="none" stroke="#0F172A" stroke-width="1.5" points="${coords}"/>
+        </svg>`;
+}
+
+function resultBlockHtml(result, nowMs = Date.now()) {
+  if (!result) return '';
+  const valueStr = fmtResultNumber(result.value);
+  const targetStr = fmtResultNumber(result.target);
+  let meta;
+  if (result.state === 'reached') {
+    meta = result.reached_at
+      ? `Target ${esc(targetStr)} · <span class="result-reached">Reached ${esc(fmtResultDate(result.reached_at))}</span>`
+      : `Target ${esc(targetStr)} · reached`;
+  } else {
+    const remaining = Math.max(0, result.target - result.value);
+    meta = `Target ${esc(targetStr)} · ${esc(fmtResultNumber(remaining))} to go`;
+  }
+  const stale = resultStaleLevel(result.computed_at, nowMs);
+  if (stale) {
+    meta += ` · <span class="result-stale result-stale-${stale}">stale</span>`;
+  }
+  const spark = resultSparklineHtml(result);
+  return `<div class="result-block" role="group" aria-label="Result">
+    <div class="result-label">RESULT</div>
+    <div class="result-row">
+      <span class="result-value">${esc(valueStr)}</span>
+      <span class="result-unit">${esc(result.label)}</span>${spark ? `\n      ${spark}` : ''}
+    </div>
+    <div class="result-meta">${meta}</div>
+  </div>`;
+}
+
 async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   if (isLockedGoal(goalRow)) return renderLockedGoalPage(ws, goalRow, url, ctx, opts);
   const base = ctx.base || '';
@@ -3741,6 +3862,8 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
   const dir = await resolver.dir();
   const members = AUTH_ON && ctx.workspace ? (await handleListMembers(ctx.workspace)).members : [];
   const goal = { ...goalOut(goalRow), ...(await nextStepsFields(ws, goalRow)), ...standingFields(goalRow) };
+  const goalResult = await resolveGoalResultView(ws, goalRow, ctx.workspace || null);
+  const goalResultHtml = resultBlockHtml(goalResult);
   const standing = isStandingGoal(goal);
   let standingEvents = [];
   let standingHistory = '';
@@ -4149,6 +4272,7 @@ ${ANALYTICS_BODY_HTML}
   ${errorBanner}
 
   <div class="card goal-detail">
+    ${goalResultHtml}
     <div class="meta">${standing
       ? `${standingBadgeHtml(goal)} · Agent: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`
       : `Target date: ${goal.target_date ? esc(goal.target_date) : 'none'} · Agent: ${esc(goal.owner_agent || 'unassigned')} · State: ${esc(goal.state)}`}</div>
@@ -4807,18 +4931,20 @@ async function handleCreateGoal(ws, body) {
     targetDate = optionalDate(body, 'target_date');
   }
   const priority = optionalPriority(body) ?? DEFAULT_PRIORITY;
+  const metricBinding = parseMetricBindingCreate(body);
   const id = newId('goal');
   const now = nowIso();
   const actor = optionalString(body, 'actor') || optionalString(body, 'created_by') || 'api';
   const row = await ws.createGoal({
     id, title, outcome, status_note: statusNote, next_steps: nextSteps, context_ref: contextRef, state,
     owner_agent: ownerAgent, target_date: targetDate, kind, condition, cadence_days: cadenceDays,
+    ...metricBinding,
     priority, actor, now,
   });
   return { goal: await goalWithRollup(ws, row) };
 }
 
-async function handleGetGoal(ws, id, url = null, ctx = {}) {
+async function handleGetGoal(ws, id, url = null, ctx = {}, workspace = null) {
   const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
   const mineOn = parseMineParam(url);
@@ -4854,6 +4980,7 @@ async function handleGetGoal(ws, id, url = null, ctx = {}) {
   }
   return {
     goal: { ...goalOut(row), ...(await nextStepsFields(ws, row)) },
+    result: await resolveGoalResultView(ws, row, workspace),
     counts: {
       ...(await ws.goalCounts(id)),
       tasks_unowned: countTasksUnowned(tasks, dir),
@@ -4932,9 +5059,17 @@ async function handlePatchGoal(ws, id, body) {
   if (kind === 'standing' && body.state === 'done') {
     throw new HttpError(400, 'A standing goal cannot be done; pause or drop it', undefined, 'standing_done_forbidden');
   }
+  Object.assign(set, parseMetricBindingPatch(body, row));
   if (Object.keys(set).length === 0) {
     // Sending only the unchanged kind is a no-op per contract.
     if (body.kind !== undefined) return { goal: await goalWithRollup(ws, row) };
+    // A PATCH that only carries metric_reached_at after the date is already set is a
+    // no-op (set-once); return the goal unchanged rather than 400.
+    const hasReachedOnly = Object.prototype.hasOwnProperty.call(body, 'metric_reached_at')
+      && !['title', 'outcome', 'status_note', 'next_steps', 'context_ref', 'owner_agent',
+        'target_date', 'condition', 'cadence_days', 'priority', 'state', 'kind',
+        'metric_key', 'metric_label', 'metric_target'].some((k) => body[k] !== undefined);
+    if (hasReachedOnly) return { goal: await goalWithRollup(ws, row) };
     throw new HttpError(400, 'No updatable fields provided');
   }
   const now = nowIso();
@@ -9610,7 +9745,7 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
   );
   return {
     list_goals: (args) => handleListGoals(ws, mcpQueryUrl({ system: args.system }), toolCtx),
-    get_goal: (args) => handleGetGoal(ws, args.id, null, toolCtx),
+    get_goal: (args) => handleGetGoal(ws, args.id, null, toolCtx, workspace),
     create_goal: (args) => handleCreateGoal(ws, mcpApiBody(args, actorOverride)),
     patch_goal: (args) => {
       const { id, ...rest } = args;
@@ -9900,7 +10035,7 @@ async function dispatchApi(req, res, url, seg, method, {
     if (seg.length === 3) {
       const id = seg[2];
       if (method === 'GET') {
-        sendJson(res, 200, await handleGetGoal(ws, id, url, ctx));
+        sendJson(res, 200, await handleGetGoal(ws, id, url, ctx, workspace));
         return;
       }
       if (method === 'PATCH') {

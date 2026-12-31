@@ -248,6 +248,15 @@ function sendHtml(res, status, html, method = 'GET') {
   res.end(method === 'HEAD' ? undefined : html);
 }
 
+const NOT_FOUND_HTML = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Not found — Tenon</title></head>
+<body><main><h1>Not found</h1><p><a href="/">Back to Tenon</a></p></main></body></html>`;
+
+function sendNotFound(res, method = 'GET') {
+  sendHtml(res, 404, NOT_FOUND_HTML, method);
+}
+
 function sendMarkdown(res, status, text, method = 'GET') {
   res.writeHead(status, {
     'content-type': 'text/markdown; charset=utf-8',
@@ -626,6 +635,30 @@ async function handleRequest(req, res, config, analytics, headers, changelogLoad
     return;
   }
 
+  if (pathname.startsWith('/assets/acts/')) {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { error: 'method_not_allowed' });
+      return;
+    }
+    const name = pathname.slice('/assets/acts/'.length);
+    if (!/^[A-Za-z0-9._-]+\.png$/.test(name)) {
+      sendNotFound(res, method);
+      return;
+    }
+    try {
+      const body = readBuffer(`assets/acts/${name}`);
+      res.writeHead(200, {
+        'content-type': 'image/png',
+        'cache-control': 'public, max-age=3600',
+        'content-length': body.length,
+      });
+      res.end(method === 'HEAD' ? undefined : body);
+    } catch {
+      sendNotFound(res, method);
+    }
+    return;
+  }
+
   const asset = ASSETS.get(pathname);
   if (asset) {
     if (method !== 'GET' && method !== 'HEAD') {
@@ -663,10 +696,7 @@ async function handleRequest(req, res, config, analytics, headers, changelogLoad
     return;
   }
 
-  sendHtml(res, 404, `<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Not found — Tenon</title></head>
-<body><main><h1>Not found</h1><p><a href="/">Back to Tenon</a></p></main></body></html>`, method);
+  sendNotFound(res, method);
 }
 
 export function createLandingServer(overrides = {}) {
