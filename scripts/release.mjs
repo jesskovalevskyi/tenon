@@ -378,9 +378,9 @@ async function waitForRevision(service, beforeRevision, timeoutMs = 300000) {
   throw new Error(`${service} did not become ready with a new revision (last=${JSON.stringify(last)})`);
 }
 
-async function fetchCheck(check) {
+export async function fetchCheck(check) {
   const res = await fetch(check.url, {
-    redirect: 'manual',
+    redirect: check.followRedirects ? 'follow' : 'manual',
     headers: { 'user-agent': 'tenon-release-smoke' },
     signal: AbortSignal.timeout(15000),
   });
@@ -415,7 +415,7 @@ function smokeChecks(env, routes) {
     { name: 'api /health', url: `${env.apiBase}/health`, status: 200, json: (b) => b?.ok === true },
     { name: 'anon /api/queue', url: `${env.apiBase}/api/queue`, status: 401 },
     { name: 'ui /', url: `${env.uiBase}/`, status: 200 },
-    { name: 'ui /login', url: `${env.uiBase}/login`, status: 200 },
+    { name: 'ui /login', url: `${env.uiBase}/login`, status: 200, followRedirects: true },
     { name: 'ui /agents.md', url: `${env.uiBase}/agents.md`, status: 200 },
     ...routes.map((r) => ({
       name: `extra ${r.path}`, url: `${env.uiBase}${r.path}`, status: r.status,

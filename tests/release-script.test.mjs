@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  checkQaVerdict, extractQaVerdict, parseArgs, parseSmokeRoute,
+  checkQaVerdict, extractQaVerdict, fetchCheck, parseArgs, parseSmokeRoute,
   qaReportCoversCommit, validateRoutes,
 } from '../scripts/release.mjs';
 
@@ -213,5 +214,27 @@ test('qaReportCoversCommit: accepts the tested branch tip merged by a merge comm
     assert.equal(qaReportCoversCommit(`Retest: \`${featureSha.slice(0, 7)}\``, nextSha, dir), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('fetchCheck: ui /login follows a 301 redirect when followRedirects is set', async () => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/login') {
+      res.writeHead(301, { location: `http://127.0.0.1:${srv.address().port}/tasks-login` });
+      res.end();
+    } else {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('login page');
+    }
+  });
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  try {
+    const base = `http://127.0.0.1:${srv.address().port}`;
+    const manual = await fetchCheck({ url: `${base}/login`, status: 200 });
+    assert.equal(manual.ok, false);
+    const followed = await fetchCheck({ url: `${base}/login`, status: 200, followRedirects: true });
+    assert.equal(followed.ok, true);
+  } finally {
+    srv.close();
   }
 });
