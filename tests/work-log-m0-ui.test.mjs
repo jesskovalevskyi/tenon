@@ -422,3 +422,49 @@ test('report settings are owner-only', async () => {
   const preview = await req('GET', '/w/wl/settings/reports/preview', { cookie: bobCookie });
   assert.equal(preview.status, 403, preview.text);
 });
+
+test('work-log M1 UI: settings latest run status/delivery and read-only report page', async () => {
+  if (!scheduleRow) scheduleRow = { id: 'rpt_ui', enabled: true, cadence: 'weekly', send_time: '09:00', timezone: 'UTC' };
+  const bodyHtml = '<h1>Tenon work log — UI Co</h1><p>Cadence: weekly</p><p>Period: 2026-12-22T08:00:00.000Z to 2026-12-29T08:00:00.000Z (UTC)</p><p>Generated: 2026-12-29T09:00:00.000Z</p><p>Scope: 2 goals (all)</p><h2>Landings</h2><p>No landings recorded in this period.</p><h2>KPI progress</h2><p>No KPI defined for this goal</p><h2>Highlights</h2><p>No highlights recorded.</p><h2>Lowlights</h2><p>No lowlights recorded.</p><h2>Plan for next period</h2><p>No plan recorded for this goal.</p>';
+  const { run } = await ws.createReportRunIfAbsent({
+    id: 'rr_ui_m1', schedule_id: scheduleRow.id,
+    period_start: '2026-12-22T08:00:00.000Z', period_end: '2026-12-29T08:00:00.000Z',
+    cadence: 'weekly', timezone: 'UTC', goal_scope: { mode: 'all', goal_ids: [] },
+    channels: { mail: { enabled: true, to: ['alice@example.com'] }, chat: { enabled: true, target: 'chief_of_staff_thread' } },
+    status: 'due', pack_json: { version: 1 }, created_at: now,
+  });
+  await ws.updateReportRun(run.id, { set: {
+    status: 'rendered', body_html: bodyHtml, body_md: 'md', first_report: true,
+    delivered_mail_at: '2026-12-29T09:05:00.000Z', failed_chat_at: '2026-12-29T09:06:00.000Z',
+    failed_channel: 'chat', delivery_attempts: 2, error: 'chat delivery failed; retrying',
+  }, now });
+
+  const settings = await req('GET', '/w/wl/settings/reports', { cookie: aliceCookie });
+  assert.equal(settings.status, 200, settings.text);
+  assert.match(settings.text, /data-work-log-runs/);
+  assert.match(settings.text, /Latest runs/);
+  assert.match(settings.text, /data-run-id="rr_ui_m1"/);
+  assert.match(settings.text, /data-run-status="rendered"/);
+  assert.match(settings.text, /mail delivered/);
+  assert.match(settings.text, /chat failed/);
+  assert.match(settings.text, /retry 2 \(chat\)/);
+  assert.match(settings.text, /chat delivery failed; retrying/);
+  assert.match(settings.text, /href="\/reports\/rr_ui_m1">Open report</);
+
+  const report = await req('GET', '/reports/rr_ui_m1', { cookie: aliceCookie });
+  assert.equal(report.status, 200, report.text);
+  assert.match(report.text, /Work log report/);
+  assert.match(report.text, /Tenon work log — UI Co/);
+  assert.match(report.text, /Cadence: weekly/);
+  assert.match(report.text, /Generated: 2026-12-29T09:00:00.000Z/);
+  assert.match(report.text, /Scope: 2 goals \(all\)/);
+  assert.match(report.text, /No landings recorded in this period\./);
+  assert.match(report.text, /No KPI defined for this goal/);
+  assert.match(report.text, /No highlights recorded\./);
+  assert.match(report.text, /No lowlights recorded\./);
+  assert.match(report.text, /No plan recorded for this goal\./);
+  assert.doesNotMatch(report.text, /<form[^>]*work-log-form/, 'read-only report has no schedule edit form');
+
+  const member = await req('GET', '/reports/rr_ui_m1', { cookie: bobCookie });
+  assert.equal(member.status, 200, member.text);
+});

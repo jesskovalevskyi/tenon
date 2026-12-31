@@ -2376,7 +2376,6 @@ async function renderNextWorkPage(ws, url, ctx = {}) {
 // Periodic work-log report M0 UI: settings, KPI entry, preview
 // ---------------------------------------------------------------------------
 
-const WORK_LOG_CADENCES = ['daily', 'weekly', 'monthly', 'quarterly'];
 const WORK_LOG_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const WORK_LOG_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const WORK_LOG_EMPTY = {
@@ -2615,8 +2614,41 @@ function workLogFieldError(errors, key) {
   return errors[key] ? `<span class="field-error">${esc(errors[key])}</span>` : '';
 }
 
-async function renderWorkLogSettingsPage(workspace, ctx, { schedule, goals, values, errors = {} } = {}) {
+function workLogRunStatusHtml(run, base = '') {
+  const channels = [];
+  for (const ch of ['mail', 'chat']) {
+    if (run[`delivered_${ch}_at`]) channels.push(`${ch} delivered ${esc(fmtTime(run[`delivered_${ch}_at`]))}`);
+    else if (run[`failed_${ch}_at`]) channels.push(`${ch} failed ${esc(fmtTime(run[`failed_${ch}_at`]))}`);
+    else channels.push(`${ch} not delivered`);
+  }
+  const retry = run.failed_channel || run.delivery_attempts > 0
+    ? ` · retry ${esc(String(run.delivery_attempts || 0))}${run.failed_channel ? ` (${esc(run.failed_channel)})` : ''}`
+    : '';
+  const link = run.body_html
+    ? ` · <a href="/reports/${encodeURIComponent(run.id)}">Open report</a>`
+    : '';
+  const error = run.error ? `<div class="meta field-error">Error: ${esc(run.error)}</div>` : '';
+  const fallback = run.fallback ? ' · fallback narrative' : '';
+  return `<li class="work-log-run" data-run-id="${esc(run.id)}" data-run-status="${esc(run.status)}">
+    <div><strong>${esc(run.period_start)} to ${esc(run.period_end)}</strong> · <span class="badge state-${esc(run.status)}">${esc(run.status)}</span>${esc(fallback)}${retry}${link}</div>
+    <div class="meta">${channels.join(' · ')}</div>
+    ${error}
+  </li>`;
+}
+
+function workLogRunsHtml(runs = [], ctx = {}) {
+  const list = Array.isArray(runs) ? runs : [];
+  if (!list.length) {
+    return `<div class="card" data-work-log-runs><h2>Latest runs</h2><div class="meta">No report runs yet.</div></div>`;
+  }
   const base = ctx.base || '';
+  const items = list.slice(0, 10).map((run) => workLogRunStatusHtml(run, base)).join('');
+  return `<div class="card" data-work-log-runs><h2>Latest runs</h2><ul class="work-log-run-list">${items}</ul></div>`;
+}
+
+async function renderWorkLogSettingsPage(workspace, ctx, { schedule, goals, values, errors = {}, runs = null } = {}) {
+  const base = ctx.base || '';
+  const runList = runs !== null ? runs : (schedule?.id ? await store.forWorkspace(workspace.id).listReportRuns({ scheduleId: schedule.id, limit: 10 }) : []);
   const chatBound = workLogChatBound(schedule, ctx, workspace);
   const v = values || workLogFormValuesFromSchedule(schedule);
   const err = errors || {};
@@ -2696,6 +2728,7 @@ async function renderWorkLogSettingsPage(workspace, ctx, { schedule, goals, valu
         <p class="meta">Preview generates the last completed period and sends nothing. It works even when the schedule is off.</p>
       </form>
     </div>
+    ${workLogRunsHtml(runList, ctx)}
   `, ctx, { active: 'settings' });
 }
 
