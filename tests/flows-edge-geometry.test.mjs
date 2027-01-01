@@ -84,7 +84,11 @@ test('run view SVG is sized in px to its viewBox and paths sit on the card centr
   assert.doesNotMatch(html, /scale\(|transform="scale/);
   // The run-view CSS no longer forces a 100%-wide SVG box (that is what scaled the viewBox).
   assert.doesNotMatch(FLOWS_CSS, /\.flows-run-edges \{[^}]*width: 100%/);
-  assert.match(FLOWS_CSS, /\.flows-run-edges \{ position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; \}/);
+  assert.match(FLOWS_CSS, /\.flows-run-edges \{ position: absolute; left: 0; top: 0; max-width: none; height: auto; pointer-events: none; overflow: visible; \}/);
+  // The shell rule img, svg, video, canvas { max-width: 100%; height: auto; } would otherwise cap
+  // the SVG at the canvas width and scale the viewBox (FLOWS-EDGE-01).
+  assert.match(FLOWS_CSS, /\.flows-edges \{ position: absolute; left: 0; top: 0; max-width: none; height: auto; pointer-events: none; overflow: visible; \}/);
+  assert.doesNotMatch(FLOWS_CSS, /\.flows-(run-)?edges \{[^}]*height: 100%/);
 });
 
 test('editor edge renderer sizes the SVG in px to the canvas box and anchors at the card centre', () => {
@@ -101,5 +105,5 @@ test('editor edge renderer sizes the SVG in px to the canvas box and anchors at 
   assert.match(FLOWS_UI_JS, /var y2 = b\.y \+ 56;/);
   assert.doesNotMatch(FLOWS_UI_JS, /canvas\.scrollWidth/, 'no scroll-size viewBox that the 100% box would scale');
   assert.doesNotMatch(FLOWS_CSS, /\.flows-edges \{[^}]*width: 100%/);
-  assert.match(FLOWS_CSS, /\.flows-edges \{ position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; \}/);
+  assert.match(FLOWS_CSS, /\.flows-edges \{ position: absolute; left: 0; top: 0; max-width: none; height: auto; pointer-events: none; overflow: visible; \}/);
 });
