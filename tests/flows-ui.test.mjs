@@ -178,8 +178,11 @@ test('editor renders palette fallback, empty canvas, step panel and save gating'
   assert.match(page.text, /data-step-timeout/);
   assert.match(page.text, /value="24"/);
   assert.match(page.text, /Delete step/);
-  assert.match(page.text, /data-connect-bar/);
-  assert.match(page.text, /Connect steps/);
+  // Canvas editor: the Connect bar is gone; Tidy up + inspector Connections replace it.
+  assert.doesNotMatch(page.text, /data-connect-bar|Connect steps|data-remove-edge|data-step-input-from/);
+  assert.match(page.text, /data-connections/);
+  assert.match(page.text, /Inputs <span data-inputs-count>/);
+  assert.match(page.text, /Outputs <span data-outputs-count>/);
   assert.match(page.text, /data-save-flow disabled/);
   assert.match(page.text, /Add at least one step\./);
 });
@@ -250,10 +253,23 @@ test('flows editor JS asset parses and carries the interaction copy', async () =
   assert.match(res.headers.get('content-type'), /application\/javascript/);
   assert.doesNotThrow(() => new vm.Script(res.text));
   assert.match(res.text, /This would create a loop\./);
-  assert.match(res.text, /already has an input\./);
+  assert.doesNotMatch(res.text, /already has an input\./, 'fan-in is allowed: no single-input error');
   assert.match(res.text, /A step cannot connect to itself\./);
   assert.match(res.text, /That connection already exists\./);
-  assert.match(res.text, /Choose two steps to connect\./);
+  // Canvas editor copy: connections, edge chip, layout save failures, Tidy up.
+  assert.match(res.text, /Connected /);
+  assert.match(res.text, /Connection removed\./);
+  assert.match(res.text, /Remove connection from /);
+  assert.match(res.text, /No inputs\. This step starts the flow\./);
+  assert.match(res.text, /All inputs are passed in this order\./);
+  assert.match(res.text, /Add another step to connect\./);
+  assert.match(res.text, /Choose a step…/);
+  assert.match(res.text, / — loop/);
+  assert.match(res.text, / — connected/);
+  assert.match(res.text, /Couldn't save layout\./);
+  assert.match(res.text, /Layout too large \(max 16 KB\)\./);
+  assert.match(res.text, /Reset layout/);
+  assert.match(res.text, /Steps rearranged\./);
   assert.match(res.text, /Could not save\. Your changes are still here\./);
   assert.match(res.text, /Unsaved changes/);
   assert.match(res.text, /added\./);
@@ -348,23 +364,39 @@ test('list shows the last reported run (FLOWS-02)', async () => {
   assert.match(list.text, /Last run: Dec 31, 2026 01:00 UTC · done/);
 });
 
-test('editor exposes remove/change connection controls (FLOWS-10)', async () => {
+test('editor exposes connection controls: ports on cards, Connections in the inspector (FLOWS-10)', async () => {
   const page = await req('GET', `/flows/${flowId}`);
   assert.equal(page.status, 200, page.text);
-  assert.match(page.text, /data-remove-edge[^>]*hidden[^>]*>Remove connection</);
-  assert.match(page.text, /data-step-input-from/);
-  assert.match(page.text, /for="step-input-from">Input from/);
-  assert.match(page.text, /Choose the step whose output feeds this one, or None/);
+  // No Connect bar and no Input from select: the canvas and the inspector do it.
+  assert.doesNotMatch(page.text, /data-connect-bar|data-remove-edge|data-step-input-from|Connect steps/);
+  // The card is a div with tabindex + aria-label, never a button wrapping buttons.
+  assert.doesNotMatch(page.text, /<button[^>]*class="flows-step-card/);
+  assert.match(page.text, /<div class="flows-step-card[^"]*" data-step-id="stp_research"[^>]*tabindex="0" aria-label="Step: Research">/);
+  assert.match(page.text, /<div class="flows-step-card[^"]*" data-step-id="stp_brief"[^>]*tabindex="0" aria-label="Step: Brief">/);
+  // Real port buttons, out of the tab order, aria-hidden (the inspector is the keyboard path).
+  assert.match(page.text, /<button type="button" class="flows-port flows-port-in" data-port="in" data-step-id="stp_research" aria-hidden="true" tabindex="-1">/);
+  assert.match(page.text, /<button type="button" class="flows-port flows-port-out" data-port="out" data-step-id="stp_research" aria-hidden="true" tabindex="-1">/);
+  // One edge on each side: count badges exist but are hidden.
+  assert.match(page.text, /data-count-in hidden>1</);
+  assert.match(page.text, /data-count-out hidden>1</);
+  assert.match(page.text, /data-connections/);
+  assert.match(page.text, /data-add-input/);
+  assert.match(page.text, /data-add-output/);
+  assert.match(page.text, /data-tidy-up/);
 
   const res = await req('GET', '/assets/flows-ui.js');
   assert.equal(res.status, 200);
   assert.match(res.text, /function removeEdge\(fromId, toId\)/);
-  assert.match(res.text, /removeEdgeBtn\.hidden = !selectedEdge/);
-  assert.match(res.text, /removeEdgeBtn\.addEventListener\('click'/);
   assert.match(res.text, /Connection removed\./);
-  assert.match(res.text, /<option value="">None<\/option>/);
-  assert.match(res.text, /data-step-input-from/);
+  assert.match(res.text, /data-remove-input/);
+  assert.match(res.text, /data-remove-output/);
+  assert.match(res.text, /Remove connection from /);
   assert.match(res.text, /selectedEdge\.from_step_id === fromId && selectedEdge\.to_step_id === toId/);
+  assert.match(res.text, /function startConnect\(stepId, port, ev\)/);
+  assert.match(res.text, /function startCardDrag\(id, ev\)/);
+  assert.match(res.text, /flows-edge-ghost/);
+  assert.match(res.text, /data-edge-chip/);
+  assert.match(res.text, /function tidyUp\(\)/);
 });
 
 test('delete flow soft-deletes and returns to the list', async () => {
