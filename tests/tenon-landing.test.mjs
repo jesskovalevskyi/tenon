@@ -659,9 +659,15 @@ test('assets, robots, sitemap, and 404 work', async () => {
   assert.equal(js.status, 200);
   assert.match(js.headers.get('content-type'), /javascript/);
   assert.match(js.text, /data-cta/);
-  assert.match(js.text, /tenon_consent/);
   assert.match(js.text, /data-copy/);
   assert.match(js.text, /clipboard/);
+  // Consent moved to the shared /assets/consent.js (one source for tenon.page + hire).
+  assert.doesNotMatch(js.text, /tenon-consent-banner/, 'landing.js no longer inits the banner');
+  const consent = await req('GET', '/assets/consent.js');
+  assert.equal(consent.status, 200);
+  assert.match(consent.headers.get('content-type'), /javascript/);
+  assert.match(consent.text, /tenon_consent/);
+  assert.match(consent.text, /tenon-consent-banner/);
 
   const robots = await req('GET', '/robots.txt');
   assert.equal(robots.status, 200);

@@ -231,6 +231,29 @@ List item = Flow minus `definition` (it includes `step_count`), plus:
 - `last_execution`: summary or null:
   `{id, state, trigger, started_at, finished_at, received_at, last_reported_at, error, reported_by}`.
 
+### Layout (editor canvas positions)
+
+`layout` is a top-level per-flow field for the Flows editor canvas, stored **outside**
+`definition_json` (`flows.layout_json` in SQLite, `layout` on the flow doc in Firestore).
+
+- Shape: `{ "<step_id>": { "x": int, "y": int } }` in canvas px. Default `{}`.
+- Returned on `GET /api/flows/:id` (detail) only. Never in the list, never in the sync payload,
+  never in flow/step `metadata`.
+- `PATCH /api/flows/:id` accepts top-level `layout`: present replaces the whole object, omitted
+  keeps it, `null` clears to `{}`. A layout-only PATCH bumps neither `version` nor `updated_at`
+  (it is not a flow change and does not appear in `updated_since`); a PATCH that also sends
+  steps/edges/other fields follows the normal version and `updated_at` rules. A definition
+  replace keeps the stored layout.
+- Validation: a non-object `layout` (array, string, number, bool) is
+  `400 { "code": "layout_invalid" }`; `null` clears. Entries that are not objects, or whose
+  `x`/`y` are not finite numbers, are **dropped** (the PATCH still succeeds); `x`/`y` are rounded
+  to integers (no grid rule, no clamp). Step ids that do not exist in the definition are dropped
+  on write; stored entries for steps removed later are pruned from responses (and reappear if the
+  step is re-added).
+- Size: the whole serialized layout object `<= 16384` bytes UTF-8, else
+  `413 { "code": "layout_too_large" }`. Errors use the usual `{ error, code }` body.
+- Success returns the normal flow detail with the saved (pruned) `layout`.
+
 **Sync (`updated_since` / alias `updated_after`):** `GET /api/flows?updated_since=<cursor>`
 (scope `flows:read`) returns changed flows since the cursor, including archived flows:
 
@@ -618,7 +641,7 @@ Tables (SQLite) and subcollections under `workspaces/{wid}/` (Firestore) are equ
 
 | SQLite table | Firestore collection | Key / uniqueness |
 |---|---|---|
-| `flows` | `flows` | id `flw_…`; `workspace_id` scoping; `metadata_json` / `metadata` outside `definition_json` |
+| `flows` | `flows` | id `flw_…`; `workspace_id` scoping; `metadata_json` / `metadata` and `layout_json` / `layout` outside `definition_json` |
 | `flow_step_metadata` | `flows/{flowId}/step_metadata` | `(flow_id, step_id)`; `metadata_json` / `metadata` + `updated_at`; purged with the flow/workspace |
 | `flow_versions` | `flow_versions` | `(flow_id, version)` |
 | `flow_schedules` | `flow_schedules` | `(flow_id, agent_handle, agent_schedule_id)`; ≤1 active per flow |

@@ -293,6 +293,12 @@ run. A run exists only when you report it with the workspace key. The key needs 
   returns `{flows, next_cursor}` in sync detail shape. `get_flow({id})` returns flow metadata and
   `definition.steps[].metadata`. `create_flow` and `patch_flow` accept `metadata` and
   `steps[].metadata` with the same replace/omit/null rules.
+- Layout: `GET /api/flows/:id` returns a top-level `layout` object `{ "<step_id>": { "x": int, "y": int } }`
+  (editor canvas positions, default `{}`); it is not in the list, the sync payload or metadata.
+  `PATCH /api/flows/:id` with `layout` replaces it (omitted keeps, `null` clears to `{}`); a
+  layout-only PATCH bumps neither `version` nor `updated_at`. Non-object -> `400 layout_invalid`;
+  bad entries (not an object, non-finite x/y) are dropped and x/y rounded; unknown step ids are
+  dropped; whole layout > 16384 bytes -> `413 layout_too_large`.
 - Sync: `GET /api/flows?updated_since=<cursor>` (`updated_after` alias). First call may pass an ISO
   8601 timestamp; store the returned `next_cursor` and pass it next time. Rows are ordered
   `updated_at ASC, id ASC`, page 100; `next_cursor` is `null` when done. Archived flows are
