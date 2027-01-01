@@ -1,0 +1,557 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BoxWith AI — A crew of AI agents that never leaves your network</title>
+<meta name="description" content="BoxWith ships and installs private agent hardware for teams that can't send code or data to a SaaS. Your repos, your models and your audit logs stay on machines you own.">
+<link rel="canonical" href="https://boxwith.ai/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="BoxWith AI">
+<meta property="og:title" content="BoxWith AI — A crew of AI agents that never leaves your network">
+<meta property="og:description" content="BoxWith ships and installs private agent hardware for teams that can't send code or data to a SaaS. Your repos, your models and your audit logs stay on machines you own.">
+<meta property="og:url" content="https://boxwith.ai/">
+<meta property="og:image" content="https://boxwith.ai/assets/logo-on-graphite.svg">
+<meta name="twitter:card" content="summary">
+<meta name="theme-color" content="#12161B">
+<link rel="icon" href="/assets/boxwith-mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/boxwith.css">
+<script src="/assets/boxwith.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap hdr">
+    <a class="brand" href="/" aria-label="BoxWith AI — home">
+      <img class="mark" src="/assets/boxwith-mark.svg" width="36" height="36" alt="">
+      <span class="wordmark">BoxWith AI</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/#how-it-works">How it works</a>
+      <a href="/security">Security</a>
+      <a href="/models-hardware">Models &amp; hardware</a>
+      <a href="/pricing">Pricing</a>
+      <a href="/docs">Docs</a>
+      <a class="btn btn-primary" href="/contact">Book a deployment review</a>
+    </nav>
+    <button class="menu-btn" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-menu">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg>
+    </button>
+  </div>
+  <div class="wrap menu-wrap" hidden>
+    <nav class="menu-panel" id="mobile-menu" aria-label="Primary, mobile">
+      <a href="/#how-it-works">How it works</a>
+      <a href="/security">Security</a>
+      <a href="/models-hardware">Models &amp; hardware</a>
+      <a href="/pricing">Pricing</a>
+      <a href="/docs">Docs</a>
+      <a class="btn btn-primary" href="/contact">Book a deployment review</a>
+    </nav>
+  </div>
+</header>
+<main id="main">
+<section class="hero" aria-labelledby="hero-title">
+    <div class="wrap hero-grid">
+      <div class="hero-copy">
+        <div class="kicker">On-prem agent deployment</div>
+        <h1 id="hero-title">A crew of AI agents that never leaves your network.</h1>
+        <p class="lead">BoxWith ships and installs private agent hardware for teams that can't send code or data to a SaaS. Your repos, your models and your audit logs stay on machines you own.</p>
+        <div class="cta">
+          <a class="btn btn-primary" href="/contact">Book a deployment review</a>
+          <a class="link-quiet" href="/demo">Watch the 3-minute demo <span class="arr" aria-hidden="true">→</span></a>
+        </div>
+        <p class="micro">30 minutes. We map your data flow, size the hardware, and tell you if we can't help.</p>
+      </div>
+
+      <figure class="console" aria-label="Crew console running on a Box 2">
+        <div class="console-top">
+          <span class="label">CREW CONSOLE</span>
+          <span class="meta">BOX 2 · AIR-GAPPED</span>
+        </div>
+        <div class="console-stats">
+          <div class="stat"><div class="k">Agents</div><div class="v">4 active</div></div>
+          <div class="stat"><div class="k">Tasks</div><div class="v">3 in flight</div></div>
+          <div class="stat"><div class="k">Network egress</div><div class="v">0 bytes</div></div>
+        </div>
+        <div class="agent">
+          <span class="role">Planner</span>
+          <span class="state"><span class="sym" aria-hidden="true">✓</span>Plan ready</span>
+          <span class="task">Split auth refactor into 3 tasks</span>
+          <span class="time">2m</span>
+        </div>
+        <div class="agent">
+          <span class="role">Coder</span>
+          <span class="state"><span class="sym" aria-hidden="true">●</span>Running tests</span>
+          <span class="task">feat/rate-limit · 12/12 passing</span>
+          <span class="time">1m</span>
+        </div>
+        <div class="agent">
+          <span class="role">Reviewer</span>
+          <span class="state"><span class="sym" aria-hidden="true">○</span>Queued</span>
+          <span class="task">PR #184 · 4 rules to check</span>
+          <span class="time">—</span>
+        </div>
+        <div class="agent">
+          <span class="role">Researcher</span>
+          <span class="state"><span class="sym" aria-hidden="true">✓</span>Cited</span>
+          <span class="task">docs/limits.md · 3 sources</span>
+          <span class="time">4m</span>
+        </div>
+        <div class="console-foot">
+          <span class="egress">Network egress <b>0</b></span>
+          <span class="note">Outbound blocked at the boundary · no telemetry</span>
+        </div>
+      </figure>
+    </div>
+  </section>
+
+  
+  <section class="trust" aria-label="What the product guarantees">
+    <div class="wrap trust-grid">
+      <div class="trust-item"><span class="sq" aria-hidden="true"></span>No outbound connections required</div>
+      <div class="trust-item"><span class="sq" aria-hidden="true"></span>Open-weight models</div>
+      <div class="trust-item"><span class="sq" aria-hidden="true"></span>SSO + audit logs</div>
+      <div class="trust-item"><span class="sq" aria-hidden="true"></span>You own the hardware</div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="crew" aria-labelledby="crew-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">The crew</div>
+        <h2 id="crew-title">A crew, not a chatbot.</h2>
+        <p class="sub">Four roles, each with a scope you can read. None of them can leave the network.</p>
+      </div>
+      <div class="grid-4">
+        <article class="card role-card">
+          <div class="label">Role 01</div>
+          <h3>Planner</h3>
+          <p>Turns a goal into tasks, keeps the plan, asks when it is blocked.</p>
+          <dl class="scope">
+            <div><dt>Read</dt><dd>goals, tickets</dd></div>
+            <div><dt>Write</dt><dd>tasks, questions</dd></div>
+            <div><dt>Cannot</dt><dd>reach the internet</dd></div>
+          </dl>
+        </article>
+        <article class="card role-card">
+          <div class="label">Role 02</div>
+          <h3>Coder</h3>
+          <p>Works in your repos, opens a branch, runs your tests, opens a PR.</p>
+          <dl class="scope">
+            <div><dt>Read</dt><dd>repos</dd></div>
+            <div><dt>Write</dt><dd>branch, PR</dd></div>
+            <div><dt>Cannot</dt><dd>merge without review</dd></div>
+          </dl>
+        </article>
+        <article class="card role-card">
+          <div class="label">Role 03</div>
+          <h3>Reviewer</h3>
+          <p>Reviews diffs against your rules before a person sees them.</p>
+          <dl class="scope">
+            <div><dt>Read</dt><dd>diffs, rules</dd></div>
+            <div><dt>Write</dt><dd>comments</dd></div>
+            <div><dt>Cannot</dt><dd>approve its own work</dd></div>
+          </dl>
+        </article>
+        <article class="card role-card">
+          <div class="label">Role 04</div>
+          <h3>Researcher</h3>
+          <p>Reads your docs and tickets and cites the file it used.</p>
+          <dl class="scope">
+            <div><dt>Read</dt><dd>docs, tickets</dd></div>
+            <div><dt>Write</dt><dd>notes</dd></div>
+            <div><dt>Cannot</dt><dd>send anything out</dd></div>
+          </dl>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="how-it-works" aria-labelledby="how-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">How it works</div>
+        <h2 id="how-title">We install it. You keep the keys.</h2>
+      </div>
+      <div class="steps">
+        <div class="step">
+          <div class="label">Day 0</div>
+          <h3>Ship.</h3>
+          <p>One Box arrives configured, or we install on your GPUs. Your rack, your power, your network.</p>
+        </div>
+        <div class="step">
+          <div class="label">Day 1</div>
+          <h3>Connect.</h3>
+          <p>Your SSO, repos and ticketing. No inbound ports. No data leaves.</p>
+        </div>
+        <div class="step">
+          <div class="label">Week 1</div>
+          <h3>Run.</h3>
+          <p>The crew picks up work from your tracker. You approve from one queue.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="setup" aria-labelledby="setup-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">TWO WAYS TO RUN THE CREW</div>
+        <h2 id="setup-title">Local model, or bring your own.</h2>
+        <p class="sub">BoxWith installs the crew. You choose whether the model comes with the Box or stays on your stack.</p>
+      </div>
+      <div class="setup-grid">
+        <article class="card setup-card">
+          <div class="label">Local model</div>
+          <h3>Local model</h3>
+          <p>BoxWith supplies the hardware and the model. We install the crew, the model, and the queue on a Box you own. Code, prompts, and outputs stay on your network.</p>
+          <p class="setup-req"><strong>Requirements:</strong> BoxWith Box 1/2/4 or DGX Spark; power and network; no cloud model required.</p>
+          <a class="btn btn-primary" href="/contact">Book a deployment review <span class="arr" aria-hidden="true">→</span></a>
+        </article>
+        <article class="card setup-card">
+          <div class="label">Bring your own model</div>
+          <h3>Bring your own model</h3>
+          <p>You already have a model or a GPU endpoint. We install the crew and wire it to your model. No DGX Spark required.</p>
+          <p class="setup-req"><strong>Requirements:</strong> an OpenAI-compatible endpoint or local GPU (RTX 6000 / L40S / H100 class); admin access to install the crew; network reachability to your model.</p>
+          <a class="btn btn-secondary" href="/contact">Talk to us about your stack <span class="arr" aria-hidden="true">→</span></a>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <section class="section" id="architecture" aria-labelledby="arch-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">Architecture</div>
+        <h2 id="arch-title">Where the data goes: nowhere.</h2>
+        <p class="sub">Code, prompts and outputs stay inside the boundary. Only a license check and signed updates can leave — outbound, in connected mode.</p>
+      </div>
+
+      <div class="diagram">
+        <img class="arch-desktop" src="/assets/architecture.svg" width="1160" height="640" alt="Architecture diagram: repos, SSO, ticketing, the agent runtime with four roles, the local model server, storage and the audit log all sit inside your network boundary. Only an optional license check and signed updates can leave, outbound, in connected mode; air-gapped mode takes signed bundles on USB.">
+        <img class="arch-mobile" src="/assets/architecture-mobile.svg" width="360" height="820" alt="Architecture, vertical stack: repos, SSO and ticketing feed the agent runtime, model server, storage and audit log, all inside your network boundary. Outside it, connected mode allows an outbound license check and signed updates; air-gapped mode takes signed bundles on USB.">
+      </div>
+
+      <div class="flow-grid">
+        <div class="table-wrap stack">
+          <table>
+            <thead><tr><th scope="col">What leaves</th><th scope="col">When</th><th scope="col">Why</th></tr></thead>
+            <tbody>
+              <tr><td data-label="What leaves">Code, prompts, outputs</td><td data-label="When">Never</td><td data-label="Why"><span class="m">Stay on the box. No telemetry, no vendor copy.</span></td></tr>
+              <tr><td data-label="What leaves">License check</td><td data-label="When">Connected mode only</td><td data-label="Why"><span class="m">Verify support entitlement. Outbound HTTPS, no payload.</span></td></tr>
+              <tr><td data-label="What leaves">Signed updates</td><td data-label="When">Connected: pulled outbound. Air-gapped: USB</td><td data-label="Why"><span class="m">Signature verified before install.</span></td></tr>
+              <tr><td data-label="What leaves">Support session</td><td data-label="When">Only when you open it</td><td data-label="Why"><span class="m">You watch; it closes and is logged.</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="aside-note">
+          <p>Every agent action is appended to an audit log on your storage. Sub-processors: none.</p>
+          <a class="link-quiet" href="/security">Read the security overview <span class="arr" aria-hidden="true">→</span></a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="demo" aria-labelledby="demo-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">Demo</div>
+        <h2 id="demo-title">See a crew ship a change in three minutes.</h2>
+        <p class="sub">A real run on a Box 2: crew roster → task → branch → tests → PR → review. No signup.</p>
+      </div>
+      <div class="demo-grid">
+        <div class="poster" role="img" aria-label="Video poster: a crew console on a Box 2, with a play button.">
+          <span class="poster-tag">Crew console · demo run</span>
+          <span class="play" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none"><path d="M6 4.5 20 12 6 19.5V4.5Z" fill="#F4F1EA"/></svg>
+          </span>
+          <span class="poster-meta"><span>Recorded on Box 2 · Dec 2026 · sample repo</span><span>03:00</span></span>
+        </div>
+        <div class="demo-side">
+          <ol class="chapters">
+            <li><span class="t">0:00</span><span>Crew roster and the boundary</span></li>
+            <li><span class="t">0:25</span><span>Task picked up from a ticket</span></li>
+            <li><span class="t">1:05</span><span>Branch, tests, and a failing check</span></li>
+            <li><span class="t">1:50</span><span>Review against your rules</span></li>
+            <li><span class="t">2:30</span><span>PR opened, audit log written</span></li>
+          </ol>
+          <a class="link-quiet" href="/demo">Read the transcript <span class="arr" aria-hidden="true">→</span></a>
+          <p class="micro">Chapters, captions and transcript are on the demo page. Video loads on click — no autoplay.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="benchmarks" aria-labelledby="bench-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">Benchmarks</div>
+        <h2 id="bench-title">Numbers, and how we got them.</h2>
+      </div>
+      <div class="bench-grid">
+        <div class="status-panel">
+          <div class="label">Benchmark status</div>
+          <div class="big">Measured at your pilot.</div>
+          <p>We publish a number only after we run it on a named Box, model and date. Until then, this page says so — no invented indices, no dash rows.</p>
+          <span class="micro">Download the method — available at launch.</span>
+        </div>
+        <div class="method">
+          <div class="method-row"><div class="label">Named hardware</div><p>Box, model, quantization and date on every row.</p></div>
+          <div class="method-row"><div class="label">Reproducible</div><p>The script and config ship with the result.</p></div>
+          <div class="method-row"><div class="label">Workload</div><p>tok/s per user, concurrent users, time to first token, tasks/hour.</p></div>
+          <div class="method-row"><div class="label">Cost</div><p>Amortized $/1M tokens over three years.</p></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="security" aria-labelledby="sec-title">
+    <div class="wrap sec-grid">
+      <div>
+        <div class="kicker">Security &amp; compliance</div>
+        <h2 id="sec-title">Built for your security review.</h2>
+        <p class="sub">A controls matrix, a data-flow diagram and an 8-page brief your CISO can forward — before any call.</p>
+
+        <div class="compliance">
+          <div class="label">Compliance status</div>
+          <div class="fine">No badge without a report. When the report exists, we link it here.</div>
+        </div>
+        <p class="micro">Sub-processors: none. We do not host, process or store your code, prompts or outputs.</p>
+
+        <div class="sec-actions">
+          <span class="micro">Download the security overview (PDF) — available at launch.</span>
+          <a class="link-quiet" href="/security">All 12 controls <span class="arr" aria-hidden="true">→</span></a>
+        </div>
+      </div>
+
+      <div class="table-wrap stack">
+        <table class="controls-table">
+          <thead><tr><th scope="col">Control</th><th scope="col">Status</th></tr></thead>
+          <tbody>
+            <tr><td data-label="Control">No-egress default</td><td data-label="Status"><span class="chip">Included</span></td></tr>
+            <tr><td data-label="Control">SSO / SAML</td><td data-label="Status"><span class="chip">Included</span></td></tr>
+            <tr><td data-label="Control">RBAC</td><td data-label="Status"><span class="chip">Included</span></td></tr>
+            <tr><td data-label="Control">Audit log export</td><td data-label="Status"><span class="chip">Included</span></td></tr>
+            <tr><td data-label="Control">Disk encryption</td><td data-label="Status"><span class="chip">Included</span></td></tr>
+            <tr><td data-label="Control">Air-gapped updates</td><td data-label="Status"><span class="chip dim">Site tier</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="models" aria-labelledby="models-title">
+    <div class="wrap models-grid">
+      <div class="models-copy">
+        <div class="kicker">Models &amp; hardware</div>
+        <h2 id="models-title">Open weights. Your silicon.</h2>
+        <p class="sub">Open-weight models, pinned per install. Choose Box 1, 2 or 4 — or bring your own GPU if it meets the memory and driver requirements.</p>
+        <a class="link-quiet" href="/models-hardware">See models &amp; hardware <span class="arr" aria-hidden="true">→</span></a>
+      </div>
+      <div class="table-wrap stack">
+        <table>
+          <thead><tr><th scope="col">Box</th><th scope="col">Compute</th><th scope="col">Memory</th><th scope="col">Price</th></tr></thead>
+          <tbody>
+            <tr><td data-label="Box">Box 1</td><td data-label="Compute"><span class="m">1× compute node</span></td><td data-label="Memory"><span class="m">128 GB</span></td><td data-label="Price" class="price-cell">$5,200</td></tr>
+            <tr><td data-label="Box">Box 2</td><td data-label="Compute"><span class="m">2× compute nodes</span></td><td data-label="Memory"><span class="m">256 GB</span></td><td data-label="Price" class="price-cell">$9,800</td></tr>
+            <tr><td data-label="Box">Box 4</td><td data-label="Compute"><span class="m">4× compute nodes + switch</span></td><td data-label="Memory"><span class="m">512 GB</span></td><td data-label="Price" class="price-cell">$18,900</td></tr>
+          </tbody>
+        </table>
+        <p class="micro">Llama, Qwen, DeepSeek, Mistral and Gemma families. Models are pinned; upgrades are tested and reversible.</p>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="pricing" aria-labelledby="pricing-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">Pricing</div>
+        <h2 id="pricing-title">One price for the box and the install. No token meter.</h2>
+        <p class="sub">Hardware is bought, not rented. No per-seat fee. No per-token bill.</p>
+      </div>
+
+      <div class="price-grid">
+        <article class="price">
+          <div class="price-head"><h3>Pilot</h3></div>
+          <div class="who">One team · 2 weeks</div>
+          <div class="amount">$12,500 <small>one-time</small></div>
+          <div class="basis">Credited against Team if you convert.</div>
+          <p class="micro" style="margin-top:8px;color:var(--bone)">Plus a 30% setup, hardening &amp; maintenance fee.</p>
+          <ul>
+            <li>1× Box 2 installed</li>
+            <li>5 seats, 3 workflows</li>
+            <li>Data-flow review + security brief</li>
+          </ul>
+        </article>
+
+        <article class="price featured">
+          <div class="price-head"><h3>Team</h3><span class="tag">Most teams</span></div>
+          <div class="who">10–50 engineers</div>
+          <div class="amount">from $29,500 <small>year one</small></div>
+          <div class="basis">Hardware $18,900 + install $4,000 + support $6,600.</div>
+          <p class="micro" style="margin-top:8px;color:var(--bone)">Plus a 30% setup, hardening &amp; maintenance fee.</p>
+          <ul>
+            <li>1× Box 4 or 2× Box 2</li>
+            <li>25 seats; SSO; audit log export</li>
+            <li>One-year support</li>
+          </ul>
+        </article>
+
+        <article class="price">
+          <div class="price-head"><h3>Site</h3></div>
+          <div class="who">50–200+ · multi-site</div>
+          <div class="amount">from $75,000</div>
+          <div class="basis">+ 20%/yr support · multi-node, air-gapped, named engineer.</div>
+          <p class="micro" style="margin-top:8px;color:var(--bone)">Plus a 30% setup, hardening &amp; maintenance fee.</p>
+          <ul>
+            <li>Multi-node, high availability</li>
+            <li>Air-gapped updates; SCIM</li>
+            <li>Named engineer; 99.5% support SLA</li>
+          </ul>
+        </article>
+      </div>
+
+      <div class="pricing-foot">
+        <div class="pricing-notes">
+          <p><strong>What's not included:</strong> custom model fine-tunes, on-site travel beyond one day, third-party licences.</p>
+          <p><strong>Support renewal</strong> after year one: 18–20% of hardware per year. Hardware is yours to keep.</p>
+        </div>
+        <div>
+          <a class="btn btn-primary" href="/contact">Book a deployment review</a>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="faq" aria-labelledby="faq-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">FAQ</div>
+        <h2 id="faq-title">The questions your security team will ask.</h2>
+      </div>
+      
+      <div class="faq-grid">
+        <details open>
+          <summary>Can it run fully air-gapped?</summary>
+          <p>Yes. Updates arrive as signed bundles you install; nothing dials out.</p>
+        </details>
+        <details>
+          <summary>What leaves the network?</summary>
+          <p>Nothing by default. With the connected option, only a license check and signed updates leave; no code, prompts or outputs.</p>
+        </details>
+        <details>
+          <summary>Do you see our data?</summary>
+          <p>No. We have no remote access unless you open a support session, and you can watch it.</p>
+        </details>
+        <details>
+          <summary>Can we use our own GPUs?</summary>
+          <p>Yes, if they meet the memory and driver requirements on the models page. We install on RTX 6000 / L40S / H100 class hardware.</p>
+        </details>
+        <details>
+          <summary>Who updates models?</summary>
+          <p>You choose. Models are pinned; an upgrade is tested and reversible. We do not swap weights under you.</p>
+        </details>
+        <details>
+          <summary>What if a box dies?</summary>
+          <p>Next-business-day advance replacement on Team and Site; the crew state is on your storage, not ours.</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="review" aria-labelledby="review-title">
+    <div class="wrap cta-grid">
+      <div class="cta-copy">
+        <div class="kicker">Deployment review</div>
+        <h2 id="review-title">Start with one Box and one real task.</h2>
+        <p class="sub">30 minutes. We map your data flow, size the hardware, and tell you if we can't help.</p>
+        <p class="micro">Prefer email? hello@boxwith.ai</p>
+      </div>
+
+      <form class="form" id="home-contact-form" action="/contact" method="post" novalidate data-contact-form>
+        <div class="field">
+          <label for="email">Work email <span class="req" aria-hidden="true">*</span></label>
+          <p class="hint" id="email-hint">We reply within one business day.</p>
+          <input id="email" name="email" type="email" autocomplete="email" placeholder="you@company.com" required aria-describedby="email-hint email-error">
+          <p class="field-error" id="email-error" data-error-for="email" hidden>Enter a work email.</p>
+        </div>
+        <div class="field">
+          <label for="team-size">Team size <span class="req" aria-hidden="true">*</span></label>
+          <select id="team-size" name="team_size" required aria-describedby="team-size-error">
+            <option value="" selected>Choose a range</option>
+            <option value="1-9 engineers">1–9 engineers</option>
+            <option value="10-50 engineers">10–50 engineers</option>
+            <option value="51-200 engineers">51–200 engineers</option>
+            <option value="200+ engineers">200+ engineers</option>
+          </select>
+          <p class="field-error" id="team-size-error" data-error-for="team_size" hidden>Tell us your team size.</p>
+        </div>
+        <div class="field">
+          <label for="blocker">What can't your team send to a SaaS? <span class="req" aria-hidden="true">*</span></label>
+          <p class="hint" id="blocker-hint">The policy or data type that blocks cloud coding agents.</p>
+          <textarea id="blocker" name="blocker" required aria-describedby="blocker-hint blocker-error"></textarea>
+          <p class="field-error" id="blocker-error" data-error-for="blocker" hidden>Tell us what your team can't send to a SaaS.</p>
+        </div>
+        <button class="btn btn-primary" type="submit">Book a deployment review</button>
+        <p class="micro">No payment, no signup. We'll tell you if we can't help.</p>
+        <div class="notice" id="contact-status" role="status" aria-live="polite" hidden></div>
+      </form>
+    </div>
+  </section>
+</main>
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="/" aria-label="BoxWith AI — home">
+          <img class="mark" src="/assets/boxwith-mark.svg" width="32" height="32" alt="">
+          <span class="wordmark">BoxWith AI</span>
+        </a>
+        <p>Private agent hardware for teams that can't send code or data to a SaaS.</p>
+      </div>
+      <div>
+        <h4>Product</h4>
+        <ul>
+          <li><a href="/security">Security</a></li>
+          <li><a href="/models-hardware">Models &amp; hardware</a></li>
+          <li><a href="/pricing">Pricing</a></li>
+          <li><a href="/demo">Demo</a></li>
+          <li><a href="/docs">Docs</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>Company</h4>
+        <ul>
+          <li><a href="/contact">Book a review</a></li>
+          <li><a href="/personal">Personal rig</a></li>
+          <li><a href="/status">Status</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>Legal</h4>
+        <ul>
+          <li><a href="/privacy">Privacy</a></li>
+          <li><a href="/terms">Terms</a></li>
+          <li><a href="mailto:hello@boxwith.ai">hello@boxwith.ai</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© 2026 BoxWith AI</span>
+      <span>Sub-processors: none</span>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

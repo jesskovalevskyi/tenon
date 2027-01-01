@@ -31,7 +31,7 @@ import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { esc } from './markdown.mjs';
-import { renderLandingPage, renderDocPage, renderChangelogPage } from './page.mjs';
+import { renderLandingPage, renderDocPage, renderChangelogPage, renderHirePage, HIRE_ROLES, HIRE_TIMELINES, HIRE_BUDGETS } from './page.mjs';
 import { filterChangelogEntries, normalizeChangelogEntries, normalizeProductFilter } from './changelog.mjs';
 import { newId } from '../lib/core.mjs';
 import { startRequestLog, setRequestErrorCode } from '../lib/request-log.mjs';
@@ -59,6 +59,41 @@ const ASSETS = new Map([
   ['/assets/engines/engine-antigravity.svg', { body: readBuffer('assets/engines/engine-antigravity.svg'), type: 'image/svg+xml; charset=utf-8' }],
 ]);
 
+// Funnel hosts served by this same image (tsk_41bc0deddcd6): the Host header picks
+// the site; a path never reaches another host's handler.
+const HIRE_HOST = 'hire.tenon.page';
+const BOXWITH_HOST = 'boxwith.tenon.page';
+const HIRE_JS = read('landing/hire.js');
+const BOXWITH_DIR = path.join(HERE, 'boxwith');
+const BOXWITH_PAGES = new Map([
+  ['/', 'index.html'],
+  ['/security', 'security.html'],
+  ['/pricing', 'pricing.html'],
+  ['/models-hardware', 'models-hardware.html'],
+  ['/demo', 'demo.html'],
+  ['/docs', 'docs.html'],
+  ['/contact', 'contact.html'],
+  ['/faq', 'faq.html'],
+  ['/configure', 'configure.html'],
+  ['/personal', 'personal.html'],
+  ['/privacy', 'privacy.html'],
+  ['/terms', 'terms.html'],
+  ['/status', 'status.html'],
+]);
+const BOXWITH_ASSET_TYPES = new Map([
+  ['.css', 'text/css; charset=utf-8'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.svg', 'image/svg+xml'],
+  ['.woff2', 'font/woff2'],
+  ['.png', 'image/png'],
+  ['.txt', 'text/plain; charset=utf-8'],
+  ['.xml', 'application/xml; charset=utf-8'],
+]);
+const HIRE_BODY_LIMIT = 16 * 1024;
+const HIRE_RATE_MAX = 10;
+const HIRE_RATE_WINDOW_MS = 10 * 60 * 1000;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
 const ENTERPRISE_EMAIL = 'viacheslav@kovalevskyi.com';
 const SITEMAP_LASTMOD = '2026-12-29';
@@ -80,6 +115,14 @@ export function buildConfig(env = process.env) {
   const contextUrl = stripSlash(envValue(env, 'CONTEXT_URL', 'https://context4.tenon.page'));
   const signupUrl = envValue(env, 'SIGNUP_URL', `${tasksUrl}/signup`);
   const signinUrl = envValue(env, 'SIGNIN_URL', `${tasksUrl}/login`);
+  // Funnel CTAs (spec tsk_41bc0deddcd6): hire the crew, or deploy locally on BoxWith.
+  const hireUrl = envValue(env, 'HIRE_URL', 'https://hire.tenon.page');
+  const boxwithUrl = envValue(env, 'BOXWITH_URL', 'https://boxwith.tenon.page/');
+  // Lead sink (tsk_f57f03e860b1): POST BOXWITH_LEADS_URL with x-leads-secret.
+  // Secrets are server-side only and never logged.
+  const leadsUrl = envValue(env, 'BOXWITH_LEADS_URL', '');
+  const hireLeadsSecret = envValue(env, 'HIRE_LEADS_SECRET', '');
+  const boxwithLeadsSecret = envValue(env, 'BOXWITH_LEADS_SECRET', '');
   const changelogApiUrl = envValue(env, 'CHANGELOG_API_URL', `${tasksUrl}/api/changelog`);
   const changelogTtlRaw = Number(envValue(env, 'CHANGELOG_CACHE_TTL_MS', '60000'));
   const changelogCacheTtlMs = Number.isFinite(changelogTtlRaw) && changelogTtlRaw >= 0 ? changelogTtlRaw : 60000;
@@ -103,6 +146,11 @@ export function buildConfig(env = process.env) {
     contextUrl,
     signupUrl,
     signinUrl,
+    hireUrl,
+    boxwithUrl,
+    leadsUrl,
+    hireLeadsSecret,
+    boxwithLeadsSecret,
     changelogApiUrl,
     changelogCacheTtlMs,
     importCrewUrl: importAvailable
@@ -139,6 +187,8 @@ function validateRedirectTargets(config) {
     ['SIGNUP_URL', config.signupUrl],
     ['SIGNIN_URL', config.signinUrl],
     ['TASKS_URL', config.tasksUrl],
+    ['HIRE_URL', config.hireUrl],
+    ['BOXWITH_URL', config.boxwithUrl],
   ]) {
     let parsed;
     try {
@@ -474,13 +524,6 @@ async function handleRequest(req, res, config, analytics, headers, changelogLoad
   }
   const pathname = url.pathname;
 
-  // www.tenon.page → apex, preserving the parsed path/query (cookies stay on the
-  // apex). Using pathname+search rejects absolute-form and //host targets.
-  if (hostname === 'www.tenon.page') {
-    sendRedirect(res, `${config.siteUrl}${pathname}${url.search}`, redirectStatus(method));
-    return;
-  }
-
   if (pathname === '/health') {
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, { error: 'method_not_allowed' });
@@ -492,6 +535,23 @@ async function handleRequest(req, res, config, analytics, headers, changelogLoad
       return;
     }
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  // Host-based sites on this image: hire.tenon.page and boxwith.tenon.page.
+  if (hostname === HIRE_HOST) {
+    await handleHireHost(req, res, url, config, analytics, headers, method);
+    return;
+  }
+  if (hostname === BOXWITH_HOST) {
+    await handleBoxwithHost(req, res, url, config, headers, method);
+    return;
+  }
+
+  // www.tenon.page → apex, preserving the parsed path/query (cookies stay on the
+  // apex). Using pathname+search rejects absolute-form and //host targets.
+  if (hostname === 'www.tenon.page') {
+    sendRedirect(res, `${config.siteUrl}${pathname}${url.search}`, redirectStatus(method));
     return;
   }
 
@@ -697,6 +757,357 @@ async function handleRequest(req, res, config, analytics, headers, changelogLoad
   }
 
   sendNotFound(res, method);
+}
+
+// --- Funnel hosts: hire.tenon.page and boxwith.tenon.page -------------------
+
+function funnelClientIp(req) {
+  const forwarded = req.headers['x-forwarded-for'];
+  if (typeof forwarded === 'string' && forwarded.length > 0) {
+    // Cloud Run appends the real client address at the right.
+    const parts = forwarded.split(',').map((p) => p.trim()).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+  return req.socket?.remoteAddress || 'unknown';
+}
+
+function readBodyLimited(req, limit) {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    let done = false;
+    const chunks = [];
+    req.on('data', (chunk) => {
+      if (done) return;
+      size += chunk.length;
+      if (size > limit) {
+        done = true;
+        reject(Object.assign(new Error('payload too large'), { status: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => { if (!done) resolve(Buffer.concat(chunks).toString('utf8')); });
+    req.on('error', (err) => { if (!done) reject(err); });
+  });
+}
+
+function strField(value, { min = 0, max = 100 } = {}) {
+  if (value === undefined || value === null) return min === 0 ? '' : null;
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (trimmed.length < min || trimmed.length > max) return null;
+  return trimmed;
+}
+
+// Hire form (spec tsk_41bc0deddcd6 §2). Returns { value } or { error: field }.
+export function validateHireLead(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return { error: 'body' };
+  const name = strField(input.name, { min: 1, max: 100 });
+  if (name === null) return { error: 'name' };
+  const email = strField(input.email, { min: 3, max: 254 });
+  if (email === null || !EMAIL_RE.test(email)) return { error: 'email' };
+  const company = strField(input.company, { min: 1, max: 100 });
+  if (company === null) return { error: 'company' };
+  const role = strField(input.role ?? '', { min: 0, max: 120 });
+  if (role === null) return { error: 'role' };
+  const work = strField(input.work, { min: 10, max: 2000 });
+  if (work === null) return { error: 'work' };
+  if (!Array.isArray(input.roles)) return { error: 'roles' };
+  const roles = [];
+  for (const raw of input.roles) {
+    if (typeof raw !== 'string' || !HIRE_ROLES.includes(raw)) return { error: 'roles' };
+    if (!roles.includes(raw)) roles.push(raw);
+  }
+  if (roles.length === 0) return { error: 'roles' };
+  const timeline = strField(input.timeline, { min: 1, max: 40 });
+  if (timeline === null || !HIRE_TIMELINES.includes(timeline)) return { error: 'timeline' };
+  const budget = strField(input.budget, { min: 1, max: 40 });
+  if (budget === null || !HIRE_BUDGETS.includes(budget)) return { error: 'budget' };
+  const notes = strField(input.notes ?? '', { min: 0, max: 1000 });
+  if (notes === null) return { error: 'notes' };
+  const consent = input.consent === true || input.consent === '1' || input.consent === 'on';
+  if (!consent) return { error: 'consent' };
+  const value = {
+    name, email, company, work, roles, timeline, budget, consent: true,
+  };
+  if (role) value.role = role;
+  if (notes) value.notes = notes;
+  return { value };
+}
+
+// BoxWith contact form (the static site posts the same three fields here when
+// boxwith.tenon.page is served by this image).
+export function validateBoxwithLead(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return { error: 'body' };
+  const email = strField(input.email, { min: 3, max: 254 });
+  if (email === null || !EMAIL_RE.test(email)) return { error: 'email' };
+  const teamSize = strField(input.team_size, { min: 1, max: 40 });
+  const allowedSizes = ['1-9 engineers', '10-50 engineers', '51-200 engineers', '200+ engineers'];
+  if (teamSize === null || !allowedSizes.includes(teamSize)) return { error: 'team_size' };
+  const blocker = strField(input.blocker, { min: 1, max: 2000 });
+  if (blocker === null) return { error: 'blocker' };
+  return { value: { email, team_size: teamSize, blocker } };
+}
+
+async function forwardLead(config, source, fields, secret) {
+  if (!config.leadsUrl || !secret) throw new Error('leads sink not configured');
+  const resp = await fetch(config.leadsUrl, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-leads-secret': secret },
+    body: JSON.stringify({ source, ...fields }),
+  });
+  if (!resp.ok) throw new Error(`leads sink ${resp.status}`);
+}
+
+async function handleHireHost(req, res, url, config, analytics, headers, method) {
+  const pathname = url.pathname;
+  if (pathname === '/api/contact') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: 'method_not_allowed' }, { Allow: 'POST' });
+      return;
+    }
+    const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (contentType !== 'application/json') {
+      sendJson(res, 415, { error: 'unsupported_media_type' });
+      return;
+    }
+    if (hireRateLimited(req)) {
+      res.setHeader('retry-after', '600');
+      sendJson(res, 429, { error: 'rate_limited' });
+      return;
+    }
+    let parsed;
+    try {
+      const raw = await readBodyLimited(req, HIRE_BODY_LIMIT);
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      if (err && err.status === 413) {
+        sendJson(res, 413, { error: 'payload_too_large' });
+        return;
+      }
+      sendJson(res, 400, { error: 'invalid_lead', field: 'body' });
+      return;
+    }
+    // Honeypot: a filled hidden field gets a success-looking reply, nothing forwarded.
+    if (typeof parsed?.website === 'string' && parsed.website.trim()) {
+      console.log(JSON.stringify({ event: 'hire_lead', ok: true, spam: true }));
+      sendJson(res, 201, { ok: true });
+      return;
+    }
+    const validated = validateHireLead(parsed);
+    if (validated.error) {
+      sendJson(res, 400, { error: 'invalid_lead', field: validated.error });
+      return;
+    }
+    try {
+      await forwardLead(config, 'hire', {
+        ...validated.value,
+        submitted_at: new Date().toISOString(),
+      }, config.hireLeadsSecret);
+    } catch (err) {
+      // No PII in logs: only the outcome and the upstream status.
+      console.error(JSON.stringify({ event: 'hire_lead_failed', message: String(err?.message || 'unknown') }));
+      sendJson(res, 503, { error: 'send_failed' });
+      return;
+    }
+    console.log(JSON.stringify({ event: 'hire_lead', ok: true }));
+    sendJson(res, 201, { ok: true });
+    return;
+  }
+  if (pathname === '/' || pathname === '/index.html') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendHtml(res, 405, '<!doctype html><title>Method not allowed</title><h1>Method not allowed</h1>', method);
+      return;
+    }
+    res.setHeader('cache-control', 'public, max-age=300');
+    sendHtml(res, 200, renderHirePage(config, analytics), method);
+    return;
+  }
+  if (pathname === '/assets/hire.js') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { error: 'method_not_allowed' });
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': 'application/javascript; charset=utf-8',
+      'cache-control': 'public, max-age=300',
+      'content-length': Buffer.byteLength(HIRE_JS),
+    });
+    res.end(method === 'HEAD' ? undefined : HIRE_JS);
+    return;
+  }
+  const asset = ASSETS.get(pathname);
+  if (asset) {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { error: 'method_not_allowed' });
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': asset.type,
+      'cache-control': 'public, max-age=3600',
+      'content-length': asset.body.length,
+    });
+    res.end(method === 'HEAD' ? undefined : asset.body);
+    return;
+  }
+  if (pathname === '/robots.txt') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { error: 'method_not_allowed' });
+      return;
+    }
+    const body = `User-agent: *\nAllow: /\n\nSitemap: https://hire.tenon.page/sitemap.xml\n`;
+    res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'public, max-age=300' });
+    res.end(method === 'HEAD' ? undefined : body);
+    return;
+  }
+  if (pathname === '/sitemap.xml') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { error: 'method_not_allowed' });
+      return;
+    }
+    const body = '<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url><loc>https://hire.tenon.page/</loc></url>\n</urlset>\n';
+    res.writeHead(200, { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'public, max-age=300' });
+    res.end(method === 'HEAD' ? undefined : body);
+    return;
+  }
+  sendNotFound(res, method);
+}
+
+async function handleBoxwithHost(req, res, url, config, headers, method) {
+  const pathname = url.pathname;
+  if (pathname === '/api/contact') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: 'method_not_allowed' }, { Allow: 'POST' });
+      return;
+    }
+    const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+    if (contentType !== 'application/json') {
+      sendJson(res, 415, { error: 'unsupported_media_type' });
+      return;
+    }
+    if (hireRateLimited(req)) {
+      res.setHeader('retry-after', '600');
+      sendJson(res, 429, { error: 'rate_limited' });
+      return;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(await readBodyLimited(req, HIRE_BODY_LIMIT));
+    } catch (err) {
+      if (err && err.status === 413) {
+        sendJson(res, 413, { error: 'payload_too_large' });
+        return;
+      }
+      sendJson(res, 400, { error: 'invalid_lead', field: 'body' });
+      return;
+    }
+    const validated = validateBoxwithLead(parsed);
+    if (validated.error) {
+      sendJson(res, 400, { error: 'invalid_lead', field: validated.error });
+      return;
+    }
+    try {
+      await forwardLead(config, 'boxwith-contact', {
+        ...validated.value,
+        createdAt: new Date().toISOString(),
+      }, config.boxwithLeadsSecret);
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'boxwith_lead_failed', message: String(err?.message || 'unknown') }));
+      sendJson(res, 503, { error: 'send_failed' });
+      return;
+    }
+    console.log(JSON.stringify({ event: 'boxwith_lead', ok: true }));
+    sendJson(res, 201, { ok: true });
+    return;
+  }
+  if (method !== 'GET' && method !== 'HEAD') {
+    sendJson(res, 405, { error: 'method_not_allowed' });
+    return;
+  }
+  const cleanPath = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  if (BOXWITH_PAGES.has(cleanPath)) {
+    const file = BOXWITH_PAGES.get(cleanPath);
+    try {
+      const data = fs.readFileSync(path.join(BOXWITH_DIR, file));
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+        'content-length': data.length,
+      });
+      res.end(method === 'HEAD' ? undefined : data);
+      return;
+    } catch {
+      sendNotFound(res, method);
+      return;
+    }
+  }
+  if (pathname === '/robots.txt' || pathname === '/sitemap.xml') {
+    try {
+      const data = fs.readFileSync(path.join(BOXWITH_DIR, pathname.slice(1)));
+      res.writeHead(200, {
+        'content-type': pathname === '/robots.txt' ? 'text/plain; charset=utf-8' : 'application/xml; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': data.length,
+      });
+      res.end(method === 'HEAD' ? undefined : data);
+      return;
+    } catch {
+      sendNotFound(res, method);
+      return;
+    }
+  }
+  if (pathname.startsWith('/assets/')) {
+    const rel = pathname.slice('/assets/'.length);
+    if (!/^[A-Za-z0-9._\/-]+$/.test(rel) || rel.includes('..')) {
+      sendNotFound(res, method);
+      return;
+    }
+    const type = BOXWITH_ASSET_TYPES.get(path.extname(rel).toLowerCase());
+    if (!type) {
+      sendNotFound(res, method);
+      return;
+    }
+    try {
+      const data = fs.readFileSync(path.join(BOXWITH_DIR, 'assets', rel));
+      res.writeHead(200, {
+        'content-type': type,
+        'cache-control': 'public, max-age=3600',
+        'content-length': data.length,
+      });
+      res.end(method === 'HEAD' ? undefined : data);
+    } catch {
+      sendNotFound(res, method);
+    }
+    return;
+  }
+  try {
+    const data = fs.readFileSync(path.join(BOXWITH_DIR, '404.html'));
+    res.writeHead(404, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': data.length,
+    });
+    res.end(method === 'HEAD' ? undefined : data);
+  } catch {
+    sendNotFound(res, method);
+  }
+}
+
+// 10 submissions per 10 minutes per IP on the two funnel forms (in-memory, per
+// instance; the lead sink also rate-limits at 30/min per IP).
+const funnelHits = new Map();
+function hireRateLimited(req) {
+  const key = funnelClientIp(req);
+  const t = Date.now();
+  const recent = (funnelHits.get(key) || []).filter((ts) => t - ts < HIRE_RATE_WINDOW_MS);
+  if (recent.length >= HIRE_RATE_MAX) {
+    funnelHits.set(key, recent);
+    return true;
+  }
+  recent.push(t);
+  funnelHits.set(key, recent);
+  if (funnelHits.size > 5000) funnelHits.clear();
+  return false;
 }
 
 export function createLandingServer(overrides = {}) {

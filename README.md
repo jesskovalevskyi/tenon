@@ -322,6 +322,24 @@ Analytics (optional, both modes):
 - `TENON_GTM_ID` - Google Tag Manager container id, e.g. `GTM-53TVQKXN`. When set, every HTML page renders the standard GTM `<script>` in `<head>` and the `<noscript>` iframe right after `<body>`, and the CSP allows the container's origins plus the inline snippet's SHA-256 hash. Invalid ids (not matching `^GTM-[A-Z0-9]+$`) are ignored.
 - `TENON_GA_ID` - GA4 measurement id, e.g. `G-KB6HLT4G03`. Used only when `TENON_GTM_ID` is not set: renders gtag.js plus an inline `gtag('config', ...)` with the same CSP/hash approach. If both are set, only the GTM snippet is rendered (the container loads GA4 itself), so page views are never double-counted.
 
+Tenon funnel (landing image, `landing/server.mjs`): the same Cloud Run service also serves
+`hire.tenon.page` and `boxwith.tenon.page`, chosen by the `Host` header (a path never reaches
+another host's handler; every other host, including the run.app URL, gets the landing as before).
+
+- `HIRE_URL` (default `https://hire.tenon.page`) and `BOXWITH_URL` (default
+  `https://boxwith.tenon.page/`) - the landing "NEXT STEP" two-card block links.
+- `hire.tenon.page` renders the hire page + request form; `POST /api/contact` on that host
+  validates (name/email/company/work/roles/timeline/budget/consent, honeypot, 10 submissions per
+  10 minutes per IP) and forwards `source: "hire"` to `BOXWITH_LEADS_URL`.
+- `boxwith.tenon.page` serves the BoxWith static build from `landing/boxwith/` (including the
+  "Local model, or bring your own." setup section); `POST /api/contact` on that host forwards
+  `source: "boxwith-contact"`.
+- `BOXWITH_LEADS_URL` - lead sink (tenon-ui `POST /api/leads`, tsk_f57f03e860b1).
+- `HIRE_LEADS_SECRET` and `BOXWITH_LEADS_SECRET` - shared secrets sent as `x-leads-secret` on the
+  server-side forward (never from the browser, never logged). If the URL or the matching secret is
+  unset the form fails closed with 503 and shows "Could not send. Email viacheslav@kovalevskyi.com."
+- Logs carry only `{event, ok}` outcomes; request bodies, emails and names are never logged.
+
 Spaces, Workforce and Auth read the same `TENON_GTM_ID` / `TENON_GA_ID` variables
 (via `lib/analytics.mjs`). They render the container only on HTML responses;
 JSON API routes and redirects never carry analytics. Context4's static UI uses

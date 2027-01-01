@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security — BoxWith AI</title>
+<meta name="description" content="The data flow, the controls, and exactly what we can and cannot claim today. Written to be forwarded, not gated behind a call.">
+<link rel="canonical" href="https://boxwith.ai/security">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="BoxWith AI">
+<meta property="og:title" content="Security — BoxWith AI">
+<meta property="og:description" content="The data flow, the controls, and exactly what we can and cannot claim today. Written to be forwarded, not gated behind a call.">
+<meta property="og:url" content="https://boxwith.ai/security">
+<meta property="og:image" content="https://boxwith.ai/assets/logo-on-graphite.svg">
+<meta name="twitter:card" content="summary">
+<meta name="theme-color" content="#12161B">
+<link rel="icon" href="/assets/boxwith-mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/boxwith.css">
+<script src="/assets/boxwith.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="wrap hdr">
+    <a class="brand" href="/" aria-label="BoxWith AI — home">
+      <img class="mark" src="/assets/boxwith-mark.svg" width="36" height="36" alt="">
+      <span class="wordmark">BoxWith AI</span>
+    </a>
+    <nav class="nav" aria-label="Primary">
+      <a href="/#how-it-works">How it works</a>
+      <a href="/security" aria-current="page">Security</a>
+      <a href="/models-hardware">Models &amp; hardware</a>
+      <a href="/pricing">Pricing</a>
+      <a href="/docs">Docs</a>
+      <a class="btn btn-primary" href="/contact">Book a deployment review</a>
+    </nav>
+    <button class="menu-btn" type="button" aria-label="Open menu" aria-expanded="false" aria-controls="mobile-menu">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg>
+    </button>
+  </div>
+  <div class="wrap menu-wrap" hidden>
+    <nav class="menu-panel" id="mobile-menu" aria-label="Primary, mobile">
+      <a href="/#how-it-works">How it works</a>
+      <a href="/security" aria-current="page">Security</a>
+      <a href="/models-hardware">Models &amp; hardware</a>
+      <a href="/pricing">Pricing</a>
+      <a href="/docs">Docs</a>
+      <a class="btn btn-primary" href="/contact">Book a deployment review</a>
+    </nav>
+  </div>
+</header>
+<main id="main">
+<section class="page-hero" aria-labelledby="sec-hero-title">
+    <div class="wrap page-hero-grid">
+      <div>
+        <div class="kicker">Security · boxwith.ai</div>
+        <h1 id="sec-hero-title">Built for your security review.</h1>
+        <p class="lead">The data flow, the controls, and exactly what we can and cannot claim today — written to be forwarded, not gated behind a call.</p>
+        <div class="cta">
+          <span class="micro">Download the security overview (PDF) — available at launch.</span>
+          <a class="link-quiet" href="/contact">Book a deployment review <span class="arr" aria-hidden="true">→</span></a>
+        </div>
+        <p class="micro">8 pages · updated 2026-12-29 · sub-processors: none</p>
+      </div>
+
+      <nav class="review-index" aria-label="On this page">
+        <span class="label">In this review</span>
+        <ol>
+          <li><span class="n">01</span><a href="#data-flow">Architecture and data flow</a></li>
+          <li><span class="n">02</span><a href="#controls">Controls matrix</a></li>
+          <li><span class="n">03</span><a href="#compliance">Compliance status</a></li>
+          <li><span class="n">04</span><a href="#support-access">Support access</a></li>
+          <li><span class="n">05</span><a href="#brief">The 8-page brief</a></li>
+        </ol>
+      </nav>
+    </div>
+  </section>
+
+  
+  <section class="glance" aria-label="Security at a glance">
+    <div class="wrap glance-grid">
+      <div class="glance-item"><div class="k">Sub-processors</div><div class="v">None</div></div>
+      <div class="glance-item"><div class="k">Egress</div><div class="v">0 by default</div></div>
+      <div class="glance-item"><div class="k">Air-gapped</div><div class="v">Supported</div></div>
+      <div class="glance-item"><div class="k">Audit log</div><div class="v">Exportable</div></div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="data-flow" aria-labelledby="flow-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">01 · Data flow</div>
+        <h2 id="flow-title">Where the data goes: nowhere.</h2>
+        <p class="sub">One diagram, two deployment modes. Code, prompts and outputs never cross the boundary.</p>
+      </div>
+
+      <div class="diagram">
+        <img class="arch-desktop" src="/assets/architecture.svg" width="1160" height="640" alt="Architecture diagram: repos, SSO, ticketing, the agent runtime with four roles, the local model server, storage and the audit log all sit inside your network boundary. Only an optional license check and signed updates can leave, outbound, in connected mode; air-gapped mode takes signed bundles on USB.">
+        <img class="arch-mobile" src="/assets/architecture-mobile.svg" width="360" height="820" alt="Architecture, vertical stack: repos, SSO and ticketing feed the agent runtime, model server, storage and audit log, all inside your network boundary. Outside it, connected mode allows an outbound license check and signed updates; air-gapped mode takes signed bundles on USB.">
+      </div>
+
+      <div class="flow-grid">
+        <div class="table-wrap stack">
+          <table>
+            <thead><tr><th scope="col">What leaves</th><th scope="col">When</th><th scope="col">Why</th></tr></thead>
+            <tbody>
+              <tr><td data-label="What leaves">Code, prompts, outputs</td><td data-label="When">Never</td><td data-label="Why"><span class="m">Stay on the box. No telemetry, no vendor copy.</span></td></tr>
+              <tr><td data-label="What leaves">License check</td><td data-label="When">Connected mode only</td><td data-label="Why"><span class="m">Verify support entitlement. Outbound HTTPS, no payload.</span></td></tr>
+              <tr><td data-label="What leaves">Signed updates</td><td data-label="When">Connected: pulled outbound. Air-gapped: USB</td><td data-label="Why"><span class="m">Signature verified before install.</span></td></tr>
+              <tr><td data-label="What leaves">Support session</td><td data-label="When">Only when you open it</td><td data-label="Why"><span class="m">You watch; it closes and is logged.</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="aside-note">
+          <p>Every agent action is appended to an audit log on your storage. Sub-processors: none.</p>
+          <span class="micro">Take the diagram as a PDF — available at launch.</span>
+        </div>
+      </div>
+
+      <div class="modes">
+        <div class="mode">
+          <div class="label">Mode 01</div>
+          <h3>Connected</h3>
+          <p>Outbound only. A license check and signed updates leave over HTTPS. No code, prompts or outputs.</p>
+        </div>
+        <div class="mode">
+          <div class="label">Mode 02</div>
+          <h3>Air-gapped</h3>
+          <p>Nothing dials out. Updates arrive as signed bundles on USB and are verified before install.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="controls" aria-labelledby="controls-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">02 · Controls</div>
+        <h2 id="controls-title">What is in the box.</h2>
+        <p class="sub">Twelve controls. Status is current as of 2026-12-25; the tier says where each is included.</p>
+      </div>
+
+      
+      <div class="table-wrap stack" style="margin-top:32px">
+        <table>
+          <thead><tr><th scope="col">Control</th><th scope="col">What it does</th><th scope="col">Status</th><th scope="col">Tier</th></tr></thead>
+          <tbody>
+            <tr><td data-label="Control">No-egress default</td><td data-label="What it does"><span class="m">Outbound blocked at the boundary; allowlist for license and updates only.</span></td><td data-label="Status"><span class="chip">Included</span></td><td data-label="Tier"><span class="m">All</span></td></tr>
+            <tr><td data-label="Control">Air-gapped mode</td><td data-label="What it does"><span class="m">Updates arrive as signed bundles on USB.</span></td><td data-label="Status"><span class="chip">Included</span></td><td data-label="Tier"><span class="m">Site</span></td></tr>
+            <tr><td data-label="Control">SSO / SAML</td><td data-label="What it does"><span class="m">Sign-in through your identity provider.</span></td><td data-label="Status"><span class="chip">Included</span></td><td data-label="Tier"><span class="m">Team and Site</span></td></tr>
+            <tr><td data-label="Control">SCIM provisioning</td><td data-label="What it does"><span class="m">Users and groups synced from your IdP.</span></td><td data-label="Status"><span class="chip">Included</span></td><td data-label="Tier"><span class="m">Site</span></td></tr>
+            <tr><td data-label="Control">RBAC</td><td data-label="What it does"><span class="m">Admin, operator and viewer roles.</span></td><td data-label="Status"><span class="chip">Included</span></td><td data-label="Tier"><span class="m">All</span></td></tr>
+            <tr><td data-label="Control">Audit log export</td><td data-label="What it does"><span class="m">Every agent action, exportable to your SIEM.</span></td><td data-label="Status"><span class="chip">Included</span></td><td data-label="Tier"><span class="m">Team and Site</span></td></tr>
+            <tr><td data-label="Control">Disk encryption</td><td data-label="What it does"><span class="m">Full-disk encryption on every node.</span></td><td data-label="Status"><span class="chip">Included</span></td><td data-label="Tier"><span class="m">All</span></td></tr>
+            <tr><td data-label="Control">Signed updates</td><td data-label="What it does"><span class="m">Signature verified before install.</span></td><td data-label="Status"><span class="chip">Included</span></td><td data-label="Tier"><span class="m">All</span></td></tr>
+            <tr><td data-label="Control">DPA</td><td data-label="What it does"><span class="m">Data processing agreement.</span></td><td data-label="Status"><span class="chip dim">On request</span></td><td data-label="Tier"><span class="m">All</span></td></tr>
+            <tr><td data-label="Control">Pen-test summary</td><td data-label="What it does"><span class="m">Third-party test summary under NDA.</span></td><td data-label="Status"><span class="chip dim">On request</span></td><td data-label="Tier"><span class="m">All</span></td></tr>
+            <tr><td data-label="Control">Incident response</td><td data-label="What it does"><span class="m">Written runbook and customer notification.</span></td><td data-label="Status"><span class="chip">Included</span></td><td data-label="Tier"><span class="m">All</span></td></tr>
+            <tr><td data-label="Control">Vulnerability disclosure</td><td data-label="What it does"><span class="m">Public policy and intake.</span></td><td data-label="Status"><span class="chip">Published</span></td><td data-label="Tier"><span class="m">All</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="micro">Tiers: All = Pilot, Team and Site. Team and Site add SSO and audit log export; Site adds air-gapped updates and SCIM.</p>
+    </div>
+  </section>
+
+  
+  <section class="section" id="compliance" aria-labelledby="comp-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">03 · Compliance status</div>
+        <h2 id="comp-title">What we can prove today.</h2>
+        <p class="sub">We publish exactly what exists. No badge without a report.</p>
+      </div>
+
+      <div class="compliance-panel">
+        <div>
+          <h3>SOC 2 Type II</h3>
+          <p class="fine">When the report exists, we will link it here. We do not claim a certification we cannot show you.</p>
+        </div>
+      </div>
+
+      <div class="claims">
+        <div class="claim">
+          <div class="label">What we claim</div>
+          <ul>
+            <li>No-egress default</li>
+            <li>Air-gapped deployment</li>
+            <li>SSO, RBAC and audit log export</li>
+            <li>Signed updates and full-disk encryption</li>
+          </ul>
+        </div>
+        <div class="claim">
+          <div class="label">What we do not claim</div>
+          <ul>
+            <li>SOC 2 today</li>
+            <li>ISO 27001</li>
+            <li>Any certification we cannot show you</li>
+          </ul>
+        </div>
+        <div class="claim">
+          <div class="label">Sub-processors</div>
+          <p><strong style="color:var(--bone);font-weight:500">None.</strong> BoxWith does not host, process or store your code, prompts or outputs.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="support-access" aria-labelledby="support-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">04 · Support access</div>
+        <h2 id="support-title">No remote access unless you open the door.</h2>
+        <p class="sub">Support is a session you start, watch and end — not a standing connection.</p>
+      </div>
+      <div class="support-steps">
+        <div class="support-step">
+          <div class="n">01</div>
+          <h3>You open a session</h3>
+          <p>Time-boxed and scoped to one issue.</p>
+        </div>
+        <div class="support-step">
+          <div class="n">02</div>
+          <h3>You watch it</h3>
+          <p>Every command is visible in the console and the audit log.</p>
+        </div>
+        <div class="support-step">
+          <div class="n">03</div>
+          <h3>It closes and is logged</h3>
+          <p>The record stays on your storage.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="brief" aria-labelledby="brief-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">05 · The security brief</div>
+        <h2 id="brief-title">The file your CISO can forward.</h2>
+        <p class="sub">Eight pages: the diagram, the matrix, the modes, and the gaps we are honest about.</p>
+      </div>
+      <div class="brief-grid">
+        <div class="brief-stack" aria-hidden="true">
+          <div class="brief-sheet s1"></div>
+          <div class="brief-sheet s2"></div>
+          <div class="brief-sheet s3">
+            <div class="label">BoxWith</div>
+            <div class="t">Security<br>overview</div>
+            <div class="b">8 pages · v1.0<br>2026-12-25</div>
+          </div>
+        </div>
+        <div>
+          <ol class="brief-list">
+            <li><span class="n">01</span><span>The promise and the boundary</span></li>
+            <li><span class="n">02</span><span>Architecture and data flow</span></li>
+            <li><span class="n">03</span><span>Controls matrix</span></li>
+            <li><span class="n">04</span><span>Identity, access and audit</span></li>
+            <li><span class="n">05</span><span>Deployment modes: connected and air-gapped</span></li>
+            <li><span class="n">06</span><span>Compliance status and what we do not claim</span></li>
+            <li><span class="n">07</span><span>Incident response, disclosure and sub-processors</span></li>
+            <li><span class="n">08</span><span>How to run the review</span></li>
+          </ol>
+          <div class="brief-actions">
+            <span class="micro">Download the security overview (PDF) — available at launch.</span>
+            <span class="micro" style="margin:0">PDF · 8 pages · v1.0 · 2026-12-25</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="section" id="faq" aria-labelledby="sec-faq-title">
+    <div class="wrap">
+      <div class="section-head">
+        <div class="kicker">Questions</div>
+        <h2 id="sec-faq-title">Four questions we get on every call.</h2>
+      </div>
+      <div class="faq-grid">
+        <details open>
+          <summary>Can it run fully air-gapped?</summary>
+          <p>Yes. Updates arrive as signed bundles you install; nothing dials out.</p>
+        </details>
+        <details open>
+          <summary>What leaves the network?</summary>
+          <p>Nothing by default. With the connected option, only a license check and signed updates leave; no code, prompts or outputs.</p>
+        </details>
+        <details open>
+          <summary>Do you see our data?</summary>
+          <p>No. We have no remote access unless you open a support session, and you can watch it.</p>
+        </details>
+        <details open>
+          <summary>What if a box dies?</summary>
+          <p>Next-business-day advance replacement on Team and Site; the crew state is on your storage, not ours.</p>
+        </details>
+      </div>
+    </div>
+  </section>
+
+  
+  <section class="cta-band" aria-labelledby="cta-title">
+    <div class="wrap cta-band-inner">
+      <div>
+        <div class="kicker">Deployment review</div>
+        <h2 id="cta-title" style="margin-bottom:8px">Start with one Box and one real task.</h2>
+        <p class="sub">30 minutes. We map your data flow, size the hardware, and tell you if we can't help.</p>
+      </div>
+      <div class="actions">
+        <a class="btn btn-primary" href="/contact">Book a deployment review</a>
+        <span class="micro">Download the security overview — available at launch.</span>
+      </div>
+    </div>
+  </section>
+</main>
+<footer class="footer">
+  <div class="wrap">
+    <div class="footer-grid">
+      <div class="footer-brand">
+        <a class="brand" href="/" aria-label="BoxWith AI — home">
+          <img class="mark" src="/assets/boxwith-mark.svg" width="32" height="32" alt="">
+          <span class="wordmark">BoxWith AI</span>
+        </a>
+        <p>Private agent hardware for teams that can't send code or data to a SaaS.</p>
+      </div>
+      <div>
+        <h4>Product</h4>
+        <ul>
+          <li><a href="/security">Security</a></li>
+          <li><a href="/models-hardware">Models &amp; hardware</a></li>
+          <li><a href="/pricing">Pricing</a></li>
+          <li><a href="/demo">Demo</a></li>
+          <li><a href="/docs">Docs</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>Company</h4>
+        <ul>
+          <li><a href="/contact">Book a review</a></li>
+          <li><a href="/personal">Personal rig</a></li>
+          <li><a href="/status">Status</a></li>
+        </ul>
+      </div>
+      <div>
+        <h4>Legal</h4>
+        <ul>
+          <li><a href="/privacy">Privacy</a></li>
+          <li><a href="/terms">Terms</a></li>
+          <li><a href="mailto:hello@boxwith.ai">hello@boxwith.ai</a></li>
+        </ul>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© 2026 BoxWith AI</span>
+      <span>Sub-processors: none</span>
+    </div>
+  </div>
+</footer>
+</body>
+</html>

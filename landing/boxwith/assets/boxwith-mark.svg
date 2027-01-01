@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" width="40" height="40" role="img" aria-label="BoxWith mark">
+  <defs>
+    <linearGradient id="bwTeal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#00C896"/>
+      <stop offset="1" stop-color="#00A4B8"/>
+    </linearGradient>
+  </defs>
+  <rect width="40" height="40" rx="10" fill="url(#bwTeal)"/>
+  <g fill="#0B1218">
+    <rect x="15.4" y="10.6" width="1.5" height="2.8"/>
+    <rect x="19.1" y="10.6" width="1.5" height="2.8"/>
+    <rect x="22.8" y="10.6" width="1.5" height="2.8"/>
+    <rect x="15.4" y="26.6" width="1.5" height="2.8"/>
+    <rect x="19.1" y="26.6" width="1.5" height="2.8"/>
+    <rect x="22.8" y="26.6" width="1.5" height="2.8"/>
+    <rect x="10.6" y="15.4" width="2.8" height="1.5"/>
+    <rect x="10.6" y="19.1" width="2.8" height="1.5"/>
+    <rect x="10.6" y="22.8" width="2.8" height="1.5"/>
+    <rect x="26.6" y="15.4" width="2.8" height="1.5"/>
+    <rect x="26.6" y="19.1" width="2.8" height="1.5"/>
+    <rect x="26.6" y="22.8" width="2.8" height="1.5"/>
+  </g>
+  <rect x="13" y="13" width="14" height="14" rx="1.6" fill="none" stroke="#0B1218" stroke-width="2.2"/>
+  <rect x="16.6" y="16.6" width="6.8" height="6.8" fill="none" stroke="#0B1218" stroke-width="2"/>
+  <rect x="19.2" y="19.2" width="1.6" height="1.6" fill="#0B1218"/>
+</svg>
