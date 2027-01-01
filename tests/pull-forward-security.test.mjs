@@ -316,20 +316,24 @@ async function runCrossDayScenario(ws) {
   assert.equal(day2Claimed, 3, 'day 2 has its own 3-candidate budget');
   assert.deepEqual(day2Cap, { status: 409, code: 'candidate_limit_reached' });
 
-  // PF-SEC-06: 10-move/day cap across UTC days (multiple agents share the daily cap).
-  for (let i = 0; i < 24; i += 1) {
+  // PF-SEC-06: 30-move/day cap across UTC days (multiple agents share the daily cap).
+  for (let i = 0; i < 70; i += 1) {
     await ws.createTask({
       id: `t_cap_${i}`,
       fields: taskFields({
         title: `Daily cap ${i}`, owner_agent: null,
-        next_check_at: `2027-02-${String(i + 5).padStart(2, '0')}T00:00:00.000Z`,
+        next_check_at: `2027-03-${String((i % 28) + 1).padStart(2, '0')}T00:00:00.000Z`,
       }),
       actor: 'seed', now: t0,
     });
   }
   const dayA = '2027-02-01T12:00:00.000Z';
   const dayB = '2027-02-02T12:00:00.000Z';
-  const agents = ['cap-agent-0', 'cap-agent-1', 'cap-agent-2', 'cap-agent-3'];
+  const agents = [
+    'cap-agent-0', 'cap-agent-1', 'cap-agent-2', 'cap-agent-3',
+    'cap-agent-4', 'cap-agent-5', 'cap-agent-6', 'cap-agent-7',
+    'cap-agent-8', 'cap-agent-9', 'cap-agent-10',
+  ];
   let dayAMoved = 0;
   let dayACapHit = false;
   for (const agent of agents) {
@@ -341,7 +345,7 @@ async function runCrossDayScenario(ws) {
       if (res.cap_hit === 'daily') dayACapHit = true;
     }
   }
-  assert.equal(dayAMoved, 10, 'day 1 stops at the 10-move daily cap');
+  assert.equal(dayAMoved, 30, 'day 1 stops at the 30-move daily cap');
   assert.equal(dayACapHit, true, 'day 1 reports the daily cap');
 
   const dayBReuse = await expectHttpError(
@@ -362,7 +366,7 @@ async function runCrossDayScenario(ws) {
       if (res.cap_hit === 'daily') dayBCapHit = true;
     }
   }
-  assert.equal(dayBMoved, 10, 'day 2 stops at its own 10-move daily cap');
+  assert.equal(dayBMoved, 30, 'day 2 stops at its own 30-move daily cap');
   assert.equal(dayBCapHit, true, 'day 2 reports the daily cap');
 
   return {
