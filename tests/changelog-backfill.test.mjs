@@ -109,6 +109,41 @@ test('CLI add validates and posts one entry', async () => {
   }
 });
 
+test('CLI retag PATCHes the entry product', async () => {
+  const api = await startApi((body, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      entry: { id: '2026-12-31-6ca3245', product: body.product },
+      changed: true,
+      deduped: false,
+    }));
+  });
+  const errors = [];
+  try {
+    const code = await runCli(['retag', '--id', '2026-12-31-6ca3245', '--product', 'flows'], {
+      apiBase: api.base,
+      key: 'clk_test',
+      log: () => {},
+      error: (m) => errors.push(m),
+    });
+    assert.equal(code, 0, errors.join('; '));
+    assert.equal(api.requests.length, 1);
+    assert.equal(api.requests[0].method, 'PATCH');
+    assert.equal(api.requests[0].url, '/api/changelog/2026-12-31-6ca3245');
+    assert.deepEqual(api.requests[0].body, { product: 'flows' });
+
+    const bad = await runCli(['retag', '--id', '2026-12-31-6ca3245', '--product', 'nope'], {
+      apiBase: api.base,
+      key: 'clk_test',
+      log: () => {},
+      error: () => {},
+    });
+    assert.equal(bad, 1);
+  } finally {
+    await api.close();
+  }
+});
+
 test('CLI backfill posts all 28 entries with published:true', async () => {
   const api = await startApi((body, res) => {
     res.writeHead(201, { 'content-type': 'application/json' });

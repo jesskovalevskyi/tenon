@@ -170,6 +170,80 @@ test('GET filters by product, rejects an unknown product and sorts newest first'
   assert.equal(bad.json.code, 'invalid_product');
 });
 
+test('flows is a valid product and filters like the others', async () => {
+  const flows = entry({
+    id: '2026-12-31-6ca3245',
+    date: '2026-12-31',
+    product: 'flows',
+    headline: 'Inbox, Only mine filter, and Flows as its own product',
+    bullets: ['Flows now lives at flows.tenon.page and appears under Products.'],
+    link: 'https://flows.tenon.page',
+    sha: '6ca3245',
+  });
+  const created = await api('POST', '/api/changelog', flows, { authorization: `Bearer ${KEY}` });
+  assert.equal(created.status, 201);
+  assert.equal(created.json.entry.product, 'flows');
+
+  const onlyFlows = await api('GET', '/api/changelog?product=flows');
+  assert.equal(onlyFlows.status, 200);
+  assert.deepEqual(onlyFlows.json.entries.map((e) => e.id), ['2026-12-31-6ca3245']);
+});
+
+test('an existing entry can be retagged tasks -> flows without breaking idempotency', async () => {
+  const legacy = entry({
+    id: '2026-12-31-942d06f',
+    date: '2026-12-31',
+    product: 'tasks',
+    headline: 'Sign in from flows.tenon.page works',
+    bullets: ['Opening flows.tenon.page and signing in with Google now lands you back in Flows, signed in.'],
+    link: 'https://flows.tenon.page',
+    sha: '942d06f',
+  });
+  const created = await api('POST', '/api/changelog', legacy, { authorization: `Bearer ${KEY}` });
+  assert.equal(created.status, 201);
+
+  const retagged = await api('PATCH', `/api/changelog/${legacy.id}`, { product: 'flows' }, {
+    authorization: `Bearer ${KEY}`,
+  });
+  assert.equal(retagged.status, 200);
+  assert.equal(retagged.json.changed, true);
+  assert.equal(retagged.json.entry.product, 'flows');
+
+  const again = await api('PATCH', `/api/changelog/${legacy.id}`, { product: 'flows' }, {
+    authorization: `Bearer ${KEY}`,
+  });
+  assert.equal(again.status, 200);
+  assert.equal(again.json.changed, false);
+  assert.equal(again.json.deduped, true);
+
+  const flowsList = await api('GET', '/api/changelog?product=flows');
+  assert.ok(flowsList.json.entries.some((e) => e.id === legacy.id));
+
+  const repost = await api('POST', '/api/changelog', { ...legacy, product: 'flows' }, {
+    authorization: `Bearer ${KEY}`,
+  });
+  assert.equal(repost.status, 200);
+  assert.equal(repost.json.deduped, true);
+
+  const stale = await api('POST', '/api/changelog', legacy, { authorization: `Bearer ${KEY}` });
+  assert.equal(stale.status, 409);
+
+  const anon = await api('PATCH', `/api/changelog/${legacy.id}`, { product: 'flows' });
+  assert.equal(anon.status, 401);
+  const badProduct = await api('PATCH', `/api/changelog/${legacy.id}`, { product: 'nope' }, {
+    authorization: `Bearer ${KEY}`,
+  });
+  assert.equal(badProduct.status, 400);
+  const missing = await api('PATCH', '/api/changelog/2026-12-30-ffffff0', { product: 'flows' }, {
+    authorization: `Bearer ${KEY}`,
+  });
+  assert.equal(missing.status, 404);
+  const put = await api('PUT', `/api/changelog/${legacy.id}`, { product: 'flows' }, {
+    authorization: `Bearer ${KEY}`,
+  });
+  assert.equal(put.status, 405);
+});
+
 test('ETag/If-None-Match returns 304 and HEAD returns headers without a body', async () => {
   const first = await api('GET', '/api/changelog');
   const etag = first.headers.get('etag');

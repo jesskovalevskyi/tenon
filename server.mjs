@@ -10743,7 +10743,21 @@ function ifNoneMatchMatches(header, etag) {
   });
 }
 
-async function handleChangelogApi(req, res, url, method) {
+function authorizeChangelogWrite(req, res) {
+  const configuredKey = typeof process.env.TENON_CHANGELOG_KEY === 'string'
+    ? process.env.TENON_CHANGELOG_KEY.trim()
+    : '';
+  if (!configuredKey) {
+    throw new HttpError(503, 'Changelog writes are not configured', undefined, 'changelog_unconfigured');
+  }
+  const token = parseBearerToken(req);
+  if (!token || !safeEqual(token, configuredKey)) {
+    res.setHeader('www-authenticate', 'Bearer');
+    throw new HttpError(401, 'Unauthorized', undefined, 'unauthorized');
+  }
+}
+
+async function handleChangelogApi(req, res, url, method, entryId = null) {
   if (method === 'GET' || method === 'HEAD') {
     const product = url.searchParams.get('product');
     const entries = await changelogService.list({ product });
@@ -10770,18 +10784,24 @@ async function handleChangelogApi(req, res, url, method) {
     res.end(body);
     return;
   }
+  if (entryId !== null) {
+    if (method !== 'PATCH') throw new HttpError(405, 'Method not allowed');
+    authorizeChangelogWrite(req, res);
+    requireJsonContentType(req);
+    const body = await readBody(req);
+    const result = await changelogService.retag({
+      id: entryId,
+      product: body && typeof body === 'object' ? body.product : undefined,
+    });
+    sendJson(res, result.status, {
+      entry: result.entry,
+      changed: result.changed,
+      deduped: result.deduped,
+    });
+    return;
+  }
   if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
-  const configuredKey = typeof process.env.TENON_CHANGELOG_KEY === 'string'
-    ? process.env.TENON_CHANGELOG_KEY.trim()
-    : '';
-  if (!configuredKey) {
-    throw new HttpError(503, 'Changelog writes are not configured', undefined, 'changelog_unconfigured');
-  }
-  const token = parseBearerToken(req);
-  if (!token || !safeEqual(token, configuredKey)) {
-    res.setHeader('www-authenticate', 'Bearer');
-    throw new HttpError(401, 'Unauthorized', undefined, 'unauthorized');
-  }
+  authorizeChangelogWrite(req, res);
   requireJsonContentType(req);
   const body = await readBody(req);
   const result = await changelogService.create(body);
@@ -13389,6 +13409,10 @@ const server = http.createServer(async (req, res) => {
     // Available on every surface so tenon-api and local runs behave identically.
     if (seg.length === 2 && seg[0] === 'api' && seg[1] === 'changelog') {
       await handleChangelogApi(req, res, url, method);
+      return;
+    }
+    if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'changelog') {
+      await handleChangelogApi(req, res, url, method, seg[2]);
       return;
     }
 

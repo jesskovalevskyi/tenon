@@ -1467,7 +1467,7 @@ export function renderChangelogPage(config, {
   const active = normalizeProductFilter(product);
   const canonical = `${config.siteUrl}/changelog`;
   const title = 'Changelog — Tenon';
-  const description = 'What changed in Tenon: one entry per production release across Tasks, Crew, Spaces, Context and Landing.';
+  const description = 'What changed in Tenon: one entry per production release across Tasks, Flows, Crew, Spaces, Context and Landing.';
   const filters = ['all', ...CHANGELOG_PRODUCTS].map((p) => {
     const label = p === 'all' ? 'All' : CHANGELOG_PRODUCT_LABELS[p];
     return `<a class="changelog-filter" href="${esc(changelogFilterHref(p))}"${p === active ? ' aria-current="page"' : ''}>${esc(label)}</a>`;

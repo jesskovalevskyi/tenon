@@ -592,7 +592,7 @@ function writeRecord({ recordDir, recordDate, envName, env, args, fullSha, short
 // A missing headline (or bullets) files a published:false draft and warns; any
 // failure is a warning in the release record's Notes and never changes the
 // release exit code. Timeout is 5 seconds.
-export const CHANGELOG_PRODUCTS = ['tasks', 'crew', 'spaces', 'context', 'landing'];
+export const CHANGELOG_PRODUCTS = ['tasks', 'flows', 'crew', 'spaces', 'context', 'landing'];
 export const CHANGELOG_TIMEOUT_MS = 5000;
 
 export function buildReleaseChangelogEntry({ args, shortSha, date }) {

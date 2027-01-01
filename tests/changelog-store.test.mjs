@@ -64,6 +64,30 @@ test('Firestore store: 201 new, 200 identical, 409 different content, drafts hid
   assert.ok(doc && doc.created_at, 'document stored under changelog_entries/<id> with created_at');
 });
 
+test('Firestore store: retag updates product in place and keeps POST idempotent', async () => {
+  const fake = new FakeFirestore();
+  setChangelogFirestoreClientFactory(async () => fake);
+  const store = createFirestoreChangelogStore({ projectId: 'tenon-test' });
+  const svc = createChangelogService({ store });
+  await svc.init();
+  await svc.create(entry());
+
+  const retagged = await svc.retag({ id: '2026-12-29-d83aede', product: 'flows' });
+  assert.equal(retagged.changed, true);
+  assert.equal(retagged.entry.product, 'flows');
+  const doc = fake.__get('changelog_entries/2026-12-29-d83aede');
+  assert.equal(doc.product, 'flows');
+  assert.ok(doc.created_at, 'created_at preserved');
+
+  const again = await svc.retag({ id: '2026-12-29-d83aede', product: 'flows' });
+  assert.equal(again.changed, false);
+  assert.equal(again.deduped, true);
+
+  const repost = await svc.create(entry({ product: 'flows' }));
+  assert.equal(repost.status, 200);
+  assert.equal(repost.deduped, true);
+});
+
 test('service sorts newest first, then insertion order within a date, and filters by product', async () => {
   const store = createMemoryChangelogStore({
     now: (() => {

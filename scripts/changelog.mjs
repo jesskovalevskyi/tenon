@@ -2,6 +2,7 @@
 // Changelog writer for deploys that do not go through scripts/release.mjs.
 //
 //   node scripts/changelog.mjs add --product spaces --headline "..." --bullet "..." [--bullet "..."]
+//   node scripts/changelog.mjs retag --id YYYY-MM-DD-<sha> --product flows
 //   node scripts/changelog.mjs backfill [--dry-run]
 //
 // Both commands POST to the public Tenon API (TENON_API_BASE, default
@@ -16,7 +17,7 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { validateChangelogEntry } from '../lib/changelog.mjs';
+import { CHANGELOG_PRODUCTS, validateChangelogEntry } from '../lib/changelog.mjs';
 
 export const BACKFILL_ENTRIES = [
   {
@@ -476,6 +477,44 @@ export async function postEntry({ apiBase, key, entry, timeoutMs = 10000, fetchI
   }
 }
 
+export async function postRetag({ apiBase, key, id, product, timeoutMs = 10000, fetchImpl = globalThis.fetch }) {
+  const base = String(apiBase || '').replace(/\/+$/, '');
+  if (!base) return { ok: false, error: 'no API base configured' };
+  if (!key) return { ok: false, error: 'TENON_CHANGELOG_KEY is not set' };
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(`${base}/api/changelog/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` },
+      body: JSON.stringify({ product }),
+      signal: controller.signal,
+    });
+    const text = await res.text();
+    let body = null;
+    try { body = JSON.parse(text); } catch { /* non-JSON error body */ }
+    return {
+      ok: res.status === 200,
+      status: res.status,
+      changed: Boolean(body && body.changed),
+      deduped: Boolean(body && body.deduped),
+      body,
+      error: res.status === 200
+        ? null
+        : (body && body.error ? body.error : text.slice(0, 200)),
+    };
+  } catch (err) {
+    const aborted = Boolean(err && (err.name === 'AbortError' || controller.signal.aborted));
+    return {
+      ok: false,
+      status: 0,
+      error: aborted ? `timed out after ${timeoutMs}ms` : (err && err.message ? err.message : String(err)),
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function runCli(argv, deps = {}) {
   const env = deps.env || process.env;
   const log = deps.log || console.log;
@@ -493,7 +532,8 @@ export async function runCli(argv, deps = {}) {
     return 1;
   }
   if (opts.help || !opts.command) {
-    log('usage: node scripts/changelog.mjs add --product <tasks|crew|spaces|context|landing> --headline "..." --bullet "..." [--bullet "..."] [--link URL] [--sha SHA] [--date YYYY-MM-DD] [--draft]');
+    log('usage: node scripts/changelog.mjs add --product <tasks|flows|crew|spaces|context|landing> --headline "..." --bullet "..." [--bullet "..."] [--link URL] [--sha SHA] [--date YYYY-MM-DD] [--draft]');
+    log('       node scripts/changelog.mjs retag --id YYYY-MM-DD-<sha> --product <tasks|flows|crew|spaces|context|landing>');
     log('       node scripts/changelog.mjs backfill [--dry-run]');
     return opts.help ? 0 : 1;
   }
@@ -515,6 +555,30 @@ export async function runCli(argv, deps = {}) {
       return 1;
     }
     log(`changelog ${result.deduped ? 'already present' : 'created'}: ${entry.id} (HTTP ${result.status})`);
+    return 0;
+  }
+
+  if (opts.command === 'retag') {
+    if (!opts.id || !opts.product) {
+      error('error: retag needs --id and --product');
+      return 1;
+    }
+    if (!CHANGELOG_PRODUCTS.includes(opts.product)) {
+      error(`invalid product: ${opts.product} (allowed: ${CHANGELOG_PRODUCTS.join(', ')})`);
+      return 1;
+    }
+    if (opts.dryRun) {
+      log(JSON.stringify({ id: opts.id, product: opts.product }, null, 2));
+      return 0;
+    }
+    const result = await postRetag({
+      apiBase, key, id: opts.id, product: opts.product, timeoutMs, fetchImpl,
+    });
+    if (!result.ok) {
+      error(`changelog retag failed (${result.status || 'network'}): ${result.error}`);
+      return 1;
+    }
+    log(`changelog ${result.changed ? 'retagged' : 'already ' + opts.product}: ${opts.id} (HTTP ${result.status})`);
     return 0;
   }
 
@@ -540,7 +604,7 @@ export async function runCli(argv, deps = {}) {
     return failed === 0 ? 0 : 1;
   }
 
-  error(`error: unknown command "${opts.command}" (use add or backfill)`);
+  error(`error: unknown command "${opts.command}" (use add, retag or backfill)`);
   return 1;
 }
 
