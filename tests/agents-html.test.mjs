@@ -64,7 +64,7 @@ test('HTML view of /agents.md renders fenced code, tables, and autolinks', async
   // Autolinks are clickable anchors, not escaped text.
   assert.match(
     html,
-    /<a href="https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues">https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues<\/a>/
+    /<a href="https:\/\/github\.com\/tenoncrew\/tenon\/issues">https:\/\/github\.com\/tenoncrew\/tenon\/issues<\/a>/
   );
   assert.match(
     html,

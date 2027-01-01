@@ -449,7 +449,7 @@ test('next-step block replaces the closing: two ways in, exact copy, and footer 
     assert.match(html, new RegExp(`>${label}</a>`), `footer link ${label}`);
   }
   assert.match(html, /<a href="https:\/\/tenon\.page\/agents\.md">Agent docs<\/a>/);
-  assert.match(html, /<a href="https:\/\/github\.com\/jesskovalevskyi\/tenon">GitHub<\/a>/);
+  assert.match(html, /<a href="https:\/\/github\.com\/tenoncrew\/tenon">GitHub<\/a>/);
   assert.match(html, /<a href="\/privacy">Privacy<\/a>/);
   assert.match(html, /<a href="\/terms">Terms<\/a>/);
   assert.match(html, /<a href="\/support">Support<\/a>/);

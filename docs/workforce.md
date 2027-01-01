@@ -33,7 +33,7 @@ dependencies.
 ### Docker (one command)
 
 ```bash
-git clone https://github.com/jesskovalevskyi/tenon.git && cd tenon
+git clone https://github.com/tenoncrew/tenon.git && cd tenon
 docker compose up -d --build workforce
 docker compose exec workforce node scripts/seed-workforce.mjs --db /data/workforce.sqlite --reset
 ```
