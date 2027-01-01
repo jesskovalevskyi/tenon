@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createFakeOidc, stateFromAuthUrl } from './helpers/fake-oidc.mjs';
-import { SESSION_COOKIE, OIDC_COOKIE } from '../lib/auth.mjs';
+import { SESSION_COOKIE, OIDC_COOKIE, generateApiKey } from '../lib/auth.mjs';
 import {
   signSpacesServiceToken,
   signSpacesToTenonToken,
@@ -200,28 +200,47 @@ const strangerSpaces = await spacesLogin('sub_stranger', 'stranger@example.com',
 const spacesDb = new DatabaseSync(SPACES_DB);
 const tasksDb = new DatabaseSync(TASKS_DB);
 
-test('tenon GET /w/:slug/settings/keys redirects to Spaces, which returns 200 (no 404)', async () => {
+test('tenon GET /w/:slug/settings/keys renders the read-only Legacy keys page with a Spaces link', async () => {
+  // Keys M0: the tenon keys page is a read-only legacy list (mint form removed);
+  // the unified key is minted in Spaces at /w/:slug/keys.
   const get = await req('GET', '/w/keys-cutover/settings/keys', {
     base: TENON_URL, cookie: ownerTenonCookie,
   });
-  assert.equal(get.status, 303, get.text);
-  assert.equal(get.location, `${SPACES_URL}/w/keys-cutover/settings/keys`);
-
-  const page = await req('GET', '/w/keys-cutover/settings/keys', {
-    cookie: ownerSpaces.cookie, headers: { accept: 'text/html' },
-  });
-  assert.equal(page.status, 200, page.text);
-  assert.match(page.text, /API keys/);
-  assert.doesNotMatch(page.text, /That page does not exist/);
+  assert.equal(get.status, 200, get.text);
+  assert.match(get.text, /<h1>Legacy keys<\/h1>/);
+  assert.match(get.text, /class="banner" role="status"><strong>Legacy keys\.<\/strong> New workspace keys are created in Spaces and work in tenon and Crew\./);
+  assert.match(get.text, new RegExp(`<a href="${SPACES_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/w/keys-cutover/keys">Open workspace keys in Spaces</a>`));
+  assert.doesNotMatch(get.text, /<input[^>]+name="label"/, 'mint form removed');
+  assert.doesNotMatch(get.text, /Create key/);
 
   const head = await req('HEAD', '/w/keys-cutover/settings/keys', {
     base: TENON_URL, cookie: ownerTenonCookie,
   });
-  assert.equal(head.status, 303, head.text);
-  assert.equal(head.location, `${SPACES_URL}/w/keys-cutover/settings/keys`);
+  assert.equal(head.status, 200, head.text);
+
+  // Keys M0: the old Spaces /w/:slug/settings/keys page redirects to the unified Keys page.
+  const page = await req('GET', '/w/keys-cutover/settings/keys', {
+    cookie: ownerSpaces.cookie, headers: { accept: 'text/html' },
+  });
+  assert.equal(page.status, 303, page.text);
+  assert.equal(page.location, '/w/keys-cutover/keys');
+  const keysPage = await req('GET', page.location, { cookie: ownerSpaces.cookie });
+  assert.equal(keysPage.status, 200, keysPage.text);
+  assert.match(keysPage.text, /<h1>Keys<\/h1>/);
+  const anon = await req('GET', '/w/keys-cutover/settings/keys');
+  assert.equal(anon.status, 303, anon.text);
+  assert.equal(anon.location, '/login?redirect_to=%2Fw%2Fkeys-cutover%2Fkeys');
+  const oldPost = await req('POST', '/w/keys-cutover/settings/keys', {
+    cookie: ownerSpaces.cookie,
+    headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'old-page' }).toString(),
+  });
+  assert.equal(oldPost.status, 409, oldPost.text);
+  assert.equal(oldPost.location, '/w/keys-cutover/keys');
+  assert.equal((await tenonStore.listApiKeys('ws_keys')).length, 0, 'old page POST wrote no legacy key');
 });
 
-test('tenon keys POST/revoke stay frozen (409, no tenon write)', async () => {
+test('tenon keys create stays frozen (409, no write); legacy revoke still works', async () => {
   const post = await req('POST', '/w/keys-cutover/settings/keys', {
     base: TENON_URL,
     cookie: ownerTenonCookie,
@@ -229,49 +248,66 @@ test('tenon keys POST/revoke stay frozen (409, no tenon write)', async () => {
     body: new URLSearchParams({ _csrf: 'ignored', label: 'should-not-create' }).toString(),
   });
   assert.equal(post.status, 409, post.text);
-  assert.equal(post.location, `${SPACES_URL}/w/keys-cutover/settings/keys`);
+  assert.equal(post.location, `${SPACES_URL}/w/keys-cutover/keys`);
   assert.equal((await tenonStore.listApiKeys('ws_keys')).length, 0, 'tenon wrote no key');
 
-  const revoke = await req('POST', '/w/keys-cutover/settings/keys/key_fake/revoke', {
+  // Revoke for legacy keys stays: seed one legacy key, read the page CSRF, revoke it.
+  const page = await req('GET', '/w/keys-cutover/settings/keys', {
+    base: TENON_URL, cookie: ownerTenonCookie,
+  });
+  const csrf = page.text.match(/name="_csrf" value="([^"]+)"/)[1];
+  const generated = generateApiKey();
+  const legacy = await tenonStore.createApiKey({
+    id: 'key_legacy_cutover',
+    workspaceId: 'ws_keys',
+    keyHash: generated.keyHash,
+    prefix: generated.prefix,
+    label: 'Legacy one',
+    scopes: null,
+    createdBy: 'owner@example.com',
+    now: new Date().toISOString(),
+  });
+  assert.ok(legacy);
+
+  const revoke = await req('POST', '/w/keys-cutover/settings/keys/key_legacy_cutover/revoke', {
     base: TENON_URL,
     cookie: ownerTenonCookie,
     headers: { origin: TENON_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: 'ignored' }).toString(),
+    body: new URLSearchParams({ _csrf: csrf }).toString(),
   });
-  assert.equal(revoke.status, 409, revoke.text);
-  assert.equal(revoke.location, `${SPACES_URL}/w/keys-cutover/settings/keys`);
+  assert.equal(revoke.status, 303, revoke.text);
+  assert.equal(revoke.location, '/w/keys-cutover/settings/keys');
+  const rows = await tenonStore.listApiKeys('ws_keys');
+  assert.ok(rows.find((k) => k.id === 'key_legacy_cutover').revoked_at, 'legacy key revoked');
+  // Remove the seeded legacy key so the next test starts from an empty list.
+  tenonStore.db.prepare('DELETE FROM api_keys WHERE id = ?').run('key_legacy_cutover');
 });
 
-test('Spaces list/create/revoke round trip goes through tenon service only', async () => {
-  const before = await req('GET', '/w/keys-cutover/settings/keys', { cookie: ownerSpaces.cookie });
+test('tenon service keys endpoints still list/create/revoke; Spaces owns no api_keys table', async () => {
+  const ownerHeaders = { authorization: `Bearer ${serviceToken({ actorUserId: owner.id, actorEmail: owner.email })}` };
+  const before = await req('GET', '/api/service/workspaces/ws_keys/keys', {
+    base: TENON_URL, headers: ownerHeaders,
+  });
   assert.equal(before.status, 200, before.text);
-  assert.match(before.text, /No API keys/i);
+  assert.deepEqual(before.json.keys, []);
 
-  const create = await req('POST', '/w/keys-cutover/settings/keys', {
-    cookie: ownerSpaces.cookie,
-    headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'agent-1' }).toString(),
+  const create = await req('POST', '/api/service/workspaces/ws_keys/keys', {
+    base: TENON_URL,
+    headers: { ...ownerHeaders, 'content-type': 'application/json' },
+    body: { label: 'agent-1' },
   });
   assert.equal(create.status, 201, create.text);
-  const keyMatch = create.text.match(/tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/);
-  assert.ok(keyMatch, 'new key is shown once');
-  assert.match(create.text, /agent-1/);
+  assert.match(create.json.key, /^tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}$/);
 
   const keys = await tenonStore.listApiKeys('ws_keys');
   assert.equal(keys.length, 1);
   assert.equal(keys[0].label, 'agent-1');
-  assert.equal(keys[0].prefix, keyMatch[0].split('_').slice(0, 2).join('_'));
+  assert.equal(keys[0].prefix, create.json.key.split('_').slice(0, 2).join('_'));
   assert.equal(keys[0].revoked_at ?? null, null);
-
-  const list = await req('GET', '/w/keys-cutover/settings/keys', { cookie: ownerSpaces.cookie });
-  assert.equal(list.status, 200, list.text);
-  assert.match(list.text, new RegExp(keys[0].prefix));
-  assert.match(list.text, /agent-1/);
 
   // Service list never returns hashes.
   const svc = await req('GET', '/api/service/workspaces/ws_keys/keys', {
-    base: TENON_URL,
-    headers: { authorization: `Bearer ${serviceToken({ actorUserId: owner.id, actorEmail: owner.email })}` },
+    base: TENON_URL, headers: ownerHeaders,
   });
   assert.equal(svc.status, 200, svc.text);
   assert.equal(svc.json.keys.length, 1);
@@ -281,13 +317,12 @@ test('Spaces list/create/revoke round trip goes through tenon service only', asy
     ['created_at', 'created_by', 'id', 'label', 'last_used_at', 'prefix', 'revoked_at'],
   );
 
-  const revoke = await req('POST', `/w/keys-cutover/settings/keys/${encodeURIComponent(keys[0].id)}/revoke`, {
-    cookie: ownerSpaces.cookie,
-    headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: ownerSpaces.csrf }).toString(),
+  const revoke = await req('POST', `/api/service/workspaces/ws_keys/keys/${encodeURIComponent(keys[0].id)}/revoke`, {
+    base: TENON_URL,
+    headers: { ...ownerHeaders, 'content-type': 'application/json' },
+    body: {},
   });
-  assert.equal(revoke.status, 303, revoke.text);
-  assert.equal(revoke.location, '/w/keys-cutover/settings/keys');
+  assert.equal(revoke.status, 200, revoke.text);
   const afterRevoke = await tenonStore.listApiKeys('ws_keys');
   assert.ok(afterRevoke[0].revoked_at, 'key revoked in tenon');
 
@@ -295,45 +330,45 @@ test('Spaces list/create/revoke round trip goes through tenon service only', asy
   assert.ok(audit.some((row) => row.action === 'key.create'));
   assert.ok(audit.some((row) => row.action === 'key.revoke'));
 
-  // Spaces owns no api_keys table: keys live only in tenon.
+  // Spaces owns no api_keys table: legacy keys live only in tenon.
   const spacesTables = spacesDb.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()
     .map((r) => r.name);
   assert.ok(!spacesTables.includes('api_keys'));
 
-  // Label validation matches tenon.
-  const missing = await req('POST', '/w/keys-cutover/settings/keys', {
-    cookie: ownerSpaces.cookie,
-    headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: '   ' }).toString(),
+  // Service label validation matches tenon.
+  const missing = await req('POST', '/api/service/workspaces/ws_keys/keys', {
+    base: TENON_URL,
+    headers: { ...ownerHeaders, 'content-type': 'application/json' },
+    body: { label: '   ' },
   });
   assert.equal(missing.status, 400, missing.text);
-  const long = await req('POST', '/w/keys-cutover/settings/keys', {
-    cookie: ownerSpaces.cookie,
-    headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'x'.repeat(101) }).toString(),
+  const long = await req('POST', '/api/service/workspaces/ws_keys/keys', {
+    base: TENON_URL,
+    headers: { ...ownerHeaders, 'content-type': 'application/json' },
+    body: { label: 'x'.repeat(101) },
   });
   assert.equal(long.status, 400, long.text);
 });
 
 test('admin can view keys; member gets 403 and non-member 404 (Spaces and tenon service)', async () => {
-  const adminPage = await req('GET', '/w/keys-cutover/settings/keys', { cookie: adminSpaces.cookie });
+  const adminPage = await req('GET', '/w/keys-cutover/keys', { cookie: adminSpaces.cookie });
   assert.equal(adminPage.status, 200, adminPage.text);
 
-  const memberPage = await req('GET', '/w/keys-cutover/settings/keys', { cookie: memberSpaces.cookie });
+  const memberPage = await req('GET', '/w/keys-cutover/keys', { cookie: memberSpaces.cookie });
   assert.equal(memberPage.status, 403, memberPage.text);
-  const memberPost = await req('POST', '/w/keys-cutover/settings/keys', {
+  const memberPost = await req('POST', '/w/keys-cutover/keys', {
     cookie: memberSpaces.cookie,
     headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: memberSpaces.csrf, label: 'nope' }).toString(),
+    body: new URLSearchParams({ _csrf: memberSpaces.csrf, label: 'nope', scopes: 'tasks:read' }).toString(),
   });
   assert.equal(memberPost.status, 403, memberPost.text);
 
-  const strangerPage = await req('GET', '/w/keys-cutover/settings/keys', { cookie: strangerSpaces.cookie });
+  const strangerPage = await req('GET', '/w/keys-cutover/keys', { cookie: strangerSpaces.cookie });
   assert.equal(strangerPage.status, 404, strangerPage.text);
-  const strangerPost = await req('POST', '/w/keys-cutover/settings/keys', {
+  const strangerPost = await req('POST', '/w/keys-cutover/keys', {
     cookie: strangerSpaces.cookie,
     headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: strangerSpaces.csrf, label: 'nope' }).toString(),
+    body: new URLSearchParams({ _csrf: strangerSpaces.csrf, label: 'nope', scopes: 'tasks:read' }).toString(),
   });
   assert.equal(strangerPost.status, 404, strangerPost.text);
 
@@ -352,16 +387,16 @@ test('admin can view keys; member gets 403 and non-member 404 (Spaces and tenon 
   assert.equal(strangerSvc.json.code, 'not_found');
 
   // CSRF and same-origin are required on Spaces POSTs.
-  const noCsrf = await req('POST', '/w/keys-cutover/settings/keys', {
+  const noCsrf = await req('POST', '/w/keys-cutover/keys', {
     cookie: ownerSpaces.cookie,
     headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ label: 'no-csrf' }).toString(),
+    body: new URLSearchParams({ label: 'no-csrf', scopes: 'tasks:read' }).toString(),
   });
   assert.equal(noCsrf.status, 403, noCsrf.text);
-  const crossOrigin = await req('POST', '/w/keys-cutover/settings/keys', {
+  const crossOrigin = await req('POST', '/w/keys-cutover/keys', {
     cookie: ownerSpaces.cookie,
     headers: { origin: 'https://evil.example', 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'cross' }).toString(),
+    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'cross', scopes: 'tasks:read' }).toString(),
   });
   assert.equal(crossOrigin.status, 403, crossOrigin.text);
 });
@@ -369,22 +404,33 @@ test('admin can view keys; member gets 403 and non-member 404 (Spaces and tenon 
 test('purging and archived workspaces keep key reads working and reject writes', async () => {
   const existing = await tenonStore.listApiKeys('ws_keys');
   assert.ok(existing.length >= 1, 'need an existing key for revoke checks');
-  const keyId = existing[0].id;
+  // The new Keys page revokes unified workspace_keys; seed one for the revoke check.
+  const unified = await spacesStore.createWorkspaceKey({
+    id: 'key_purging_test',
+    workspaceId: 'ws_keys',
+    keyHash: 'a'.repeat(64),
+    prefix: 'tnn_purging',
+    label: 'Purging check',
+    scopes: ['tasks:read'],
+    createdBy: 'owner@example.com',
+    now,
+  });
+  const keyId = unified.id;
   const ownerHeaders = { authorization: `Bearer ${serviceToken({ actorUserId: owner.id, actorEmail: owner.email })}` };
 
   spacesDb.prepare('UPDATE workspaces SET purging_at = ? WHERE id = ?').run(now, 'ws_keys');
   tasksDb.prepare('UPDATE workspaces SET purging_at = ? WHERE id = ?').run(now, 'ws_keys');
-  const purgingPage = await req('GET', '/w/keys-cutover/settings/keys', { cookie: ownerSpaces.cookie });
+  const purgingPage = await req('GET', '/w/keys-cutover/keys', { cookie: ownerSpaces.cookie });
   assert.equal(purgingPage.status, 200, purgingPage.text);
   assert.match(purgingPage.text, /keys-purging-notice/);
   assert.doesNotMatch(purgingPage.text, /id="create-key-form"/);
-  const purgingPost = await req('POST', '/w/keys-cutover/settings/keys', {
+  const purgingPost = await req('POST', '/w/keys-cutover/keys', {
     cookie: ownerSpaces.cookie,
     headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'purging' }).toString(),
+    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'purging', scopes: 'tasks:read' }).toString(),
   });
   assert.equal(purgingPost.status, 409, purgingPost.text);
-  const purgingRevoke = await req('POST', `/w/keys-cutover/settings/keys/${encodeURIComponent(keyId)}/revoke`, {
+  const purgingRevoke = await req('POST', `/w/keys-cutover/keys/${encodeURIComponent(keyId)}/revoke`, {
     cookie: ownerSpaces.cookie,
     headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams({ _csrf: ownerSpaces.csrf }).toString(),
@@ -416,14 +462,14 @@ test('purging and archived workspaces keep key reads working and reject writes',
 
   spacesDb.prepare('UPDATE workspaces SET archived_at = ? WHERE id = ?').run(now, 'ws_keys');
   tasksDb.prepare('UPDATE workspaces SET archived_at = ? WHERE id = ?').run(now, 'ws_keys');
-  const archivedPage = await req('GET', '/w/keys-cutover/settings/keys', { cookie: ownerSpaces.cookie });
+  const archivedPage = await req('GET', '/w/keys-cutover/keys', { cookie: ownerSpaces.cookie });
   assert.equal(archivedPage.status, 200, archivedPage.text);
   assert.match(archivedPage.text, /This workspace is archived/);
   assert.doesNotMatch(archivedPage.text, /id="create-key-form"/);
-  const archivedPost = await req('POST', '/w/keys-cutover/settings/keys', {
+  const archivedPost = await req('POST', '/w/keys-cutover/keys', {
     cookie: ownerSpaces.cookie,
     headers: { origin: SPACES_URL, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'archived' }).toString(),
+    body: new URLSearchParams({ _csrf: ownerSpaces.csrf, label: 'archived', scopes: 'tasks:read' }).toString(),
   });
   assert.equal(archivedPost.status, 409, archivedPost.text);
   const archivedSvc = await req('GET', '/api/service/workspaces/ws_keys/keys', {

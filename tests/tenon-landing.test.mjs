@@ -138,7 +138,7 @@ test('landing page has v3 metadata, OG/Twitter, canonical, security headers, and
     'class="engines"',
     'id="import"',
     'id="proof-title"',
-    'id="closing-title"',
+    'id="next-title"',
     '<footer class="site-footer"',
   ];
   let last = -1;
@@ -351,7 +351,7 @@ test('every Import the public crew CTA points to #import', async () => {
   const html = res.text;
   const anchors = [...html.matchAll(/<a\b[^>]*>([^<]*)<\/a>/g)]
     .filter((match) => /Import the public crew/.test(match[1]));
-  assert.ok(anchors.length >= 3, `expected at least hero/roster/closing CTAs, got ${anchors.length}`);
+  assert.ok(anchors.length >= 2, `expected at least hero/roster CTAs, got ${anchors.length}`);
   for (const match of anchors) {
     assert.match(match[0], /href="#import"/, `CTA should point to #import: ${match[0]}`);
     assert.doesNotMatch(match[0], /w\/public/, `CTA must not point at /w/public: ${match[0]}`);
@@ -427,14 +427,23 @@ test('engines band matches v2 §2.8: label, H2, sub, three official marks, names
   assert.match(html, /@media \(max-width: 640px\)[\s\S]*?\.engine-openclaw, \.engine-antigravity \{ height: 32px; \}/);
 });
 
-test('closing and footer match v2 §2.9 and §2.10', async () => {
+test('next-step block replaces the closing: two ways in, exact copy, and footer v2 §2.10', async () => {
   const res = await req('GET', '/');
   const html = res.text;
-  assert.match(html, /<h2 id="closing-title">Your workforce is one import away\.<\/h2>/);
-  assert.match(html, /Free to start\. Sign in with Google\. Bring the public crew or build your own\./);
+  assert.match(html, /<span class="label">NEXT STEP<\/span>/);
+  assert.match(html, /<h2 id="next-title">Two ways to put this crew to work\.<\/h2>/);
+  assert.match(html, /<p class="sub">Hire the crew behind Tenon, or run it on your own hardware\.<\/p>/);
+  assert.match(html, /<ul class="next-cards" role="list">/);
+  assert.match(html, /<h3>Hire the crew<\/h3>/);
+  assert.match(html, /We run this exact crew for you\. You bring the work; we bring the chief of staff, the specialists, and the queue\./);
+  assert.match(html, /<a class="btn btn-primary" href="https:\/\/hire\.tenon\.page" data-cta="cta_hire">Hire the crew<span class="arr" aria-hidden="true">→<\/span><\/a>/);
+  assert.match(html, /<h3>Deploy it locally<\/h3>/);
+  assert.match(html, /Run the crew on your own hardware, with your models and your data\. Local model or bring your own\./);
+  assert.match(html, /<a class="btn btn-secondary" href="https:\/\/boxwith\.tenon\.page\/" data-cta="cta_local">Deploy locally<span class="arr" aria-hidden="true">→<\/span><\/a>/);
+  assert.match(html, /<p class="next-alt"><a class="text-link" href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free_alt">Or start free<span class="arr" aria-hidden="true">→<\/span><\/a><\/p>/);
+  assert.doesNotMatch(html, /id="closing-title"|Your workforce is one import away/);
+  // Hero CTAs stay unchanged.
   assert.match(html, /<a class="btn btn-primary" href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Start free<\/a>/);
-  assert.match(html, /<a class="btn btn-ghost-light" href="#import" data-cta="cta_import_crew">Import the public crew<\/a>/);
-  assert.match(html, /<p class="cta-micro">Free to start\. Sign in with Google\.<\/p>/);
 
   for (const label of ['Tenon', 'Crew', 'Tasks', 'Context', 'Context4', 'Agent docs', 'GitHub', 'Privacy', 'Terms', 'Support']) {
     assert.match(html, new RegExp(`>${label}</a>`), `footer link ${label}`);
@@ -461,7 +470,7 @@ test('mobile CSS carries the 390px rules, focus rings, and reduced motion', asyn
   assert.match(html, /\.wrap \{ padding: 0 20px; \}/);
   assert.match(html, /overflow-wrap: anywhere/);
   assert.match(html, /:focus-visible \{ outline: 2px solid var\(--ink\); outline-offset: 2px; \}/);
-  assert.match(html, /\.proof-strip :focus-visible, \.cta-band :focus-visible \{ outline-color: var\(--amber\); \}/);
+  assert.match(html, /\.proof-strip :focus-visible, \.next-step :focus-visible \{ outline-color: var\(--amber\); \}/);
   assert.match(html, /\.import \{ padding: 48px 0 64px; \}/);
   assert.match(html, /\.import-grid \{ grid-template-columns: 1fr; gap: 28px; \}/);
   assert.match(html, /\.import-step \{ grid-template-columns: 1fr; gap: 0; \}/);
@@ -760,7 +769,6 @@ test('fallback flags (IMPORT_CREW_ONE_CLICK=0 or MCP_IMPORT_AVAILABLE=0) switch 
       assert.match(html, /The public crew is live\./);
       assert.match(html, /<div class="proof-stat"><strong>13<\/strong><span>reporting lines<\/span><\/div>/);
       assert.match(html, /<a class="btn btn-secondary" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">See the public crew<\/a>/);
-      assert.match(html, /<a class="btn btn-ghost-light" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">See the public crew<\/a>/);
       assert.match(html, /<a class="text-link" href="https:\/\/tasks\.tenon\.page\/w\/public" data-cta="cta_import_crew">See the public crew →<\/a>/);
       assert.doesNotMatch(html, /Import the public crew<\/a>/);
       assert.doesNotMatch(html, /id="import"/);
@@ -813,7 +821,6 @@ test('public-crew ship gate drops the proof strip/roster and points secondary CT
     assert.doesNotMatch(html, /id="proof"/);
     assert.doesNotMatch(html, /This is the crew we run Tenon with\./);
     assert.match(html, /<a class="btn btn-secondary" href="https:\/\/tenon\.page\/skill\.md">Read the skill<\/a>/);
-    assert.match(html, /<a class="btn btn-ghost-light" href="https:\/\/tenon\.page\/skill\.md">Read the skill<\/a>/);
     assert.doesNotMatch(html, /Sign in to browse the crew/);
   } finally {
     gateServer.closeAllConnections?.();

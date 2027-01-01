@@ -238,15 +238,15 @@ test('key API: owner/admin create, hash-only storage, metadata list, CSRF and ro
   globalThis.__otherOwner = otherOwner;
 });
 
-test('keys page: nav link, generate form, show-once box, metadata-only reload, revoke, role gate', async () => {
+test('keys page: legacy read-only list with banner + Spaces link, no mint form, revoke, role gate', async () => {
   const page = await req('GET', '/w/workforce/keys', { cookie: owner.cookie });
   assert.equal(page.status, 200, page.text);
-  assert.ok(page.text.includes('Keys'));
+  assert.match(page.text, /<h1>Legacy keys<\/h1>/);
   assert.match(page.text, /href="\/w\/workforce\/keys"[^>]*aria-current="page"/);
-  assert.match(page.text, /name="label"/);
-  assert.match(page.text, /name="scopes" value="workforce:read" checked/);
-  assert.match(page.text, /name="scopes" value="workforce:sync"/);
-  assert.match(page.text, /M1 sync\/write tools; read-only today/);
+  assert.match(page.text, /class="banner" role="status"><strong>Legacy keys\.<\/strong> New workspace keys are created in Spaces and work in tenon and Crew\./);
+  assert.match(page.text, /<a href="https:\/\/spaces\.tenon\.page\/w\/workforce\/keys">Open workspace keys in Spaces<\/a>/);
+  assert.doesNotMatch(page.text, /name="label"/, 'mint form removed');
+  assert.doesNotMatch(page.text, /Generate key/);
 
   // Viewer/manager get the 403 message page and no Keys nav link on the org page.
   for (const who of [viewer, manager]) {
@@ -259,28 +259,25 @@ test('keys page: nav link, generate form, show-once box, metadata-only reload, r
     assert.ok(orgPage.text.includes('href="/w/workforce/keys"'), 'callout still points read-only members to Keys');
   }
 
-  // Missing CSRF form post is rejected.
-  const noCsrf = await req('POST', '/w/workforce/keys', {
+  // Minting a legacy key from this page is frozen: 409 with the Spaces link.
+  const frozen = await req('POST', '/w/workforce/keys', {
     cookie: owner.cookie,
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ label: 'no csrf' }).toString(),
+    body: new URLSearchParams({ _csrf: owner.csrf, label: 'slava-work-agent' }).toString(),
   });
-  assert.equal(noCsrf.status, 403, noCsrf.text);
+  assert.equal(frozen.status, 409, frozen.text);
+  assert.equal(frozen.headers.get('location'), 'https://spaces.tenon.page/w/workforce/keys');
+  assert.match(frozen.text, /Create workspace keys in Spaces now\./);
 
-  const created = await req('POST', '/w/workforce/keys', {
+  // A legacy key minted through the existing API shows in the list, metadata only.
+  const created = await req('POST', '/api/keys', {
     cookie: owner.cookie,
-    headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      _csrf: owner.csrf, label: 'slava-work-agent',
-    }).toString() + '&scopes=workforce%3Aread',
+    headers: { 'x-csrf-token': owner.csrf },
+    body: { label: 'slava-work-agent', scopes: ['workforce:read'] },
   });
   assert.equal(created.status, 201, created.text);
-  assert.match(created.headers.get('cache-control'), /no-store/);
-  assert.match(created.text, /data-key-show-once/);
-  assert.match(created.text, /Copy now; shown once; stored hashed/);
-  const keyMatch = /<code>(tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32})<\/code>/.exec(created.text);
-  assert.ok(keyMatch, 'show-once box must include the plaintext key in a code element');
-  const plaintext = keyMatch[1];
+  const plaintext = created.json.key;
+  const keyRow = (await store.listApiKeys('ws_keyed')).find((k) => k.prefix === plaintext.slice(0, 12));
 
   const reload = await req('GET', '/w/workforce/keys', { cookie: owner.cookie });
   assert.equal(reload.status, 200, reload.text);
@@ -288,17 +285,7 @@ test('keys page: nav link, generate form, show-once box, metadata-only reload, r
   assert.ok(reload.text.includes(plaintext.slice(0, 12)));
   assert.ok(reload.text.includes('slava-work-agent'));
 
-  // MCP works with the UI-created key.
-  const who = await mcp(plaintext, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'whoami', arguments: {} } });
-  assert.equal(who.status, 200, who.text);
-  const whoPayload = JSON.parse(who.json.result.content[0].text);
-  assert.equal(whoPayload.prefix, plaintext.slice(0, 12));
-  assert.equal(whoPayload.label, 'slava-work-agent');
-  assert.equal(whoPayload.workspace.slug, 'workforce');
-  assert.equal(whoPayload.auth, 'workspace_key');
-
-  // Revoke via UI form, then the key is immediately rejected.
-  const keyRow = (await store.listApiKeys('ws_keyed')).find((k) => k.prefix === plaintext.slice(0, 12));
+  // Revoke via the legacy page form still works, then the key is immediately rejected.
   const revoke = await req('POST', `/w/workforce/keys/${keyRow.id}/revoke`, {
     cookie: owner.cookie,
     headers: { 'content-type': 'application/x-www-form-urlencoded' },

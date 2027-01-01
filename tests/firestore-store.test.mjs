@@ -433,13 +433,14 @@ test('query shapes execute and match firestore.indexes.json', async () => {
     'goal_events:COLLECTION:goal_id ASCENDING,created_at DESCENDING',
     'api_keys:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
     'workforce_api_keys:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
+    'workspace_keys:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
     'workforce_webhook_deliveries:COLLECTION:workspace_id ASCENDING,status ASCENDING',
     'audit_events:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
     'invites:COLLECTION_GROUP:email ASCENDING,status ASCENDING',
     'members:COLLECTION_GROUP:role ASCENDING',
   ];
-  assert.equal(indexes.indexes.length, 21);
-  assert.equal(indexes.fieldOverrides.length, 3);
+  assert.equal(indexes.indexes.length, 22);
+  assert.equal(indexes.fieldOverrides.length, 4);
   assert.equal(indexes.fieldOverrides[0].collectionGroup, 'members');
   assert.equal(indexes.fieldOverrides[0].fieldPath, 'user_id');
   assert.equal(indexes.fieldOverrides[0].indexes[0].queryScope, 'COLLECTION_GROUP');
@@ -447,6 +448,8 @@ test('query shapes execute and match firestore.indexes.json', async () => {
   assert.equal(indexes.fieldOverrides[1].ttl, true);
   assert.equal(indexes.fieldOverrides[2].collectionGroup, 'spaces_rate_limits');
   assert.equal(indexes.fieldOverrides[2].ttl, true);
+  assert.equal(indexes.fieldOverrides[3].collectionGroup, 'workspace_keys');
+  assert.equal(indexes.fieldOverrides[3].fieldPath, 'prefix');
   for (const e of expected) assert.ok(have.has(e), `missing index: ${e}`);
   const firebase = JSON.parse(fs.readFileSync(path.join(ROOT, 'firebase.json'), 'utf8'));
   assert.equal(firebase.firestore.indexes, 'firestore.indexes.json');

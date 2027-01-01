@@ -29,6 +29,7 @@ import {
   verifySessionCookieValue,
   parseCookieHeader,
   generateCsrfToken,
+  generateApiKey,
   csrfMatches,
   safeEqual,
   clientIp,
@@ -64,8 +65,11 @@ import {
   normalizeMemberRoleUpdate,
   normalizeMembershipRole,
   normalizeWorkspaceCreate,
+  normalizeWorkspaceKeyLabel,
+  normalizeWorkspaceKeyScopes,
   normalizeWorkspaceRename,
   publicWorkspaceOut,
+  workspaceKeyOut,
   workspaceOut,
   workspaceListItemOut,
 } from '../lib/spaces-core.mjs';
@@ -89,6 +93,8 @@ import {
   renderSettingsPage,
   renderMembersPage,
   renderKeysPage,
+  renderWorkspaceKeysPage,
+  renderKeyConfirmPage,
   renderCrewCopyPage,
   renderCrewCopyResult,
   renderCrewMovePage,
@@ -1492,6 +1498,7 @@ async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
     users_updated: registry.deleted.users_updated ?? 0,
     audit_rows: registry.deleted.audit_rows ?? 0,
     exports: registry.deleted.exports ?? 0,
+    workspace_keys: registry.deleted.workspace_keys ?? 0,
   };
   const purgedAt = nowIso();
   steps.registry = { ok: true };
@@ -1514,6 +1521,88 @@ async function handleWorkspacePurge(req, res, url, seg, auth, meta) {
     steps,
     audit: { workspace_id: workspace.id, status: 'deleted' },
   });
+}
+
+// --- Keys M0: shared key mutations (JSON API and the /w/:slug/keys page) ----
+// Plaintext is returned to the caller only; the store keeps sha256. Audit rows
+// carry metadata (prefix, label, scopes) and never the plaintext or hash.
+async function createWorkspaceKeyFor({ workspace, actor, meta, label, scopes }) {
+  const generated = generateApiKey();
+  const now = nowIso();
+  const created = await store.createWorkspaceKey({
+    id: newId('key'),
+    workspaceId: workspace.id,
+    keyHash: generated.keyHash,
+    prefix: generated.prefix,
+    label,
+    scopes,
+    createdBy: actor,
+    now,
+  });
+  await store.appendAuditEvent({
+    id: newId('aud'),
+    workspaceId: workspace.id,
+    actor,
+    action: 'key.create',
+    target: created.id,
+    ip: meta.ip,
+    requestId: meta.requestId,
+    metadata: { prefix: created.prefix, label, scopes },
+    now,
+  });
+  return { key: generated.key, workspaceKey: created };
+}
+
+async function revokeWorkspaceKeyFor({ workspace, actor, meta, keyId }) {
+  const now = nowIso();
+  const result = await store.revokeWorkspaceKey(workspace.id, keyId, { now });
+  await store.appendAuditEvent({
+    id: newId('aud'),
+    workspaceId: workspace.id,
+    actor,
+    action: 'key.revoke',
+    target: result.key.id,
+    outcome: result.already_revoked ? 'already_revoked' : 'ok',
+    ip: meta.ip,
+    requestId: meta.requestId,
+    metadata: {
+      prefix: result.key.prefix,
+      label: result.key.label,
+      scopes: result.key.scopes,
+    },
+    now,
+  });
+  return result;
+}
+
+async function rotateWorkspaceKeyFor({ workspace, actor, meta, keyId }) {
+  const existing = await store.getWorkspaceKey(workspace.id, keyId);
+  if (!existing) throw new HttpError(404, 'API key not found', undefined, 'not_found');
+  const generated = generateApiKey();
+  const now = nowIso();
+  const result = await store.rotateWorkspaceKey(workspace.id, keyId, {
+    id: newId('key'),
+    keyHash: generated.keyHash,
+    prefix: generated.prefix,
+    createdBy: actor,
+    now,
+  });
+  await store.appendAuditEvent({
+    id: newId('aud'),
+    workspaceId: workspace.id,
+    actor,
+    action: 'key.rotate',
+    target: result.old_key.id,
+    ip: meta.ip,
+    requestId: meta.requestId,
+    metadata: {
+      prefix: result.new_key.prefix,
+      label: result.new_key.label,
+      scopes: result.new_key.scopes,
+    },
+    now,
+  });
+  return { key: generated.key, result };
 }
 
 async function handleApi(req, res, url, seg, method) {
@@ -1994,8 +2083,87 @@ async function handleApi(req, res, url, seg, method) {
       workforce_sessions_revoked: result.workforce_sessions_revoked ?? 0,
       api_keys_revoked: result.api_keys_revoked ?? 0,
       workforce_api_keys_revoked: result.workforce_api_keys_revoked ?? 0,
+      workspace_keys_revoked: result.workspace_keys_revoked ?? 0,
     });
     return;
+  }
+
+  // Unified workspace keys (Keys M0.1): session + CSRF, owner/admin only,
+  // 404 for non-members and other workspaces. Plaintext is returned once on
+  // create/rotate (sendJson sets Cache-Control: no-store) and never stored,
+  // logged, audited or put in a URL.
+  if (seg.length >= 4 && seg[1] === 'workspaces' && seg[3] === 'keys') {
+    const workspace = await store.resolveWorkspace(seg[2]);
+    if (!workspace) throw new HttpError(404, 'Workspace not found', undefined, 'not_found');
+    const member = await loadMembership(workspace.id, auth.user.id);
+    if (!member) throw new HttpError(404, 'Not found', undefined, 'not_found');
+    if (!isAdminRole(member.role)) {
+      throw new HttpError(
+        403,
+        'Only workspace owners or admins can manage workspace keys',
+        undefined,
+        'forbidden',
+      );
+    }
+
+    if (seg.length === 4) {
+      if (method === 'GET' || method === 'HEAD') {
+        const keys = (await store.listWorkspaceKeys(workspace.id)).map(workspaceKeyOut);
+        sendJson(res, 200, { keys, count: keys.length });
+        return;
+      }
+      if (method === 'POST') {
+        if (isArchivedWorkspace(workspace)) {
+          throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+        }
+        requireJsonContentType(req);
+        const body = await readJsonBody(req);
+        rejectWorkspaceMismatch(body, workspace);
+        const label = normalizeWorkspaceKeyLabel(body.label);
+        const scopes = normalizeWorkspaceKeyScopes(body.scopes);
+        const created = await createWorkspaceKeyFor({
+          workspace, actor, meta, label, scopes,
+        });
+        sendJson(res, 201, { key: created.key, workspace_key: workspaceKeyOut(created.workspaceKey) });
+        return;
+      }
+      throw new HttpError(405, 'Method not allowed');
+    }
+
+    if (seg.length === 5) {
+      if (method !== 'DELETE') throw new HttpError(405, 'Method not allowed');
+      if (isArchivedWorkspace(workspace)) {
+        throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+      }
+      const result = await revokeWorkspaceKeyFor({ workspace, actor, meta, keyId: seg[4] });
+      sendJson(res, 200, {
+        ok: true,
+        already_revoked: result.already_revoked,
+        workspace_key: workspaceKeyOut(result.key),
+      });
+      return;
+    }
+
+    if (seg.length === 6 && seg[5] === 'rotate') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      if (isArchivedWorkspace(workspace)) {
+        throw new HttpError(409, 'Workspace is archived', undefined, 'workspace_archived');
+      }
+      if (String(req.headers['content-type'] || '').toLowerCase().includes('application/json')) {
+        const body = await readJsonBody(req);
+        rejectWorkspaceMismatch(body, workspace);
+      }
+      const rotated = await rotateWorkspaceKeyFor({ workspace, actor, meta, keyId: seg[4] });
+      sendJson(res, 201, {
+        key: rotated.key,
+        workspace_key: workspaceKeyOut(rotated.result.new_key),
+        rotated_from: rotated.result.old_key.id,
+        previous_workspace_key: workspaceKeyOut(rotated.result.old_key),
+      });
+      return;
+    }
+
+    throw new HttpError(404, 'Not found');
   }
 
   // GET / POST /api/workspaces/:id/invites — owner/admin only (emails are PII).
@@ -3570,7 +3738,247 @@ async function handleKeys(req, res, url, seg, auth) {
   throw new HttpError(404, 'Not found');
 }
 
+// --- Keys M0: unified workspace keys page (/w/:slug/keys) -------------------
+// Owner/admin only (member gets the 403 page). Create, revoke and rotate call
+// the same store helpers as the JSON API, so audit rows and validation match.
+// The plaintext is rendered once on the POST response (never in a URL) and the
+// list is metadata only. Reads the unified workspace_keys store; the legacy
+// tenon/Workforce key pages keep their own revoke.
+async function handleWorkspaceKeys(req, res, url, seg, auth) {
+  const method = req.method || 'GET';
+  if (!auth) {
+    if (method === 'GET' || method === 'HEAD') {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(url.pathname)}`, 303);
+      return;
+    }
+    sendHtml(res, 401, messagePage({
+      title: 'Session expired',
+      message: 'Sign in again to manage workspace keys.',
+      link: '/login',
+      linkLabel: 'Sign in',
+    }));
+    return;
+  }
+  const workspace = await store.resolveWorkspace(seg[1]);
+  if (!workspace) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That workspace does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  const member = await loadMembership(workspace.id, auth.user.id);
+  if (!member) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That page does not exist.',
+      ctx: pageCtx(auth),
+    }));
+    return;
+  }
+  if ((method === 'GET' || method === 'HEAD') && workspace.slug !== seg[1]) {
+    sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/keys${url.search || ''}`, 303);
+    return;
+  }
+  if (!isAdminRole(member.role)) {
+    sendHtml(res, 403, messagePage({
+      title: 'Forbidden',
+      message: 'Only workspace owners or admins can manage workspace keys.',
+      ctx: pageCtx(auth),
+      link: `/w/${encodeURIComponent(workspace.slug)}`,
+      linkLabel: 'Back to workspace',
+    }));
+    return;
+  }
+  const ctx = { ...pageCtx(auth) };
+  const wsOut = { ...workspace, role: member.role };
+  const meta = requestMeta(req, res);
+  const actor = auth.user.email || auth.user.id;
+  const listKeys = async () => (await store.listWorkspaceKeys(workspace.id)).map(workspaceKeyOut);
+  const renderPage = async (extra = {}) => renderWorkspaceKeysPage({
+    ctx,
+    workspace: wsOut,
+    keys: await listKeys(),
+    flash: flashFrom(url),
+    ...extra,
+  });
+  const sendPage = async (status, html, errorCode = null) => {
+    if (errorCode) setRequestErrorCode(res, errorCode);
+    sendHtml(res, status, html);
+  };
+
+  // GET / HEAD: the keys list + create form.
+  if (seg.length === 3) {
+    if (method === 'GET' || method === 'HEAD') {
+      const html = await renderPage();
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+      sendHtml(res, 200, html);
+      return;
+    }
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      await sendPage(403, await renderPage({ error: 'Invalid CSRF token' }), 'csrf');
+      return;
+    }
+    await rateLimitWrite(auth, res);
+    const rawScopes = form.scopes === undefined
+      ? []
+      : (Array.isArray(form.scopes) ? form.scopes : [form.scopes]);
+    const values = { label: String(form.label ?? ''), scopes: rawScopes.map(String) };
+    if (isPurgingWorkspace(workspace)) {
+      await sendPage(409, await renderPage({ values, errorCode: 'workspace_purging' }), 'workspace_purging');
+      return;
+    }
+    if (isArchivedWorkspace(workspace)) {
+      await sendPage(409, await renderPage({ values, errorCode: 'workspace_archived' }), 'workspace_archived');
+      return;
+    }
+    let label;
+    let scopes;
+    try {
+      label = normalizeWorkspaceKeyLabel(form.label);
+      scopes = normalizeWorkspaceKeyScopes(rawScopes);
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
+      const fieldErrors = {};
+      if (err.code === 'invalid_label') fieldErrors.label = err.message;
+      else fieldErrors.scopes = err.message;
+      await sendPage(err.status, await renderPage({
+        values, error: err.message, errorCode: err.code || null, status: err.status, fieldErrors,
+      }), err.code || defaultErrorCode(err.status));
+      return;
+    }
+    const created = await createWorkspaceKeyFor({ workspace, actor, meta, label, scopes });
+    await sendPage(201, await renderPage({ createdKey: created.key }), null);
+    return;
+  }
+
+  // /w/:slug/keys/:keyId/revoke|rotate — GET renders a confirmation page, POST acts.
+  const action = seg[4];
+  if (seg.length === 5 && (action === 'revoke' || action === 'rotate')) {
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'POST') {
+      throw new HttpError(405, 'Method not allowed');
+    }
+    const key = await store.getWorkspaceKey(workspace.id, seg[3]);
+    if (!key) {
+      sendHtml(res, 404, messagePage({
+        title: 'Not found',
+        message: 'That workspace key does not exist.',
+        ctx: pageCtx(auth),
+        link: `/w/${encodeURIComponent(workspace.slug)}/keys`,
+        linkLabel: 'Back to keys',
+      }));
+      return;
+    }
+    const keyOut = workspaceKeyOut(key);
+    const renderConfirm = (extra = {}) => renderKeyConfirmPage({
+      ctx,
+      workspace: wsOut,
+      key: keyOut,
+      action,
+      ...extra,
+    });
+    if (method === 'GET' || method === 'HEAD') {
+      if (keyOut.revoked_at) {
+        sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/keys`, 303);
+        return;
+      }
+      const html = renderConfirm();
+      if (method === 'HEAD') {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end();
+        return;
+      }
+      sendHtml(res, 200, html);
+      return;
+    }
+    checkSameOrigin(req);
+    const form = await readFormBody(req);
+    if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
+      await sendPage(403, renderConfirm({ error: 'Invalid CSRF token' }), 'csrf');
+      return;
+    }
+    await rateLimitWrite(auth, res);
+    if (isPurgingWorkspace(workspace)) {
+      await sendPage(409, renderConfirm({ errorCode: 'workspace_purging' }), 'workspace_purging');
+      return;
+    }
+    if (isArchivedWorkspace(workspace)) {
+      await sendPage(409, renderConfirm({ errorCode: 'workspace_archived' }), 'workspace_archived');
+      return;
+    }
+    if (action === 'revoke') {
+      try {
+        await revokeWorkspaceKeyFor({ workspace, actor, meta, keyId: keyOut.id });
+      } catch (err) {
+        if (!(err instanceof HttpError)) throw err;
+        await sendPage(err.status, renderConfirm({
+          error: err.message, errorCode: err.code || null, status: err.status,
+        }), err.code || defaultErrorCode(err.status));
+        return;
+      }
+      sendRedirect(res, `/w/${encodeURIComponent(workspace.slug)}/keys?flash=key_revoked`, 303);
+      return;
+    }
+    let rotated;
+    try {
+      rotated = await rotateWorkspaceKeyFor({ workspace, actor, meta, keyId: keyOut.id });
+    } catch (err) {
+      if (!(err instanceof HttpError)) throw err;
+      await sendPage(err.status, renderConfirm({
+        error: err.message, errorCode: err.code || null, status: err.status,
+      }), err.code || defaultErrorCode(err.status));
+      return;
+    }
+    await sendPage(201, await renderPage({ createdKey: rotated.key }), null);
+    return;
+  }
+
+  throw new HttpError(404, 'Not found');
+}
+
+// Keys M0: the old Spaces /w/:slug/settings/keys page (M0.6 proxy to tenon's
+// legacy keys) is retired. Reads redirect to the unified Keys page; POSTs do
+// not act and point at the new page.
+async function handleLegacyKeysRedirect(req, res, url, seg, auth) {
+  const method = req.method || 'GET';
+  const workspace = await store.resolveWorkspace(seg[1]);
+  if (!workspace) {
+    sendHtml(res, 404, messagePage({
+      title: 'Not found',
+      message: 'That workspace does not exist.',
+      ctx: auth ? pageCtx(auth) : {},
+    }));
+    return;
+  }
+  const target = `/w/${encodeURIComponent(workspace.slug)}/keys`;
+  if (method === 'GET' || method === 'HEAD') {
+    if (!auth) {
+      sendRedirect(res, `/login?redirect_to=${encodeURIComponent(target)}`, 303);
+      return;
+    }
+    sendRedirect(res, target, 303);
+    return;
+  }
+  res.setHeader('location', target);
+  sendHtml(res, 409, messagePage({
+    title: 'API keys moved',
+    message: 'Workspace keys are managed on the Keys page.',
+    ctx: auth ? pageCtx(auth) : {},
+    link: target,
+    linkLabel: 'Open Keys',
+  }));
+}
+
 // --- Static assets ----------------------------------------------------------
+
 
 const ASSETS = {
   'logo.svg': { file: 'logo.svg', type: 'image/svg+xml; charset=utf-8' },
@@ -3701,7 +4109,11 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (seg.length >= 4 && seg[0] === 'w' && seg[2] === 'settings' && seg[3] === 'keys') {
-      await handleKeys(req, res, url, seg, auth);
+      await handleLegacyKeysRedirect(req, res, url, seg, auth);
+      return;
+    }
+    if (seg.length >= 3 && seg[0] === 'w' && seg[2] === 'keys') {
+      await handleWorkspaceKeys(req, res, url, seg, auth);
       return;
     }
     if (seg.length === 3 && seg[0] === 'w' && seg[2] === 'settings') {

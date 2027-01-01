@@ -289,11 +289,11 @@ node scripts/admin.mjs create-workspace --name "Acme" --slug acme --owner-email 
 node scripts/admin.mjs create-invite --workspace acme --email member@example.com --role member
 ```
 
-Owners manage workspace settings (name and slug rename), invites, members/roles (last-owner guard returns 409), and API keys in the workspace UI at `/w/<slug>/settings`, `/w/<slug>/invites`, `/w/<slug>/settings/members`, `/w/<slug>/settings/keys`. Renaming the slug atomically releases the old `slugs/{slug}` lock, claims the new one (409 if taken), and redirects to `/w/<new-slug>/`; old workspace URLs stop working. A user in two workspaces gets a chooser at `/`; non-members get 404; anonymous requests are redirected to `/login` (including unknown slugs, so slugs are not enumerable).
+Owners manage workspace settings (name and slug rename), invites, members/roles (last-owner guard returns 409), and API keys on the Spaces **Keys** page at `https://spaces.tenon.page/w/<slug>/keys`. Renaming the slug atomically releases the old `slugs/{slug}` lock, claims the new one (409 if taken), and redirects to `/w/<new-slug>/`; old workspace URLs stop working. A user in two workspaces gets a chooser at `/`; non-members get 404; anonymous requests are redirected to `/login` (including unknown slugs, so slugs are not enumerable).
 
 API keys (`tnn_<8>_<32>`) are shown once, stored as SHA-256 hashes, bound to one workspace, and revoked from the UI. Writes through a key are attributed to the stable identity `key:<prefix>`; the key label is metadata only. Send `Authorization: Bearer <key>` to `/api/*` and `/mcp`; an optional `X-Tenon-Workspace` header must match the key's workspace (otherwise 403 `workspace_mismatch`). Every tenant read/write is scoped by workspace on both SQLite (`workspace_id` columns) and Firestore (`workspaces/{workspaceId}/...`); cross-workspace task/goal/action-item access returns 404. Rate limits are in-memory token buckets per key/IP: 600 API reads/minute, 60 API writes/minute, 20 login attempts/minute, and 20 failed bearer attempts/minute per IP (checked before Firestore). In proxy-trusted (Firestore hosted) mode the client IP is the rightmost `X-Forwarded-For` hop (the one Cloud Run appends), not the client-supplied leftmost entry. `last_used_at` (keys) and `last_seen_at` (sessions) are throttled. **Ops caveat (spec §3.5):** limiters are per process; with Cloud Run `max-instances = 2` the effective limit is ~2x nominal. Pilot accepts this.
 
-The hosted UI links to the public agent onboarding doc at `/agents.md` (`https://tenon.page/agents.md`) and to feedback at <https://github.com/jesskovalevskyi/tenon/issues> from the workspace nav; the API keys page also points agents at `/agents.md`. The doc covers key minting (`/w/<slug>/settings/keys`; label is metadata, actor is `key:<prefix>`), bearer auth, `X-Tenon-Workspace`, the API loop, heartbeat cron setup, `401`/`403`/`429` semantics, and rate limits. It is served without auth in every mode and on `TENON_SURFACE=all|api|ui`.
+The hosted UI links to the public agent onboarding doc at `/agents.md` (`https://tenon.page/agents.md`) and to feedback at <https://github.com/jesskovalevskyi/tenon/issues> from the workspace nav; the API keys page also points agents at `/agents.md`. The doc covers key minting (`https://spaces.tenon.page/w/<slug>/keys`; label is metadata, actor is `key:<prefix>`), bearer auth, `X-Tenon-Workspace`, the API loop, heartbeat cron setup, `401`/`403`/`429` semantics, and rate limits. It is served without auth in every mode and on `TENON_SURFACE=all|api|ui`.
 
 The NAS dogfood deployment stays on `TENON_AUTH=off` + SQLite, which still starts without `node_modules`; it must set `TENON_DEV_INSECURE=1` and an explicit `HOST=0.0.0.0` when published through Docker. Hosted auth (and Firestore) requires `npm ci`.
 
@@ -321,6 +321,24 @@ Analytics (optional, both modes):
 
 - `TENON_GTM_ID` - Google Tag Manager container id, e.g. `GTM-53TVQKXN`. When set, every HTML page renders the standard GTM `<script>` in `<head>` and the `<noscript>` iframe right after `<body>`, and the CSP allows the container's origins plus the inline snippet's SHA-256 hash. Invalid ids (not matching `^GTM-[A-Z0-9]+$`) are ignored.
 - `TENON_GA_ID` - GA4 measurement id, e.g. `G-KB6HLT4G03`. Used only when `TENON_GTM_ID` is not set: renders gtag.js plus an inline `gtag('config', ...)` with the same CSP/hash approach. If both are set, only the GTM snippet is rendered (the container loads GA4 itself), so page views are never double-counted.
+
+Tenon funnel (landing image, `landing/server.mjs`): the same Cloud Run service also serves
+`hire.tenon.page` and `boxwith.tenon.page`, chosen by the `Host` header (a path never reaches
+another host's handler; every other host, including the run.app URL, gets the landing as before).
+
+- `HIRE_URL` (default `https://hire.tenon.page`) and `BOXWITH_URL` (default
+  `https://boxwith.tenon.page/`) - the landing "NEXT STEP" two-card block links.
+- `hire.tenon.page` renders the hire page + request form; `POST /api/contact` on that host
+  validates (name/email/company/work/roles/timeline/budget/consent, honeypot, 10 submissions per
+  10 minutes per IP) and forwards `source: "hire"` to `BOXWITH_LEADS_URL`.
+- `boxwith.tenon.page` serves the BoxWith static build from `landing/boxwith/` (including the
+  "Local model, or bring your own." setup section); `POST /api/contact` on that host forwards
+  `source: "boxwith-contact"`.
+- `BOXWITH_LEADS_URL` - lead sink (tenon-ui `POST /api/leads`, tsk_f57f03e860b1).
+- `HIRE_LEADS_SECRET` and `BOXWITH_LEADS_SECRET` - shared secrets sent as `x-leads-secret` on the
+  server-side forward (never from the browser, never logged). If the URL or the matching secret is
+  unset the form fails closed with 503 and shows "Could not send. Email viacheslav@kovalevskyi.com."
+- Logs carry only `{event, ok}` outcomes; request bodies, emails and names are never logged.
 
 Spaces, Workforce and Auth read the same `TENON_GTM_ID` / `TENON_GA_ID` variables
 (via `lib/analytics.mjs`). They render the container only on HTML responses;

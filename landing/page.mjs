@@ -405,17 +405,26 @@ ${proofStrip}
 ${enginesSection}
 ${importSection}
 ${proofRoster}
-  <section class="cta-band" aria-labelledby="closing-title">
-    <div class="wrap cta-inner">
-      <div>
-        <h2 id="closing-title">Your workforce is one import away.</h2>
-        <p>Free to start. Sign in with Google. Bring the public crew or build your own.</p>
+  <section class="next-step" aria-labelledby="next-title">
+    <div class="wrap">
+      <div class="next-head">
+        <span class="label">NEXT STEP</span>
+        <h2 id="next-title">Two ways to put this crew to work.</h2>
+        <p class="sub">Hire the crew behind Tenon, or run it on your own hardware.</p>
       </div>
-      <div class="cta-actions">
-        <a class="btn btn-primary" href="${esc(config.signupUrl)}" data-cta="cta_start_free">Start free</a>
-        <a class="btn btn-ghost-light" href="${esc(secondaryCta.href)}"${secondaryCta.cta}>${secondaryCta.label}</a>
-        <p class="cta-micro">Free to start. Sign in with Google.</p>
-      </div>
+      <ul class="next-cards" role="list">
+        <li class="next-card">
+          <h3>Hire the crew</h3>
+          <p>We run this exact crew for you. You bring the work; we bring the chief of staff, the specialists, and the queue.</p>
+          <a class="btn btn-primary" href="${esc(config.hireUrl)}" data-cta="cta_hire">Hire the crew<span class="arr" aria-hidden="true">→</span></a>
+        </li>
+        <li class="next-card">
+          <h3>Deploy it locally</h3>
+          <p>Run the crew on your own hardware, with your models and your data. Local model or bring your own.</p>
+          <a class="btn btn-secondary" href="${esc(config.boxwithUrl)}" data-cta="cta_local">Deploy locally<span class="arr" aria-hidden="true">→</span></a>
+        </li>
+      </ul>
+      <p class="next-alt"><a class="text-link" href="${esc(config.signupUrl)}" data-cta="cta_start_free_alt">Or start free<span class="arr" aria-hidden="true">→</span></a></p>
     </div>
   </section>
 </main>
@@ -426,11 +435,11 @@ ${analytics.bannerHtml || ''}
 </html>`;
 }
 
-function renderHeader(config) {
+function renderHeader(config, { base = '' } = {}) {
   const agentDocsUrl = `${config.siteUrl}/agents.md`;
   return `<header class="site-header">
   <div class="wrap header-inner">
-    <a class="brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
+    <a class="brand" href="${esc(base)}/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
     <nav class="primary-nav" aria-label="Primary">
       <a href="${esc(config.crewUrl)}">Crew</a>
       <a href="${esc(config.tasksUrl)}">Tasks</a>
@@ -451,7 +460,7 @@ function renderHeader(config) {
 </header>`;
 }
 
-function renderFooter(config) {
+function renderFooter(config, { base = '' } = {}) {
   const agentDocsUrl = `${config.siteUrl}/agents.md`;
   return `<footer class="site-footer">
   <div class="wrap">
@@ -461,17 +470,17 @@ function renderFooter(config) {
         <p>Your own workforce of agents.</p>
       </div>
       <nav class="footer-links" aria-label="Footer">
-        <a href="/">Tenon</a>
+        <a href="${esc(base)}/">Tenon</a>
         <a href="${esc(config.crewUrl)}">Crew</a>
         <a href="${esc(config.tasksUrl)}">Tasks</a>
         <a href="${esc(config.contextUrl)}">Context</a>
         <a href="${esc(config.contextUrl)}">Context4</a>
         <a href="${esc(agentDocsUrl)}">Agent docs</a>
-        <a href="/changelog">Changelog</a>
+        <a href="${esc(base)}/changelog">Changelog</a>
         <a href="${esc(config.repoUrl)}">GitHub</a>
-        <a href="/privacy">Privacy</a>
-        <a href="/terms">Terms</a>
-        <a href="/support">Support</a>
+        <a href="${esc(base)}/privacy">Privacy</a>
+        <a href="${esc(base)}/terms">Terms</a>
+        <a href="${esc(base)}/support">Support</a>
       </nav>
     </div>
     <div class="footer-legal">
@@ -516,6 +525,391 @@ ${analytics.bannerHtml || ''}
 </body>
 </html>`;
 }
+
+// --- hire.tenon.page ---------------------------------------------------------
+// One static page, one form (spec tsk_41bc0deddcd6 §2, Mira's design note
+// 2027-01-01). Same header/footer as tenon.page; links point back to tenon.page.
+export const HIRE_ROLES = [
+  'Chief of Staff', 'Planner', 'Researcher', 'Writer', 'Designer',
+  'Developer', 'QA', 'Finance/Legal', 'Other', 'Not sure yet',
+];
+export const HIRE_TIMELINES = ['This week', '2-4 weeks', 'This quarter', 'Exploring'];
+export const HIRE_BUDGETS = ['Under $5k/mo', '$5k-$10k/mo', '$10k-$25k/mo', '$25k+/mo', 'Not sure yet'];
+
+export function renderHirePage(config, analytics = {}) {
+  const canonical = 'https://hire.tenon.page/';
+  const rolesHtml = HIRE_ROLES.map((role) => (
+    `<label class="check"><input type="checkbox" name="roles" value="${esc(role)}"><span>${esc(role)}</span></label>`
+  )).join('\n            ');
+  const timelineOptions = HIRE_TIMELINES.map((t) => `<option>${esc(t)}</option>`).join('\n              ');
+  const budgetOptions = HIRE_BUDGETS.map((b) => `<option>${esc(b)}</option>`).join('\n              ');
+  const body = `<main id="main">
+  <section class="hero" aria-labelledby="hero-title">
+    <div class="wrap">
+      <h1 id="hero-title">Hire the crew behind Tenon.</h1>
+      <p class="lead">We run this exact crew for you: a chief of staff, the specialists your work needs, and one queue for the decisions that need you.</p>
+      <div class="actions">
+        <a class="btn btn-primary" href="#request">Tell us what to hand off</a>
+        <a class="btn btn-secondary" href="${esc(config.crewUrl)}">See the crew</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="gains" aria-labelledby="gains-title">
+    <div class="wrap">
+      <h2 class="eyebrow" id="gains-title">What you get</h2>
+      <div class="gain-grid">
+        <div class="gain"><p>A named chief of staff and the specialists your work needs, configured to your tools.</p></div>
+        <div class="gain"><p>One queue for decisions; you answer, the crew resumes.</p></div>
+        <div class="gain"><p>A workspace you keep: every task has an owner, a state, and evidence.</p></div>
+        <div class="gain"><p>Optional local deployment through BoxWith.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="how" aria-labelledby="how-title">
+    <div class="wrap">
+      <h2 class="eyebrow" id="how-title">How it works</h2>
+      <ol class="steps">
+        <li class="step">
+          <span class="num">01</span>
+          <h3>20-minute scoping call.</h3>
+          <p>We map one workflow and the roles it needs.</p>
+        </li>
+        <li class="step">
+          <span class="num">02</span>
+          <h3>We configure the crew.</h3>
+          <p>Your workspace, first workflow, and decision queue.</p>
+        </li>
+        <li class="step">
+          <span class="num">03</span>
+          <h3>You approve the plan.</h3>
+          <p>The crew runs; you answer only what needs you.</p>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="request" id="request" aria-labelledby="request-title">
+    <div class="wrap request-grid">
+      <div class="request-copy">
+        <span class="eyebrow">Request</span>
+        <h2 id="request-title">Tell us what to hand off.</h2>
+        <p class="sub">One workflow is enough to start.</p>
+        <div class="next">
+          <h3>What happens next</h3>
+          <ol>
+            <li><span>We read your request.</span></li>
+            <li><span>If it's a fit, Jess sends a calendar link within one business day.</span></li>
+            <li><span>A 20-minute call. We map one workflow and the roles it needs.</span></li>
+          </ol>
+          <p class="mail">Or email <a href="mailto:viacheslav@kovalevskyi.com">viacheslav@kovalevskyi.com</a>.</p>
+        </div>
+      </div>
+
+      <form class="formcard" id="hire-form" action="/api/contact" method="post" novalidate data-hire-form>
+        <h3>Your request</h3>
+        <div class="form-error" id="form-error" role="alert" hidden>Could not send. Email <a href="mailto:viacheslav@kovalevskyi.com">viacheslav@kovalevskyi.com</a>.</div>
+
+        <div class="row">
+          <div class="field">
+            <label for="name">Name<span class="req">required</span></label>
+            <input class="input" id="name" name="name" type="text" autocomplete="name" maxlength="100" aria-describedby="name-error">
+            <p class="err" id="name-error" hidden></p>
+          </div>
+          <div class="field">
+            <label for="email">Work email<span class="req">required</span></label>
+            <input class="input" id="email" name="email" type="email" autocomplete="email" aria-describedby="email-error">
+            <p class="err" id="email-error" hidden></p>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="field">
+            <label for="company">Company<span class="req">required</span></label>
+            <input class="input" id="company" name="company" type="text" autocomplete="organization" maxlength="100" aria-describedby="company-error">
+            <p class="err" id="company-error" hidden></p>
+          </div>
+          <div class="field">
+            <label for="role">Role</label>
+            <input class="input" id="role" name="role" type="text" autocomplete="organization-title" maxlength="100" aria-describedby="role-hint">
+            <p class="hint" id="role-hint">Title or function.</p>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="work">What do you want the crew to do?<span class="req">required</span></label>
+          <textarea class="textarea" id="work" name="work" rows="5" maxlength="2000" placeholder="e.g. A weekly competitor brief for the sales team" aria-describedby="work-hint work-error"></textarea>
+          <p class="hint" id="work-hint">One workflow or outcome is enough.</p>
+          <p class="err" id="work-error" hidden></p>
+        </div>
+
+        <fieldset aria-describedby="roles-error">
+          <legend>Which roles do you need?<span class="req">required</span></legend>
+          <div class="checks">
+            ${rolesHtml}
+          </div>
+          <p class="err" id="roles-error" hidden></p>
+        </fieldset>
+
+        <div class="row">
+          <div class="field">
+            <label for="timeline">Timeline<span class="req">required</span></label>
+            <select class="select" id="timeline" name="timeline" aria-describedby="timeline-error">
+              <option value="">Choose one</option>
+              ${timelineOptions}
+            </select>
+            <p class="err" id="timeline-error" hidden></p>
+          </div>
+          <div class="field">
+            <label for="budget">Budget range<span class="req">required</span></label>
+            <select class="select" id="budget" name="budget" aria-describedby="budget-error">
+              <option value="">Choose one</option>
+              ${budgetOptions}
+            </select>
+            <p class="err" id="budget-error" hidden></p>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="notes">Anything else?</label>
+          <textarea class="textarea" id="notes" name="notes" rows="4" maxlength="1000"></textarea>
+        </div>
+
+        <label class="consent" for="consent">
+          <input id="consent" name="consent" type="checkbox" aria-describedby="consent-error">
+          <span>I agree to be contacted about this request.</span>
+        </label>
+        <p class="err" id="consent-error" hidden style="margin:-12px 0 18px"></p>
+
+        <div class="hp" aria-hidden="true">
+          <label for="website">Website</label>
+          <input id="website" name="website" type="text" tabindex="-1" autocomplete="off">
+        </div>
+
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary" id="submit-btn">Send request</button>
+          <p class="note">If it's a fit, Jess sends a calendar link within one business day.</p>
+        </div>
+      </form>
+
+      <div class="confirm" id="confirm" role="status" hidden tabindex="-1">
+        <span class="mark" aria-hidden="true"></span>
+        <h3 id="confirm-title">Thanks.</h3>
+        <p>We read every request. If it's a fit, Jess sends a calendar link within one business day.</p>
+      </div>
+    </div>
+  </section>
+</main>`;
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
+<title>Hire the crew behind Tenon</title>
+<meta name="description" content="We run this exact crew for you: a chief of staff, the specialists your work needs, and one queue for the decisions that need you.">
+<link rel="canonical" href="${esc(canonical)}">
+<meta property="og:title" content="Hire the crew behind Tenon">
+<meta property="og:description" content="We run this exact crew for you: a chief of staff, the specialists your work needs, and one queue for the decisions that need you.">
+<meta property="og:url" content="${esc(canonical)}">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Tenon">
+<meta name="robots" content="index,follow">
+<style>${HIRE_CSS}${HIRE_BANNER_CSS}</style>
+${analytics.headHtml || ''}
+</head>
+<body class="hire-body">
+${analytics.bodyHtml || ''}
+<a class="skip-link" href="#main">Skip to content</a>
+${renderHeader(config, { base: config.siteUrl })}
+${body}
+${renderFooter(config, { base: config.siteUrl })}
+${analytics.bannerHtml || ''}
+<script src="/assets/hire.js" defer></script>
+</body>
+</html>`;
+}
+
+// Consent banner rules from the landing CSS, so the analytics banner on the hire
+// page keeps the same look (HIRE_CSS is Mira's standalone page stylesheet).
+export const HIRE_BANNER_CSS = `
+.consent-banner { position: fixed; left: 0; right: 0; bottom: 0; z-index: 100; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 16px; background: #fff; border-top: 1px solid var(--line); font-size: 13px; color: var(--body); }
+.consent-banner p { margin: 0; }
+.consent-banner a { color: var(--ink); }
+.consent-banner .btn { background: #fff; border: 1px solid var(--line-2); color: var(--ink); font-weight: 600; min-height: 44px; }
+`;
+
+export const HIRE_CSS = `
+:root{
+  --ink:#0F172A; --body:#374151; --muted:#4B5563; --muted-2:#6B7280;
+  --line:#E5E7EB; --line-2:#D1D5DB; --paper:#F4F5F7; --surface:#FFFFFF;
+  --amber:#F5A524; --amber-hover:#E0961A; --amber-active:#C98512; --amber-tint:#FEF3C7;
+  --error:#B91C1C; --error-bg:#FEE2E2; --error-ink:#991B1B;
+  --max:1120px;
+}
+*{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;scroll-behavior:smooth}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:16px;line-height:1.5;-webkit-font-smoothing:antialiased}
+h1,h2,h3,p{margin-top:0}
+a{color:inherit}
+img,svg{max-width:100%}
+button,summary{font:inherit}
+::selection{background:var(--amber);color:var(--ink)}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+.sr-only{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.skip-link{position:absolute;left:12px;top:-60px;z-index:100;background:var(--ink);color:#fff;padding:10px 14px;border-radius:8px;text-decoration:none;font-weight:700}
+.skip-link:focus{top:12px}
+.hp{position:absolute;left:-10000px;width:1px;height:1px;overflow:hidden}
+
+.wrap{max-width:var(--max);margin:0 auto;padding:0 40px}
+.eyebrow{display:block;margin:0;font-size:11px;line-height:1.2;font-weight:700;letter-spacing:.11em;text-transform:uppercase;color:var(--muted-2)}
+
+/* header — same as tenon.page */
+.site-header{background:var(--paper)}
+.header-inner{display:flex;align-items:center;gap:28px;min-height:72px}
+.brand{display:inline-flex;align-items:center;min-height:44px;flex:none}
+.brand img{display:block;width:142px;height:auto}
+.primary-nav{display:flex;align-items:center;gap:2px;margin-left:6px}
+.primary-nav a{display:inline-flex;align-items:center;min-height:44px;padding:10px 12px;border-radius:8px;text-decoration:none;font-size:14px;font-weight:600;color:var(--muted)}
+.primary-nav a:hover{color:var(--ink);background:#E9EBEF}
+.signin{margin-left:auto;display:inline-flex;align-items:center;min-height:44px;padding:12px 2px;font-size:14px;font-weight:700;text-decoration:none;color:var(--ink)}
+.signin:hover{text-decoration:underline;text-underline-offset:3px}
+.nav-disclosure{display:none;position:relative}
+.nav-disclosure summary{list-style:none;min-height:44px;min-width:44px;padding:8px 10px;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line-2);border-radius:10px;background:#fff;font-size:14px;font-weight:700;cursor:pointer}
+.nav-disclosure summary::-webkit-details-marker{display:none}
+.disclosure-nav{position:absolute;right:0;top:calc(100% + 6px);z-index:20;min-width:200px;padding:6px;display:flex;flex-direction:column;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 12px 30px rgba(15,23,42,.16)}
+.disclosure-nav a{display:flex;align-items:center;min-height:44px;padding:8px 12px;border-radius:8px;text-decoration:none;font-weight:600;font-size:14px;color:var(--ink)}
+.disclosure-nav a:hover{background:#F8FAFC}
+
+/* buttons */
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:50px;padding:14px 24px;border:1px solid transparent;border-radius:10px;font-size:15px;font-weight:700;line-height:1.2;text-decoration:none;cursor:pointer;transition:background-color .12s ease,border-color .12s ease,color .12s ease}
+.btn-primary{background:var(--amber);color:var(--ink)}
+.btn-primary:hover{background:var(--amber-hover)}
+.btn-primary:active{background:var(--amber-active)}
+.btn-secondary{background:var(--surface);color:var(--ink);border-color:var(--line-2)}
+.btn-secondary:hover{background:#FAFBFC;border-color:#9CA3AF}
+.btn[disabled]{opacity:.65;cursor:progress}
+.arr{margin-left:6px}
+
+/* hero */
+.hero{padding:42px 0 72px}
+.hero h1{margin:0 0 22px;max-width:900px;font-size:clamp(38px,4.6vw,64px);line-height:1.02;font-weight:800;letter-spacing:-.045em}
+.lead{margin:0 0 30px;max-width:720px;font-size:19px;line-height:1.5;color:var(--body)}
+.actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+
+/* what you get */
+.gains{padding:0 0 80px}
+.gains .eyebrow{margin-bottom:20px}
+.gain-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:32px 40px}
+.gain{padding-top:16px;border-top:3px solid var(--amber)}
+.gain p{margin:0;font-size:17px;line-height:1.5;color:var(--ink)}
+
+/* how it works */
+.how{padding:72px 0 88px;border-top:1px solid var(--line)}
+.how .eyebrow{margin-bottom:24px}
+.steps{display:grid;grid-template-columns:repeat(3,1fr);gap:32px;margin:0;padding:0;list-style:none}
+.step{border-top:1px solid var(--ink);padding-top:20px}
+.step .num{display:block;margin-bottom:8px;font-size:11px;font-weight:800;letter-spacing:.06em;color:var(--muted-2)}
+.step h3{margin:0 0 6px;font-size:22px;line-height:1.2;letter-spacing:-.02em;font-weight:800}
+.step p{margin:0;font-size:15px;line-height:1.55;color:var(--body)}
+
+/* request */
+.request{padding:88px 0 96px;border-top:1px solid var(--line)}
+.request-grid{display:grid;grid-template-columns:340px minmax(0,1fr);gap:64px;align-items:start}
+.request-copy .eyebrow{margin-bottom:14px}
+.request-copy h2{margin:0 0 12px;font-size:40px;line-height:1.06;letter-spacing:-.03em;font-weight:800}
+.request-copy .sub{margin:0 0 28px;max-width:340px;font-size:16px;line-height:1.5;color:var(--muted)}
+.next{border-top:1px solid var(--line);padding-top:18px}
+.next h3{margin:0 0 12px;font-size:11px;line-height:1.2;font-weight:700;letter-spacing:.11em;text-transform:uppercase;color:var(--muted-2)}
+.next ol{margin:0;padding:0;list-style:none;counter-reset:n}
+.next li{display:grid;grid-template-columns:22px 1fr;gap:8px;margin-bottom:10px;font-size:14px;line-height:1.5;color:var(--body)}
+.next li::before{counter-increment:n;content:counter(n);font-weight:800;color:var(--muted-2);font-size:12px;padding-top:2px}
+.next .mail{margin:14px 0 0;font-size:14px;color:var(--body)}
+.next .mail a{color:var(--ink);font-weight:600}
+
+.formcard{padding:28px;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.formcard h3{margin:0 0 18px;font-size:13px;font-weight:800;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-2)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:18px 20px}
+.field{display:flex;flex-direction:column;gap:6px;margin-bottom:18px;min-width:0}
+.field > label,.legend{font-size:13px;font-weight:700;color:var(--ink)}
+.req{font-weight:400;color:var(--muted-2);margin-left:6px;font-size:12px;letter-spacing:0}
+.field .hint{margin:0;font-size:13px;color:var(--muted-2);line-height:1.4}
+.input,.select,.textarea{width:100%;min-height:44px;padding:10px 12px;border:1px solid var(--line-2);border-radius:8px;background:#fff;font:16px/1.4 inherit;color:var(--ink)}
+.textarea{min-height:112px;resize:vertical}
+.input:focus,.select:focus,.textarea:focus{outline:2px solid var(--ink);outline-offset:1px;border-color:var(--ink)}
+.input[aria-invalid="true"],.select[aria-invalid="true"],.textarea[aria-invalid="true"]{border-color:var(--error);background:#FFFBFB}
+.err{margin:0;font-size:13px;font-weight:600;color:var(--error-ink)}
+fieldset{border:0;margin:0 0 18px;padding:0;min-width:0}
+fieldset legend{padding:0;margin-bottom:8px}
+.checks{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:2px 16px}
+.check{display:flex;align-items:center;gap:10px;min-height:44px;font-size:15px;color:var(--ink);cursor:pointer}
+.check input{width:20px;height:20px;flex:none;accent-color:var(--ink)}
+.consent{display:flex;align-items:flex-start;gap:10px;min-height:44px;font-size:15px;line-height:1.4;color:var(--ink);cursor:pointer;margin-bottom:18px}
+.consent input{width:20px;height:20px;flex:none;margin-top:2px;accent-color:var(--ink)}
+.form-actions{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.form-actions .note{margin:0;font-size:13px;color:var(--muted-2)}
+.form-error{margin:0 0 18px;padding:12px 14px;border:1px solid #FECACA;border-radius:10px;background:var(--error-bg);color:var(--error-ink);font-size:14px;font-weight:600}
+.form-error a{color:var(--error-ink)}
+.form-error[hidden]{display:none}
+
+/* confirmation */
+.confirm{padding:28px;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.confirm[hidden]{display:none}
+.confirm .mark{display:block;width:28px;height:3px;background:var(--amber);margin-bottom:16px}
+.confirm h3{margin:0 0 10px;font-size:28px;line-height:1.1;letter-spacing:-.02em;font-weight:800;color:var(--ink);text-transform:none}
+.confirm p{margin:0;max-width:44ch;font-size:16px;line-height:1.55;color:var(--body)}
+
+/* footer — same as tenon.page */
+.site-footer{border-top:1px solid var(--line);padding:36px 0 32px;color:var(--muted);font-size:12px}
+.footer-top{display:flex;justify-content:space-between;align-items:flex-start;gap:36px;padding-bottom:26px;border-bottom:1px solid var(--line)}
+.footer-brand img{display:block;width:122px;height:auto}
+.footer-brand p{margin:10px 0 0;font-size:12px;color:var(--muted-2)}
+.footer-links{display:flex;flex-wrap:wrap;gap:2px 20px;justify-content:flex-end}
+.footer-links a{display:inline-flex;align-items:center;min-height:44px;color:var(--muted);text-decoration:none;font-size:12px}
+.footer-links a:hover{color:var(--ink);text-decoration:underline}
+.footer-legal{display:flex;justify-content:space-between;gap:20px;flex-wrap:wrap;padding-top:16px;font-size:11px;color:var(--muted)}
+.footer-legal a{color:var(--muted);display:inline-block;padding:14px 0;margin:-14px 0}
+.footer-trademark{flex-basis:100%}
+
+@media (max-width:1000px){
+  .wrap{padding:0 28px}
+  .request-grid{grid-template-columns:1fr;gap:32px}
+  .gain-grid{gap:24px 28px}
+  .steps{gap:24px}
+}
+@media (max-width:900px){
+  .primary-nav{display:none}
+  .nav-disclosure{display:block}
+}
+@media (max-width:640px){
+  .wrap{padding:0 24px}
+  .header-inner{min-height:64px;gap:12px}
+  .brand img{width:126px}
+  .hero{padding:26px 0 56px}
+  .hero h1{font-size:38px;line-height:1.06}
+  .lead{font-size:17px}
+  .actions{flex-direction:column;align-items:stretch;gap:12px}
+  .btn{width:100%}
+  .gains{padding:0 0 56px}
+  .gain-grid{grid-template-columns:1fr;gap:20px}
+  .gain p{font-size:16px}
+  .how{padding:56px 0 64px}
+  .steps{grid-template-columns:1fr;gap:24px}
+  .request{padding:56px 0 64px}
+  .request-copy h2{font-size:32px;line-height:1.1}
+  .formcard,.confirm{padding:20px}
+  .row{grid-template-columns:1fr;gap:0}
+  .checks{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .form-actions{flex-direction:column;align-items:stretch}
+  .site-footer{padding:28px 0 26px}
+  .footer-top{flex-direction:column;gap:20px}
+  .footer-links{justify-content:flex-start;gap:2px 18px}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none !important}}
+`;
 
 export const LANDING_CSS = `
 :root {
@@ -568,7 +962,7 @@ h1, h2, h3, p { margin-top: 0; }
 }
 .skip-link:focus { top: 12px; }
 :focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
-.proof-strip :focus-visible, .cta-band :focus-visible { outline-color: var(--amber); }
+.proof-strip :focus-visible, .next-step :focus-visible { outline-color: var(--amber); }
 
 .wrap { max-width: var(--max); margin: 0 auto; padding: 0 40px; }
 .label { display: block; font-size: 11px; line-height: 1.2; font-weight: 700; letter-spacing: .11em; text-transform: uppercase; color: var(--muted-2); }
@@ -828,13 +1222,19 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
 .engine-desc { display: block; margin-top: 3px; font-size: 13px; font-weight: 400; color: var(--muted-2); }
 .engines-trademark { margin: 28px 0 0; font-size: 12px; color: var(--muted-2); }
 
-/* ---------- closing CTA ---------- */
-.cta-band { background: var(--ink); color: #fff; padding: 74px 0 78px; }
-.cta-inner { display: flex; align-items: center; justify-content: space-between; gap: 48px; }
-.cta-band h2 { margin: 0 0 12px; max-width: 650px; font-size: 44px; line-height: 1.06; letter-spacing: -.035em; color: #fff; }
-.cta-band p { margin: 0; max-width: 520px; font-size: 15px; line-height: 1.5; color: var(--on-ink-muted); }
-.cta-actions { display: flex; flex-direction: column; align-items: stretch; gap: 10px; min-width: 224px; }
-.cta-micro { margin: 2px 0 0; text-align: left; font-size: 11.5px; color: var(--on-ink-dim); }
+/* ---------- next step (replaces .cta-band) ---------- */
+.next-step { padding: 88px 0 96px; border-top: 1px solid var(--line); }
+.next-head { margin-bottom: 32px; }
+.next-head .label { margin-bottom: 12px; }
+.next-head h2 { margin: 0 0 12px; font-size: 40px; line-height: 1.06; letter-spacing: -.03em; }
+.next-head .sub { margin: 0; max-width: 620px; font-size: 16px; line-height: 1.5; color: var(--muted); }
+.next-cards { display: grid; grid-template-columns: repeat(2, 1fr); gap: 24px; margin: 0; padding: 0; list-style: none; }
+.next-card { display: flex; flex-direction: column; padding: 24px; background: var(--surface); border: 1px solid var(--line); border-radius: 12px; }
+.next-card h3 { margin: 0 0 8px; font-size: 26px; line-height: 1.1; letter-spacing: -.02em; font-weight: 800; }
+.next-card p { margin: 0 0 20px; max-width: 46ch; font-size: 15px; line-height: 1.55; color: var(--body); }
+.next-card .btn { margin-top: auto; align-self: flex-start; }
+.next-alt { margin: 20px 0 0; }
+.arr { margin-left: 6px; }
 
 /* ---------- footer ---------- */
 .site-footer { padding: 36px 0 32px; color: var(--muted); font-size: 12px; }
@@ -888,9 +1288,6 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
   .pillar-grid { grid-template-columns: repeat(2, 1fr); }
   .pillar { min-height: 230px; }
   .import-grid { grid-template-columns: 1fr; gap: 32px; }
-  .cta-inner { flex-direction: column; align-items: flex-start; gap: 28px; }
-  .cta-actions { flex-direction: row; flex-wrap: wrap; }
-  .cta-micro { text-align: left; }
 }
 @media (max-width: 900px) {
   .primary-nav { display: none; }
@@ -901,6 +1298,10 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
   .crew-row { padding: 9px 0; }
 }
 @media (max-width: 640px) {
+  .next-step { padding: 56px 0 64px; }
+  .next-head { margin-bottom: 24px; }
+  .next-head h2 { font-size: 32px; line-height: 1.1; }
+  .next-cards { grid-template-columns: 1fr; gap: 16px; }
   .wrap { padding: 0 20px; }
   .public-pill { display: none; }
   .header-inner { min-height: 64px; gap: 12px; }
@@ -952,9 +1353,6 @@ a.pillar:hover { border-color: #9CA3AF; box-shadow: 0 8px 24px rgba(15, 23, 42, 
   .engine-openclaw, .engine-antigravity { height: 32px; }
   .engine-name { font-size: 13px; }
   .engine-desc { display: none; }
-  .cta-band { padding: 56px 0 60px; }
-  .cta-band h2 { font-size: 34px; }
-  .cta-actions { flex-direction: column; align-items: stretch; width: 100%; }
   .site-footer { padding: 28px 0 26px; }
   .footer-top { flex-direction: column; gap: 20px; }
   .footer-links { justify-content: flex-start; gap: 2px 18px; }

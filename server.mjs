@@ -3217,7 +3217,13 @@ async function renderPage(ws, url, ctx = {}) {
     : '';
 
   const setupHtml = isFirstRun
-    ? firstRunSetupHtml(base, { hosted: Boolean(ctx.hosted), hasKey: keys.length > 0, agentsDocUrl, docOrigin })
+    ? firstRunSetupHtml(base, {
+      hosted: Boolean(ctx.hosted),
+      hasKey: keys.length > 0,
+      agentsDocUrl,
+      docOrigin,
+      keysHref: SPACES_MEMBERS_ON ? `${SPACES_URL}${base}/keys` : '',
+    })
     : '';
   const goalsBlockHtml = isFirstRun
     ? setupHtml
@@ -3318,14 +3324,16 @@ ${REFRESH_SCRIPT}
 </html>`;
 }
 
-function firstRunSetupHtml(base, { hosted = false, hasKey = false, agentsDocUrl = '', docOrigin = '' } = {}) {
+function firstRunSetupHtml(base, { hosted = false, hasKey = false, agentsDocUrl = '', docOrigin = '', keysHref = '' } = {}) {
   const step1Done = hosted && hasKey;
   const step1Number = step1Done
     ? '<span class="step-n step-done" aria-hidden="true">✓</span>'
     : '<span class="step-n" aria-hidden="true">1</span>';
+  // Keys M0: with Spaces as the single minter the CTA opens the Spaces keys page.
+  const createKeyHref = keysHref || `${base}/settings/keys?label=my-agent`;
   const step1Action = !hosted || hasKey
     ? ''
-    : `<a class="btn primary" href="${esc(base)}/settings/keys?label=my-agent">Create key</a>`;
+    : `<a class="btn primary" href="${esc(createKeyHref)}">Create key</a>`;
   const step1Title = hosted ? 'Create an API key' : 'No API key needed';
   const step1Body = hosted
     ? 'Your agent sends it on every call. You can revoke it later.'
@@ -7306,6 +7314,16 @@ const apiWriteLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 60 });
 const flowsRequestLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 120 });
 // Failed bearer-auth attempts per client IP, checked before any Firestore lookup.
 const apiAuthFailureLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 20 });
+// Lead sink (tsk_f57f03e860b1): 30 submissions per minute per IP at the sink; the hire
+// page rate-limits 10 per 10 min at the page (spec tsk_41bc0deddcd6).
+const leadsLimiter = new TokenBucketLimiter({ windowMs: 60_000, max: 30 });
+const LEADS_SECRET = String(process.env.TENON_LEADS_SECRET || '');
+const LEADS_WORKSPACE = String(process.env.TENON_LEADS_WORKSPACE || 'main').trim() || 'main';
+const LEADS_AGENT = String(process.env.TENON_LEADS_AGENT || 'jess').trim() || 'jess';
+const LEAD_BODY_MAX_BYTES = 16 * 1024;
+const LEAD_SOURCE_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const LEAD_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,39}$/;
+const LEAD_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const OIDC_STATE_TTL_MS = 10 * 60 * 1000;
 let lastOidcPruneMs = 0;
 
@@ -8430,7 +8448,22 @@ async function renderKeysPage(workspace, ctx, { createdKey = null, prefillLabel 
         <thead><tr><th>Prefix</th><th>Label</th><th>Scopes</th><th>Created by</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`
-    : '<div class="empty">No API keys yet.</div>';
+    : `<div class="empty">${SPACES_MEMBERS_ON ? 'No legacy API keys yet.' : 'No API keys yet.'}</div>`;
+
+  // Keys M0: with Spaces as the single minter, this page is a read-only
+  // "Legacy keys" list with a link to the Spaces keys page; the mint form is
+  // removed and revoke for legacy keys stays. Flag off (rollback/self-host)
+  // keeps the old mint form below.
+  if (SPACES_MEMBERS_ON) {
+    const spacesKeysHref = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys`;
+    return hostedPageShell('Legacy keys', `
+      <h1>Legacy keys</h1>
+      <div class="sub">Workspace ${esc(workspace.name)} · keys created here before workspace keys moved to Spaces. They keep working until revoked.</div>
+      <div class="banner" role="status"><strong>Legacy keys.</strong> New workspace keys are created in Spaces and work in tenon and Crew. <a href="${esc(spacesKeysHref)}">Open workspace keys in Spaces</a>.</div>
+      ${table}
+    `, ctx, { active: 'settings' });
+  }
+
   return hostedPageShell('API keys', `
     <h1>API keys</h1>
     <div class="sub">Workspace ${esc(workspace.name)} · agents use <code>Authorization: Bearer &lt;key&gt;</code> · writes are attributed to <code>key:&lt;prefix&gt;</code>; the label is metadata · give them the onboarding doc: <a href="/agents.md">/agents.md</a></div>
@@ -9577,19 +9610,17 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     ));
     return;
   }
-  // SEC-05: the keys page and key revoke route are frozen with the rest of the
-  // settings surface under the cutover flag (single writer = Spaces).
-  if (SPACES_MEMBERS_ON && seg[2] === 'settings' && seg[3] === 'keys') {
-    const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/settings/keys`;
-    if (method === 'GET' || method === 'HEAD') {
-      sendRedirect(res, target, 303);
-      return;
-    }
+  // Keys M0: the unified workspace key is minted in Spaces (/w/:slug/keys).
+  // This page stays as a read-only "Legacy keys" list (revoke for legacy keys
+  // stays); creating a legacy key here is frozen.
+  if (SPACES_MEMBERS_ON && seg[2] === 'settings' && seg[3] === 'keys'
+      && seg.length === 4 && method !== 'GET' && method !== 'HEAD') {
+    const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys`;
     res.setHeader('location', target);
     sendHtml(res, 409, renderMessagePage(
       'API keys moved to Spaces',
-      'Workspace API keys are managed in Spaces now.',
-      { link: target, linkLabel: 'Open API keys in Spaces' },
+      'Create workspace keys in Spaces now.',
+      { link: target, linkLabel: 'Open keys in Spaces' },
     ));
     return;
   }
@@ -10785,6 +10816,195 @@ async function handleTenonServicePurge(req, res, method) {
   });
 }
 
+function leadError(res, status, code, message, details) {
+  const payload = { error: message, code };
+  if (details !== undefined) payload.details = details;
+  sendJson(res, status, payload);
+}
+
+// Validate a lead payload: flat JSON object, `source` required, every other key a
+// scalar or array of strings. Returns { source, fields } or throws HttpError.
+function validateLeadPayload(raw) {
+  const bad = (field, message = 'invalid lead field') => new HttpError(400, message, { field }, 'invalid_lead');
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw bad('body');
+  if (JSON.stringify(raw).length > LEAD_BODY_MAX_BYTES) {
+    throw new HttpError(413, 'Lead payload too large', undefined, 'payload_too_large');
+  }
+  const source = typeof raw.source === 'string' ? raw.source.trim() : '';
+  if (!source || !LEAD_SOURCE_RE.test(source)) throw bad('source');
+  const fields = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === 'source') continue;
+    if (!LEAD_KEY_RE.test(key)) throw bad(key);
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string') {
+      if (value.length > 4000) throw bad(key);
+      fields[key] = value;
+    } else if (Array.isArray(value)) {
+      if (value.length > 20) throw bad(key);
+      const items = [];
+      for (const item of value) {
+        if (typeof item !== 'string' || item.length > 200) throw bad(key);
+        items.push(item);
+      }
+      fields[key] = items;
+    } else if (typeof value === 'number' || typeof value === 'boolean') {
+      fields[key] = value;
+    } else {
+      throw bad(key);
+    }
+    count += 1;
+  }
+  if (count === 0) throw bad('fields');
+  if (fields.email !== undefined) {
+    const email = typeof fields.email === 'string' ? fields.email.trim() : '';
+    if (!email || email.length > 254 || !LEAD_EMAIL_RE.test(email)) throw bad('email');
+  }
+  return { source, fields };
+}
+
+function leadFieldLines(fields) {
+  const lines = [];
+  for (const [key, value] of Object.entries(fields)) {
+    const text = Array.isArray(value) ? value.join(', ') : String(value);
+    lines.push(`${key}: ${text}`);
+  }
+  return lines;
+}
+
+// Build the one Tenon task a lead becomes. Hire leads follow the spec's title/project
+// (tsk_41bc0deddcd6); BoxWith contact leads use their own title/project. Tenon tasks
+// have no tags column, so the lead tag is the first line of the outcome.
+function leadTaskFields(source, fields) {
+  const lines = leadFieldLines(fields);
+  const email = typeof fields.email === 'string' ? fields.email : '';
+  const name = typeof fields.name === 'string' ? fields.name : '';
+  const company = typeof fields.company === 'string' ? fields.company : '';
+  const roles = Array.isArray(fields.roles) ? fields.roles.join(', ') : (typeof fields.roles === 'string' ? fields.roles : '');
+  if (source === 'hire') {
+    const roleLabel = roles || (typeof fields.role === 'string' ? fields.role : '') || 'unspecified roles';
+    const title = `Hire lead: ${company || name || email || 'unknown company'} — ${roleLabel}`;
+    return {
+      title,
+      project: 'hire',
+      outcome: ['Tag: hire-lead', ...lines].join('\n'),
+      owner_agent: LEADS_AGENT,
+      created_by: 'lead-sink:hire',
+    };
+  }
+  if (source === 'boxwith-contact') {
+    const size = typeof fields.team_size === 'string' ? fields.team_size : '';
+    const title = `BoxWith lead: ${email || name || 'unknown'}${size ? ` — ${size}` : ''}`;
+    return {
+      title,
+      project: 'boxwith',
+      outcome: ['Tag: boxwith-lead', ...lines].join('\n'),
+      owner_agent: LEADS_AGENT,
+      created_by: 'lead-sink:boxwith-contact',
+    };
+  }
+  return {
+    title: `Lead (${source}): ${name || email || 'new submission'}`,
+    project: source,
+    outcome: [`Tag: ${source}-lead`, ...lines].join('\n'),
+    owner_agent: LEADS_AGENT,
+    created_by: `lead-sink:${source}`,
+  };
+}
+
+async function handleLeadSubmit(req, res) {
+  if (!LEADS_SECRET) {
+    leadError(res, 503, 'leads_not_configured', 'Lead sink is not configured');
+    return;
+  }
+  const ip = clientIp(req, { trustProxy: TRUST_PROXY });
+  const limit = leadsLimiter.hit(ip);
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfter));
+    leadError(res, 429, 'rate_limited', 'Too many lead submissions');
+    return;
+  }
+  const provided = String(req.headers['x-leads-secret'] || '');
+  if (!provided || !safeEqual(provided, LEADS_SECRET)) {
+    leadError(res, 401, 'unauthorized', 'Unauthorized');
+    return;
+  }
+  const contentType = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  if (contentType !== 'application/json') {
+    leadError(res, 415, 'unsupported_media_type', 'content-type must be application/json');
+    return;
+  }
+  const declared = Number(req.headers['content-length'] || 0);
+  if (Number.isFinite(declared) && declared > LEAD_BODY_MAX_BYTES) {
+    leadError(res, 413, 'payload_too_large', 'Lead payload too large');
+    return;
+  }
+  let raw;
+  try {
+    raw = await readBody(req);
+  } catch (err) {
+    if (err instanceof HttpError && err.status === 413) {
+      leadError(res, 413, 'payload_too_large', 'Lead payload too large');
+      return;
+    }
+    leadError(res, 400, 'invalid_lead', 'Invalid JSON body', { field: 'body' });
+    return;
+  }
+  let validated;
+  try {
+    validated = validateLeadPayload(raw);
+  } catch (err) {
+    if (err instanceof HttpError) {
+      leadError(res, err.status, err.code || 'invalid_lead', err.message, err.details);
+      return;
+    }
+    throw err;
+  }
+  const workspace = await store.resolveWorkspace(LEADS_WORKSPACE);
+  if (!workspace) {
+    leadError(res, 503, 'leads_not_configured', 'Lead workspace is not configured');
+    return;
+  }
+  const ws = store.forWorkspace(workspace.id);
+  const fields = leadTaskFields(validated.source, validated.fields);
+  const now = nowIso();
+  const id = newId('tsk');
+  try {
+    await ws.createTask({
+      id,
+      fields: {
+        title: fields.title.slice(0, 300),
+        outcome: fields.outcome.slice(0, 8000),
+        acceptance: null,
+        state: 'scheduled',
+        project: fields.project,
+        goal_id: null,
+        parent_id: null,
+        goal_id_provided: false,
+        project_provided: true,
+        owner_agent: fields.owner_agent,
+        owner_user_id: null,
+        priority: 'medium',
+        next_check_at: now,
+        condition: null,
+        timeout_at: null,
+        needs_by: null,
+        links: '[]',
+        last_checked_at: null,
+        created_by: fields.created_by,
+      },
+      actor: fields.created_by,
+      now,
+    });
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'lead_store_failed', source: validated.source }));
+    throw err;
+  }
+  console.log(JSON.stringify({ event: 'lead_received', source: validated.source, id }));
+  sendJson(res, 201, { ok: true, id });
+}
+
 async function handleHosted(req, res, url, seg, method) {
   // Flows is its own product host. Deep links on the tasks host redirect there
   // with the workspace slug preserved.
@@ -10846,6 +11066,15 @@ async function handleHosted(req, res, url, seg, method) {
       sendRedirect(res, loginUrl, 303);
       return;
     }
+  }
+
+  // Lead sink (tsk_f57f03e860b1 / tsk_41bc0deddcd6): the BoxWith contact form and the
+  // hire.tenon.page form forward their validated JSON here with the shared secret.
+  // One sink, one contract; a lead is stored as one Tenon task before we answer 201.
+  if (seg.length === 2 && seg[0] === 'api' && seg[1] === 'leads') {
+    if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+    await handleLeadSubmit(req, res);
+    return;
   }
 
   // Public routes.
