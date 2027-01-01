@@ -86,6 +86,14 @@ test('buildReleaseChangelogEntry: id is YYYY-MM-DD-<shortSha>, draft when headli
   assert.equal(noProduct.ok, false);
   assert.match(noProduct.reason, /no --changelog-product/);
 
+  const flows = buildReleaseChangelogEntry({
+    args: { ...prodArgs, changelogProduct: 'flows' },
+    shortSha: 'abc1234',
+    date: '2027-01-01',
+  });
+  assert.equal(flows.ok, true);
+  assert.equal(flows.entry.product, 'flows');
+
   const tooLong = buildReleaseChangelogEntry({
     args: { ...prodArgs, changelogHeadline: 'x'.repeat(81) },
     shortSha: 'abc1234',

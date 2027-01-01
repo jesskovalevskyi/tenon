@@ -1,9 +1,10 @@
 // Tenon changelog: pure normalization/filtering for the public /changelog page.
 
-export const CHANGELOG_PRODUCTS = ['tasks', 'crew', 'spaces', 'context', 'landing'];
+export const CHANGELOG_PRODUCTS = ['tasks', 'flows', 'crew', 'spaces', 'context', 'landing'];
 
 export const CHANGELOG_PRODUCT_LABELS = {
   tasks: 'Tasks',
+  flows: 'Flows',
   crew: 'Crew',
   spaces: 'Spaces',
   context: 'Context',

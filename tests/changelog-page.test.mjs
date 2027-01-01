@@ -8,6 +8,16 @@ import { createLandingServer } from '../landing/server.mjs';
 
 const ENTRIES = [
   {
+    id: '2026-12-31-flows-product',
+    date: '2026-12-31',
+    product: 'flows',
+    headline: 'Flows as its own product',
+    bullets: ['Flows now lives at flows.tenon.page and appears under Products.'],
+    link: 'https://flows.tenon.page',
+    sha: '6ca3245',
+    published: true,
+  },
+  {
     id: '2026-12-29-goal-state',
     date: '2026-12-29',
     product: 'tasks',
@@ -126,7 +136,7 @@ test('changelog page renders published entries newest-first with filters and per
   assert.match(page.text, /<h1>Changelog<\/h1>/);
   assert.match(page.text, /What's new in Tenon\. One entry per production release\./);
   assert.match(page.text, /<nav class="changelog-filters" aria-label="Filter by product">/);
-  for (const label of ['All', 'Tasks', 'Crew', 'Spaces', 'Context', 'Landing']) {
+  for (const label of ['All', 'Tasks', 'Flows', 'Crew', 'Spaces', 'Context', 'Landing']) {
     assert.match(page.text, new RegExp(`>${label}</a>`), `filter ${label}`);
   }
   assert.match(page.text, /<a class="changelog-filter" href="\/changelog" aria-current="page">All<\/a>/);
@@ -156,6 +166,12 @@ test('product filter filters entries and marks the active filter', async () => {
   assert.match(tasks.text, /Goal state controls and edit form/);
   assert.doesNotMatch(tasks.text, /Org graph/);
   assert.doesNotMatch(tasks.text, /Edit context from MCP/);
+
+  const flows = await req(base, 'GET', '/changelog?product=flows');
+  assert.equal(flows.status, 200);
+  assert.match(flows.text, /aria-current="page">Flows<\/a>/);
+  assert.match(flows.text, /Flows as its own product/);
+  assert.doesNotMatch(flows.text, /Goal state controls and edit form/);
 
   const spaces = await req(base, 'GET', '/changelog?product=spaces');
   assert.equal(spaces.status, 200);
