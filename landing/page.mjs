@@ -739,6 +739,7 @@ ${analytics.bannerHtml || ''}
 // page keeps the same look (HIRE_CSS is Mira's standalone page stylesheet).
 export const HIRE_BANNER_CSS = `
 .consent-banner { position: fixed; left: 0; right: 0; bottom: 0; z-index: 100; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 12px 16px; background: #fff; border-top: 1px solid var(--line); font-size: 13px; color: var(--body); }
+.consent-banner[hidden] { display: none; }
 .consent-banner p { margin: 0; }
 .consent-banner a { color: var(--ink); }
 .consent-banner .btn { background: #fff; border: 1px solid var(--line-2); color: var(--ink); font-weight: 600; min-height: 44px; }
