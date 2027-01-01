@@ -689,7 +689,7 @@ export function renderHirePage(config, analytics = {}) {
 
         <div class="form-actions">
           <button type="submit" class="btn btn-primary" id="submit-btn">Send request</button>
-          <p class="note">If it's a fit, we reply within one business day.</p>
+          <p class="note">If it's a fit, Jess sends a calendar link within one business day.</p>
         </div>
       </form>
 

@@ -198,7 +198,7 @@ test('hire.tenon.page renders the page, the form and the landing chrome', async 
   assert.match(html, /id="form-error" role="alert" hidden>Could not send\. Email /);
   assert.match(html, /id="confirm" role="status" hidden tabindex="-1"/);
   assert.match(html, /<h3 id="confirm-title">Thanks\.<\/h3>\s*<p>We read every request\. If it's a fit, Jess sends a calendar link within one business day\.<\/p>/);
-  assert.match(html, /If it's a fit, we reply within one business day\./);
+  assert.match(html, /<p class="note">If it's a fit, Jess sends a calendar link within one business day\.<\/p>/);
   // Mira's layout numbers.
   assert.match(html, /\.hero\{padding:42px 0 72px\}/);
   assert.match(html, /\.gain-grid\{display:grid;grid-template-columns:repeat\(2,1fr\);gap:32px 40px\}/);
