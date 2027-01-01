@@ -368,7 +368,11 @@ ${urls}
 `;
 }
 
-const LANDING_JS = `(function () {
+// Shared consent-banner handler, loaded by tenon.page and hire.tenon.page (and any
+// host that enables analytics later). One source so the banner buttons cannot be
+// markup-only on one host (tsk_3d9d909c5f39: hire.tenon.page had the banner + GTM
+// but no handler). boxwith.tenon.page has no analytics and no banner.
+const CONSENT_JS = `(function () {
   'use strict';
   var KEY = 'tenon_consent';
   function stored() { try { return window.localStorage.getItem(KEY); } catch (e) { return null; } }
@@ -424,6 +428,15 @@ const LANDING_JS = `(function () {
         event.preventDefault(); clear(); choice = null; banner.hidden = false; syncSpace();
       });
     }
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
+`;
+
+const LANDING_JS = `(function () {
+  'use strict';
+  function init() {
     var ctas = document.querySelectorAll('[data-cta]');
     for (var j = 0; j < ctas.length; j++) {
       ctas[j].addEventListener('click', function () {
@@ -680,6 +693,21 @@ async function handleRequest(req, res, config, analytics, headers, changelogLoad
     return;
   }
 
+  if (pathname === '/assets/consent.js') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { error: 'method_not_allowed' });
+      return;
+    }
+    const body = CONSENT_JS;
+    res.writeHead(200, {
+      'content-type': 'application/javascript; charset=utf-8',
+      'cache-control': 'public, max-age=300',
+      'content-length': Buffer.byteLength(body),
+    });
+    res.end(method === 'HEAD' ? undefined : body);
+    return;
+  }
+
   if (pathname === '/assets/landing.js') {
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, { error: 'method_not_allowed' });
@@ -923,6 +951,21 @@ async function handleHireHost(req, res, url, config, analytics, headers, method)
     sendHtml(res, 200, renderHirePage(config, analytics), method);
     return;
   }
+  if (pathname === '/assets/consent.js') {
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendJson(res, 405, { error: 'method_not_allowed' });
+      return;
+    }
+    const body = CONSENT_JS;
+    res.writeHead(200, {
+      'content-type': 'application/javascript; charset=utf-8',
+      'cache-control': 'public, max-age=300',
+      'content-length': Buffer.byteLength(body),
+    });
+    res.end(method === 'HEAD' ? undefined : body);
+    return;
+  }
+
   if (pathname === '/assets/hire.js') {
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, { error: 'method_not_allowed' });
