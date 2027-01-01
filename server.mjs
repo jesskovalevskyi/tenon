@@ -79,6 +79,11 @@ import {
 } from './lib/spaces-sso.mjs';
 import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
+  createInviteEmailer,
+  deliverInviteEmail,
+  isInviteEmailEnabled,
+} from './lib/invite-email.mjs';
+import {
   createChangelogService,
   createMemoryChangelogStore,
   changelogEtag,
@@ -339,6 +344,8 @@ const SERVICE_FOOTER_LINKS = `<a href="${TENON_CREW_URL}">Built by Tenon Crew</a
 // Canonical/OG/sitemap/robots URLs follow TENON_PUBLIC_URL so staging does not
 // advertise the production origin. Default remains the public production site.
 const SITE_URL = PUBLIC_URL || 'https://tenon.page';
+const INVITE_EMAIL_ENABLED = isInviteEmailEnabled();
+const inviteEmailer = createInviteEmailer();
 const SITEMAP_LASTMOD = '2026-12-27';
 const SEO_DESCRIPTIONS = {
   landing: 'Your AI agents keep their work in Tenon. When one needs a decision, it files one action item with the question, options and deadline — you answer from one queue.',
@@ -8529,7 +8536,9 @@ async function renderInvitesPage(workspace, ctx) {
     const body = `You're invited to Tenon. Open ${inviteLink} and sign in with this Google account.`;
     const mailto = `mailto:${email}?subject=${mailtoEncode(subject)}&body=${mailtoEncode(body)}`;
     return `<div class="invite-share">
-      <p><strong>No email is sent automatically.</strong> Share this link with ${esc(email)}: <a class="invite-link" href="${esc(inviteLink)}">${esc(inviteLink)}</a></p>
+      <p>${ctx.inviteEmailEnabled
+        ? `<strong>We emailed the invitee a sign-in link.</strong> You can still share this link with ${esc(email)}:`
+        : `<strong>No email is sent automatically.</strong> Share this link with ${esc(email)}:`} <a class="invite-link" href="${esc(inviteLink)}">${esc(inviteLink)}</a></p>
       <p><a class="btn small" href="${esc(mailto)}" aria-label="Open an email draft to ${esc(email)}">Email invite</a> Ask them to sign in with this Google account.</p>
     </div>`;
   };
@@ -10397,6 +10406,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       const html = await renderInvitesPage(workspace, {
         ...ctx,
         createdInviteId: url.searchParams.get('created'),
+        inviteEmailEnabled: INVITE_EMAIL_ENABLED,
       });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -10417,6 +10427,22 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         throw new HttpError(400, 'A valid email is required');
       }
       const role = form.role === 'owner' ? 'owner' : 'member';
+      const inviteLimit = await store.hitRateLimit({
+        key: `invite-create:user:${auth.user.id}`,
+        windowMs: 60_000,
+        max: 20,
+        now: nowIso(),
+      });
+      if (!inviteLimit.allowed) {
+        const err = new HttpError(
+          429,
+          'Too many invites created',
+          { retry_after: inviteLimit.retryAfter },
+          'rate_limited'
+        );
+        err.headers = { 'Retry-After': String(inviteLimit.retryAfter) };
+        throw err;
+      }
       const invite = await store.createInvite(workspace.id, {
         id: newId('inv'),
         email,
@@ -10430,6 +10456,18 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         action: 'invite.create',
         target: invite?.id ?? null,
         metadata: { email, role, expires_at: invite?.expires_at ?? null },
+      });
+      await deliverInviteEmail({
+        emailer: inviteEmailer,
+        store,
+        workspaceId: workspace.id,
+        workspaceName: workspace.name || workspace.slug,
+        invite,
+        inviteLink: `${SITE_URL}/`,
+        actor,
+        ip: clientIp(req, { trustProxy: TRUST_PROXY }),
+        requestId: req.tenonRequestId || null,
+        logger: console,
       });
       sendRedirect(res, `${base}/invites?created=${encodeURIComponent(invite.id)}`, 303);
       return;
