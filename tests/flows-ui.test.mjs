@@ -158,6 +158,12 @@ test('editor renders palette fallback, empty canvas, step panel and save gating'
   const page = await req('GET', `/flows/${flowId}`);
   assert.equal(page.status, 200, page.text);
   assert.match(page.text, /data-flows-editor/);
+  // FLOWS-EDGE-01: the shell rule `img, svg, video, canvas { max-width: 100%; height: auto; }`
+  // caps the edge SVG, so the flows override must exist and come after it in the page CSS.
+  assert.match(page.text, /img, svg, video, canvas \{ max-width: 100%; height: auto; \}/);
+  assert.match(page.text, /\.flows-edges \{ position: absolute; left: 0; top: 0; max-width: none; height: auto; pointer-events: none; overflow: visible; \}/);
+  assert.ok(page.text.indexOf('.flows-edges { position: absolute; left: 0; top: 0; max-width: none;')
+    > page.text.indexOf('img, svg, video, canvas { max-width: 100%; height: auto; }'), 'override must follow the global svg rule');
   assert.match(page.text, /data-state="/);
   assert.match(page.text, /Add your first step/);
   assert.match(page.text, /Drag an agent here to add the first step/);
