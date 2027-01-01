@@ -13845,6 +13845,12 @@ server.listen(PORT, HOST, () => {
   console.log(`[tasks-service] listening on http://${HOST}:${actualPort} (store: ${STORE_KIND}${store.kind === 'sqlite' ? `, db: ${DB_PATH}` : ''})`);
 });
 
+// Test seam: clear per-IP login rate-limit state between test cases. Production code never
+// calls this; the production limit stays 20 per 60s.
+export function resetLoginLimiter() {
+  loginLimiter.entries.clear();
+}
+
 export { server, db, runMigrations, store };
 
 function shutdown(signal) {
