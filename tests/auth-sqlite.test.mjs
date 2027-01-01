@@ -905,16 +905,23 @@ test('owner invites, member roles, non-owner 403, last-owner guard', async () =>
   });
   assert.equal(removeAlice.status, 409);
 
-  // Bob mints a key in Acme, then Alice removes him: the key and his session are revoked.
+  // Members cannot see the legacy keys list (owner/admin only).
   const bobAcmeKeys = await req('GET', '/w/acme/settings/keys', { cookie: bobCookie });
-  assert.equal(bobAcmeKeys.status, 200, bobAcmeKeys.text);
-  const bobAcmeCsrf = csrfFrom(bobAcmeKeys.text);
-  const bobOffboardKeyRes = await req('POST', '/w/acme/settings/keys', {
-    cookie: bobCookie,
-    form: { label: 'bob-offboard', _csrf: bobAcmeCsrf },
+  assert.equal(bobAcmeKeys.status, 403, bobAcmeKeys.text);
+  // Seed a legacy key created by Bob, then Alice removes him: the key and his
+  // session are revoked.
+  const bobOffboardGen = generateApiKey();
+  await store.createApiKey({
+    id: 'key_bob_offboard',
+    workspaceId: 'ws_acme',
+    keyHash: bobOffboardGen.keyHash,
+    prefix: bobOffboardGen.prefix,
+    label: 'bob-offboard',
+    scopes: null,
+    createdBy: 'bob@example.com',
+    now: new Date().toISOString(),
   });
-  assert.equal(bobOffboardKeyRes.status, 201, bobOffboardKeyRes.text);
-  const bobOffboardKey = /tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}/.exec(bobOffboardKeyRes.text)[0];
+  const bobOffboardKey = bobOffboardGen.key;
   const bobKeyBefore = await req('GET', '/api/queue', {
     headers: { authorization: `Bearer ${bobOffboardKey}` },
   });

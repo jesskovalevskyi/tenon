@@ -77,7 +77,12 @@ import {
   safeSpacesReturnPath,
   verifySpacesToTenonToken,
 } from './lib/spaces-sso.mjs';
-import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
+import { MCP_TOOLS, MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
+import {
+  createInviteEmailer,
+  deliverInviteEmail,
+  isInviteEmailEnabled,
+} from './lib/invite-email.mjs';
 import {
   createChangelogService,
   createMemoryChangelogStore,
@@ -339,6 +344,8 @@ const SERVICE_FOOTER_LINKS = `<a href="${TENON_CREW_URL}">Built by Tenon Crew</a
 // Canonical/OG/sitemap/robots URLs follow TENON_PUBLIC_URL so staging does not
 // advertise the production origin. Default remains the public production site.
 const SITE_URL = PUBLIC_URL || 'https://tenon.page';
+const INVITE_EMAIL_ENABLED = isInviteEmailEnabled();
+const inviteEmailer = createInviteEmailer();
 const SITEMAP_LASTMOD = '2026-12-27';
 const SEO_DESCRIPTIONS = {
   landing: 'Your AI agents keep their work in Tenon. When one needs a decision, it files one action item with the question, options and deadline — you answer from one queue.',
@@ -1245,6 +1252,13 @@ const PAGE_CSS = `
   .goal-card { position: relative; cursor: pointer; }
   .goal-card:hover, .goal-card:focus-within { border-color: #93c5fd; box-shadow: 0 2px 8px rgba(37,99,235,.12); background: #f8fafc; }
   .goal-title { font-weight: 700; font-size: 1.05rem; color: inherit; text-decoration: none; }
+  .settings-reports-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 12px; color: inherit; text-decoration: none; }
+  .settings-reports-card:hover, .settings-reports-card:focus-visible { border-color: #93c5fd; box-shadow: 0 2px 8px rgba(37,99,235,.12); background: #f8fafc; }
+  .settings-reports-card:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+  .settings-reports-copy { display: flex; flex-direction: column; gap: 2px; flex: 1 1 220px; min-width: 0; }
+  .settings-reports-cta { flex: 0 0 auto; min-height: 44px; white-space: nowrap; }
+  .settings-empty-link { display: inline-flex; align-items: center; min-height: 44px; color: #1d4ed8; font-weight: 600; text-decoration: underline; }
+  .settings-empty-link:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
   .goal-note { font-size: .75rem; color: #6b7280; border: 1px solid #d1d5db; border-radius: 999px; padding: 1px 8px; margin-left: 6px; }
   .misc-note { font-size: .85rem; color: #6b7280; margin: 4px 0 12px; }
   .goal-card .goal-title::after { content: ""; position: absolute; inset: 0; border-radius: 12px; }
@@ -1354,6 +1368,7 @@ const PAGE_CSS = `
   .badge.priority-medium { background: #fef3c7; color: #92400e; }
   .badge.priority-low { background: #e0f2fe; color: #075985; }
   .badge.needs-owner { background: #fef3c7; color: #92400e; }
+  .badge-group { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex-shrink: 0; }
   .priority-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
   .priority-label { font-size: .78rem; font-weight: 700; color: #374151; }
   .priority-form { display: inline-flex; align-items: center; gap: 4px; margin: 0; }
@@ -1511,6 +1526,7 @@ const PAGE_CSS = `
   .consent-banner p { margin: 0; flex: 1 1 260px; }
   .consent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   @media (max-width: 520px) {
+    .settings-reports-cta { width: 100%; justify-content: center; }
     .priority-form select, .priority-form .btn { min-height: 44px; }
     body { padding: 10px; }
     .row { flex-direction: column; gap: 4px; }
@@ -3190,8 +3206,7 @@ async function renderPage(ws, url, ctx = {}) {
           <div class="row">
             <a class="goal-title" href="${base}/goals/${encodeURIComponent(g.id)}">${esc(g.title)}</a>
             ${g.is_misc ? '<span class="goal-note">One-off</span>' : ''}
-            ${priorityBadge(g.priority)}
-            <span class="badge state-${esc(g.state)}">${esc(g.state)}</span>
+            <span class="badge-group">${priorityBadge(g.priority)}${stateBadge(g.state)}</span>
           </div>
           <div class="meta">${standing
             ? `${standingBadgeHtml(g)} · Agent: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`
@@ -3238,7 +3253,7 @@ async function renderPage(ws, url, ctx = {}) {
     const nextCheck = task.next_check_at ? `Next check ${esc(fmtTime(task.next_check_at))}` : 'No next check set';
     const deadline = task.needs_by ? ` · needs by ${esc(fmtTime(task.needs_by))}` : '';
     taskCards.push(`<div class="card task-item" id="task-${esc(task.id)}">
-      <div class="row"><span class="title">${esc(task.title)}</span>${priorityBadge(task.priority)}${stateBadge(task.state)}</div>
+      <div class="row"><span class="title">${esc(task.title)}</span><span class="badge-group">${priorityBadge(task.priority)}${stateBadge(task.state)}</span></div>
       <div class="meta">${esc(task.project || 'no project')} · ${ownerAgentChipsHtml(task)} · ${esc(task.id)}</div>
       <div class="meta">${nextCheck}${deadline}</div>
       ${ownerPickerHtml({ task, members, ctx, returnPath: `${base}/` })}
@@ -5134,7 +5149,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       ? `<div class="breadcrumb"><a href="#progress-task-${esc(parentTask.id)}">${esc(parentTask.title)}</a> &gt; <a href="#progress-task-${esc(t.id)}">${esc(t.title)}</a></div>`
       : '';
     return `<div class="card task-item${isChild ? ' task-child' : ''}${kids.length ? ' task-parent' : ''}" id="progress-task-${esc(t.id)}">
-      <div class="row"><span class="title">${esc(t.title)}</span>${priorityBadge(t.priority)}${stateBadge(t.state)}</div>
+      <div class="row"><span class="title">${esc(t.title)}</span><span class="badge-group">${priorityBadge(t.priority)}${stateBadge(t.state)}</span></div>
       ${breadcrumb}
       ${taskMetaLineHtml(t, inlineItem, hb)}
       <div class="priority-line">${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</div>
@@ -8399,7 +8414,7 @@ async function renderSettingsPage(workspace, ctx, { error = null, values = null,
           <thead><tr><th>Period</th><th>Status</th><th>Delivered</th><th>Error</th><th></th></tr></thead>
           <tbody>${runRows}</tbody>
         </table></div>`
-      : '<div class="empty">No work log reports yet.</div>'}
+      : `<div class="empty"><a class="settings-empty-link" href="${ctx.base}/settings/reports">No reports yet — set up a schedule</a></div>`}
   </div>`;
   return hostedPageShell('Workspace settings', `
     <h1>Workspace settings</h1>
@@ -8408,10 +8423,13 @@ async function renderSettingsPage(workspace, ctx, { error = null, values = null,
     ${flash}
     ${workspaceCard}
     ${renderPullForwardSettingsCard(pf, ctx, confirm)}
-    <div class="card">
-      <a class="goal-title" href="${ctx.base}/settings/reports">Reports / Work log</a>
-      <div class="meta">Periodic work log report: schedule, delivery channels, goal scope, and preview.</div>
-    </div>
+    <a class="card settings-reports-card" href="${ctx.base}/settings/reports" data-reports-card>
+      <span class="settings-reports-copy">
+        <span class="goal-title">Reports / Work log</span>
+        <span class="meta">Periodic work log report: schedule, delivery channels, goal scope, and preview.</span>
+      </span>
+      <span class="btn settings-reports-cta">Open reports settings <span class="chevron" aria-hidden="true">›</span></span>
+    </a>
     ${runsCard}
   `, ctx, { active: 'settings' });
 }
@@ -8529,7 +8547,9 @@ async function renderInvitesPage(workspace, ctx) {
     const body = `You're invited to Tenon. Open ${inviteLink} and sign in with this Google account.`;
     const mailto = `mailto:${email}?subject=${mailtoEncode(subject)}&body=${mailtoEncode(body)}`;
     return `<div class="invite-share">
-      <p><strong>No email is sent automatically.</strong> Share this link with ${esc(email)}: <a class="invite-link" href="${esc(inviteLink)}">${esc(inviteLink)}</a></p>
+      <p>${ctx.inviteEmailEnabled
+        ? `<strong>We emailed the invitee a sign-in link.</strong> You can still share this link with ${esc(email)}:`
+        : `<strong>No email is sent automatically.</strong> Share this link with ${esc(email)}:`} <a class="invite-link" href="${esc(inviteLink)}">${esc(inviteLink)}</a></p>
       <p><a class="btn small" href="${esc(mailto)}" aria-label="Open an email draft to ${esc(email)}">Email invite</a> Ask them to sign in with this Google account.</p>
     </div>`;
   };
@@ -10293,6 +10313,15 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
   // /w/:slug/settings/keys
   if (seg[2] === 'settings' && seg[3] === 'keys') {
     if (seg.length === 4 && (method === 'GET' || method === 'HEAD')) {
+      const canManageKeys = member && ['owner', 'admin'].includes(String(member.role || '').toLowerCase());
+      if (!canManageKeys) {
+        sendHtml(res, 403, renderMessagePage(
+          'Forbidden',
+          'Only workspace owners or admins can manage API keys.',
+          { link: `${base}/`, linkLabel: 'Back' },
+        ));
+        return;
+      }
       const prefillLabel = String(url.searchParams.get('label') || '').trim().slice(0, 100);
       const html = await renderKeysPage(workspace, ctx, { prefillLabel });
       if (method === 'HEAD') {
@@ -10432,6 +10461,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       const html = await renderInvitesPage(workspace, {
         ...ctx,
         createdInviteId: url.searchParams.get('created'),
+        inviteEmailEnabled: INVITE_EMAIL_ENABLED,
       });
       if (method === 'HEAD') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -10452,6 +10482,22 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         throw new HttpError(400, 'A valid email is required');
       }
       const role = form.role === 'owner' ? 'owner' : 'member';
+      const inviteLimit = await store.hitRateLimit({
+        key: `invite-create:user:${auth.user.id}`,
+        windowMs: 60_000,
+        max: 20,
+        now: nowIso(),
+      });
+      if (!inviteLimit.allowed) {
+        const err = new HttpError(
+          429,
+          'Too many invites created',
+          { retry_after: inviteLimit.retryAfter },
+          'rate_limited'
+        );
+        err.headers = { 'Retry-After': String(inviteLimit.retryAfter) };
+        throw err;
+      }
       const invite = await store.createInvite(workspace.id, {
         id: newId('inv'),
         email,
@@ -10465,6 +10511,18 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         action: 'invite.create',
         target: invite?.id ?? null,
         metadata: { email, role, expires_at: invite?.expires_at ?? null },
+      });
+      await deliverInviteEmail({
+        emailer: inviteEmailer,
+        store,
+        workspaceId: workspace.id,
+        workspaceName: workspace.name || workspace.slug,
+        invite,
+        inviteLink: `${SITE_URL}/`,
+        actor,
+        ip: clientIp(req, { trustProxy: TRUST_PROXY }),
+        requestId: req.tenonRequestId || null,
+        logger: console,
       });
       sendRedirect(res, `${base}/invites?created=${encodeURIComponent(invite.id)}`, 303);
       return;
@@ -10497,6 +10555,33 @@ async function authenticateApiKey(req) {
   if (!m) throw unauthorizedError();
   const prefix = m[1];
   const hash = hashApiKey(token);
+
+  // Keys M0.2 dual-accept: check the unified workspace_keys store first.
+  // A unified-store read failure fails closed (503) and never falls through
+  // to legacy keys. If any unified row carries the prefix, the token must
+  // match one of those hashes; a mismatch is a rejection, not a fallback.
+  let unified = [];
+  try {
+    unified = await store.findWorkspaceKeysByPrefix(prefix);
+  } catch (err) {
+    console.error('[keys] workspace_keys lookup failed:', err && err.message ? err.message : String(err));
+    throw new HttpError(503, 'Key store unavailable', undefined, 'key_store_unavailable');
+  }
+  if (Array.isArray(unified) && unified.length > 0) {
+    let matched = null;
+    for (const candidate of unified) {
+      if (candidate && typeof candidate.key_hash === 'string' && safeEqual(candidate.key_hash, hash)) {
+        matched = candidate;
+        break;
+      }
+    }
+    if (!matched) throw unauthorizedError();
+    if (matched.revoked_at) throw unauthorizedError();
+    matched.key_source = 'unified';
+    return matched;
+  }
+
+  // No unified row for this prefix: fall through to the legacy api_keys store.
   const candidates = await store.findApiKeysByPrefix(prefix);
   let key = null;
   for (const candidate of candidates) {
@@ -10506,11 +10591,13 @@ async function authenticateApiKey(req) {
     }
   }
   if (!key || key.revoked_at) throw unauthorizedError();
+  key.key_source = 'legacy';
   return key;
 }
 
-// api_keys.scopes is nullable: null/absent = full access (back-compat). A scope list
-// restricts the key on Flows routes (flows:read / flows:write).
+// api_keys.scopes is nullable: null/absent = full access for legacy keys
+// (back-compat, accepted risk through 2027-03-31). Malformed values fail closed
+// as an empty scope list. Unified workspace keys never get full access.
 function parseKeyScopes(raw) {
   if (raw === null || raw === undefined) return null;
   if (Array.isArray(raw)) return raw.map(String);
@@ -10518,32 +10605,42 @@ function parseKeyScopes(raw) {
     if (!raw.trim()) return null;
     try {
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.map(String) : null;
+      return Array.isArray(parsed) ? parsed.map(String) : [];
     } catch {
-      return null;
+      return [];
     }
   }
-  return null;
+  return [];
+}
+
+const READ_SCOPE_IMPLIED_BY_WRITE = {
+  'tasks:read': 'tasks:write',
+};
+
+function keyHasScope(key, scope) {
+  if (!key) return true;
+  const scopes = parseKeyScopes(key.scopes);
+  if (scopes === null) return key.key_source !== 'unified';
+  if (scopes.includes(scope)) return true;
+  const writer = READ_SCOPE_IMPLIED_BY_WRITE[scope];
+  return Boolean(writer && scopes.includes(writer));
+}
+
+function requireKeyScope(key, scope) {
+  if (!key) return;
+  if (!keyHasScope(key, scope)) {
+    throw new HttpError(403, 'Insufficient scope', { required_scope: scope }, 'insufficient_scope');
+  }
 }
 
 function requireFlowsScope(key, scope) {
-  if (!key) return;
-  const scopes = parseKeyScopes(key.scopes);
-  if (scopes === null) return;
-  if (!scopes.includes(scope)) {
-    throw new HttpError(403, 'Insufficient scope', { required_scope: scope }, 'insufficient_scope');
-  }
+  requireKeyScope(key, scope);
 }
 
-// Report routes are in the explicit scope map: unscoped (full-access) keys keep access;
-// a scoped key needs reports:read / reports:write (WL-1/WL-5).
+// Report routes are in the explicit scope map: unscoped (full-access) legacy keys
+// keep access; a scoped key needs reports:read / reports:write (WL-1/WL-5).
 function requireReportScope(key, scope) {
-  if (!key) return;
-  const scopes = parseKeyScopes(key.scopes);
-  if (scopes === null) return;
-  if (!scopes.includes(scope)) {
-    throw new HttpError(403, 'Insufficient scope', { required_scope: scope }, 'insufficient_scope');
-  }
+  requireKeyScope(key, scope);
 }
 
 async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) {
@@ -10592,9 +10689,16 @@ async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) 
   if (workspace.purging_at) {
     throw new HttpError(403, 'Workspace is being purged', undefined, 'workspace_purging');
   }
+  if (workspace.archived_at) {
+    throw new HttpError(403, 'Workspace is archived', undefined, 'workspace_archived');
+  }
   const nowMs = Date.now();
   if (!key.last_used_at || nowMs - Date.parse(key.last_used_at) >= API_KEY_TOUCH_MS) {
-    await store.touchApiKey(key.id, { now: nowIso() });
+    if (key.key_source === 'unified') {
+      await store.touchWorkspaceKey(key.id, { now: nowIso() });
+    } else {
+      await store.touchApiKey(key.id, { now: nowIso() });
+    }
   }
   const ws = store.forWorkspace(workspace.id);
   // Stable, non-user-chosen key identity; the label is metadata only.
@@ -10752,6 +10856,15 @@ async function handleTenonServiceKeys(req, res, method, workspaceId, keyId, acti
     }
     if (method === 'POST') {
       assertKeysWorkspaceMutable(workspace);
+      if (SPACES_MEMBERS_ON) {
+        const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys`;
+        throw new HttpError(
+          410,
+          'Legacy key minting is disabled; create workspace keys in Spaces',
+          { target },
+          'legacy_mint_disabled',
+        );
+      }
       requireJsonContentType(req);
       const body = await readBody(req);
       const label = typeof body.label === 'string' ? body.label.trim() : '';
@@ -11620,10 +11733,26 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
   checkSameOrigin(req);
   requireJsonContentType(req);
   const body = await readBody(req);
+  let tools = MCP_TOOLS;
   if (key) {
+    const scopes = parseKeyScopes(key.scopes);
+    const tenonScopes = ['tasks:read', 'tasks:write', 'flows:read', 'flows:write', 'reports:read', 'reports:write'];
+    const hasTenonScope = scopes === null
+      ? key.key_source !== 'unified'
+      : scopes.some((scope) => tenonScopes.includes(scope));
+    if (!hasTenonScope) {
+      throw new HttpError(403, 'Insufficient scope', { required_scope: 'tasks:read' }, 'insufficient_scope');
+    }
+    tools = MCP_TOOLS.filter((tool) => keyHasScope(key, tool.scope));
     const toolName = body && body.method === 'tools/call' && body.params
       ? body.params.name
       : null;
+    if (toolName) {
+      const tool = MCP_TOOLS.find((t) => t.name === toolName);
+      if (tool && !keyHasScope(key, tool.scope)) {
+        throw new HttpError(403, 'Insufficient scope', { required_scope: tool.scope }, 'insufficient_scope');
+      }
+    }
     if (toolName && MCP_WRITE_TOOLS.has(toolName)) {
       const writeLimit = apiWriteLimiter.hit(`key:${key.id}`);
       if (!writeLimit.allowed) {
@@ -11638,6 +11767,7 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
     parsedBody: body,
     handlers: mcpToolHandlers(ws, actorOverride, { workspace, key }),
     serverInfo: { name: 'tenon', version: SERVICE_VERSION },
+    tools,
   });
 }
 
@@ -12422,9 +12552,113 @@ async function handleGetReportRunChat(ws, id) {
   return { run_id: run.id, report_url: reportUrl, messages, count: messages.length };
 }
 
+// Keys M0.2: explicit API-key route -> scope allowlist. Every /api/* route a
+// workspace key can reach must be listed here; anything unmapped is denied.
+// Reads require the service's :read scope, mutations its :write scope.
+const API_ROUTE_SCOPES = [
+  // Flows
+  { methods: ['GET', 'HEAD'], path: ['flows'], scope: 'flows:read' },
+  { methods: ['POST'], path: ['flows'], scope: 'flows:write' },
+  { methods: ['GET', 'HEAD'], path: ['flows', ':id'], scope: 'flows:read' },
+  { methods: ['PATCH', 'DELETE'], path: ['flows', ':id'], scope: 'flows:write' },
+  { methods: ['GET', 'HEAD'], path: ['flows', ':id', 'executions'], scope: 'flows:read' },
+  { methods: ['GET', 'HEAD'], path: ['flows', ':id', 'executions', ':exec'], scope: 'flows:read' },
+  { methods: ['PUT'], path: ['flows', ':id', 'executions', ':exec'], scope: 'flows:write' },
+  { methods: ['POST'], path: ['flows', ':id', 'schedules'], scope: 'flows:write' },
+  { methods: ['PATCH', 'DELETE'], path: ['flows', ':id', 'schedules', ':sid'], scope: 'flows:write' },
+  { methods: ['POST'], path: ['flows', ':id', 'requests'], scope: 'flows:write' },
+  // Goals + KPIs (tasks surface)
+  { methods: ['GET', 'HEAD'], path: ['goals'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['goals'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['goals', ':id'], scope: 'tasks:read' },
+  { methods: ['PATCH'], path: ['goals', ':id'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['goals', ':id', 'kpis'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['goals', ':id', 'kpis'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['goals', ':id', 'kpis', ':kpi'], scope: 'tasks:read' },
+  { methods: ['PATCH'], path: ['goals', ':id', 'kpis', ':kpi'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['goals', ':id', 'kpis', ':kpi', 'values'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['goals', ':id', 'kpis', ':kpi', 'snapshots'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['goals', ':id', 'transition'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['goals', ':id', 'check'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['goals', ':id', 'check-error'], scope: 'tasks:write' },
+  // External workspace metric
+  { methods: ['GET', 'HEAD'], path: ['metrics', 'external-workspaces'], scope: 'tasks:read' },
+  // Work-log reports
+  { methods: ['GET', 'HEAD'], path: ['report-schedules'], scope: 'reports:read' },
+  { methods: ['PUT', 'PATCH'], path: ['report-schedules'], scope: 'reports:write' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'data-pack'], scope: 'reports:read' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'preview'], scope: 'reports:read' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'runs'], scope: 'reports:read' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'runs', ':id'], scope: 'reports:read' },
+  { methods: ['POST'], path: ['reports', 'send-now'], scope: 'reports:write' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'runs', ':id', 'pack'], scope: 'reports:read' },
+  { methods: ['POST'], path: ['reports', 'runs', ':id', 'narrative'], scope: 'reports:write' },
+  { methods: ['POST'], path: ['reports', 'runs', ':id', 'delivered'], scope: 'reports:write' },
+  { methods: ['POST'], path: ['reports', 'runs', ':id', 'delivery-failed'], scope: 'reports:write' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'runs', ':id', 'chat'], scope: 'reports:read' },
+  // Tasks
+  { methods: ['GET', 'HEAD'], path: ['tasks'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['tasks'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['tasks', ':id'], scope: 'tasks:read' },
+  { methods: ['PATCH'], path: ['tasks', ':id'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['tasks', ':id', 'transition'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['tasks', ':id', 'action-items'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['tasks', ':id', 'action-items'], scope: 'tasks:write' },
+  // Pull forward
+  { methods: ['GET', 'HEAD'], path: ['workspace', 'pull-forward'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['workspace', 'pull-forward', 'enable'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['workspace', 'pull-forward', 'disable'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['pull-forward', 'scan'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['pull-forward', 'runs'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['pull-forward', 'pickup'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['pull-forward', 'veto'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['pull-forward', 'metrics'], scope: 'tasks:read' },
+  // Queue, members, action items, attachments, heartbeat, events, export
+  { methods: ['GET', 'HEAD'], path: ['queue'], scope: 'tasks:read' },
+  { methods: ['GET', 'HEAD'], path: ['members'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['action-items'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['action-items', ':id', ':action'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['action-items', ':id', 'attachments'], scope: 'tasks:write' },
+  { methods: ['DELETE'], path: ['action-items', ':id', 'attachments', ':att'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['attachments', ':id'], scope: 'tasks:read' },
+  { methods: ['GET', 'HEAD'], path: ['heartbeat'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['heartbeat'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['events'], scope: 'tasks:read' },
+  { methods: ['GET', 'HEAD'], path: ['export'], scope: 'tasks:read' },
+];
+
+function requiredScopeForApiRoute(seg, method) {
+  const path = seg.slice(1);
+  const effectiveMethod = method === 'HEAD' ? 'GET' : method;
+  for (const route of API_ROUTE_SCOPES) {
+    const methods = route.methods.map((m) => (m === 'HEAD' ? 'GET' : m));
+    if (!methods.includes(effectiveMethod)) continue;
+    if (route.path.length !== path.length) continue;
+    let matched = true;
+    for (let i = 0; i < route.path.length; i += 1) {
+      const part = route.path[i];
+      if (part.startsWith(':')) {
+        if (!path[i]) { matched = false; break; }
+      } else if (part !== path[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return route.scope;
+  }
+  return null;
+}
+
 async function dispatchApi(req, res, url, seg, method, {
   ws, workspace, actorOverride = null, key = null, ctx = { kind: 'self-hosted' },
 }) {
+  if (key) {
+    const requiredScope = requiredScopeForApiRoute(seg, method);
+    if (!requiredScope) {
+      throw new HttpError(403, 'Insufficient scope', { route_unmapped: true }, 'insufficient_scope');
+    }
+    requireKeyScope(key, requiredScope);
+  }
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
     || (seg[1] === 'action-items' && seg.length === 5

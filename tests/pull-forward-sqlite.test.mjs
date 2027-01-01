@@ -205,23 +205,23 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
   const hbGet = await api('GET', '/api/heartbeat');
   assert.equal(hbGet.json.last_heartbeat.pulled_forward, 1);
 
-  // Nightly cap 5 and daily cap 10: seed 12 more eligible tasks, then run scans same day.
+  // Nightly cap 15 and daily cap 30: seed 40 more eligible tasks, then run scans same day.
   const many = [];
-  for (let i = 0; i < 12; i += 1) {
+  for (let i = 0; i < 40; i += 1) {
     many.push(await makeTask({ title: `Cap work ${i}`, goal_id: goal.id, next_check_at: '2027-02-01T00:00:00.000Z' }));
   }
   const capNow = '2027-01-02T03:00:00.000Z';
   const scan1 = await api('POST', '/api/pull-forward/scan', { run_id: 'run-cap-1', now: capNow });
   assert.equal(scan1.status, 200, scan1.text);
-  assert.equal(scan1.json.run.moved.length, 5);
-  assert.ok(scan1.json.run.deferred_cap.length >= 7);
+  assert.equal(scan1.json.run.moved.length, 15);
+  assert.ok(scan1.json.run.deferred_cap.length >= 25);
   const scan2 = await api('POST', '/api/pull-forward/scan', { run_id: 'run-cap-2', now: capNow });
   assert.equal(scan2.status, 200, scan2.text);
-  assert.equal(scan2.json.run.moved.length, 5, 'daily cap reaches 10 total moves');
+  assert.equal(scan2.json.run.moved.length, 15, 'daily cap reaches 30 total moves');
   const scan3 = await api('POST', '/api/pull-forward/scan', { run_id: 'run-cap-3', now: capNow });
   assert.equal(scan3.status, 200, scan3.text);
   assert.equal(scan3.json.run.moved.length, 0, 'daily cap blocks further moves');
-  assert.ok(scan3.json.run.deferred_cap.length >= 2);
+  assert.ok(scan3.json.run.deferred_cap.length >= 10);
 
   // Idle pickup: own/unowned only, atomic claim, veto, candidate cap.
   const unowned = await makeTask({ title: 'Idle unowned', goal_id: goal.id, next_check_at: '2027-01-04T00:00:00.000Z', owner_agent: null });

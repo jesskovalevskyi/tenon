@@ -230,6 +230,52 @@ test('members page: error states show a banner and preserve invite values', () =
   assert.match(lastOwner, /<div class="banner err" role="alert">A workspace must keep at least one owner<\/div>/);
 });
 
+test('members page: invite email disabled keeps no-email note and copy-link flash', () => {
+  const html = renderMembersPage({
+    ctx,
+    workspace,
+    viewerRole: 'owner',
+    members,
+    invites: [],
+    inviteLink,
+    flash: 'invite_created',
+  });
+  assert.match(html, /<p class="form-note">No email is sent\. Copy this link and send it to the invited person\.<\/p>/);
+  assert.match(html, /<div class="banner ok" role="status">Invite created\. Copy the link and send it to the invited person\.<\/div>/);
+  assert.match(html, /data-copy-link="https:\/\/spaces\.tenon\.page\/login\?redirect_to=%2Fw%2Fmembers%2Fmembers">Copy invite link<\/button>/);
+  assert.match(html, /<input id="invite-link" class="invite-link" type="text" readonly value="https:\/\/spaces\.tenon\.page\/login\?redirect_to=%2Fw%2Fmembers%2Fmembers">/);
+});
+
+test('members page: invite email enabled says invitee is emailed and keeps copy-link', () => {
+  const html = renderMembersPage({
+    ctx,
+    workspace,
+    viewerRole: 'owner',
+    members,
+    invites: [],
+    inviteLink,
+    flash: 'invite_created',
+    inviteEmailEnabled: true,
+  });
+  assert.match(html, /<p class="form-note">We will email the invitee a sign-in link\. You can still copy this link and send it yourself\.<\/p>/);
+  assert.doesNotMatch(html, /No email is sent/);
+  assert.match(html, /<div class="banner ok" role="status">Invite created\. We emailed the sign-in link to the invitee; you can also copy it below\.<\/div>/);
+  assert.match(html, /data-copy-link="https:\/\/spaces\.tenon\.page\/login\?redirect_to=%2Fw%2Fmembers%2Fmembers">Copy invite link<\/button>/);
+  assert.match(html, /<input id="invite-link" class="invite-link" type="text" readonly value="https:\/\/spaces\.tenon\.page\/login\?redirect_to=%2Fw%2Fmembers%2Fmembers">/);
+  // Other flashes are unaffected by the invite_created override.
+  const other = renderMembersPage({
+    ctx,
+    workspace,
+    viewerRole: 'owner',
+    members,
+    invites: [],
+    inviteLink,
+    flash: 'invite_revoked',
+    inviteEmailEnabled: true,
+  });
+  assert.match(other, /<div class="banner ok" role="status">Invite revoked\.<\/div>/);
+});
+
 test('members page: 320px responsive rule and accessible tap targets exist', () => {
   assert.match(SPACES_CSS, /@media \(max-width: 360px\)/);
   assert.match(SPACES_CSS, /\.member-row, \.invite-row \{ flex-direction: column; align-items: stretch; \}/);

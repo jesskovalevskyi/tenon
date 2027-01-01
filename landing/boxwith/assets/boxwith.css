@@ -431,3 +431,13 @@ input[aria-invalid="true"]{border-color:var(--signal)}
   .cta-band{padding:44px 0}
   .cta-band .actions{align-items:stretch}
 }
+
+/* ---------- modifiers (replace former inline styles; CSP style-src 'self') ---------- */
+.micro.fee-note{margin-top:8px;color:var(--bone)}
+.action-row{margin-top:28px}
+.notice.notice-spaced{margin-top:24px}
+.sub.sub-spaced{margin-top:16px}
+.table-wrap.stack.table-spaced{margin-top:32px}
+.micro.micro-flush{margin:0}
+.cta-title{margin-bottom:8px}
+.claim strong{color:var(--bone);font-weight:500}

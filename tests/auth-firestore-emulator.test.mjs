@@ -647,8 +647,8 @@ test('Firestore auth: invite UI, CSRF on all forms, member roles, last-owner gua
   const aliceKeyId = (await store.listApiKeys('ws_acme')).find((k) => k.label === 'alice-key').id;
 
   const bobKeysPage = await req('GET', '/w/acme/settings/keys', { cookie: bobCookie });
-  assert.equal(bobKeysPage.status, 200, bobKeysPage.text);
-  const csrfBobKeys = csrfFrom(bobKeysPage.text);
+  assert.equal(bobKeysPage.status, 403, bobKeysPage.text);
+  const csrfBobKeys = 'bob-csrf-token';
   const bobKeyRes = await req('POST', '/w/acme/settings/keys', {
     cookie: bobCookie, form: { label: 'bob-key', _csrf: csrfBobKeys },
   });

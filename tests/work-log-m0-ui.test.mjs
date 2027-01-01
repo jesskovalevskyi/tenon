@@ -190,7 +190,10 @@ function pack(overrides = {}) {
 test('settings page links to Reports / Work log and renders the full form', async () => {
   const settings = await req('GET', '/w/wl/settings', { cookie: aliceCookie });
   assert.equal(settings.status, 200, settings.text);
-  assert.match(settings.text, /href="\/w\/wl\/settings\/reports">Reports \/ Work log<\/a>/);
+  assert.match(settings.text, /<a class="card settings-reports-card" href="\/w\/wl\/settings\/reports" data-reports-card>[\s\S]*?Reports \/ Work log/);
+  assert.match(settings.text, /Open reports settings\s*<span class="chevron" aria-hidden="true">›<\/span>/);
+  assert.match(settings.text, /\.settings-reports-cta \{[^}]*min-height: 44px/);
+  assert.match(settings.text, /<a class="settings-empty-link" href="\/w\/wl\/settings\/reports">No reports yet — set up a schedule<\/a>/);
 
   const page = await req('GET', '/w/wl/settings/reports', { cookie: aliceCookie });
   assert.equal(page.status, 200, page.text);
@@ -210,6 +213,17 @@ test('settings page links to Reports / Work log and renders the full form', asyn
   assert.match(page.text, /name="chat_enabled"[^>]* disabled>/);
   assert.match(page.text, /Chat stays off until a chief-of-staff thread is bound\./);
   assert.match(page.text, /href="\/w\/wl\/settings\/reports\/preview">Preview<\/a>/);
+});
+
+test('settings page reports card is visibly actionable and empty state links to schedule setup', async () => {
+  const settings = await req('GET', '/w/wl/settings', { cookie: aliceCookie });
+  assert.equal(settings.status, 200, settings.text);
+  assert.match(settings.text, /<a class="card settings-reports-card" href="\/w\/wl\/settings\/reports" data-reports-card>/);
+  assert.match(settings.text, /<span class="btn settings-reports-cta">Open reports settings <span class="chevron" aria-hidden="true">›<\/span><\/span>/);
+  assert.match(settings.text, /\.settings-reports-card:focus-visible \{ outline: 2px solid #1d4ed8; outline-offset: 2px; \}/);
+  assert.match(settings.text, /<a class="settings-empty-link" href="\/w\/wl\/settings\/reports">No reports yet — set up a schedule<\/a>/);
+  assert.match(settings.text, /\.settings-empty-link \{[^}]*min-height: 44px/);
+  assert.doesNotMatch(settings.text, /No work log reports yet\./);
 });
 
 test('saving a valid schedule persists the spec shape and redirects', async () => {
