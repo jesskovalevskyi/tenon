@@ -11321,6 +11321,27 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
     list_report_runs: (args) => handleListReportRuns(ws, mcpQueryUrl({ limit: args.limit })),
     send_report_now: (args) => handleSendReportNow(ws, workspace, mcpApiBody(args, actorOverride)),
     get_report_chat_messages: (args) => handleGetReportRunChat(ws, args.run_id),
+    list_flows: (args) => {
+      requireFlowsScope(key, 'flows:read');
+      return handleListFlows(ws, {
+        url: mcpQueryUrl({ updated_since: args.updated_since, updated_after: args.updated_after }),
+      });
+    },
+    get_flow: (args) => {
+      requireFlowsScope(key, 'flows:read');
+      return handleGetFlow(ws, args.id);
+    },
+    create_flow: (args) => {
+      requireFlowsScope(key, 'flows:write');
+      return handleCreateFlow(ws, mcpApiBody(args, actorOverride), {
+        actor: actorOverride || 'mcp',
+      });
+    },
+    patch_flow: (args) => {
+      requireFlowsScope(key, 'flows:write');
+      const { id, ...rest } = args;
+      return handlePatchFlow(ws, id, mcpApiBody(rest, actorOverride));
+    },
     list_events: (args) => handleEvents(ws, mcpQueryUrl({
       task_id: args.task_id,
       type: args.type,
@@ -12168,7 +12189,7 @@ async function dispatchApi(req, res, url, seg, method, {
 
     if (seg.length === 2) {
       if (method === 'GET') {
-        sendJson(res, 200, await handleListFlows(ws, flowCtx));
+        sendJson(res, 200, await handleListFlows(ws, { ...flowCtx, url }));
         return;
       }
       if (method === 'POST') {

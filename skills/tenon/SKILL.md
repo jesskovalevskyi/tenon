@@ -253,7 +253,7 @@ run. A run exists only when you report it with the workspace key. The key needs 
 - Read: `GET /api/flows/:id` returns `{flow: {id, name, runner_agent, version, definition: {steps, edges}, desired_schedule, schedules, archived_at}}`.
   Only the flow's `runner_agent` runs it; if you are not the runner, exit 0 with a note.
 - Run: `node scripts/flows-runner.mjs --flow <flow_id> [--trigger manual|schedule] [--request-task-id tsk_...]`.
-  It topologically sorts the steps, calls each step's agent with `openclaw agent --agent <agent_handle> -m <prompt + predecessor output> --json`
+  It topologically sorts the steps, calls each step's agent with `openclaw agent --agent <agent_handle> -m <prompt + all input outputs> --json`
   (timeout = `timeout_hours`, default 24h), and reports the full snapshot to
   `PUT /api/flows/:id/executions/<agent_execution_id>` (start `running`, after each step, final
   `done` or `failed`). Use a stable `agent_execution_id` per run (e.g. `flw_<flow_id>_<started_ms>`).
@@ -277,3 +277,27 @@ run. A run exists only when you report it with the workspace key. The key needs 
   definition so it renders the graph the agent actually ran.
 - Trust: Tenon records what you report and cannot verify it. Report honestly, including empty
   outputs and failures. Do not report a run you did not execute.
+
+## 5.1 Flow metadata and sync
+
+- Metadata is an opaque JSON object on the flow and on each `definition.steps[]` item (default
+  `{}`). Caps: flow `metadata` <= 16 KB, each step `metadata` <= 4 KB, total flow + step metadata
+  <= 64 KB serialized UTF-8; over cap -> `413 metadata_too_large`, non-object ->
+  `400 metadata_must_be_object`. Never put tokens, passwords, or private keys in metadata; it is
+  returned to every workspace reader with `flows:read`.
+- `PATCH /api/flows/:id`: `metadata` present replaces the whole object, omitted keeps it, `null`
+  clears to `{}`. Step metadata in `steps[].metadata` follows the same rules. A flow
+  metadata-only PATCH does not bump `version` (it bumps `updated_at`); any PATCH with
+  `steps`/`edges` bumps `version`.
+- MCP: `list_flows` without arguments returns active flows with flow metadata; `list_flows({updated_since})`
+  returns `{flows, next_cursor}` in sync detail shape. `get_flow({id})` returns flow metadata and
+  `definition.steps[].metadata`. `create_flow` and `patch_flow` accept `metadata` and
+  `steps[].metadata` with the same replace/omit/null rules.
+- Sync: `GET /api/flows?updated_since=<cursor>` (`updated_after` alias). First call may pass an ISO
+  8601 timestamp; store the returned `next_cursor` and pass it next time. Rows are ordered
+  `updated_at ASC, id ASC`, page 100; `next_cursor` is `null` when done. Archived flows are
+  included with `archived_at` set; treat `archived_at != null` as a tombstone (stop the local
+  schedule, keep local data until deletion). A changed flow carries the full detail shape
+  (`id, name, goal_id, runner_agent, version, metadata, definition, desired_schedule, schedules,
+  archived_at, updated_at`) with no run history. Schedule register/update/revoke bumps the flow's
+  `updated_at`, so re-read the flow and reconcile local schedules/prompts from metadata.
