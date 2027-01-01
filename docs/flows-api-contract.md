@@ -57,6 +57,7 @@ picks one shape and says so. Anything marked **Open** is listed at the bottom fo
   "description": null,
   "runner_agent": "jess",
   "version": 3,
+  "metadata": {},
   "step_count": 2,
   "definition": {
     "steps": [
@@ -65,7 +66,8 @@ picks one shape and says so. Anything marked **Open** is listed at the bottom fo
         "name": "Researcher",
         "agent_handle": "researcher",
         "prompt": "Last 24h of AI/tech news, top 5 with links",
-        "timeout_hours": 24
+        "timeout_hours": 24,
+        "metadata": {}
       }
     ],
     "edges": [{ "from_step_id": "stp_research", "to_step_id": "stp_brief" }]
@@ -99,7 +101,13 @@ picks one shape and says so. Anything marked **Open** is listed at the bottom fo
   `agent_handle`), `agent_handle` required non-empty, `prompt` required non-empty,
   `timeout_hours` optional positive number, default 24.
 - Edges: `from_step_id`, `to_step_id` must reference steps in the same definition; no self-edge,
-  no duplicate edge, no cycles, and **one input per step** (each `to_step_id` appears at most once).
+  no duplicate `(from_step_id, to_step_id)` edge, no cycles (DAG). **Fan-in (many-to-one) is
+  allowed with AND-join semantics:** a `to_step_id` may appear more than once; a step starts only
+  when all its inputs are done. **Any number of root steps (0 incoming) is allowed** and all roots
+  start at flow start; a non-root step has at least one input (structural). A step with no outgoing
+  edges is terminal. If any input failed or was skipped, the step is skipped with error
+  `input_failed`; a run with any failed step ends `failed`. Inputs are ordered by
+  `definition.steps` order and labelled `Input from <source name> (<source id>)`.
 
 ### 1.2 Version
 
@@ -190,6 +198,30 @@ cut (either the server cut a longer `output` or the client sent `output_chars > 
 
 ## 2. Flow routes
 
+### Metadata (flow and step)
+
+- `metadata` is an opaque JSON object on the flow and on each `definition.steps[]` item. Flows
+  never interprets keys. Default `{}`.
+- Limits: flow `metadata` <= 16 KB; each step `metadata` <= 4 KB; total flow + all step metadata
+  <= 64 KB (serialized UTF-8). Over a limit -> `413 { "code": "metadata_too_large" }`; a non-object
+  value -> `400 { "code": "metadata_must_be_object" }`.
+- `POST /api/flows` accepts top-level `metadata` and `steps[].metadata`; omitted defaults to `{}`;
+  `null` on create is `400 metadata_must_be_object`.
+- `PATCH /api/flows/:id`: `metadata` present replaces the whole object; omitted keeps it; `null`
+  clears it to `{}`. Step metadata follows the same rules in `steps[].metadata` (present replaces,
+  omitted keeps the stored row, `null` clears to `{}`). No merge/JSON Merge Patch.
+- Flow metadata is stored outside `definition_json`; a definition replace never touches it. Step
+  metadata is stored by `(flow_id, step_id)` outside `definition_json`; a definition replace that
+  omits step metadata keeps the stored metadata; a new step id defaults to `{}`; a removed step id
+  keeps its row for the flow's lifetime (pruned from responses while absent, restored if re-added,
+  retained on archive).
+- Version: a flow metadata-only PATCH does **not** bump `version` but bumps `updated_at`. Any PATCH
+  with `steps`/`edges` bumps `version` as today, even if only step metadata changed.
+- Returned on `GET /api/flows` (list, flow metadata only, no definition), `GET /api/flows/:id`
+  (flow metadata and `definition.steps[].metadata`), the sync payload, and MCP `get_flow`.
+- No secrets in metadata: it is returned to every workspace reader with `flows:read`. Do not put
+  tokens, passwords, or private keys there.
+
 ### `GET /api/flows` — scope `flows:read`
 
 Returns `{ "flows": [<Flow list item>] }`, newest `updated_at` first, archived excluded.
@@ -198,6 +230,27 @@ List item = Flow minus `definition` (it includes `step_count`), plus:
 - `schedules`: all schedule rows for the flow, newest `registered_at` first.
 - `last_execution`: summary or null:
   `{id, state, trigger, started_at, finished_at, received_at, last_reported_at, error, reported_by}`.
+
+**Sync (`updated_since` / alias `updated_after`):** `GET /api/flows?updated_since=<cursor>`
+(scope `flows:read`) returns changed flows since the cursor, including archived flows:
+
+```json
+{ "flows": [<sync detail>], "next_cursor": "..." }
+```
+
+- First call may pass an ISO 8601 timestamp; later calls pass the opaque `next_cursor` returned by
+  the previous page. The cursor is base64url JSON over `(updated_at, id)`. Rows are filtered by
+  `(updated_at, id) > (t, id)` and ordered `updated_at ASC, id ASC`, page size 100;
+  `next_cursor` is `null` when done. This pages same-millisecond changes without gaps or dupes.
+- Sync detail shape is exactly: `id`, `name`, `goal_id`, `runner_agent`, `version`, `metadata`,
+  `definition` (steps with `metadata`, edges), `desired_schedule`, `schedules`, `archived_at`,
+  `updated_at`. Run history, `last_execution`, `versions` and `derived` are not included.
+- Archived flows are included (`archived_at` set); the syncer treats `archived_at != null` as a
+  tombstone (stop the local schedule, keep local data until deletion). Normal list excludes them.
+- `updated_at` bumps on flow fields, flow metadata, definition/version, `desired_schedule`,
+  archive, and any schedule registration/update/revoke (`createFlowSchedule`, `patchFlowSchedule`,
+  `revokeFlowSchedule`/`DELETE /schedules/:id`) so sync sees schedule changes.
+- Without a cursor, `GET /api/flows` keeps the existing active list behaviour plus flow `metadata`.
 
 ### `POST /api/flows` — scope `flows:write`
 
@@ -209,9 +262,10 @@ Body:
   "goal_id": "goal_...",
   "description": null,
   "runner_agent": "jess",
+  "metadata": {},
   "steps": [
     { "id": "stp_research", "name": "Researcher", "agent_handle": "researcher",
-      "prompt": "...", "timeout_hours": 24 }
+      "prompt": "...", "timeout_hours": 24, "metadata": {} }
   ],
   "edges": [{ "from_step_id": "stp_research", "to_step_id": "stp_brief" }],
   "desired_schedule": null
@@ -220,7 +274,8 @@ Body:
 
 - `name` required non-empty; `goal_id` required and must exist in the workspace;
   `runner_agent` optional, defaults to the first step's `agent_handle`; `steps` non-empty with valid
-  DAG/one-input validation; `desired_schedule` optional/null and validated.
+  DAG/multi-input validation (fan-in allowed, multiple roots allowed); `desired_schedule`
+  optional/null and validated; `metadata` and `steps[].metadata` optional objects (see Metadata).
   **Empty create (decision 2026-12-30 20:50 UTC, §8):** `steps: []` with `edges: []` (or omitted)
   is accepted when `name`, `goal_id` and `runner_agent` are present; it stores version 1 with an
   empty definition. `PATCH` still requires a full valid definition and rejects an empty one (422).
@@ -237,10 +292,12 @@ Unknown/other workspace → `404`.
 ### `PATCH /api/flows/:id` — scope `flows:write`
 
 Body: any subset of `name`, `goal_id`, `description`, `runner_agent`, `steps`, `edges`,
-`desired_schedule`. Omitted fields keep their current value. `steps`/`edges` replace the definition
-as a pair; if only one is sent the other keeps its current value. Validation is the same as POST
-against the merged result. Bumps `version` by 1 and writes a new `flow_versions` row; `updated_at`
-is now. Archived flow → `404`.
+`desired_schedule`, `metadata`. Omitted fields keep their current value. `steps`/`edges` replace
+the definition as a pair; if only one is sent the other keeps its current value. Validation is the
+same as POST against the merged result. `metadata` replaces the whole object, omitted keeps it,
+`null` clears to `{}`; `steps[].metadata` follows the same replace/omit/null rules. Bumps `version`
+by 1 and writes a new `flow_versions` row for every PATCH except a flow metadata-only PATCH (which
+keeps `version` and bumps `updated_at`); `updated_at` is now. Archived flow → `404`.
 Response `200`: `{ "flow": <Flow detail> }`.
 
 ### `DELETE /api/flows/:id` — scope `flows:write`
@@ -272,6 +329,7 @@ Body (PRD §5.3):
   `timezone` must be a valid IANA zone if present; `next_run_at` ISO if present.
 - A new registration revokes the previous `active` row(s) for the flow with `revoked_at: now`,
   `revoked_reason: "superseded"`; the old row stays for history.
+- Registering, updating or revoking a schedule bumps the flow's `updated_at` so sync sees it.
 - If `(flow_id, agent_handle, agent_schedule_id)` already exists: that row is reused (updated to
   `active`, fields refreshed, `revoked_at: null`, `revoked_reason: null`) instead of inserting a
   duplicate. Response `200` in that case, `201` for a new row.
@@ -560,7 +618,8 @@ Tables (SQLite) and subcollections under `workspaces/{wid}/` (Firestore) are equ
 
 | SQLite table | Firestore collection | Key / uniqueness |
 |---|---|---|
-| `flows` | `flows` | id `flw_…`; `workspace_id` scoping |
+| `flows` | `flows` | id `flw_…`; `workspace_id` scoping; `metadata_json` / `metadata` outside `definition_json` |
+| `flow_step_metadata` | `flows/{flowId}/step_metadata` | `(flow_id, step_id)`; `metadata_json` / `metadata` + `updated_at`; purged with the flow/workspace |
 | `flow_versions` | `flow_versions` | `(flow_id, version)` |
 | `flow_schedules` | `flow_schedules` | `(flow_id, agent_handle, agent_schedule_id)`; ≤1 active per flow |
 | `flow_executions` | `flow_executions` | `(flow_id, agent_execution_id)`; id `flx_…` |
