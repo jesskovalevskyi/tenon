@@ -13123,7 +13123,13 @@ const server = http.createServer(async (req, res) => {
     )) {
       throw new HttpError(404, 'Not found');
     }
-    if (SURFACE === 'ui' && (seg[0] === 'api' || (seg.length === 1 && seg[0] === 'mcp'))) {
+    // The lead sink (POST /api/leads) is a public endpoint authenticated by the
+    // shared secret, not a session or API key, and it lives on the tasks host:
+    // tenon-ui runs TENON_SURFACE=ui, so it must pass this surface check. Every
+    // other /api/* path stays API-only.
+    const isLeadSink = seg.length === 2 && seg[0] === 'api' && seg[1] === 'leads';
+    if (SURFACE === 'ui' && (seg[0] === 'api' || (seg.length === 1 && seg[0] === 'mcp'))
+        && !isLeadSink) {
       throw new HttpError(404, 'Not found');
     }
 
