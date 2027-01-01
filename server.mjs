@@ -1368,6 +1368,7 @@ const PAGE_CSS = `
   .badge.priority-medium { background: #fef3c7; color: #92400e; }
   .badge.priority-low { background: #e0f2fe; color: #075985; }
   .badge.needs-owner { background: #fef3c7; color: #92400e; }
+  .badge-group { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex-shrink: 0; }
   .priority-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
   .priority-label { font-size: .78rem; font-weight: 700; color: #374151; }
   .priority-form { display: inline-flex; align-items: center; gap: 4px; margin: 0; }
@@ -3205,8 +3206,7 @@ async function renderPage(ws, url, ctx = {}) {
           <div class="row">
             <a class="goal-title" href="${base}/goals/${encodeURIComponent(g.id)}">${esc(g.title)}</a>
             ${g.is_misc ? '<span class="goal-note">One-off</span>' : ''}
-            ${priorityBadge(g.priority)}
-            <span class="badge state-${esc(g.state)}">${esc(g.state)}</span>
+            <span class="badge-group">${priorityBadge(g.priority)}${stateBadge(g.state)}</span>
           </div>
           <div class="meta">${standing
             ? `${standingBadgeHtml(g)} · Agent: ${esc(g.owner_agent || 'unassigned')} · ${esc(g.id)}`
@@ -3253,7 +3253,7 @@ async function renderPage(ws, url, ctx = {}) {
     const nextCheck = task.next_check_at ? `Next check ${esc(fmtTime(task.next_check_at))}` : 'No next check set';
     const deadline = task.needs_by ? ` · needs by ${esc(fmtTime(task.needs_by))}` : '';
     taskCards.push(`<div class="card task-item" id="task-${esc(task.id)}">
-      <div class="row"><span class="title">${esc(task.title)}</span>${priorityBadge(task.priority)}${stateBadge(task.state)}</div>
+      <div class="row"><span class="title">${esc(task.title)}</span><span class="badge-group">${priorityBadge(task.priority)}${stateBadge(task.state)}</span></div>
       <div class="meta">${esc(task.project || 'no project')} · ${ownerAgentChipsHtml(task)} · ${esc(task.id)}</div>
       <div class="meta">${nextCheck}${deadline}</div>
       ${ownerPickerHtml({ task, members, ctx, returnPath: `${base}/` })}
@@ -5149,7 +5149,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
       ? `<div class="breadcrumb"><a href="#progress-task-${esc(parentTask.id)}">${esc(parentTask.title)}</a> &gt; <a href="#progress-task-${esc(t.id)}">${esc(t.title)}</a></div>`
       : '';
     return `<div class="card task-item${isChild ? ' task-child' : ''}${kids.length ? ' task-parent' : ''}" id="progress-task-${esc(t.id)}">
-      <div class="row"><span class="title">${esc(t.title)}</span>${priorityBadge(t.priority)}${stateBadge(t.state)}</div>
+      <div class="row"><span class="title">${esc(t.title)}</span><span class="badge-group">${priorityBadge(t.priority)}${stateBadge(t.state)}</span></div>
       ${breadcrumb}
       ${taskMetaLineHtml(t, inlineItem, hb)}
       <div class="priority-line">${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</div>
