@@ -1252,6 +1252,13 @@ const PAGE_CSS = `
   .goal-card { position: relative; cursor: pointer; }
   .goal-card:hover, .goal-card:focus-within { border-color: #93c5fd; box-shadow: 0 2px 8px rgba(37,99,235,.12); background: #f8fafc; }
   .goal-title { font-weight: 700; font-size: 1.05rem; color: inherit; text-decoration: none; }
+  .settings-reports-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 12px; color: inherit; text-decoration: none; }
+  .settings-reports-card:hover, .settings-reports-card:focus-visible { border-color: #93c5fd; box-shadow: 0 2px 8px rgba(37,99,235,.12); background: #f8fafc; }
+  .settings-reports-card:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
+  .settings-reports-copy { display: flex; flex-direction: column; gap: 2px; flex: 1 1 220px; min-width: 0; }
+  .settings-reports-cta { flex: 0 0 auto; min-height: 44px; white-space: nowrap; }
+  .settings-empty-link { display: inline-flex; align-items: center; min-height: 44px; color: #1d4ed8; font-weight: 600; text-decoration: underline; }
+  .settings-empty-link:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
   .goal-note { font-size: .75rem; color: #6b7280; border: 1px solid #d1d5db; border-radius: 999px; padding: 1px 8px; margin-left: 6px; }
   .misc-note { font-size: .85rem; color: #6b7280; margin: 4px 0 12px; }
   .goal-card .goal-title::after { content: ""; position: absolute; inset: 0; border-radius: 12px; }
@@ -1518,6 +1525,7 @@ const PAGE_CSS = `
   .consent-banner p { margin: 0; flex: 1 1 260px; }
   .consent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   @media (max-width: 520px) {
+    .settings-reports-cta { width: 100%; justify-content: center; }
     .priority-form select, .priority-form .btn { min-height: 44px; }
     body { padding: 10px; }
     .row { flex-direction: column; gap: 4px; }
@@ -8406,7 +8414,7 @@ async function renderSettingsPage(workspace, ctx, { error = null, values = null,
           <thead><tr><th>Period</th><th>Status</th><th>Delivered</th><th>Error</th><th></th></tr></thead>
           <tbody>${runRows}</tbody>
         </table></div>`
-      : '<div class="empty">No work log reports yet.</div>'}
+      : `<div class="empty"><a class="settings-empty-link" href="${ctx.base}/settings/reports">No reports yet — set up a schedule</a></div>`}
   </div>`;
   return hostedPageShell('Workspace settings', `
     <h1>Workspace settings</h1>
@@ -8415,10 +8423,13 @@ async function renderSettingsPage(workspace, ctx, { error = null, values = null,
     ${flash}
     ${workspaceCard}
     ${renderPullForwardSettingsCard(pf, ctx, confirm)}
-    <div class="card">
-      <a class="goal-title" href="${ctx.base}/settings/reports">Reports / Work log</a>
-      <div class="meta">Periodic work log report: schedule, delivery channels, goal scope, and preview.</div>
-    </div>
+    <a class="card settings-reports-card" href="${ctx.base}/settings/reports" data-reports-card>
+      <span class="settings-reports-copy">
+        <span class="goal-title">Reports / Work log</span>
+        <span class="meta">Periodic work log report: schedule, delivery channels, goal scope, and preview.</span>
+      </span>
+      <span class="btn settings-reports-cta">Open reports settings <span class="chevron" aria-hidden="true">›</span></span>
+    </a>
     ${runsCard}
   `, ctx, { active: 'settings' });
 }
