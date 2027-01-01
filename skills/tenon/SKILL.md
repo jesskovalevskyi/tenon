@@ -324,8 +324,11 @@ navigation between Tenon products locally (`http://localhost:18791/flows` for th
   `422 {"error":"goal_id does not exist in this workspace","code":"unknown_goal"}`.
 - Run: `TENON_API_URL=http://localhost:18791 node scripts/flows-runner.mjs --flow <flow_id>`; the
   runner shells out to `openclaw agent --agent <agent_handle> -m <prompt + inputs> --json`, so the
-  `openclaw` CLI must be on `PATH`. Read the run back with
-  `GET /api/flows/<flow_id>/executions?limit=5`. `TENON_API_KEY` is not checked when
+  `openclaw` CLI must be on `PATH` and paired to a reachable gateway (the gateway host works). A
+  manual run needs that too: an unpaired CLI answers `device pairing required` and the runner exits
+  non-zero with that message. If Tenon runs on a machine whose CLI is unpaired (e.g. a Mac), run
+  the runner from the paired host with `TENON_API_URL` pointing at Tenon, or pair that CLI. Read the
+  run back with `GET /api/flows/<flow_id>/executions?limit=5`. `TENON_API_KEY` is not checked when
   `TENON_AUTH=off`; `TENON_AGENT` is optional and only guards the runner handle.
 - Schedule: `TENON_API_URL=http://localhost:18791 node scripts/flows-runner.mjs --flow <flow_id>
   --register-schedule "0 9 * * *"` (a 5- or 6-field cron expression, or a duration like `24h`) runs

@@ -306,7 +306,12 @@ the editor; new flows can also be created in the UI once a goal exists.
 
 The runner is a script in this repo. It calls each step's agent with
 `openclaw agent --agent <agent_handle> -m <prompt + inputs> --json`, so the `openclaw` CLI must be
-on `PATH`, and it needs the API base URL:
+on `PATH` **and paired to a gateway it can reach** — the gateway host works. A run needs that even
+for a manual run, not only for schedules: if the CLI cannot reach a gateway it answers
+`device pairing required` and the runner exits non-zero with that message (it never reports a fake
+success). If your Tenon service runs on a machine whose `openclaw` CLI is unpaired (for example a
+Mac), either run the runner from the paired host with `TENON_API_URL` pointing at the Tenon
+service, or pair that machine's CLI first. The runner also needs the API base URL:
 
 ```bash
 TENON_API_URL=http://localhost:18791 \
