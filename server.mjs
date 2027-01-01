@@ -9361,6 +9361,36 @@ async function handleFlowsSaveJson(req, res, ws, id, ctx, { hosted = false, csrf
   }
 }
 
+// POST /flows/:id/layout — hosted UI layout-only save (session + CSRF).
+// The browser cannot call the bearer-only PATCH /api/flows/:id, so this route calls
+// the same handler (handlePatchFlow) with { layout }: same contract, codes and
+// no version/updated_at bump. Returns { ok, layout } or { error, code }.
+async function handleFlowsLayoutJson(req, res, ws, id, ctx, { hosted = false, csrf = '' } = {}) {
+  checkSameOrigin(req);
+  let body;
+  try {
+    body = await readBody(req);
+    if (typeof body === 'string') body = JSON.parse(body);
+  } catch (err) {
+    sendJson(res, 400, { error: 'Invalid JSON body', code: 'invalid_json' });
+    return;
+  }
+  if (hosted && !csrfMatches(csrf, body?._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  try {
+    const payload = body && typeof body === 'object' ? { layout: body.layout } : {};
+    const result = await handlePatchFlow(ws, id, payload);
+    sendJson(res, 200, { ok: true, layout: result?.flow?.layout || {} });
+  } catch (err) {
+    if (err instanceof HttpError) {
+      sendJson(res, err.status, { error: err.message, code: err.code || 'error' });
+      return;
+    }
+    throw err;
+  }
+}
+
 async function handleFlowsDeleteForm(req, res, url, ws, id, ctx, { hosted = false, csrf = '' } = {}) {
   checkSameOrigin(req);
   const form = await readFormBody(req);
@@ -9834,6 +9864,11 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     if (seg.length === 5 && seg[4] === 'save') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
       await handleFlowsSaveJson(req, res, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'layout') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleFlowsLayoutJson(req, res, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
       return;
     }
     if (seg.length === 5 && seg[4] === 'delete') {
@@ -13294,6 +13329,11 @@ const server = http.createServer(async (req, res) => {
       if (seg.length === 3 && seg[2] === 'save') {
         if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
         await handleFlowsSaveJson(req, res, ws, flowId, ctx);
+        return;
+      }
+      if (seg.length === 3 && seg[2] === 'layout') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        await handleFlowsLayoutJson(req, res, ws, flowId, ctx);
         return;
       }
       if (seg.length === 3 && seg[2] === 'delete') {
