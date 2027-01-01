@@ -3217,7 +3217,13 @@ async function renderPage(ws, url, ctx = {}) {
     : '';
 
   const setupHtml = isFirstRun
-    ? firstRunSetupHtml(base, { hosted: Boolean(ctx.hosted), hasKey: keys.length > 0, agentsDocUrl, docOrigin })
+    ? firstRunSetupHtml(base, {
+      hosted: Boolean(ctx.hosted),
+      hasKey: keys.length > 0,
+      agentsDocUrl,
+      docOrigin,
+      keysHref: SPACES_MEMBERS_ON ? `${SPACES_URL}${base}/keys` : '',
+    })
     : '';
   const goalsBlockHtml = isFirstRun
     ? setupHtml
@@ -3318,14 +3324,16 @@ ${REFRESH_SCRIPT}
 </html>`;
 }
 
-function firstRunSetupHtml(base, { hosted = false, hasKey = false, agentsDocUrl = '', docOrigin = '' } = {}) {
+function firstRunSetupHtml(base, { hosted = false, hasKey = false, agentsDocUrl = '', docOrigin = '', keysHref = '' } = {}) {
   const step1Done = hosted && hasKey;
   const step1Number = step1Done
     ? '<span class="step-n step-done" aria-hidden="true">✓</span>'
     : '<span class="step-n" aria-hidden="true">1</span>';
+  // Keys M0: with Spaces as the single minter the CTA opens the Spaces keys page.
+  const createKeyHref = keysHref || `${base}/settings/keys?label=my-agent`;
   const step1Action = !hosted || hasKey
     ? ''
-    : `<a class="btn primary" href="${esc(base)}/settings/keys?label=my-agent">Create key</a>`;
+    : `<a class="btn primary" href="${esc(createKeyHref)}">Create key</a>`;
   const step1Title = hosted ? 'Create an API key' : 'No API key needed';
   const step1Body = hosted
     ? 'Your agent sends it on every call. You can revoke it later.'
@@ -8430,7 +8438,22 @@ async function renderKeysPage(workspace, ctx, { createdKey = null, prefillLabel 
         <thead><tr><th>Prefix</th><th>Label</th><th>Scopes</th><th>Created by</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`
-    : '<div class="empty">No API keys yet.</div>';
+    : `<div class="empty">${SPACES_MEMBERS_ON ? 'No legacy API keys yet.' : 'No API keys yet.'}</div>`;
+
+  // Keys M0: with Spaces as the single minter, this page is a read-only
+  // "Legacy keys" list with a link to the Spaces keys page; the mint form is
+  // removed and revoke for legacy keys stays. Flag off (rollback/self-host)
+  // keeps the old mint form below.
+  if (SPACES_MEMBERS_ON) {
+    const spacesKeysHref = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys`;
+    return hostedPageShell('Legacy keys', `
+      <h1>Legacy keys</h1>
+      <div class="sub">Workspace ${esc(workspace.name)} · keys created here before workspace keys moved to Spaces. They keep working until revoked.</div>
+      <div class="banner" role="status"><strong>Legacy keys.</strong> New workspace keys are created in Spaces and work in tenon and Crew. <a href="${esc(spacesKeysHref)}">Open workspace keys in Spaces</a>.</div>
+      ${table}
+    `, ctx, { active: 'settings' });
+  }
+
   return hostedPageShell('API keys', `
     <h1>API keys</h1>
     <div class="sub">Workspace ${esc(workspace.name)} · agents use <code>Authorization: Bearer &lt;key&gt;</code> · writes are attributed to <code>key:&lt;prefix&gt;</code>; the label is metadata · give them the onboarding doc: <a href="/agents.md">/agents.md</a></div>
@@ -9577,19 +9600,17 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     ));
     return;
   }
-  // SEC-05: the keys page and key revoke route are frozen with the rest of the
-  // settings surface under the cutover flag (single writer = Spaces).
-  if (SPACES_MEMBERS_ON && seg[2] === 'settings' && seg[3] === 'keys') {
-    const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/settings/keys`;
-    if (method === 'GET' || method === 'HEAD') {
-      sendRedirect(res, target, 303);
-      return;
-    }
+  // Keys M0: the unified workspace key is minted in Spaces (/w/:slug/keys).
+  // This page stays as a read-only "Legacy keys" list (revoke for legacy keys
+  // stays); creating a legacy key here is frozen.
+  if (SPACES_MEMBERS_ON && seg[2] === 'settings' && seg[3] === 'keys'
+      && seg.length === 4 && method !== 'GET' && method !== 'HEAD') {
+    const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys`;
     res.setHeader('location', target);
     sendHtml(res, 409, renderMessagePage(
       'API keys moved to Spaces',
-      'Workspace API keys are managed in Spaces now.',
-      { link: target, linkLabel: 'Open API keys in Spaces' },
+      'Create workspace keys in Spaces now.',
+      { link: target, linkLabel: 'Open keys in Spaces' },
     ));
     return;
   }

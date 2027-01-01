@@ -197,6 +197,7 @@ const SERVICE_TOKEN_KEY = process.env.WORKFORCE_SERVICE_TOKEN_KEY || null;
 // Spaces -> Workforce service token key for POST /api/org/transfer. Separate from the
 // tenon.page SSO key and from SPACES_SSO_KEY.
 const SPACES_SERVICE_KEY = process.env.WORKFORCE_SPACES_SERVICE_KEY || null;
+const SPACES_URL = String(process.env.WORKFORCE_SPACES_URL || 'https://spaces.tenon.page').replace(/\/+$/, '');
 const ALLOWED_EMAILS = process.env.WORKFORCE_ALLOWED_EMAILS
   ? new Set(String(process.env.WORKFORCE_ALLOWED_EMAILS).split(',').map((e) => e.trim().toLowerCase()).filter(Boolean))
   : null;
@@ -3290,6 +3291,7 @@ async function renderKeysPage(workspace, ctx, url, { created = null, error = nul
   const base = ctx.base || '';
   const keys = await store.listApiKeys(workspace.id);
   const csrf = ctx.csrf || '';
+  const spacesKeysHref = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys`;
   const showOnce = created
     ? `<div class="banner ok" role="status" data-key-show-once>
         <div><strong>New key:</strong> <code>${esc(created.key)}</code></div>
@@ -3318,34 +3320,21 @@ async function renderKeysPage(workspace, ctx, url, { created = null, error = nul
           <td>${revoke}</td>
         </tr>`;
       }).join('')
-    : '<tr><td colspan="8" class="meta">No keys yet.</td></tr>';
+    : '<tr><td colspan="8" class="meta">No legacy keys yet.</td></tr>';
   const body = `
-  <h1>Keys</h1>
-  <div class="sub">Workspace API keys for the keyed MCP endpoint at <code>POST /mcp</code>. Keys are shown once and stored hashed. Read the <a href="/skill.md">Crew skill</a> for onboarding and import steps.</div>
+  <h1>Legacy keys</h1>
+  <div class="sub">Workspace ${esc(workspace.name)} · keys created here before workspace keys moved to Spaces. They keep working until revoked. Read the <a href="/skill.md">Crew skill</a> for onboarding and import steps.</div>
+  <div class="banner" role="status"><strong>Legacy keys.</strong> New workspace keys are created in Spaces and work in tenon and Crew. <a href="${esc(spacesKeysHref)}">Open workspace keys in Spaces</a>.</div>
   ${error ? `<div class="banner err" role="alert">${esc(error)}</div>` : ''}
   ${showOnce}
-  <form class="form" method="post" action="${esc(base)}/keys">
-    <input type="hidden" name="_csrf" value="${esc(csrf)}">
-    <div class="field">
-      <label for="key-label">Label</label>
-      <input id="key-label" type="text" name="label" maxlength="100" required placeholder="e.g. slava-work-agent">
-      <div class="hint">A name to recognize this key in the list (1-100 characters).</div>
-    </div>
-    <div class="field">
-      <label>Scopes</label>
-      <label><input type="checkbox" name="scopes" value="workforce:read" checked> <code>workforce:read</code> — read org snapshot, change feed, sync status</label>
-      <label><input type="checkbox" name="scopes" value="workforce:sync"> <code>workforce:sync</code> — M1 sync/write tools; read-only today</label>
-    </div>
-    <button class="primary" type="submit">Generate key</button>
-  </form>
-  <h2>Workspace keys</h2>
+  <h2>Legacy keys</h2>
   <div class="table-wrap">
     <table>
       <thead><tr><th>Prefix</th><th>Label</th><th>Scopes</th><th>Created by</th><th>Created</th><th>Last used</th><th>Status</th><th></th></tr></thead>
       <tbody>${rows}</tbody>
     </table>
   </div>`;
-  return renderShell({ title: 'Keys', ctx, active: 'keys', body, url });
+  return renderShell({ title: 'Legacy keys', ctx, active: 'keys', body, url });
 }
 
 function renderAuthPage({ title, heading, sub, redirectTo = '/', entry = 'login', error = false }) {
@@ -4567,53 +4556,15 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
       return;
     }
     if (method === 'POST') {
-      checkSameOrigin(req);
-      const form = await readFormBody(req);
-      if (!csrfMatches(auth.session.csrf_token, form._csrf)) {
-        throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
-      }
-      try {
-        const label = normalizeKeyLabel(form.label);
-        const scopes = [];
-        const addScopes = (value) => {
-          if (Array.isArray(value)) scopes.push(...value);
-          else if (typeof value === 'string' && value) scopes.push(value);
-        };
-        addScopes(form.scopes);
-        // Backwards-compatible aliases for the earlier checkbox names.
-        if (form.scope_read) scopes.push('workforce:read');
-        if (form.scope_sync) scopes.push('workforce:sync');
-        const normalizedScopes = normalizeKeyScopes(scopes);
-        const generated = generateApiKey();
-        const row = await store.createApiKey({
-          id: newId('key'),
-          workspaceId: workspace.id,
-          keyHash: generated.keyHash,
-          prefix: generated.prefix,
-          label,
-          scopes: normalizedScopes,
-          createdBy: ctx.actor,
-          now: nowIso(),
-        });
-        await writeAudit(workspace.id, {
-          actor: ctx.actor,
-          action: 'key.create',
-          target: row.id,
-          outcome: 'ok',
-          ...requestMeta(req, res),
-        });
-        const html = await renderKeysPage(workspace, ctx, url, {
-          created: { key: generated.key, api_key: apiKeyCreateOut(row) },
-        });
-        sendHtml(res, 201, html);
-      } catch (err) {
-        if (err instanceof HttpError && err.status === 400) {
-          setRequestErrorCode(res, err.code || 'form_invalid');
-          sendHtml(res, 400, await renderKeysPage(workspace, ctx, url, { error: err.message }));
-          return;
-        }
-        throw err;
-      }
+      // Keys M0: new workspace keys are minted in Spaces (/w/:slug/keys).
+      // This page keeps the read-only legacy list and legacy revoke only.
+      const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys`;
+      res.setHeader('location', target);
+      sendHtml(res, 409, renderMessagePage(
+        'API keys moved to Spaces',
+        'Create workspace keys in Spaces now.',
+        { link: target, linkLabel: 'Open keys in Spaces' },
+      ));
       return;
     }
     throw new HttpError(405, 'Method not allowed');

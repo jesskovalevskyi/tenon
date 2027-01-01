@@ -19,37 +19,37 @@ const ownerWs = { id: 'ws_alpha', name: 'Alpha', slug: 'alpha', role: 'owner' };
 const adminWs = { ...ownerWs, role: 'admin' };
 const memberWs = { ...ownerWs, role: 'member' };
 
-test('overview: owner sees both service-scoped keys links', () => {
+test('overview: owner sees the Spaces workspace keys link (Keys M0)', () => {
   const html = renderWorkspaceOverviewPage({ ctx, workspace: ownerWs });
   assert.match(html, /id="api-keys-section"/);
-  assert.match(html, /<h2 id="api-keys-heading">API keys<\/h2>/);
-  assert.match(html, /id="tenon-keys-link" href="\/w\/alpha\/settings\/keys"/);
-  assert.match(html, /id="workforce-keys-link" href="https:\/\/crew\.example\.test\/w\/alpha\/keys"/);
+  assert.match(html, /<h2 id="api-keys-heading">Workspace keys<\/h2>/);
+  assert.match(html, /id="workspace-keys-link" href="\/w\/alpha\/keys"/);
+  assert.match(html, /One workspace key works in tenon and Crew\. Create, rotate and revoke keys in Spaces\./);
+  assert.doesNotMatch(html, /settings\/keys/);
+  assert.doesNotMatch(html, /crew\.example\.test\/w\/alpha\/keys/);
 });
 
-test('settings: owner and admin see both keys links; member does not', () => {
+test('settings: owner and admin see the workspace keys link; member does not', () => {
   for (const ws of [ownerWs, adminWs]) {
     const html = renderSettingsPage({ ctx, workspace: ws });
     assert.match(html, /id="api-keys-section"/);
-    assert.match(html, /id="tenon-keys-link" href="\/w\/alpha\/settings\/keys"/);
-    assert.match(html, /id="workforce-keys-link" href="https:\/\/crew\.example\.test\/w\/alpha\/keys"/);
+    assert.match(html, /id="workspace-keys-link" href="\/w\/alpha\/keys"/);
   }
   const memberOverview = renderWorkspaceOverviewPage({ ctx, workspace: memberWs });
   assert.doesNotMatch(memberOverview, /id="api-keys-section"/);
-  assert.doesNotMatch(memberOverview, /settings\/keys/);
+  assert.doesNotMatch(memberOverview, /id="workspace-keys-link"/);
   const memberSettings = renderSettingsPage({ ctx, workspace: memberWs });
   assert.doesNotMatch(memberSettings, /id="api-keys-section"/);
-  assert.doesNotMatch(memberSettings, /settings\/keys/);
+  assert.doesNotMatch(memberSettings, /id="workspace-keys-link"/);
 });
 
-test('keys links use the local Spaces keys route, encode the slug and keep the Workforce default', () => {
+test('keys link uses the local Spaces keys route and encodes the slug', () => {
   const ws = { ...ownerWs, slug: 'a b/c' };
   const html = renderWorkspaceOverviewPage({
     ctx: { user: ctx.user, csrf: ctx.csrf },
     workspace: ws,
   });
-  assert.match(html, /href="\/w\/a%20b%2Fc\/settings\/keys"/);
-  assert.match(html, /href="https:\/\/crew\.tenon\.page\/w\/a%20b%2Fc\/keys"/);
+  assert.match(html, /href="\/w\/a%20b%2Fc\/keys"/);
 });
 
 test('server routes: overview and settings HTML carry both keys hrefs for an owner', async (t) => {
@@ -95,7 +95,6 @@ test('server routes: overview and settings HTML carry both keys hrefs for an own
     assert.equal(res.status, 200);
     const html = await res.text();
     assert.match(html, /id="api-keys-section"/);
-    assert.match(html, /href="\/w\/keys-links\/settings\/keys"/);
-    assert.match(html, /href="https:\/\/crew\.example\.test\/w\/keys-links\/keys"/);
+    assert.match(html, /href="\/w\/keys-links\/keys"/);
   }
 });

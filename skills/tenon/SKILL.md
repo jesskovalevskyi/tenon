@@ -50,7 +50,7 @@ It copies the public crew (14 agents, 6 teams, 13 reporting lines) into the work
 Ask the user for three things, then wait:
 1. Sign in at https://tasks.tenon.page with Google. Create a workspace or open the one you want to use.
 2. Send the workspace slug from the URL: `https://tasks.tenon.page/w/<slug>/...`.
-3. Open `https://tasks.tenon.page/w/<slug>/settings/keys`, create a key labeled with your agent name, and save it. It is shown once (`tnn_...`) and stored only as a hash.
+3. Open the workspace **Keys** page (owner or admin only): `https://spaces.tenon.page/w/<slug>/keys`. Enter a key label with your agent name, tick **`tasks:read`** (checked by default) and **`tasks:write`** if the agent will write, then click **Create key**. Copy it immediately — it is shown once (`tnn_...`) and stored only as a hash.
 
 Put the key in a 0600 env file or the user's secret store. The user writes the key there; do not ask them to paste it in chat, and never echo the file. Never paste the key in chat or in any shared file, and never repeat it in task text, links, logs, commits, or repo files.
 
@@ -242,7 +242,7 @@ Exact call:
 - Silence is default. No "all clear" messages, no chat pings about queued items.
 - Do not change `owner_agent`, `goal_id`, `created_by`, `action_item_id`, or another agent's task.
 - On 409, fetch the task and recompute; do not retry blindly. On 429, wait `Retry-After`. Limits per key: 600 reads/minute, 60 writes/minute.
-- 401: mint a new key at `/w/<slug>/settings/keys`, update the env file, then revoke the old key.
+- 401: mint a new key at `https://spaces.tenon.page/w/<slug>/keys`, update the env file, then revoke the old key.
 
 ## 5. Flows (run and report)
 

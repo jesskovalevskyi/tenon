@@ -140,13 +140,14 @@ test('redirects: settings/members, invites and keys redirect to Spaces', async (
   assert.equal(invites.location, `${SPACES_URL}/w/acme/members`);
 
   const keys = await req('GET', '/w/acme/settings/keys', { cookie: ownerCookie });
-  assert.equal(keys.status, 303, keys.text);
-  assert.equal(keys.location, `${SPACES_URL}/w/acme/settings/keys`);
+  assert.equal(keys.status, 200, keys.text);
+  assert.match(keys.text, /<h1>Legacy keys<\/h1>/);
+  assert.match(keys.text, /Open workspace keys in Spaces/);
   const keysPost = await req('POST', '/w/acme/settings/keys', {
     cookie: ownerCookie, form: { _csrf: 'ignored', label: 'should-not-create' },
   });
   assert.equal(keysPost.status, 409, keysPost.text);
-  assert.equal(keysPost.location, `${SPACES_URL}/w/acme/settings/keys`);
+  assert.equal(keysPost.location, `${SPACES_URL}/w/acme/keys`);
   assert.equal((await store.listApiKeys('ws_acme')).length, 0);
 });
 
