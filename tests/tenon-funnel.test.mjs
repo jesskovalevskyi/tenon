@@ -5,6 +5,7 @@
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import vm from 'node:vm';
 import { once } from 'node:events';
 import { createLandingServer } from '../landing/server.mjs';
 
@@ -207,6 +208,72 @@ test('hire.tenon.page renders the page, the form and the landing chrome', async 
   assert.match(html, /\.input,\.select,\.textarea\{width:100%;min-height:44px;/);
   assert.match(html, /@media \(max-width:640px\)\{[\s\S]*?\.checks\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\)\}/);
   assert.match(html, /@media \(max-width:1000px\)\{[\s\S]*?\.request-grid\{grid-template-columns:1fr;gap:32px\}/);
+});
+
+test('consent banner: shared /assets/consent.js carries the handler on tenon.page and hire.tenon.page', async () => {
+  // tsk_3d9d909c5f39: hire.tenon.page rendered the banner + GTM but loaded only hire.js,
+  // which has no consent handler, so "Accept analytics" did nothing.
+  const landing = await request(port, 'GET', '/', { host: 'tenon.page' });
+  const hire = await request(port, 'GET', '/', { host: 'hire.tenon.page' });
+  assert.match(landing.text, /<script src="\/assets\/consent\.js" defer><\/script>\s*<script src="\/assets\/landing\.js" defer><\/script>/);
+  assert.match(hire.text, /<script src="\/assets\/consent\.js" defer><\/script>\s*<script src="\/assets\/hire\.js" defer><\/script>/);
+  assert.ok(landing.text.indexOf('/assets/consent.js') < landing.text.indexOf('/assets/landing.js'), 'consent loads before landing.js');
+  assert.ok(hire.text.indexOf('/assets/consent.js') < hire.text.indexOf('/assets/hire.js'), 'consent loads before hire.js');
+
+  for (const host of ['tenon.page', 'hire.tenon.page']) {
+    const res = await request(port, 'GET', '/assets/consent.js', { host });
+    assert.equal(res.status, 200, `${host} consent.js`);
+    assert.match(res.headers['content-type'], /javascript/);
+    assert.doesNotThrow(() => new vm.Script(res.text), 'consent.js parses');
+    // The handler wiring, not just the markup: banner lookup, both buttons, gtag update, storage.
+    assert.match(res.text, /getElementById\('tenon-consent-banner'\)/);
+    assert.match(res.text, /querySelector\('\[data-consent="granted"\]'\)/);
+    assert.match(res.text, /querySelector\('\[data-consent="denied"\]'\)/);
+    assert.match(res.text, /addEventListener\('click'/);
+    assert.match(res.text, /gtag\('consent', 'update', \{ analytics_storage: value \}\)/);
+    assert.match(res.text, /localStorage\.getItem\(KEY\)/);
+    assert.match(res.text, /data-cookie-settings/);
+  }
+
+  // Single init on tenon.page: landing.js must not carry a second banner handler.
+  const landingJs = await request(port, 'GET', '/assets/landing.js', { host: 'tenon.page' });
+  assert.equal(landingJs.status, 200);
+  assert.doesNotMatch(landingJs.text, /tenon-consent-banner/);
+  assert.doesNotMatch(landingJs.text, /data-consent/);
+  // hire.js keeps the form checkbox only (its 'consent' strings are the form field).
+  const hireJs = await request(port, 'GET', '/assets/hire.js', { host: 'hire.tenon.page' });
+  assert.equal(hireJs.status, 200);
+  assert.doesNotMatch(hireJs.text, /tenon-consent-banner/);
+
+  // boxwith.tenon.page: no analytics, no banner, no consent script (Suds decision).
+  const box = await request(port, 'GET', '/', { host: 'boxwith.tenon.page' });
+  assert.equal(box.status, 200);
+  assert.doesNotMatch(box.text, /tenon-consent-banner/);
+  assert.doesNotMatch(box.text, /\/assets\/consent\.js/);
+});
+
+test('consent banner with analytics on: hire.tenon.page banner markup is paired with consent.js', async () => {
+  const started = createLandingServer({ ...BASE_ENV, TENON_GTM_ID: 'GTM-TEST123' });
+  const s2 = started.server;
+  s2.listen(0, '127.0.0.1');
+  await once(s2, 'listening');
+  try {
+    const p2 = s2.address().port;
+    const res = await request(p2, 'GET', '/', { host: 'hire.tenon.page' });
+    assert.equal(res.status, 200);
+    assert.match(res.text, /id="tenon-consent-banner"/);
+    assert.match(res.text, /data-consent="granted">Accept analytics<\/button>/);
+    assert.match(res.text, /data-consent="denied">Necessary only<\/button>/);
+    assert.match(res.text, /<script src="\/assets\/consent\.js" defer><\/script>/);
+    assert.match(res.text, /googletagmanager\.com\/gtm\.js\?id=/);
+    assert.match(res.text, /'GTM-TEST123'/);
+    const js = await request(p2, 'GET', '/assets/consent.js', { host: 'hire.tenon.page' });
+    assert.equal(js.status, 200);
+    assert.match(js.text, /data-consent="granted"/);
+  } finally {
+    s2.closeAllConnections?.();
+    await new Promise((resolve) => s2.close(resolve));
+  }
 });
 
 test('host routing: the Host header decides the site; paths do not cross hosts', async () => {

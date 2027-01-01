@@ -430,6 +430,7 @@ ${proofRoster}
 </main>
 ${renderFooter(config)}
 ${analytics.bannerHtml || ''}
+<script src="/assets/consent.js" defer></script>
 <script src="/assets/landing.js" defer></script>
 </body>
 </html>`;
@@ -521,6 +522,7 @@ ${renderMarkdown(markdown)}
 </main>
 ${renderFooter(config)}
 ${analytics.bannerHtml || ''}
+<script src="/assets/consent.js" defer></script>
 <script src="/assets/landing.js" defer></script>
 </body>
 </html>`;
@@ -727,6 +729,7 @@ ${renderHeader(config, { base: config.siteUrl })}
 ${body}
 ${renderFooter(config, { base: config.siteUrl })}
 ${analytics.bannerHtml || ''}
+<script src="/assets/consent.js" defer></script>
 <script src="/assets/hire.js" defer></script>
 </body>
 </html>`;
@@ -1532,6 +1535,7 @@ ${renderHeader(config)}
 </main>
 ${renderFooter(config)}
 ${analytics.bannerHtml || ''}
+<script src="/assets/consent.js" defer></script>
 <script src="/assets/landing.js" defer></script>
 </body>
 </html>`;
