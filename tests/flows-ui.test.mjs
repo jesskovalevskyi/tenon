@@ -196,6 +196,24 @@ test('editor renders palette fallback, empty canvas, step panel and save gating'
   assert.match(page.text, /Add at least one step\./);
 });
 
+test('editor Save and Delete flow are the same height (44px base button, not small)', async () => {
+  const page = await req('GET', `/flows/${flowId}`);
+  assert.equal(page.status, 200, page.text);
+  const save = page.text.match(/<button[^>]*data-save-flow[^>]*>/);
+  const del = page.text.match(/<button[^>]*data-delete-flow[^>]*>/);
+  assert.ok(save && del, 'both buttons render');
+  const classes = (tag) => (tag[0].match(/class="([^"]*)"/) || ['', ''])[1].split(/\s+/).filter(Boolean);
+  const saveClasses = classes(save);
+  const delClasses = classes(del);
+  assert.ok(saveClasses.includes('flows-btn') && delClasses.includes('flows-btn'), 'both are flows-btn');
+  assert.ok(!saveClasses.includes('small'), 'Save is not small');
+  assert.ok(!delClasses.includes('small'), 'Delete flow is not small');
+  // The base button is 44px; `small` is the 32px variant that made Delete flow shorter.
+  assert.match(page.text, /\.flows-btn \{ display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px;/);
+  assert.match(page.text, /\.flows-btn\.small \{ min-height: 32px;/);
+  assert.doesNotMatch(page.text, /class="flows-btn danger small"/);
+});
+
 test('save accepts a valid DAG and rejects invalid graphs with reasons', async () => {
   const bad = await req('POST', `/flows/${flowId}/save`, {
     headers: { origin: base },
