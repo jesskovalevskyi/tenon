@@ -138,6 +138,7 @@ const TOOL_NAMES = [
   'get_report_run', 'get_report_run_pack', 'post_report_narrative',
   'mark_report_delivered', 'report_delivery_failed', 'list_report_runs',
   'send_report_now', 'get_report_chat_messages', 'import_public_crew',
+  'list_flows', 'get_flow', 'create_flow', 'patch_flow',
 ];
 
 test('POST /mcp requires a workspace bearer key and GET is 405', async () => {

@@ -154,3 +154,98 @@ test('flows store parity: SQLite and Firestore return identical rows', async () 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('flows metadata parity: flow/step metadata storage, cursor, schedule bumps, purge', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-flows-meta-parity-'));
+  try {
+    const sqlite = createSqliteStore({ dbPath: path.join(tmpDir, 'tasks.sqlite') });
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+
+    const runMeta = async (ws) => {
+      const T0 = '2020-03-01T00:00:00.000Z';
+      const T1 = '2020-03-01T00:01:00.000Z';
+      const T2 = '2020-03-01T00:02:00.000Z';
+      const T3 = '2020-03-01T00:03:00.000Z';
+      const T4 = '2020-03-01T00:04:00.000Z';
+      const T5 = '2020-03-01T00:05:00.000Z';
+      const T6 = '2020-03-01T00:06:00.000Z';
+      const def1 = {
+        steps: [
+          { id: 'stp_a', name: 'A', agent_handle: 'researcher', prompt: 'A', timeout_hours: 24 },
+          { id: 'stp_b', name: 'B', agent_handle: 'jess', prompt: 'B', timeout_hours: 24 },
+        ],
+        edges: [{ from_step_id: 'stp_a', to_step_id: 'stp_b' }],
+      };
+      await ws.createFlow({
+        id: 'flw_meta_1', name: 'Meta parity', goal_id: null, runner_agent: 'jess',
+        definition: def1, metadata: { flow: 1 },
+        stepMetadata: [
+          { step_id: 'stp_a', metadata: { a: 1 } },
+          { step_id: 'stp_b', metadata: { b: 1 } },
+        ],
+        now: T0,
+      });
+      const created = await ws.getFlowRow('flw_meta_1');
+      const stepMeta0 = await ws.getFlowStepMetadata('flw_meta_1');
+      const metaOnly = await ws.patchFlow('flw_meta_1', { metadata: { flow: 2 }, now: T1 });
+      const defReplace = await ws.patchFlow('flw_meta_1', {
+        definition: {
+          steps: [
+            { id: 'stp_a', name: 'A', agent_handle: 'researcher', prompt: 'A', timeout_hours: 24 },
+            { id: 'stp_new', name: 'New', agent_handle: 'jess', prompt: 'N', timeout_hours: 24 },
+          ],
+          edges: [{ from_step_id: 'stp_a', to_step_id: 'stp_new' }],
+        },
+        stepMetadata: [{ step_id: 'stp_a', metadata: { a: 2 } }, { step_id: 'stp_new', metadata: {} }],
+        now: T2,
+      });
+      const stepMeta2 = await ws.getFlowStepMetadata('flw_meta_1');
+      const reg = await ws.createFlowSchedule('flw_meta_1', {
+        id: 'fls_meta_1', agent_handle: 'jess', agent_schedule_id: 'auto_m1', now: T3,
+      });
+      const afterReg = await ws.getFlowRow('flw_meta_1');
+      await ws.patchFlowSchedule('flw_meta_1', 'fls_meta_1', { status: 'paused' }, { now: T4 });
+      const afterPatch = await ws.getFlowRow('flw_meta_1');
+      await ws.revokeFlowSchedule('flw_meta_1', 'fls_meta_1', { now: T5 });
+      const afterRevoke = await ws.getFlowRow('flw_meta_1');
+      const since = await ws.listFlowsUpdatedSince({ t: T0, id: '', limit: 10 });
+      const archived = await ws.archiveFlow('flw_meta_1', { now: T6 });
+      const stepMetaAfterArchive = await ws.getFlowStepMetadata('flw_meta_1');
+      const archivedSince = await ws.listFlowsUpdatedSince({ t: T5, id: '', limit: 10 });
+      return plain({
+        created: { metadata: created.metadata, version: created.version, updated_at: created.updated_at },
+        stepMeta0,
+        metaOnly: { metadata: metaOnly.metadata, version: metaOnly.version, updated_at: metaOnly.updated_at },
+        defReplace: { metadata: defReplace.metadata, version: defReplace.version, updated_at: defReplace.updated_at },
+        stepMeta2,
+        reg: reg.created,
+        afterReg: afterReg.updated_at,
+        afterPatch: afterPatch.updated_at,
+        afterRevoke: afterRevoke.updated_at,
+        since: since.map((f) => ({ id: f.id, updated_at: f.updated_at, version: f.version })),
+        archived: { archived_at: archived.flow.archived_at, updated_at: archived.flow.updated_at },
+        stepMetaAfterArchive,
+        archivedSince: archivedSince.map((f) => ({ id: f.id, archived_at: f.archived_at })),
+      });
+    };
+
+    const a = await runMeta(sqlite.forWorkspace('ws_parity_meta'));
+    const b = await runMeta(firestore.forWorkspace('ws_parity_meta'));
+    assert.deepEqual(b, a);
+    assert.deepEqual(a.stepMeta0, { stp_a: { a: 1 }, stp_b: { b: 1 } });
+    assert.deepEqual(a.stepMeta2, { stp_a: { a: 2 }, stp_b: { b: 1 }, stp_new: {} });
+    assert.equal(a.metaOnly.version, 1);
+    assert.equal(a.defReplace.version, 2);
+    assert.equal(a.afterReg, '2020-03-01T00:03:00.000Z');
+    assert.equal(a.afterPatch, '2020-03-01T00:04:00.000Z');
+    assert.equal(a.afterRevoke, '2020-03-01T00:05:00.000Z');
+    assert.deepEqual(a.archivedSince.map((f) => f.id), ['flw_meta_1']);
+    assert.equal(a.archivedSince[0].archived_at, '2020-03-01T00:06:00.000Z');
+    assert.deepEqual(a.stepMetaAfterArchive, a.stepMeta2);
+    await sqlite.close();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

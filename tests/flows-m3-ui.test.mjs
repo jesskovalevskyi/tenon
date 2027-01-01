@@ -185,6 +185,8 @@ test('run detail shows reported banner, graph, edge chip, step panel and timelin
 
   const page = await req('GET', `/flows/${id}/runs/${execId}`);
   assert.equal(page.status, 200, page.text);
+  // FLOWS-EDGE-01: run-view edge SVG must not be capped by the global svg max-width rule.
+  assert.match(page.text, /\.flows-run-edges \{ position: absolute; left: 0; top: 0; max-width: none; height: auto; pointer-events: none; overflow: visible; \}/);
   assert.match(page.text, /Reported by jess\. Tenon did not run this flow\./);
   assert.match(page.text, /data-run-detail/);
   assert.match(page.text, /data-poll-url="\/flows\/[^"]+\/runs\/flx_/);
