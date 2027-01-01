@@ -283,7 +283,7 @@ test('tenon keys create stays frozen (409, no write); legacy revoke still works'
   tenonStore.db.prepare('DELETE FROM api_keys WHERE id = ?').run('key_legacy_cutover');
 });
 
-test('tenon service keys endpoints still list/create/revoke; Spaces owns no api_keys table', async () => {
+test('tenon service keys endpoints list/revoke but legacy mint is closed; Spaces owns no api_keys table', async () => {
   const ownerHeaders = { authorization: `Bearer ${serviceToken({ actorUserId: owner.id, actorEmail: owner.email })}` };
   const before = await req('GET', '/api/service/workspaces/ws_keys/keys', {
     base: TENON_URL, headers: ownerHeaders,
@@ -296,13 +296,26 @@ test('tenon service keys endpoints still list/create/revoke; Spaces owns no api_
     headers: { ...ownerHeaders, 'content-type': 'application/json' },
     body: { label: 'agent-1' },
   });
-  assert.equal(create.status, 201, create.text);
-  assert.match(create.json.key, /^tnn_[A-Za-z0-9]{8}_[A-Za-z0-9]{32}$/);
+  assert.equal(create.status, 410, create.text);
+  assert.equal(create.json.code, 'legacy_mint_disabled');
 
+  // Legacy minting is closed with the Spaces cutover on; seed a pre-existing
+  // legacy row directly to verify list and revoke still work.
+  const legacyGen = generateApiKey();
+  const seeded = await tenonStore.createApiKey({
+    id: 'key_legacy_service',
+    workspaceId: 'ws_keys',
+    keyHash: legacyGen.keyHash,
+    prefix: legacyGen.prefix,
+    label: 'agent-1',
+    scopes: null,
+    createdBy: 'owner@example.com',
+    now,
+  });
   const keys = await tenonStore.listApiKeys('ws_keys');
   assert.equal(keys.length, 1);
   assert.equal(keys[0].label, 'agent-1');
-  assert.equal(keys[0].prefix, create.json.key.split('_').slice(0, 2).join('_'));
+  assert.equal(keys[0].prefix, legacyGen.prefix);
   assert.equal(keys[0].revoked_at ?? null, null);
 
   // Service list never returns hashes.
@@ -327,7 +340,6 @@ test('tenon service keys endpoints still list/create/revoke; Spaces owns no api_
   assert.ok(afterRevoke[0].revoked_at, 'key revoked in tenon');
 
   const audit = await tenonStore.listAuditEvents('ws_keys', { limit: 100 });
-  assert.ok(audit.some((row) => row.action === 'key.create'));
   assert.ok(audit.some((row) => row.action === 'key.revoke'));
 
   // Spaces owns no api_keys table: legacy keys live only in tenon.
@@ -335,19 +347,19 @@ test('tenon service keys endpoints still list/create/revoke; Spaces owns no api_
     .map((r) => r.name);
   assert.ok(!spacesTables.includes('api_keys'));
 
-  // Service label validation matches tenon.
+  // Legacy service mint stays closed (410) regardless of label validation.
   const missing = await req('POST', '/api/service/workspaces/ws_keys/keys', {
     base: TENON_URL,
     headers: { ...ownerHeaders, 'content-type': 'application/json' },
     body: { label: '   ' },
   });
-  assert.equal(missing.status, 400, missing.text);
+  assert.equal(missing.status, 410, missing.text);
   const long = await req('POST', '/api/service/workspaces/ws_keys/keys', {
     base: TENON_URL,
     headers: { ...ownerHeaders, 'content-type': 'application/json' },
     body: { label: 'x'.repeat(101) },
   });
-  assert.equal(long.status, 400, long.text);
+  assert.equal(long.status, 410, long.text);
 });
 
 test('admin can view keys; member gets 403 and non-member 404 (Spaces and tenon service)', async () => {

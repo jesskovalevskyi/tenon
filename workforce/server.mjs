@@ -198,6 +198,19 @@ const SERVICE_TOKEN_KEY = process.env.WORKFORCE_SERVICE_TOKEN_KEY || null;
 // tenon.page SSO key and from SPACES_SSO_KEY.
 const SPACES_SERVICE_KEY = process.env.WORKFORCE_SPACES_SERVICE_KEY || null;
 const SPACES_URL = String(process.env.WORKFORCE_SPACES_URL || 'https://spaces.tenon.page').replace(/\/+$/, '');
+// Keys M0 cutover: when Spaces is the single key minter, legacy JSON mint and
+// rotate routes are closed (410). Mirrors tenon's TENON_SPACES_MEMBERS flag.
+const SPACES_CUTOVER_MODE = String(
+  process.env.WORKFORCE_SPACES_MEMBERS
+  || process.env.WORKFORCE_SPACES_CUTOVER
+  || process.env.WORKFORCE_KEYS_CUTOVER
+  || process.env.TENON_SPACES_MEMBERS
+  || 'off'
+).toLowerCase();
+if (!['on', 'off'].includes(SPACES_CUTOVER_MODE)) {
+  throw new Error(`WORKFORCE_SPACES_MEMBERS must be on or off (got ${SPACES_CUTOVER_MODE})`);
+}
+const SPACES_CUTOVER_ON = SPACES_CUTOVER_MODE === 'on';
 const ALLOWED_EMAILS = process.env.WORKFORCE_ALLOWED_EMAILS
   ? new Set(String(process.env.WORKFORCE_ALLOWED_EMAILS).split(',').map((e) => e.trim().toLowerCase()).filter(Boolean))
   : null;
@@ -891,13 +904,46 @@ async function authenticateKeyRequest(req) {
     return { error: 'unauthorized' };
   }
   const prefix = match[1];
+  const digest = hashApiKey(token);
+
+  // Keys M0.2 dual-accept: unified workspace_keys store first. Read errors
+  // fail closed (503) and never fall through to legacy keys. If the prefix
+  // matches a unified row, a hash mismatch rejects without legacy fallback.
+  let unified = [];
+  try {
+    unified = await store.findWorkspaceKeysByPrefix(prefix);
+  } catch (err) {
+    console.error('[workforce] workspace_keys lookup failed:', err && err.message ? err.message : String(err));
+    return {
+      error: 'key_store_unavailable',
+      status: 503,
+      code: 'key_store_unavailable',
+      message: 'Key store unavailable',
+    };
+  }
+  if (Array.isArray(unified) && unified.length > 0) {
+    let unifiedMatch = null;
+    for (const candidate of unified) {
+      if (candidate && typeof candidate.key_hash === 'string' && safeEqual(candidate.key_hash, digest)) {
+        unifiedMatch = candidate;
+        break;
+      }
+    }
+    if (!unifiedMatch || unifiedMatch.revoked_at) {
+      await keyFailedAuthLimiter.hit(failKey);
+      return { error: 'unauthorized' };
+    }
+    unifiedMatch.key_source = 'unified';
+    return finishKeyAuth(unifiedMatch, { ip, failKey });
+  }
+
+  // No unified row: fall through to the legacy workforce_api_keys store.
   let candidates = [];
   try {
     candidates = await store.findApiKeysByPrefix(prefix);
   } catch {
     candidates = [];
   }
-  const digest = hashApiKey(token);
   let matched = null;
   for (const candidate of candidates) {
     if (candidate && typeof candidate.key_hash === 'string' && safeEqual(candidate.key_hash, digest)) {
@@ -908,6 +954,11 @@ async function authenticateKeyRequest(req) {
     await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
+  matched.key_source = 'legacy';
+  return finishKeyAuth(matched, { ip, failKey });
+}
+
+async function finishKeyAuth(matched, { ip, failKey }) {
   const workspace = await store.resolveWorkspace(matched.workspace_id);
   if (!workspace) {
     await keyFailedAuthLimiter.hit(failKey);
@@ -918,19 +969,36 @@ async function authenticateKeyRequest(req) {
     await keyFailedAuthLimiter.hit(failKey);
     return { error: 'unauthorized' };
   }
+  // Keys M0: archived workspaces reject all API keys with 403 workspace_archived.
+  if (workspace.archived_at) {
+    return {
+      error: 'workspace_archived',
+      status: 403,
+      code: 'workspace_archived',
+      message: 'Workspace is archived',
+    };
+  }
   const lastUsedMs = matched.last_used_at ? Date.parse(matched.last_used_at) : 0;
   if (!lastUsedMs || Date.now() - lastUsedMs >= API_KEY_TOUCH_MS) {
-    await store.touchApiKey(matched.id, { now: nowIso() });
+    if (matched.key_source === 'unified') {
+      await store.touchWorkspaceKey(matched.id, { now: nowIso() });
+    } else {
+      await store.touchApiKey(matched.id, { now: nowIso() });
+    }
   }
   const limited = await keyReadLimiter.hit(`key:${matched.prefix}`);
   if (!limited.allowed) return { error: 'rate_limited', retryAfter: limited.retryAfter };
   return { key: matched, workspace, ip };
 }
 
-function sendBearerAuthFailure(res, { status = 401, retryAfter = null, message = 'Unauthorized' } = {}) {
+function sendBearerAuthFailure(res, { status = 401, retryAfter = null, message = 'Unauthorized', code = null } = {}) {
   if (status === 429) {
     if (retryAfter !== null) res.setHeader('retry-after', String(retryAfter));
     sendJson(res, 429, { error: 'Too many requests', retry_after: retryAfter });
+    return;
+  }
+  if (status === 403 || status === 503) {
+    sendJson(res, status, { error: message, ...(code ? { code } : {}) });
     return;
   }
   res.setHeader(
@@ -1238,7 +1306,11 @@ async function handleMcp(req, res, method) {
     return;
   }
   if (auth.error) {
-    sendBearerAuthFailure(res, { status: 401 });
+    sendBearerAuthFailure(res, {
+      status: auth.status || 401,
+      code: auth.code || null,
+      message: auth.message || 'Unauthorized',
+    });
     return;
   }
   const principal = auth;
@@ -1438,7 +1510,11 @@ async function handleBearerSync(req, res, url, seg, method) {
     return;
   }
   if (auth.error) {
-    sendBearerAuthFailure(res, { status: 401 });
+    sendBearerAuthFailure(res, {
+      status: auth.status || 401,
+      code: auth.code || null,
+      message: auth.message || 'Unauthorized',
+    });
     return;
   }
   const key = auth.key;
@@ -3602,6 +3678,14 @@ async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = 
         return;
       }
       if (method === 'POST') {
+        if (SPACES_CUTOVER_ON) {
+          throw new HttpError(
+            410,
+            'Legacy key minting is disabled; create workspace keys in Spaces',
+            { target: `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys` },
+            'legacy_mint_disabled',
+          );
+        }
         const body = await readBody(req);
         const label = normalizeKeyLabel(body.label);
         const scopes = normalizeKeyScopes(body.scopes);
@@ -3643,6 +3727,14 @@ async function dispatchApi(req, res, url, seg, method, { wf, workspace, actor = 
     }
     if (seg.length === 4 && seg[3] === 'rotate') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      if (SPACES_CUTOVER_ON) {
+        throw new HttpError(
+          410,
+          'Legacy key rotation is disabled; rotate workspace keys in Spaces',
+          { target: `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys` },
+          'legacy_mint_disabled',
+        );
+      }
       const old = (await store.listApiKeys(workspace.id)).find((k) => k.id === seg[2]);
       if (!old) throw new HttpError(404, 'API key not found');
       const revoked = await store.revokeApiKey(workspace.id, old.id, { now: nowIso() });
@@ -5128,7 +5220,11 @@ async function handleHosted(req, res, url, seg, method) {
       return;
     }
     if (auth.error) {
-      sendBearerAuthFailure(res, { status: 401 });
+      sendBearerAuthFailure(res, {
+        status: auth.status || 401,
+        code: auth.code || null,
+        message: auth.message || 'Unauthorized',
+      });
       return;
     }
     if (!keyHasScope(auth.key, 'workforce:sync')) {

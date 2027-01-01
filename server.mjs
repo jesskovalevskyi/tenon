@@ -77,7 +77,7 @@ import {
   safeSpacesReturnPath,
   verifySpacesToTenonToken,
 } from './lib/spaces-sso.mjs';
-import { MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
+import { MCP_TOOLS, MCP_WRITE_TOOLS, serveMcpRequest } from './lib/mcp.mjs';
 import {
   createInviteEmailer,
   deliverInviteEmail,
@@ -10278,6 +10278,15 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
   // /w/:slug/settings/keys
   if (seg[2] === 'settings' && seg[3] === 'keys') {
     if (seg.length === 4 && (method === 'GET' || method === 'HEAD')) {
+      const canManageKeys = member && ['owner', 'admin'].includes(String(member.role || '').toLowerCase());
+      if (!canManageKeys) {
+        sendHtml(res, 403, renderMessagePage(
+          'Forbidden',
+          'Only workspace owners or admins can manage API keys.',
+          { link: `${base}/`, linkLabel: 'Back' },
+        ));
+        return;
+      }
       const prefillLabel = String(url.searchParams.get('label') || '').trim().slice(0, 100);
       const html = await renderKeysPage(workspace, ctx, { prefillLabel });
       if (method === 'HEAD') {
@@ -10511,6 +10520,33 @@ async function authenticateApiKey(req) {
   if (!m) throw unauthorizedError();
   const prefix = m[1];
   const hash = hashApiKey(token);
+
+  // Keys M0.2 dual-accept: check the unified workspace_keys store first.
+  // A unified-store read failure fails closed (503) and never falls through
+  // to legacy keys. If any unified row carries the prefix, the token must
+  // match one of those hashes; a mismatch is a rejection, not a fallback.
+  let unified = [];
+  try {
+    unified = await store.findWorkspaceKeysByPrefix(prefix);
+  } catch (err) {
+    console.error('[keys] workspace_keys lookup failed:', err && err.message ? err.message : String(err));
+    throw new HttpError(503, 'Key store unavailable', undefined, 'key_store_unavailable');
+  }
+  if (Array.isArray(unified) && unified.length > 0) {
+    let matched = null;
+    for (const candidate of unified) {
+      if (candidate && typeof candidate.key_hash === 'string' && safeEqual(candidate.key_hash, hash)) {
+        matched = candidate;
+        break;
+      }
+    }
+    if (!matched) throw unauthorizedError();
+    if (matched.revoked_at) throw unauthorizedError();
+    matched.key_source = 'unified';
+    return matched;
+  }
+
+  // No unified row for this prefix: fall through to the legacy api_keys store.
   const candidates = await store.findApiKeysByPrefix(prefix);
   let key = null;
   for (const candidate of candidates) {
@@ -10520,11 +10556,13 @@ async function authenticateApiKey(req) {
     }
   }
   if (!key || key.revoked_at) throw unauthorizedError();
+  key.key_source = 'legacy';
   return key;
 }
 
-// api_keys.scopes is nullable: null/absent = full access (back-compat). A scope list
-// restricts the key on Flows routes (flows:read / flows:write).
+// api_keys.scopes is nullable: null/absent = full access for legacy keys
+// (back-compat, accepted risk through 2027-03-31). Malformed values fail closed
+// as an empty scope list. Unified workspace keys never get full access.
 function parseKeyScopes(raw) {
   if (raw === null || raw === undefined) return null;
   if (Array.isArray(raw)) return raw.map(String);
@@ -10532,32 +10570,42 @@ function parseKeyScopes(raw) {
     if (!raw.trim()) return null;
     try {
       const parsed = JSON.parse(raw);
-      return Array.isArray(parsed) ? parsed.map(String) : null;
+      return Array.isArray(parsed) ? parsed.map(String) : [];
     } catch {
-      return null;
+      return [];
     }
   }
-  return null;
+  return [];
+}
+
+const READ_SCOPE_IMPLIED_BY_WRITE = {
+  'tasks:read': 'tasks:write',
+};
+
+function keyHasScope(key, scope) {
+  if (!key) return true;
+  const scopes = parseKeyScopes(key.scopes);
+  if (scopes === null) return key.key_source !== 'unified';
+  if (scopes.includes(scope)) return true;
+  const writer = READ_SCOPE_IMPLIED_BY_WRITE[scope];
+  return Boolean(writer && scopes.includes(writer));
+}
+
+function requireKeyScope(key, scope) {
+  if (!key) return;
+  if (!keyHasScope(key, scope)) {
+    throw new HttpError(403, 'Insufficient scope', { required_scope: scope }, 'insufficient_scope');
+  }
 }
 
 function requireFlowsScope(key, scope) {
-  if (!key) return;
-  const scopes = parseKeyScopes(key.scopes);
-  if (scopes === null) return;
-  if (!scopes.includes(scope)) {
-    throw new HttpError(403, 'Insufficient scope', { required_scope: scope }, 'insufficient_scope');
-  }
+  requireKeyScope(key, scope);
 }
 
-// Report routes are in the explicit scope map: unscoped (full-access) keys keep access;
-// a scoped key needs reports:read / reports:write (WL-1/WL-5).
+// Report routes are in the explicit scope map: unscoped (full-access) legacy keys
+// keep access; a scoped key needs reports:read / reports:write (WL-1/WL-5).
 function requireReportScope(key, scope) {
-  if (!key) return;
-  const scopes = parseKeyScopes(key.scopes);
-  if (scopes === null) return;
-  if (!scopes.includes(scope)) {
-    throw new HttpError(403, 'Insufficient scope', { required_scope: scope }, 'insufficient_scope');
-  }
+  requireKeyScope(key, scope);
 }
 
 async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) {
@@ -10606,9 +10654,16 @@ async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) 
   if (workspace.purging_at) {
     throw new HttpError(403, 'Workspace is being purged', undefined, 'workspace_purging');
   }
+  if (workspace.archived_at) {
+    throw new HttpError(403, 'Workspace is archived', undefined, 'workspace_archived');
+  }
   const nowMs = Date.now();
   if (!key.last_used_at || nowMs - Date.parse(key.last_used_at) >= API_KEY_TOUCH_MS) {
-    await store.touchApiKey(key.id, { now: nowIso() });
+    if (key.key_source === 'unified') {
+      await store.touchWorkspaceKey(key.id, { now: nowIso() });
+    } else {
+      await store.touchApiKey(key.id, { now: nowIso() });
+    }
   }
   const ws = store.forWorkspace(workspace.id);
   // Stable, non-user-chosen key identity; the label is metadata only.
@@ -10766,6 +10821,15 @@ async function handleTenonServiceKeys(req, res, method, workspaceId, keyId, acti
     }
     if (method === 'POST') {
       assertKeysWorkspaceMutable(workspace);
+      if (SPACES_MEMBERS_ON) {
+        const target = `${SPACES_URL}/w/${encodeURIComponent(workspace.slug)}/keys`;
+        throw new HttpError(
+          410,
+          'Legacy key minting is disabled; create workspace keys in Spaces',
+          { target },
+          'legacy_mint_disabled',
+        );
+      }
       requireJsonContentType(req);
       const body = await readBody(req);
       const label = typeof body.label === 'string' ? body.label.trim() : '';
@@ -11634,10 +11698,26 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
   checkSameOrigin(req);
   requireJsonContentType(req);
   const body = await readBody(req);
+  let tools = MCP_TOOLS;
   if (key) {
+    const scopes = parseKeyScopes(key.scopes);
+    const tenonScopes = ['tasks:read', 'tasks:write', 'flows:read', 'flows:write', 'reports:read', 'reports:write'];
+    const hasTenonScope = scopes === null
+      ? key.key_source !== 'unified'
+      : scopes.some((scope) => tenonScopes.includes(scope));
+    if (!hasTenonScope) {
+      throw new HttpError(403, 'Insufficient scope', { required_scope: 'tasks:read' }, 'insufficient_scope');
+    }
+    tools = MCP_TOOLS.filter((tool) => keyHasScope(key, tool.scope));
     const toolName = body && body.method === 'tools/call' && body.params
       ? body.params.name
       : null;
+    if (toolName) {
+      const tool = MCP_TOOLS.find((t) => t.name === toolName);
+      if (tool && !keyHasScope(key, tool.scope)) {
+        throw new HttpError(403, 'Insufficient scope', { required_scope: tool.scope }, 'insufficient_scope');
+      }
+    }
     if (toolName && MCP_WRITE_TOOLS.has(toolName)) {
       const writeLimit = apiWriteLimiter.hit(`key:${key.id}`);
       if (!writeLimit.allowed) {
@@ -11652,6 +11732,7 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
     parsedBody: body,
     handlers: mcpToolHandlers(ws, actorOverride, { workspace, key }),
     serverInfo: { name: 'tenon', version: SERVICE_VERSION },
+    tools,
   });
 }
 
@@ -12436,9 +12517,113 @@ async function handleGetReportRunChat(ws, id) {
   return { run_id: run.id, report_url: reportUrl, messages, count: messages.length };
 }
 
+// Keys M0.2: explicit API-key route -> scope allowlist. Every /api/* route a
+// workspace key can reach must be listed here; anything unmapped is denied.
+// Reads require the service's :read scope, mutations its :write scope.
+const API_ROUTE_SCOPES = [
+  // Flows
+  { methods: ['GET', 'HEAD'], path: ['flows'], scope: 'flows:read' },
+  { methods: ['POST'], path: ['flows'], scope: 'flows:write' },
+  { methods: ['GET', 'HEAD'], path: ['flows', ':id'], scope: 'flows:read' },
+  { methods: ['PATCH', 'DELETE'], path: ['flows', ':id'], scope: 'flows:write' },
+  { methods: ['GET', 'HEAD'], path: ['flows', ':id', 'executions'], scope: 'flows:read' },
+  { methods: ['GET', 'HEAD'], path: ['flows', ':id', 'executions', ':exec'], scope: 'flows:read' },
+  { methods: ['PUT'], path: ['flows', ':id', 'executions', ':exec'], scope: 'flows:write' },
+  { methods: ['POST'], path: ['flows', ':id', 'schedules'], scope: 'flows:write' },
+  { methods: ['PATCH', 'DELETE'], path: ['flows', ':id', 'schedules', ':sid'], scope: 'flows:write' },
+  { methods: ['POST'], path: ['flows', ':id', 'requests'], scope: 'flows:write' },
+  // Goals + KPIs (tasks surface)
+  { methods: ['GET', 'HEAD'], path: ['goals'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['goals'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['goals', ':id'], scope: 'tasks:read' },
+  { methods: ['PATCH'], path: ['goals', ':id'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['goals', ':id', 'kpis'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['goals', ':id', 'kpis'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['goals', ':id', 'kpis', ':kpi'], scope: 'tasks:read' },
+  { methods: ['PATCH'], path: ['goals', ':id', 'kpis', ':kpi'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['goals', ':id', 'kpis', ':kpi', 'values'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['goals', ':id', 'kpis', ':kpi', 'snapshots'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['goals', ':id', 'transition'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['goals', ':id', 'check'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['goals', ':id', 'check-error'], scope: 'tasks:write' },
+  // External workspace metric
+  { methods: ['GET', 'HEAD'], path: ['metrics', 'external-workspaces'], scope: 'tasks:read' },
+  // Work-log reports
+  { methods: ['GET', 'HEAD'], path: ['report-schedules'], scope: 'reports:read' },
+  { methods: ['PUT', 'PATCH'], path: ['report-schedules'], scope: 'reports:write' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'data-pack'], scope: 'reports:read' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'preview'], scope: 'reports:read' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'runs'], scope: 'reports:read' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'runs', ':id'], scope: 'reports:read' },
+  { methods: ['POST'], path: ['reports', 'send-now'], scope: 'reports:write' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'runs', ':id', 'pack'], scope: 'reports:read' },
+  { methods: ['POST'], path: ['reports', 'runs', ':id', 'narrative'], scope: 'reports:write' },
+  { methods: ['POST'], path: ['reports', 'runs', ':id', 'delivered'], scope: 'reports:write' },
+  { methods: ['POST'], path: ['reports', 'runs', ':id', 'delivery-failed'], scope: 'reports:write' },
+  { methods: ['GET', 'HEAD'], path: ['reports', 'runs', ':id', 'chat'], scope: 'reports:read' },
+  // Tasks
+  { methods: ['GET', 'HEAD'], path: ['tasks'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['tasks'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['tasks', ':id'], scope: 'tasks:read' },
+  { methods: ['PATCH'], path: ['tasks', ':id'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['tasks', ':id', 'transition'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['tasks', ':id', 'action-items'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['tasks', ':id', 'action-items'], scope: 'tasks:write' },
+  // Pull forward
+  { methods: ['GET', 'HEAD'], path: ['workspace', 'pull-forward'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['workspace', 'pull-forward', 'enable'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['workspace', 'pull-forward', 'disable'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['pull-forward', 'scan'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['pull-forward', 'runs'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['pull-forward', 'pickup'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['pull-forward', 'veto'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['pull-forward', 'metrics'], scope: 'tasks:read' },
+  // Queue, members, action items, attachments, heartbeat, events, export
+  { methods: ['GET', 'HEAD'], path: ['queue'], scope: 'tasks:read' },
+  { methods: ['GET', 'HEAD'], path: ['members'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['action-items'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['action-items', ':id', ':action'], scope: 'tasks:write' },
+  { methods: ['POST'], path: ['action-items', ':id', 'attachments'], scope: 'tasks:write' },
+  { methods: ['DELETE'], path: ['action-items', ':id', 'attachments', ':att'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['attachments', ':id'], scope: 'tasks:read' },
+  { methods: ['GET', 'HEAD'], path: ['heartbeat'], scope: 'tasks:read' },
+  { methods: ['POST'], path: ['heartbeat'], scope: 'tasks:write' },
+  { methods: ['GET', 'HEAD'], path: ['events'], scope: 'tasks:read' },
+  { methods: ['GET', 'HEAD'], path: ['export'], scope: 'tasks:read' },
+];
+
+function requiredScopeForApiRoute(seg, method) {
+  const path = seg.slice(1);
+  const effectiveMethod = method === 'HEAD' ? 'GET' : method;
+  for (const route of API_ROUTE_SCOPES) {
+    const methods = route.methods.map((m) => (m === 'HEAD' ? 'GET' : m));
+    if (!methods.includes(effectiveMethod)) continue;
+    if (route.path.length !== path.length) continue;
+    let matched = true;
+    for (let i = 0; i < route.path.length; i += 1) {
+      const part = route.path[i];
+      if (part.startsWith(':')) {
+        if (!path[i]) { matched = false; break; }
+      } else if (part !== path[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return route.scope;
+  }
+  return null;
+}
+
 async function dispatchApi(req, res, url, seg, method, {
   ws, workspace, actorOverride = null, key = null, ctx = { kind: 'self-hosted' },
 }) {
+  if (key) {
+    const requiredScope = requiredScopeForApiRoute(seg, method);
+    if (!requiredScope) {
+      throw new HttpError(403, 'Insufficient scope', { route_unmapped: true }, 'insufficient_scope');
+    }
+    requireKeyScope(key, requiredScope);
+  }
   const isAttachmentUpload = (seg[1] === 'action-items' && seg.length === 4
     && seg[3] === 'attachments' && method === 'POST')
     || (seg[1] === 'action-items' && seg.length === 5
