@@ -126,6 +126,8 @@ test('cards are divs with real port buttons, no button inside a button, counts o
   assert.match(FLOWS_CSS, /\.flows-step-card\.drop-ok \{ box-shadow: 0 0 0 2px #F5A524; \}/);
   assert.match(FLOWS_CSS, /\.flows-step-card\.drop-no \{ opacity: \.55; cursor: not-allowed; \}/);
   assert.match(FLOWS_CSS, /\.flows-layout-error \{/);
+  // FLOWS-CANVAS-01: the reason chip must not intercept elementFromPoint during a drag.
+  assert.match(FLOWS_CSS, /\.flows-connect-error \{ position: absolute; left: 12px; top: 12px; z-index: 7;[^}]*pointer-events: none; \}/);
   assert.doesNotMatch(FLOWS_CSS, /\.flows-handle/);
   assert.doesNotMatch(FLOWS_CSS, /\.flows-connect-bar/);
   // Read-only: no ports rendered.
