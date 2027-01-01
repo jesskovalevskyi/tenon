@@ -446,7 +446,7 @@ test('M1 S3/S4 fixes: saved timestamp, list refresh keeps rows, palette skeleton
 
   assert.match(page.text, /data-toggle-list-view aria-pressed="false">List view</);
   assert.match(page.text, /data-list-view hidden/);
-  assert.match(page.text, /<th>Input from<\/th><th>Passed to<\/th>/);
+  assert.match(page.text, /<th>Inputs<\/th><th>Outputs<\/th>/);
 
   // Prime the list cache with rows, then simulate a refresh failure.
   await req('GET', '/flows');

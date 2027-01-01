@@ -97,12 +97,12 @@ test('editor edge renderer sizes the SVG in px to the canvas box and anchors at 
   assert.match(FLOWS_UI_JS, /edgesSvg\.setAttribute\('height', boxH\);/);
   assert.match(FLOWS_UI_JS, /edgesSvg\.setAttribute\('viewBox', '0 0 ' \+ boxW \+ ' ' \+ boxH\);/);
   assert.match(FLOWS_UI_JS, /edgesSvg\.setAttribute\('preserveAspectRatio', 'none'\);/);
-  assert.match(FLOWS_UI_JS, /maxX = Math\.max\(maxX, positions\[pid\]\.x \+ 264\);/);
-  assert.match(FLOWS_UI_JS, /maxY = Math\.max\(maxY, positions\[pid\]\.y \+ 112\);/);
-  assert.match(FLOWS_UI_JS, /var boxW = Math\.max\(maxX \+ 64, 560\);/);
-  assert.match(FLOWS_UI_JS, /var boxH = Math\.max\(maxY \+ 64, 560\);/);
-  assert.match(FLOWS_UI_JS, /var y1 = a\.y \+ 56;/);
-  assert.match(FLOWS_UI_JS, /var y2 = b\.y \+ 56;/);
+  assert.match(FLOWS_UI_JS, /boxW = Math\.max\(boxW, positions\[pid\]\.x \+ CARD_W \+ 64\);/);
+  assert.match(FLOWS_UI_JS, /boxH = Math\.max\(boxH, positions\[pid\]\.y \+ CARD_H \+ 64\);/);
+  assert.match(FLOWS_UI_JS, /CARD_CY = 56/);
+  assert.match(FLOWS_UI_JS, /x1: pb\.x \+ CARD_W,/);
+  assert.match(FLOWS_UI_JS, /y1: slotY\(pb\.y \+ CARD_CY,/);
+  assert.match(FLOWS_UI_JS, /y2: slotY\(pa\.y \+ CARD_CY,/);
   assert.doesNotMatch(FLOWS_UI_JS, /canvas\.scrollWidth/, 'no scroll-size viewBox that the 100% box would scale');
   assert.doesNotMatch(FLOWS_CSS, /\.flows-edges \{[^}]*width: 100%/);
   assert.match(FLOWS_CSS, /\.flows-edges \{ position: absolute; left: 0; top: 0; max-width: none; height: auto; pointer-events: none; overflow: visible; \}/);
