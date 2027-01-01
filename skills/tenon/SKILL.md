@@ -327,7 +327,9 @@ navigation between Tenon products locally (`http://localhost:18791/flows` for th
   `openclaw` CLI must be on `PATH` and paired to a reachable gateway (the gateway host works). A
   manual run needs that too: an unpaired CLI answers `device pairing required` and the runner exits
   non-zero with that message. If Tenon runs on a machine whose CLI is unpaired (e.g. a Mac), run
-  the runner from the paired host with `TENON_API_URL` pointing at Tenon, or pair that CLI. Read the
+  the runner from the paired host with `TENON_API_URL` pointing at Tenon (compose publishes
+  `0.0.0.0:18791`, so `http://<mac-ip>:18791` works), or pair that CLI (gateway owner:
+  `openclaw devices approve <requestId>`). Read the
   run back with `GET /api/flows/<flow_id>/executions?limit=5`. `TENON_API_KEY` is not checked when
   `TENON_AUTH=off`; `TENON_AGENT` is optional and only guards the runner handle.
 - Schedule: `TENON_API_URL=http://localhost:18791 node scripts/flows-runner.mjs --flow <flow_id>

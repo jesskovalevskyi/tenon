@@ -311,7 +311,9 @@ for a manual run, not only for schedules: if the CLI cannot reach a gateway it a
 `device pairing required` and the runner exits non-zero with that message (it never reports a fake
 success). If your Tenon service runs on a machine whose `openclaw` CLI is unpaired (for example a
 Mac), either run the runner from the paired host with `TENON_API_URL` pointing at the Tenon
-service, or pair that machine's CLI first. The runner also needs the API base URL:
+service (compose publishes `0.0.0.0:18791`, so `http://<mac-ip>:18791` works), or pair that
+machine's CLI first (the gateway owner approves the pending request with
+`openclaw devices approve <requestId>`). The runner also needs the API base URL:
 
 ```bash
 TENON_API_URL=http://localhost:18791 \
