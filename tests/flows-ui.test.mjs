@@ -88,6 +88,15 @@ test('flows page has its own Flows + Runs nav and tasks nav has no Flows tab', a
   assert.deepEqual(hrefs.slice(0, 2), ['/flows', '/flows/runs']);
   assert.match(nav, /<a href="\/flows" aria-current="page">Flows<\/a>/);
   assert.match(nav, /<a href="\/flows\/runs">Runs<\/a>/);
+  for (const href of hrefs) {
+    const target = await req('GET', href);
+    assert.equal(target.status, 200, `${href} should not 404`);
+  }
+  const runs = await req('GET', '/flows/runs');
+  assert.equal(runs.status, 200, runs.text);
+  assert.match(runs.text, /<h1>Runs<\/h1>/);
+  assert.match(runs.text, /<a href="\/flows\/runs" aria-current="page">Runs<\/a>/);
+  assert.match(runs.text, /No runs reported yet\./);
 
   const tasks = await req('GET', '/');
   const taskNavStart = tasks.text.indexOf('<nav class="site-tabs"');

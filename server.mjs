@@ -13556,6 +13556,13 @@ const server = http.createServer(async (req, res) => {
         else sendHtml(res, 200, html);
         return;
       }
+      if (seg.length === 2 && seg[1] === 'runs') {
+        if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+        const html = await renderAllFlowRunsPage(ws, url, ctx);
+        if (method === 'HEAD') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(); }
+        else sendHtml(res, 200, html);
+        return;
+      }
       const flowId = seg[1];
       if (seg.length === 2) {
         if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
