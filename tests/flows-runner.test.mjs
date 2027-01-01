@@ -65,7 +65,7 @@ if (args[0] === 'agent') {
   const msg = args[args.indexOf('-m') + 1] || '';
   let text;
   if (agent === 'researcher') text = 'RESEARCH: ' + msg.slice(0, 24);
-  else text = msg.includes('Input from Researcher:') && msg.includes('RESEARCH') ? 'BRIEF: GOT_INPUT' : 'BRIEF: NO_INPUT';
+  else text = msg.includes('Input from Researcher (stp_research):') && msg.includes('RESEARCH') ? 'BRIEF: GOT_INPUT' : 'BRIEF: NO_INPUT';
   console.log(JSON.stringify({ text }));
   process.exit(0);
 }

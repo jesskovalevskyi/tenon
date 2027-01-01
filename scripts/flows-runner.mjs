@@ -168,21 +168,21 @@ function topoSort(definition) {
   const steps = Array.isArray(definition?.steps) ? definition.steps : [];
   const edges = Array.isArray(definition?.edges) ? definition.edges : [];
   const byId = new Map(steps.map((s) => [s.id, s]));
-  const incoming = new Map();
+  const stepOrder = new Map(steps.map((s, i) => [s.id, i]));
+  const incoming = new Map(steps.map((s) => [s.id, []]));
   const outgoing = new Map(steps.map((s) => [s.id, []]));
   for (const e of edges) {
     if (!byId.has(e.from_step_id) || !byId.has(e.to_step_id)) {
       console.error(`flows-runner: edge references an unknown step: ${e.from_step_id} -> ${e.to_step_id}`);
       process.exit(2);
     }
-    if (incoming.has(e.to_step_id)) {
-      console.error(`flows-runner: step ${e.to_step_id} has more than one input`);
-      process.exit(2);
-    }
-    incoming.set(e.to_step_id, e.from_step_id);
+    incoming.get(e.to_step_id).push(e.from_step_id);
     outgoing.get(e.from_step_id).push(e.to_step_id);
   }
-  const indeg = new Map(steps.map((s) => [s.id, incoming.has(s.id) ? 1 : 0]));
+  for (const list of incoming.values()) {
+    list.sort((a, b) => stepOrder.get(a) - stepOrder.get(b));
+  }
+  const indeg = new Map(steps.map((s) => [s.id, incoming.get(s.id).length]));
   const queue = steps.filter((s) => indeg.get(s.id) === 0).map((s) => s.id);
   const order = [];
   while (queue.length) {
@@ -448,14 +448,28 @@ async function main() {
   await putReport(flow, executionId, snapshot('running'));
 
   const outputs = new Map();
+  let failureError = null;
+  let failureStepId = null;
   for (const step of steps) {
+    const inputIds = incoming.get(step.id) || [];
+    const blocked = inputIds.some((sourceId) => {
+      const state = stepState.get(sourceId);
+      return state && (state.state === 'failed' || state.state === 'skipped');
+    });
+    if (blocked) {
+      const finished = new Date().toISOString();
+      stepState.set(step.id, {
+        state: 'skipped', started_at: null, finished_at: finished, output: null, error: 'input_failed',
+      });
+      await putReport(flow, executionId, snapshot('running'));
+      continue;
+    }
     const stepStarted = new Date().toISOString();
-    const predecessorId = incoming.get(step.id) || null;
     let message = step.prompt || '';
-    if (predecessorId) {
-      const pred = byId.get(predecessorId);
-      const predOutput = outputs.get(predecessorId) ?? '';
-      message += `\n\nInput from ${pred.name || pred.id}:\n${predOutput}`;
+    for (const sourceId of inputIds) {
+      const source = byId.get(sourceId);
+      const sourceOutput = outputs.get(sourceId) ?? '';
+      message += `\n\nInput from ${source?.name || source?.id || sourceId} (${sourceId}):\n${sourceOutput}`;
     }
     stepState.set(step.id, { state: 'running', started_at: stepStarted, finished_at: null, output: null, error: null });
     await putReport(flow, executionId, snapshot('running'));
@@ -464,24 +478,14 @@ async function main() {
     const finished = new Date().toISOString();
     if (!result.ok) {
       stepState.set(step.id, { state: 'failed', started_at: stepStarted, finished_at: finished, output: null, error: result.error });
-      // Downstream steps are skipped (not done).
-      let downstream = new Set();
-      const queue = [step.id];
-      while (queue.length) {
-        const id = queue.shift();
-        for (const e of definition.edges || []) {
-          if (e.from_step_id === id && !downstream.has(e.to_step_id)) {
-            downstream.add(e.to_step_id);
-            queue.push(e.to_step_id);
-          }
-        }
+      if (failureError === null) {
+        failureError = result.error;
+        failureStepId = step.id;
       }
-      for (const id of downstream) {
-        stepState.set(id, { state: 'skipped', started_at: null, finished_at: finished, output: null, error: null });
-      }
-      await putReport(flow, executionId, snapshot('failed', { finished_at: finished, error: result.error }));
-      console.log(JSON.stringify({ execution_id: executionId, state: 'failed', failed_step: step.id, error: result.error }));
-      process.exit(1);
+      // Independent branches may still finish; dependents are skipped below
+      // with error input_failed (AND-join), and the run ends failed.
+      await putReport(flow, executionId, snapshot('running'));
+      continue;
     }
     outputs.set(step.id, result.output ?? '');
     stepState.set(step.id, { state: 'done', started_at: stepStarted, finished_at: finished, output: result.output ?? '', error: null });
@@ -489,6 +493,13 @@ async function main() {
   }
 
   const finishedAt = new Date().toISOString();
+  if (failureError !== null) {
+    await putReport(flow, executionId, snapshot('failed', { finished_at: finishedAt, error: failureError }));
+    console.log(JSON.stringify({
+      execution_id: executionId, state: 'failed', failed_step: failureStepId, error: failureError,
+    }));
+    process.exit(1);
+  }
   await putReport(flow, executionId, snapshot('done', { finished_at: finishedAt }));
   console.log(JSON.stringify({ execution_id: executionId, state: 'done', steps: steps.length }));
   process.exit(0);
