@@ -1,6 +1,6 @@
 // Landing page, /signup, /login and the first-run Goals checklist.
 // Hosted SQLite mode with an injected fake OIDC provider.
-import test, { after } from 'node:test';
+import test, { after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import fs from 'node:fs';
@@ -26,8 +26,12 @@ delete process.env.TENON_ALLOWED_EMAILS;
 const { setOidcProviderFactory } = await import('../lib/oidc.mjs');
 setOidcProviderFactory(async () => fake.provider);
 
-const { server, store, db } = await import('../server.mjs');
+const { server, store, db, resetLoginLimiter } = await import('../server.mjs');
 if (!server.listening) await once(server, 'listening');
+
+// Each test starts from a clean login rate-limit bucket so accumulated hits from
+// earlier tests cannot leak into later ones (the production limit stays 20/60s).
+beforeEach(() => resetLoginLimiter());
 const base = `http://127.0.0.1:${server.address().port}`;
 
 after(async () => {
