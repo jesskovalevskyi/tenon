@@ -200,13 +200,23 @@ function topoSort(definition) {
   return { steps: order.map((id) => byId.get(id)), incoming, byId };
 }
 
-function extractReply(stdout) {
+export function extractReply(stdout) {
   const text = String(stdout || '').trim();
   if (!text) return '';
   try {
     const parsed = JSON.parse(text);
     if (typeof parsed === 'string') return parsed;
     if (parsed && typeof parsed === 'object') {
+      // `openclaw agent --json` returns {result: {payloads: [{text}, ...]}}.
+      // Join the payload texts so the stored step output is the reply, not the envelope.
+      const payloads = [
+        ...(Array.isArray(parsed.payloads) ? parsed.payloads : []),
+        ...(parsed.result && Array.isArray(parsed.result.payloads) ? parsed.result.payloads : []),
+      ];
+      const payloadTexts = payloads
+        .map((p) => (typeof p === 'string' ? p : (p && typeof p.text === 'string' ? p.text : '')))
+        .filter((t) => t.trim().length > 0);
+      if (payloadTexts.length) return payloadTexts.join('\n\n');
       for (const key of ['text', 'reply', 'result', 'output', 'message', 'content']) {
         const v = parsed[key];
         if (typeof v === 'string') return v;
