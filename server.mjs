@@ -10257,6 +10257,22 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
         throw new HttpError(400, 'A valid email is required');
       }
       const role = form.role === 'owner' ? 'owner' : 'member';
+      const inviteLimit = await store.hitRateLimit({
+        key: `invite-create:user:${auth.user.id}`,
+        windowMs: 60_000,
+        max: 20,
+        now: nowIso(),
+      });
+      if (!inviteLimit.allowed) {
+        const err = new HttpError(
+          429,
+          'Too many invites created',
+          { retry_after: inviteLimit.retryAfter },
+          'rate_limited'
+        );
+        err.headers = { 'Retry-After': String(inviteLimit.retryAfter) };
+        throw err;
+      }
       const invite = await store.createInvite(workspace.id, {
         id: newId('inv'),
         email,

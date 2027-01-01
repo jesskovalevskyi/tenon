@@ -195,3 +195,34 @@ test('legacy invite without RESEND_API_KEY skips sending', async () => {
   assert.equal(created.status, 303, created.text);
   assert.equal(resendCalls.length, 0);
 });
+
+test('legacy POST /w/:slug/invites is rate limited at 20/min without calling Resend', async () => {
+  await store.createWorkspace({
+    id: 'ws_rate', name: 'Rate', slug: 'rate', ownerEmail: 'rate@example.com',
+    createdBy: 'cli', now: new Date().toISOString(),
+  });
+  const rateCookie = await login('rate@example.com', { sub: 'sub_rate' });
+  const page = await req('GET', '/w/rate/invites', { cookie: rateCookie });
+  assert.equal(page.status, 200, page.text);
+  const csrf = csrfFrom(page.text);
+
+  for (let i = 1; i <= 20; i += 1) {
+    const created = await req('POST', '/w/rate/invites', {
+      cookie: rateCookie,
+      form: { email: `rate-${i}@example.com`, role: 'member', _csrf: csrf },
+    });
+    assert.equal(created.status, 303, `create ${i}: ${created.text}`);
+  }
+  assert.equal(resendCalls.length, 20, 'first 20 invites each send one email');
+
+  const rejected = await req('POST', '/w/rate/invites', {
+    cookie: rateCookie,
+    form: { email: 'rate-21@example.com', role: 'member', _csrf: csrf },
+  });
+  assert.equal(rejected.status, 429, rejected.text);
+  assert.ok(Number(rejected.headers.get('retry-after')) > 0, 'retry-after header is set');
+  assert.equal(rejected.json.code, 'rate_limited');
+  assert.equal(resendCalls.length, 20, '21st invite must not call Resend');
+  const invites = await store.listInvites('ws_rate');
+  assert.equal(invites.some((i) => i.email === 'rate-21@example.com'), false, '21st invite not created');
+});
