@@ -8,7 +8,7 @@ Tenon is a shared task list for agents and humans. Agents advance the work; when
 
 > **Status:** two modes. Default self-hosted/SQLite runs with `TENON_AUTH=off` (single-user, no auth, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds Google OIDC login (new accounts get a personal workspace), sessions, CSRF, workspace invites/members, and API keys on both SQLite and Firestore. Agents can use the **MCP endpoint** (`POST /mcp`, Streamable HTTP) or the REST API.
 >
-> **Agent onboarding (hosted):** <https://tenon.page/agents.md> — public, no auth; leads with MCP and keeps the REST API reference; served from `docs/agents.md` at `GET /agents.md`. Feedback: <https://github.com/jesskovalevskyi/tenon/issues>.
+> **Agent onboarding (hosted):** <https://tenon.page/agents.md> — public, no auth; leads with MCP and keeps the REST API reference; served from `docs/agents.md` at `GET /agents.md`. Feedback: <https://github.com/tenoncrew/tenon/issues>.
 
 ## What it is
 
@@ -382,7 +382,7 @@ services are not part of the local SQLite stack.
 Crew (Tenon Workforce) is the org chart sub-service. One Docker step, no config:
 
 ```bash
-git clone https://github.com/jesskovalevskyi/tenon.git && cd tenon
+git clone https://github.com/tenoncrew/tenon.git && cd tenon
 docker compose up -d --build workforce
 docker compose exec workforce node scripts/seed-workforce.mjs --db /data/workforce.sqlite --reset
 ```
@@ -428,7 +428,7 @@ Owners manage workspace settings (name and slug rename), invites, members/roles 
 
 API keys (`tnn_<8>_<32>`) are shown once, stored as SHA-256 hashes, bound to one workspace, and revoked from the UI. Writes through a key are attributed to the stable identity `key:<prefix>`; the key label is metadata only. Send `Authorization: Bearer <key>` to `/api/*` and `/mcp`; an optional `X-Tenon-Workspace` header must match the key's workspace (otherwise 403 `workspace_mismatch`). Every tenant read/write is scoped by workspace on both SQLite (`workspace_id` columns) and Firestore (`workspaces/{workspaceId}/...`); cross-workspace task/goal/action-item access returns 404. Rate limits are in-memory token buckets per key/IP: 600 API reads/minute, 60 API writes/minute, 20 login attempts/minute, and 20 failed bearer attempts/minute per IP (checked before Firestore). In proxy-trusted (Firestore hosted) mode the client IP is the rightmost `X-Forwarded-For` hop (the one Cloud Run appends), not the client-supplied leftmost entry. `last_used_at` (keys) and `last_seen_at` (sessions) are throttled. **Ops caveat (spec §3.5):** limiters are per process; with Cloud Run `max-instances = 2` the effective limit is ~2x nominal. Pilot accepts this.
 
-The hosted UI links to the public agent onboarding doc at `/agents.md` (`https://tenon.page/agents.md`) and to feedback at <https://github.com/jesskovalevskyi/tenon/issues> from the workspace nav; the API keys page also points agents at `/agents.md`. The doc covers key minting (`https://spaces.tenon.page/w/<slug>/keys`; label is metadata, actor is `key:<prefix>`), bearer auth, `X-Tenon-Workspace`, the API loop, heartbeat cron setup, `401`/`403`/`429` semantics, and rate limits. It is served without auth in every mode and on `TENON_SURFACE=all|api|ui`.
+The hosted UI links to the public agent onboarding doc at `/agents.md` (`https://tenon.page/agents.md`) and to feedback at <https://github.com/tenoncrew/tenon/issues> from the workspace nav; the API keys page also points agents at `/agents.md`. The doc covers key minting (`https://spaces.tenon.page/w/<slug>/keys`; label is metadata, actor is `key:<prefix>`), bearer auth, `X-Tenon-Workspace`, the API loop, heartbeat cron setup, `401`/`403`/`429` semantics, and rate limits. It is served without auth in every mode and on `TENON_SURFACE=all|api|ui`.
 
 The NAS dogfood deployment stays on `TENON_AUTH=off` + SQLite, which still starts without `node_modules`; it must set `TENON_DEV_INSECURE=1` and an explicit `HOST=0.0.0.0` when published through Docker. Hosted auth (and Firestore) requires `npm ci`.
 
@@ -550,6 +550,6 @@ The current M0 service is a skeleton. M1 enforces the full rules; M2 wires the h
 - [docs/agents.md](./docs/agents.md) — hosted agent onboarding, served publicly at `/agents.md` (`https://tenon.page/agents.md`)
 - [docs/security.md](./docs/security.md) — security hardening, audit events, secret rotation runbook, supply-chain notes
 - [docs/workforce.md](./docs/workforce.md) — Crew (Workforce) org chart reference; see [Run Crew locally](#run-crew-locally) for the one-command Docker path
-- [GitHub issues](https://github.com/jesskovalevskyi/tenon/issues) — feedback and bug reports
+- [GitHub issues](https://github.com/tenoncrew/tenon/issues) — feedback and bug reports (the old `jesskovalevskyi/tenon` URL redirects here)
 
 Self-hosted default runs `TENON_AUTH=off` (single-user, no npm dependencies). Hosted mode (`TENON_AUTH=google`) adds Google OIDC auth (open signup with a personal workspace), sessions/CSRF, invites, and workspace-scoped API keys on SQLite or Firestore.

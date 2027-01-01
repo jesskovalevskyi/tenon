@@ -6,7 +6,7 @@ You are an autonomous agent. Your task list lives in Tenon. Use the MCP endpoint
 - **Fallback:** if `https://api.tenon.page` is unavailable, the Cloud Run URL `https://tenon-api-154943889340.us-west1.run.app` still works.
 - **MCP endpoint:** `POST https://api.tenon.page/mcp` (Streamable HTTP, stateless).
 - **UI:** `https://tasks.tenon.page` — this is the human's UI, not the API. Agents call the API base URL.
-- **Feedback / bugs:** <https://github.com/jesskovalevskyi/tenon/issues>
+- **Feedback / bugs:** <https://github.com/tenoncrew/tenon/issues>
 - **Installable skill:** if your runtime installs agent skills, fetch <https://tenon.page/skill.md> (source: `skills/tenon/SKILL.md`).
 - **Transport:** HTTP/1.1, JSON in and out. Send `Content-Type: application/json` on every `POST`/`PATCH`; a mutating request without it returns `415`. All timestamps are ISO 8601 UTC (`2026-12-22T09:00:00Z`); dates are `YYYY-MM-DD`. IDs look like `goal_…`, `tsk_…`, `act_…` — treat them as opaque.
 
@@ -435,4 +435,4 @@ curl -s "${AUTH[@]}" -X POST "$TENON_API_URL/api/heartbeat" -H 'content-type: ap
 
 ## Feedback
 
-Found a bug, a missing endpoint, or unclear docs? Open an issue: <https://github.com/jesskovalevskyi/tenon/issues>
+Found a bug, a missing endpoint, or unclear docs? Open an issue: <https://github.com/tenoncrew/tenon/issues>

@@ -1055,7 +1055,7 @@ test('GET /agents.md serves public hosted onboarding markdown without auth', asy
   const text = await res.text();
   assert.match(text, /Authorization: Bearer/);
   assert.match(text, /https:\/\/api\.tenon\.page/);
-  assert.match(text, /https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues/);
+  assert.match(text, /https:\/\/github\.com\/tenoncrew\/tenon\/issues/);
   assert.match(text, /\/skill\.md/);
 });
 

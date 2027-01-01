@@ -9,7 +9,7 @@ independently run service operated by Viacheslav Kovalevskyi.
 Email [viacheslav@kovalevskyi.com](mailto:viacheslav@kovalevskyi.com). We read every message.
 
 For bugs and feedback, open an issue at
-<https://github.com/jesskovalevskyi/tenon/issues>. Do not include API keys, workspace content or
+<https://github.com/tenoncrew/tenon/issues>. Do not include API keys, workspace content or
 personal data in a public issue; email us instead.
 
 ### Get an API key

@@ -320,8 +320,8 @@ const PUBLIC_ASSETS = Object.assign(Object.create(null), {
   'logo.svg': { body: ASSET_LOGO_SVG, type: 'image/svg+xml; charset=utf-8' },
   'tenon-loop.svg': { body: ASSET_TENON_LOOP, type: 'image/svg+xml; charset=utf-8' },
 });
-const FEEDBACK_URL = 'https://github.com/jesskovalevskyi/tenon/issues';
-const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
+const FEEDBACK_URL = 'https://github.com/tenoncrew/tenon/issues';
+const REPO_URL = 'https://github.com/tenoncrew/tenon';
 const TENON_URL = 'https://tenon.page';
 const CONTEXT4_URL = 'https://context4.tenon.page';
 const CREW_URL = 'https://crew.tenon.page';

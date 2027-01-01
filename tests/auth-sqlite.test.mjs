@@ -365,7 +365,7 @@ test('public agent onboarding doc is unauthenticated; hosted UI links docs and f
   assert.match(doc.text, /60 API writes\/minute/);
   assert.match(doc.text, /\/api\/heartbeat/);
   assert.match(doc.text, /cron/i);
-  assert.match(doc.text, /https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues/);
+  assert.match(doc.text, /https:\/\/github\.com\/tenoncrew\/tenon\/issues/);
   assert.doesNotMatch(doc.text, /TENON_AUTH=off/);
 
   const head = await req('HEAD', '/agents.md');
@@ -376,7 +376,7 @@ test('public agent onboarding doc is unauthenticated; hosted UI links docs and f
   const page = await req('GET', '/w/acme/', { cookie: aliceCookie });
   assert.equal(page.status, 200);
   assert.match(page.text, /href="\/agents\.md"/);
-  assert.match(page.text, /href="https:\/\/github\.com\/jesskovalevskyi\/tenon\/issues"/);
+  assert.match(page.text, /href="https:\/\/github\.com\/tenoncrew\/tenon\/issues"/);
 
   const keysPage = await req('GET', '/w/acme/settings/keys', { cookie: aliceCookie });
   assert.equal(keysPage.status, 200);

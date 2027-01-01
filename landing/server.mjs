@@ -94,7 +94,7 @@ const HIRE_RATE_MAX = 10;
 const HIRE_RATE_WINDOW_MS = 10 * 60 * 1000;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-const REPO_URL = 'https://github.com/jesskovalevskyi/tenon';
+const REPO_URL = 'https://github.com/tenoncrew/tenon';
 const ENTERPRISE_EMAIL = 'viacheslav@kovalevskyi.com';
 const SITEMAP_LASTMOD = '2026-12-29';
 function stripSlash(value) {
