@@ -307,3 +307,39 @@ run. A run exists only when you report it with the workspace key. The key needs 
   (`id, name, goal_id, runner_agent, version, metadata, definition, desired_schedule, schedules,
   archived_at, updated_at`) with no run history. Schedule register/update/revoke bumps the flow's
   `updated_at`, so re-read the flow and reconcile local schedules/prompts from metadata.
+
+## 5.2 Running Flows locally (self-hosted)
+
+On a local stack Flows lives in the same service and is reached by URL — there is no in-app
+navigation between Tenon products locally (`http://localhost:18791/flows` for the compose service,
+`http://127.0.0.1:8080/flows` for `node server.mjs`). A nav entry may come later.
+
+- Start: `docker compose up -d tenon` (port 18791 -> container 8080, SQLite in the `tenon-data`
+  volume at `/data/tasks.sqlite`), or without Docker:
+  `TENON_AUTH=off TENON_DEV_INSECURE=1 TASKS_DB=./tasks.sqlite PORT=8080 node server.mjs`.
+  Unset `NODE_ENV` if your shell exports `NODE_ENV=production`; `TENON_AUTH=off` is refused when a
+  hosted indicator (`NODE_ENV=production`, `K_SERVICE`, `TENON_SURFACE`) is present.
+- Create a goal first, then a flow: `POST /api/goals` (or the Goals tab), then `POST /api/flows`
+  with that `goal_id` — a missing or unknown `goal_id` returns
+  `422 {"error":"goal_id does not exist in this workspace","code":"unknown_goal"}`.
+- Run: `TENON_API_URL=http://localhost:18791 node scripts/flows-runner.mjs --flow <flow_id>`; the
+  runner shells out to `openclaw agent --agent <agent_handle> -m <prompt + inputs> --json`, so the
+  `openclaw` CLI must be on `PATH` and paired to a reachable gateway (the gateway host works). A
+  manual run needs that too: an unpaired CLI answers `device pairing required` and the runner exits
+  non-zero with that message. If Tenon runs on a machine whose CLI is unpaired (e.g. a Mac), run
+  the runner from the paired host with `TENON_API_URL` pointing at Tenon (compose publishes
+  `0.0.0.0:18791`, so `http://<mac-ip>:18791` works), or pair that CLI (gateway owner:
+  `openclaw devices approve <requestId>`). Read the
+  run back with `GET /api/flows/<flow_id>/executions?limit=5`. `TENON_API_KEY` is not checked when
+  `TENON_AUTH=off`; `TENON_AGENT` is optional and only guards the runner handle.
+- Schedule: `TENON_API_URL=http://localhost:18791 node scripts/flows-runner.mjs --flow <flow_id>
+  --register-schedule "0 9 * * *"` (a 5- or 6-field cron expression, or a duration like `24h`) runs
+  `openclaw automations add --name flow:<flow_id> --cron <expr>` (or `--every <duration>`) and
+  records the automation id on the schedule row; the automation then runs the runner with
+  `--trigger schedule`. Anything else fails with a clear message, and a CLI `{ok:false,error}`
+  answer fails the command. `GET /api/flows/<flow_id>` lists the active schedule(s).
+- Data: one SQLite file at `TASKS_DB` (default `/data/tasks.sqlite`); tables `flows`,
+  `flow_versions`, `flow_step_metadata`, `flow_schedules`, `flow_executions`,
+  `flow_execution_steps`, created by the startup migration.
+- Hosted-only (not available on the local stack): Google sign-in, Firestore, API keys /
+  multi-workspace MCP, Resend invite emails, Context4 goal context, hosted landing/Crew services.

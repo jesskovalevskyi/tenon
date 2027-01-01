@@ -227,10 +227,13 @@ The included compose file defines a `tenon` service:
 docker compose up -d tenon
 ```
 
-- Host port: `${TASKS_SERVICE_PORT:-18791}` -> container `8080`.
+- Host port: `18791` -> container `8080` (fixed in this file; the NAS/dogfood compose uses
+  `${TASKS_SERVICE_PORT:-18791}` and a host-mounted `${OPENCLAW_DATA_DIR:-/srv/tenon}/tasks/tasks.sqlite`).
 - Status page: `http://localhost:18791/`.
-- Database: `${OPENCLAW_DATA_DIR:-/srv/tenon}/tasks/tasks.sqlite` mounted at `/data`.
+- Database: `TASKS_DB=/data/tasks.sqlite` on the named volume `tenon-data`.
 - Healthcheck: `GET /health`.
+- `docker compose up -d tenon` starts only the tasks service; the `workforce` service in the same
+  file is not needed for Flows. `docker compose down -v` resets the data.
 
 ### Tests
 
@@ -241,6 +244,138 @@ node --test
 ```
 
 Coverage includes kind validation/derivation, option normalization, answer validation by kind, the task transition transaction and events, done-evidence enforcement, one-open-item/deferred/409 and dedupe/blocking_event_id/cross-task-key behavior, stale threshold default and override, UI form POSTs/redirects/flashes, return-path allowlisting, same-origin checks, defer/drop, coherent goal counts (8+1+1=10, deferred excluded from `closed_items`, 25 closed items capped at 20), the progress line and Closed group labels, start-signal defaults/rejection, `last_checked_at`/`Working now` freshness, per-task state lines, `next_steps` validation/derivation/freshness, legacy migration/backfill (including `last_checked_at`), and an AGENTS.md quickstart smoke test.
+
+## Run Flows locally
+
+Flows are a small DAG of agent steps attached to a goal: each step calls an agent with its prompt
+plus the outputs of its inputs, and Tenon records the run and its history. Flows are part of the
+same service — the list, the canvas editor and run history are served at `/flows`.
+
+On a self-hosted stack there is no in-app navigation between Tenon products: each product is
+reached by its own URL (`http://localhost:18791/flows` for the compose service below,
+`http://127.0.0.1:8080/flows` for `node server.mjs`). A nav entry may come later; use the URL.
+
+### Start the service
+
+```bash
+docker compose up -d tenon        # http://localhost:18791/
+```
+
+or without Docker (no npm dependencies in auth-off SQLite mode):
+
+```bash
+TENON_AUTH=off TENON_DEV_INSECURE=1 TASKS_DB=./tasks.sqlite PORT=8080 node server.mjs
+```
+
+`TENON_AUTH=off` is refused when a hosted indicator is set (`NODE_ENV=production`, `K_SERVICE` or
+`TENON_SURFACE`); unset `NODE_ENV` in a shell that exports it, and keep `TENON_DEV_INSECURE=1`.
+The compose file already sets `TENON_AUTH=off` and `TENON_DEV_INSECURE=1`; no other env is needed,
+there is no API key to set in auth-off mode, and everything lands in the default workspace
+`ws_default`. `docker compose down -v` resets the local data.
+
+### Create a goal, then a flow
+
+A flow belongs to an existing goal. Creating one without a valid `goal_id` fails with
+`422 {"error":"goal_id does not exist in this workspace","code":"unknown_goal"}`, so create the
+goal first (the Goals tab works too):
+
+```bash
+BASE=http://localhost:18791
+
+curl -sS -X POST $BASE/api/goals -H 'content-type: application/json' \
+  -d '{"title":"Local flows demo","outcome":"A flow runs locally"}'
+# -> {"goal":{"id":"goal_...", ...}}
+
+curl -sS -X POST $BASE/api/flows -H 'content-type: application/json' -d '{
+  "name": "Local demo flow",
+  "goal_id": "goal_...",
+  "runner_agent": "jess",
+  "steps": [
+    {"id":"stp_research","name":"Research","agent_handle":"researcher","prompt":"List three uses of Tenon flows.","timeout_hours":24},
+    {"id":"stp_brief","name":"Brief","agent_handle":"jess","prompt":"Summarize the research in two lines.","timeout_hours":12}
+  ],
+  "edges": [{"from_step_id":"stp_research","to_step_id":"stp_brief"}]
+}'
+# -> {"flow":{"id":"flw_...", ...}}
+```
+
+Open `http://localhost:18791/flows` for the list and `http://localhost:18791/flows/<flow_id>` for
+the editor; new flows can also be created in the UI once a goal exists.
+
+### Run it
+
+The runner is a script in this repo. It calls each step's agent with
+`openclaw agent --agent <agent_handle> -m <prompt + inputs> --json`, so the `openclaw` CLI must be
+on `PATH` **and paired to a gateway it can reach** — the gateway host works. A run needs that even
+for a manual run, not only for schedules: if the CLI cannot reach a gateway it answers
+`device pairing required` and the runner exits non-zero with that message (it never reports a fake
+success). If your Tenon service runs on a machine whose `openclaw` CLI is unpaired (for example a
+Mac), either run the runner from the paired host with `TENON_API_URL` pointing at the Tenon
+service (compose publishes `0.0.0.0:18791`, so `http://<mac-ip>:18791` works), or pair that
+machine's CLI first (the gateway owner approves the pending request with
+`openclaw devices approve <requestId>`). The runner also needs the API base URL:
+
+```bash
+TENON_API_URL=http://localhost:18791 \
+  node scripts/flows-runner.mjs --flow flw_...
+# -> {"execution_id":"flw_flw_..._...","state":"done","steps":2}
+```
+
+Read the run back:
+
+```bash
+curl -sS "$BASE/api/flows/flw_.../executions?limit=5"
+curl -sS "$BASE/api/flows/flw_.../executions/flx_..."
+```
+
+`TENON_API_KEY` is not checked when `TENON_AUTH=off`; leave it unset. `TENON_AGENT` is optional and
+only guards that the invoking agent is the flow's `runner_agent`.
+
+### Register a schedule
+
+The runner takes a 5- or 6-field cron expression or a duration (`24h`, `30m`, `7d`), and fails with
+a clear message for anything else:
+
+```bash
+TENON_API_URL=http://localhost:18791 \
+  node scripts/flows-runner.mjs --flow flw_... --register-schedule "0 9 * * *"
+# or: --register-schedule 24h   (a duration -> --every 24h)
+# -> {"registered":true,"schedule":{"id":"fls_...","status":"active",...}}
+```
+
+It runs `openclaw automations add --name flow:<flow_id> --cron <expr>` (or `--every <duration>`)
+and records the returned automation id on the schedule row; the automation then invokes the same
+runner with `--trigger schedule`. A CLI error (`{ok:false,error}` with exit 0) is reported as a
+failure — registration never looks successful when the CLI rejected it. `GET /api/flows/<flow_id>`
+lists the active schedule(s).
+
+If a checkout still answers `OpenClaw does not recognize option "--schedule"`, it predates the
+runner fix that passes `--cron`/`--every`; update, or use the manual run above until it lands.
+
+### Where the data lives
+
+Everything is in the SQLite file at `TASKS_DB` (default `/data/tasks.sqlite`; compose mounts the
+`tenon-data` volume at `/data`). Flows use the tables `flows`, `flow_versions`,
+`flow_step_metadata`, `flow_schedules`, `flow_executions` and `flow_execution_steps`, created by the
+startup migration — no separate migration step.
+
+### Environment that matters for local Flows
+
+| Variable | Value | Why |
+| --- | --- | --- |
+| `TENON_AUTH` | `off` | local mode, no Google sign-in |
+| `TENON_DEV_INSECURE` | `1` | required with `TENON_AUTH=off` when hosted indicators are present |
+| `TENON_STORE` | `sqlite` (default) | SQLite store; Firestore is hosted-only |
+| `TASKS_DB` | `/data/tasks.sqlite` | SQLite path (compose volume `tenon-data`) |
+| `TENON_API_URL` | `http://localhost:18791` | base URL the runner talks to |
+| `TENON_AGENT` | e.g. `jess` | optional: must equal the flow's `runner_agent` if set |
+| `TENON_API_KEY` | unset | not checked when `TENON_AUTH=off` |
+
+### Still hosted-only
+
+Google sign-in (`TENON_AUTH=google`), Firestore (`TENON_STORE=firestore`), API keys and
+multi-workspace MCP, Resend invite emails, Context4 goal context, and the hosted landing/Crew
+services are not part of the local SQLite stack.
 
 ## Run Crew locally
 
