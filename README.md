@@ -227,10 +227,13 @@ The included compose file defines a `tenon` service:
 docker compose up -d tenon
 ```
 
-- Host port: `${TASKS_SERVICE_PORT:-18791}` -> container `8080`.
+- Host port: `18791` -> container `8080` (fixed in this file; the NAS/dogfood compose uses
+  `${TASKS_SERVICE_PORT:-18791}` and a host-mounted `${OPENCLAW_DATA_DIR:-/srv/tenon}/tasks/tasks.sqlite`).
 - Status page: `http://localhost:18791/`.
-- Database: `${OPENCLAW_DATA_DIR:-/srv/tenon}/tasks/tasks.sqlite` mounted at `/data`.
+- Database: `TASKS_DB=/data/tasks.sqlite` on the named volume `tenon-data`.
 - Healthcheck: `GET /health`.
+- `docker compose up -d tenon` starts only the tasks service; the `workforce` service in the same
+  file is not needed for Flows. `docker compose down -v` resets the data.
 
 ### Tests
 
@@ -266,6 +269,9 @@ TENON_AUTH=off TENON_DEV_INSECURE=1 TASKS_DB=./tasks.sqlite PORT=8080 node serve
 
 `TENON_AUTH=off` is refused when a hosted indicator is set (`NODE_ENV=production`, `K_SERVICE` or
 `TENON_SURFACE`); unset `NODE_ENV` in a shell that exports it, and keep `TENON_DEV_INSECURE=1`.
+The compose file already sets `TENON_AUTH=off` and `TENON_DEV_INSECURE=1`; no other env is needed,
+there is no API key to set in auth-off mode, and everything lands in the default workspace
+`ws_default`. `docker compose down -v` resets the local data.
 
 ### Create a goal, then a flow
 
@@ -320,16 +326,24 @@ only guards that the invoking agent is the flow's `runner_agent`.
 
 ### Register a schedule
 
+The runner takes a 5- or 6-field cron expression or a duration (`24h`, `30m`, `7d`), and fails with
+a clear message for anything else:
+
 ```bash
 TENON_API_URL=http://localhost:18791 \
-  node scripts/flows-runner.mjs --flow flw_... \
-    --register-schedule "0 9 * * *" --timezone America/Los_Angeles
+  node scripts/flows-runner.mjs --flow flw_... --register-schedule "0 9 * * *"
+# or: --register-schedule 24h   (a duration -> --every 24h)
 # -> {"registered":true,"schedule":{"id":"fls_...","status":"active",...}}
 ```
 
-This runs `openclaw automations add` for `flow:<flow_id>` and records the schedule row on the flow;
-the automation then invokes the same runner with `--trigger schedule`. `GET /api/flows/<flow_id>`
+It runs `openclaw automations add --name flow:<flow_id> --cron <expr>` (or `--every <duration>`)
+and records the returned automation id on the schedule row; the automation then invokes the same
+runner with `--trigger schedule`. A CLI error (`{ok:false,error}` with exit 0) is reported as a
+failure — registration never looks successful when the CLI rejected it. `GET /api/flows/<flow_id>`
 lists the active schedule(s).
+
+If a checkout still answers `OpenClaw does not recognize option "--schedule"`, it predates the
+runner fix that passes `--cron`/`--every`; update, or use the manual run above until it lands.
 
 ### Where the data lives
 

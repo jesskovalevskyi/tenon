@@ -328,9 +328,11 @@ navigation between Tenon products locally (`http://localhost:18791/flows` for th
   `GET /api/flows/<flow_id>/executions?limit=5`. `TENON_API_KEY` is not checked when
   `TENON_AUTH=off`; `TENON_AGENT` is optional and only guards the runner handle.
 - Schedule: `TENON_API_URL=http://localhost:18791 node scripts/flows-runner.mjs --flow <flow_id>
-  --register-schedule "0 9 * * *" --timezone America/Los_Angeles` creates the `openclaw automations
-  add` entry `flow:<flow_id>` and the schedule row on the flow; the automation then runs the runner
-  with `--trigger schedule`. `GET /api/flows/<flow_id>` lists the active schedule(s).
+  --register-schedule "0 9 * * *"` (a 5- or 6-field cron expression, or a duration like `24h`) runs
+  `openclaw automations add --name flow:<flow_id> --cron <expr>` (or `--every <duration>`) and
+  records the automation id on the schedule row; the automation then runs the runner with
+  `--trigger schedule`. Anything else fails with a clear message, and a CLI `{ok:false,error}`
+  answer fails the command. `GET /api/flows/<flow_id>` lists the active schedule(s).
 - Data: one SQLite file at `TASKS_DB` (default `/data/tasks.sqlite`); tables `flows`,
   `flow_versions`, `flow_step_metadata`, `flow_schedules`, `flow_executions`,
   `flow_execution_steps`, created by the startup migration.
