@@ -312,8 +312,12 @@ for a manual run, not only for schedules: if the CLI cannot reach a gateway it a
 success). If your Tenon service runs on a machine whose `openclaw` CLI is unpaired (for example a
 Mac), either run the runner from the paired host with `TENON_API_URL` pointing at the Tenon
 service (compose publishes `0.0.0.0:18791`, so `http://<mac-ip>:18791` works), or pair that
-machine's CLI first (the gateway owner approves the pending request with
-`openclaw devices approve <requestId>`). The runner also needs the API base URL:
+machine's CLI first — pairing takes two approvals: `openclaw devices approve <requestId>` for the
+initial `operator.read` request is not enough to run the runner; the first write command from the
+CLI raises a scope-upgrade request, which the gateway owner approves with
+`openclaw devices approve <requestId>` again; confirm with `openclaw devices list` (expect
+`operator.read` + `operator.admin`). Once paired, the Mac runs the runner directly. The runner also
+needs the API base URL:
 
 ```bash
 TENON_API_URL=http://localhost:18791 \
