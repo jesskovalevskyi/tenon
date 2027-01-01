@@ -240,6 +240,163 @@ async function runScenario(ws) {
   };
 }
 
+async function runCapsScenario(ws) {
+  const t0 = '2027-04-01T00:00:00.000Z';
+  await ws.createTask({
+    id: 't_caps_seed',
+    fields: taskFields({ title: 'Seed agent', owner_agent: 'dev-agent', next_check_at: null }),
+    actor: 'seed', now: t0,
+  });
+  await ws.enablePullForward({ now: t0, actor: 'owner' });
+
+  // 40 normal candidates so a day can hit both the 15/night and 30/day caps.
+  for (let i = 0; i < 40; i += 1) {
+    await ws.createTask({
+      id: `t_n_${i}`,
+      fields: taskFields({
+        title: `Normal ${i}`, owner_agent: 'dev-agent',
+        next_check_at: `2027-06-${String((i % 28) + 1).padStart(2, '0')}T00:00:00.000Z`,
+      }),
+      actor: 'seed', now: t0,
+    });
+  }
+  const day1 = '2027-05-01T03:00:00.000Z';
+  const s1 = pullForwardRunOut((await ws.scanPullForward({
+    runId: 'caps-1', trigger: 'nightly', now: day1, mode: 'auto',
+  })).run);
+  assert.equal(s1.moved.length, 15, '15 normal moved with 30/day remaining');
+  assert.equal(s1.deferred_cap.length, 25);
+
+  const s2 = pullForwardRunOut((await ws.scanPullForward({
+    runId: 'caps-2', trigger: 'nightly', now: day1, mode: 'auto',
+  })).run);
+  assert.equal(s2.moved.length, 15, 'second nightly scan reaches 30 total moves');
+
+  const s3 = pullForwardRunOut((await ws.scanPullForward({
+    runId: 'caps-3', trigger: 'nightly', now: day1, mode: 'auto',
+  })).run);
+  assert.equal(s3.moved.length, 0, 'daily cap stops normal candidates at 30');
+  assert.equal(s3.deferred_cap.length, 10);
+
+  // High priority bypasses a full daily cap (0 remaining on day 1).
+  await ws.createTask({
+    id: 't_hp_daily',
+    fields: taskFields({
+      title: 'High priority daily', owner_agent: 'dev-agent', priority: 'high',
+      next_check_at: '2027-07-01T00:00:00.000Z',
+    }),
+    actor: 'seed', now: t0,
+  });
+  const s4 = pullForwardRunOut((await ws.scanPullForward({
+    runId: 'caps-4', trigger: 'nightly', now: day1, mode: 'auto',
+  })).run);
+  assert.deepEqual(s4.moved.map((m) => m.task_id), ['t_hp_daily'], 'high priority moves past full daily cap');
+  assert.equal(s4.deferred_cap.length, 10, 'normal candidates stay capped');
+
+  // High priority bypasses a full nightly cap (15 normal + 1 high on a fresh day).
+  for (let i = 0; i < 10; i += 1) {
+    await ws.createTask({
+      id: `t_n2_${i}`,
+      fields: taskFields({
+        title: `Normal extra ${i}`, owner_agent: 'dev-agent',
+        next_check_at: `2027-06-${String(i + 15).padStart(2, '0')}T00:00:00.000Z`,
+      }),
+      actor: 'seed', now: t0,
+    });
+  }
+  await ws.createTask({
+    id: 't_hp_nightly',
+    fields: taskFields({
+      title: 'High priority nightly', owner_agent: 'dev-agent', priority: 'high',
+      next_check_at: '2027-07-15T00:00:00.000Z',
+    }),
+    actor: 'seed', now: t0,
+  });
+  const day2 = '2027-05-02T03:00:00.000Z';
+  const s5 = pullForwardRunOut((await ws.scanPullForward({
+    runId: 'caps-5', trigger: 'nightly', now: day2, mode: 'auto',
+  })).run);
+  assert.equal(s5.moved.length, 16, '15 normal + 1 high priority past nightly cap');
+  assert.ok(s5.moved.some((m) => m.task_id === 't_hp_nightly'));
+  assert.equal(s5.deferred_cap.length, 5);
+
+  // Idle check-in path keeps cap 1 and the shared 3-candidate budget, with no high-priority bypass.
+  for (let i = 0; i < 2; i += 1) {
+    await ws.createTask({
+      id: `t_idle_hp_${i}`,
+      fields: taskFields({
+        title: `Idle high ${i}`, owner_agent: null, priority: 'high',
+        next_check_at: `2027-08-0${i + 1}T00:00:00.000Z`,
+      }),
+      actor: 'seed', now: t0,
+    });
+  }
+  const day3 = '2027-05-03T12:00:00.000Z';
+  const idleScan = pullForwardRunOut((await ws.scanPullForward({
+    runId: 'caps-idle-scan', trigger: 'idle_checkin', agent: 'idle-agent', now: day3, mode: 'auto',
+  })).run);
+  assert.equal(idleScan.moved.length, 1, 'idle check-in stays capped at 1 even for high priority');
+  assert.equal(idleScan.deferred_cap.length, 1);
+
+  for (let i = 0; i < 2; i += 1) {
+    await ws.createTask({
+      id: `t_idle_extra_${i}`,
+      fields: taskFields({
+        title: `Idle extra ${i}`, owner_agent: null, priority: 'high',
+        next_check_at: `2027-08-1${i + 1}T00:00:00.000Z`,
+      }),
+      actor: 'seed', now: t0,
+    });
+  }
+  const pick1 = await ws.pickupPullForward({ agent: 'idle-agent', runId: 'caps-idle-pick-1', now: day3 });
+  assert.ok(pick1.task, 'second shared candidate returned');
+  const pick1Again = await ws.pickupPullForward({ agent: 'idle-agent', runId: 'caps-idle-pick-1', now: day3 });
+  assert.equal(pick1Again.task, null, 'one move per idle check-in');
+  await ws.vetoPullForward({
+    runId: 'caps-idle-pick-1', taskId: pick1.task.id, reason: 'not now',
+    outcome: 'blocked_on_owner', agent: 'idle-agent', now: day3,
+  });
+  const pick2 = await ws.pickupPullForward({ agent: 'idle-agent', runId: 'caps-idle-pick-2', now: day3 });
+  assert.ok(pick2.task, 'third shared candidate returned');
+  await assert.rejects(
+    () => ws.pickupPullForward({ agent: 'idle-agent', runId: 'caps-idle-pick-3', now: day3 }),
+    (err) => err.status === 409 && err.code === 'candidate_limit_reached',
+    'shared 3-candidate budget includes the idle scan candidate'
+  );
+
+  return {
+    day1Moved: [s1.moved.length, s2.moved.length, s3.moved.length],
+    highDaily: s4.moved.map((m) => m.task_id),
+    day2Moved: s5.moved.length,
+    idleScanMoved: idleScan.moved.length,
+    idlePickTasks: [pick1.task.id, pick2.task.id],
+  };
+}
+
+test('SQLite and Firestore pull forward caps and high-priority bypass match', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-pf-caps-'));
+  try {
+    const sqlite = createSqliteStore({ dbPath: path.join(tmp, 'tasks.sqlite') });
+    await sqlite.init();
+    await sqlite.createWorkspace({ id: 'ws_caps', name: 'Caps', slug: 'caps', now: '2027-04-01T00:00:00.000Z' });
+    const sqliteWs = sqlite.forWorkspace('ws_caps');
+
+    const fake = new FakeFirestore();
+    const firestore = await createFirestoreStore({ client: fake });
+    await firestore.init();
+    await firestore.createWorkspace({ id: 'ws_caps', name: 'Caps', slug: 'caps', now: '2027-04-01T00:00:00.000Z' });
+    const fsWs = firestore.forWorkspace('ws_caps');
+
+    const a = await runCapsScenario(sqliteWs);
+    const b = await runCapsScenario(fsWs);
+    assert.deepEqual(b, a);
+    await sqlite.close();
+    await firestore.close();
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('SQLite and Firestore pull forward store behavior matches', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tenon-pf-parity-'));
   try {
