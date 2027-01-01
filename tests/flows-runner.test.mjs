@@ -173,7 +173,7 @@ test('runner reports a two-step manual execution with predecessor output', async
 test('runner registers a schedule and a scheduled run carries the schedule id', async () => {
   const reg = await runRunner([
     '--flow', flow.id,
-    '--register-schedule', 'Daily 09:00 America/Los_Angeles',
+    '--register-schedule', '0 9 * * *',
     '--next-run-at', '2027-01-01T17:00:00Z',
   ]);
   assert.equal(reg.status, 0, `stdout=${reg.stdout}\nstderr=${reg.stderr}`);

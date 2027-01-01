@@ -120,6 +120,59 @@ export async function api(method, pathname, body, options = {}) {
   return { status: res.status, json, text };
 }
 
+export const SCHEDULE_FORMS_HINT = 'pass a cron expression like "0 9 * * *" or a duration like 24h';
+
+// The openclaw CLI (2026.12.22) has no --schedule flag: automations add takes --cron <expr>
+// (5- or 6-field) or --every <duration>. Anything else is rejected before the CLI sees it.
+export function parseScheduleSpec(text) {
+  const raw = String(text ?? '').trim();
+  if (!raw) return null;
+  const fields = raw.split(/\s+/);
+  const looksCron = (fields.length === 5 || fields.length === 6)
+    && fields.every((f) => /^[0-9*\/,\-?LW#]+$/i.test(f));
+  if (looksCron) return { flag: '--cron', value: fields.join(' ') };
+  const dur = /^(?:every\s+)?(\d+)\s*(s|m|h|d)$/i.exec(raw);
+  if (dur) return { flag: '--every', value: `${dur[1]}${dur[2].toLowerCase()}` };
+  return null;
+}
+
+export function buildAutomationAddArgs({ flowId, cadenceText, runnerPath }) {
+  const spec = parseScheduleSpec(cadenceText);
+  if (!spec) {
+    return { error: `unsupported schedule "${String(cadenceText ?? '')}": ${SCHEDULE_FORMS_HINT}` };
+  }
+  return {
+    args: [
+      'automations', 'add',
+      '--name', `flow:${flowId}`,
+      spec.flag, spec.value,
+      '--command', `node ${runnerPath} --flow ${flowId} --trigger schedule`,
+      '--json',
+    ],
+    spec,
+  };
+}
+
+// The CLI answers exit 0 with {ok:false, error:{message}} for rejected input, so a non-zero
+// status alone is not enough: any cli_error must be reported as a failure.
+export function interpretAutomationAdd({ status, stdout, stderr }) {
+  const out = String(stdout || '').trim();
+  let parsed = null;
+  try { parsed = JSON.parse(out); } catch { parsed = null; }
+  if (parsed && (parsed.ok === false || parsed.error)) {
+    const msg = (parsed.error && (parsed.error.message || parsed.error)) || out;
+    return { ok: false, error: String(msg) };
+  }
+  if (status !== 0) {
+    const err = String(stderr || '').trim();
+    return { ok: false, error: `automations add exited ${status}${err ? `: ${err}` : (out ? `: ${out}` : '')}` };
+  }
+  if (!parsed) return { ok: false, error: `automations add returned no JSON${out ? `: ${out.slice(0, 200)}` : ''}` };
+  const id = parsed.id || parsed.automation_id || parsed.schedule_id || parsed.automation?.id || parsed.name || null;
+  if (!id) return { ok: false, error: `automations add returned no id: ${out.slice(0, 200)}` };
+  return { ok: true, id: String(id) };
+}
+
 function fail(message) {
   console.error(`flows-runner: ${message}`);
   process.exit(1);
@@ -333,27 +386,13 @@ async function main() {
       || flow.desired_schedule?.timezone
       || 'UTC';
     const runnerPath = process.argv[1];
-    const addRes = spawnSync(
-      'openclaw',
-      [
-        'automations', 'add',
-        '--name', `flow:${flow.id}`,
-        '--schedule', cadenceText,
-        '--command', `node ${runnerPath} --flow ${flow.id} --trigger schedule`,
-        '--json',
-      ],
-      { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 },
-    );
+    const built = buildAutomationAddArgs({ flowId: flow.id, cadenceText, runnerPath });
+    if (built.error) fail(built.error);
+    const addRes = spawnSync('openclaw', built.args, { encoding: 'utf8', maxBuffer: 10 * 1024 * 1024 });
     if (addRes.error) fail(`could not create the agent-side automation: ${addRes.error.message}`);
-    if (addRes.status !== 0) fail(`automations add exited ${addRes.status}: ${(addRes.stderr || '').trim()}`);
-    let automationId = null;
-    try {
-      const parsed = JSON.parse(String(addRes.stdout || '').trim());
-      automationId = parsed.id || parsed.automation_id || parsed.schedule_id || parsed.name || null;
-    } catch {
-      automationId = String(addRes.stdout || '').trim() || null;
-    }
-    if (!automationId) fail('automations add did not return an id');
+    const added = interpretAutomationAdd(addRes);
+    if (!added.ok) fail(`could not create the agent-side automation: ${added.error}`);
+    const automationId = added.id;
 
     const body = {
       agent_handle: handle,
