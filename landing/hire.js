@@ -1,104 +1,102 @@
-// hire.tenon.page request form: inline validation + submit states.
-// Server-side POST /api/contact validates again and forwards to the lead sink.
+// hire.tenon.page request form: inline validation + submit states (Mira's design
+// note 2027-01-01). Server-side POST /api/contact validates again and forwards to
+// the lead sink; a failed send never shows a fake success.
 (function () {
   'use strict';
-  var form = document.querySelector('[data-hire-form]');
+  var form = document.getElementById('hire-form');
   if (!form) return;
-  var success = document.getElementById('hire-success');
-  var banner = form.querySelector('[data-hire-error]');
-  var submit = form.querySelector('button[type="submit"]');
-  var submitLabel = submit ? submit.textContent : 'Send request';
+  var btn = document.getElementById('submit-btn');
+  var err = document.getElementById('form-error');
+  var confirmEl = document.getElementById('confirm');
+  var messages = {
+    name: 'Enter your name.',
+    email: 'Enter your work email.',
+    emailFormat: 'Enter a valid work email.',
+    company: 'Enter your company.',
+    work: 'Tell us what you want the crew to do.',
+    workShort: 'Use at least 10 characters.',
+    roles: 'Choose at least one role.',
+    timeline: 'Choose a timeline.',
+    budget: 'Choose a budget range.',
+    consent: 'Tick the box so we can reply.',
+  };
   var EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  var SEND_ERROR = 'Could not send. Email viacheslav@kovalevskyi.com.';
 
-  function fieldError(name, message) {
-    var node = form.querySelector('[data-error-for="' + name + '"]');
-    var input = form.querySelector('[name="' + name + '"]');
-    if (node) {
-      node.textContent = message || '';
-      if (message) node.removeAttribute('hidden');
-      else node.setAttribute('hidden', '');
+  function setError(id, msg) {
+    var f = document.getElementById(id);
+    var e = document.getElementById(id + '-error');
+    if (!f || !e) return;
+    if (msg) {
+      f.setAttribute('aria-invalid', 'true');
+      e.textContent = msg;
+      e.hidden = false;
+    } else {
+      f.removeAttribute('aria-invalid');
+      e.textContent = '';
+      e.hidden = true;
     }
-    if (input) {
-      if (message) input.setAttribute('aria-invalid', 'true');
-      else input.removeAttribute('aria-invalid');
-    }
   }
 
-  function showBanner(message) {
-    if (!banner) return;
-    banner.textContent = message || '';
-    banner.hidden = !message;
-  }
-
-  function value(name) {
-    var el = form.querySelector('[name="' + name + '"]');
-    return el ? String(el.value || '').trim() : '';
-  }
-
-  function selectedRoles() {
-    var boxes = form.querySelectorAll('input[name="roles"]:checked');
-    var out = [];
-    for (var i = 0; i < boxes.length; i += 1) out.push(boxes[i].value);
-    return out;
+  function val(id) {
+    var f = document.getElementById(id);
+    return f ? String(f.value || '').trim() : '';
   }
 
   function validate() {
     var first = null;
-    var ok = true;
-    function bad(name, message, el) {
-      fieldError(name, message);
-      ok = false;
-      if (!first) first = el || form.querySelector('[name="' + name + '"]');
+    function bad(id, msg) {
+      setError(id, msg);
+      if (!first) first = document.getElementById(id);
     }
-    var name = value('name');
-    if (!name || name.length > 100) bad('name', 'Enter your name.');
-    else fieldError('name', '');
-    var email = value('email');
-    if (!email || email.length > 254 || !EMAIL_RE.test(email)) bad('email', 'Enter a work email.');
-    else fieldError('email', '');
-    var company = value('company');
-    if (!company || company.length > 100) bad('company', 'Enter your company.');
-    else fieldError('company', '');
-    var work = value('work');
-    if (work.length < 10 || work.length > 2000) bad('work', 'Tell us what you want the crew to do (at least 10 characters).');
-    else fieldError('work', '');
-    var roles = selectedRoles();
-    if (!roles.length) bad('roles', 'Pick at least one role.', form.querySelector('input[name="roles"]'));
-    else fieldError('roles', '');
-    if (!value('timeline')) bad('timeline', 'Choose a timeline.');
-    else fieldError('timeline', '');
-    if (!value('budget')) bad('budget', 'Choose a budget range.');
-    else fieldError('budget', '');
-    var consent = form.querySelector('[name="consent"]');
-    if (!consent || !consent.checked) bad('consent', 'Please agree to be contacted about this request.', consent);
-    else fieldError('consent', '');
-    if (first && first.focus) first.focus();
-    return ok;
+    ['name', 'email', 'company', 'work', 'timeline', 'budget', 'consent'].forEach(function (id) {
+      setError(id, '');
+    });
+    document.getElementById('roles-error').hidden = true;
+    if (!val('name')) bad('name', messages.name);
+    if (!val('email')) bad('email', messages.email);
+    else if (!EMAIL_RE.test(val('email'))) bad('email', messages.emailFormat);
+    if (!val('company')) bad('company', messages.company);
+    if (!val('work')) bad('work', messages.work);
+    else if (val('work').length < 10) bad('work', messages.workShort);
+    if (!form.querySelector('input[name="roles"]:checked')) {
+      var re = document.getElementById('roles-error');
+      re.textContent = messages.roles;
+      re.hidden = false;
+      if (!first) first = form.querySelector('input[name="roles"]');
+    }
+    if (!val('timeline')) bad('timeline', messages.timeline);
+    if (!val('budget')) bad('budget', messages.budget);
+    if (!document.getElementById('consent').checked) bad('consent', messages.consent);
+    return first;
   }
 
   form.addEventListener('submit', function (ev) {
     ev.preventDefault();
-    showBanner('');
-    if (!validate()) return;
-    var payload = {
-      name: value('name'),
-      email: value('email'),
-      company: value('company'),
-      role: value('role'),
-      work: value('work'),
-      roles: selectedRoles(),
-      timeline: value('timeline'),
-      budget: value('budget'),
-      notes: value('notes'),
-      consent: true,
-      website: value('website'),
-    };
-    if (submit) {
-      submit.disabled = true;
-      submit.setAttribute('aria-busy', 'true');
-      submit.textContent = 'Sending…';
+    err.hidden = true;
+    var first = validate();
+    if (first) {
+      first.focus();
+      return;
     }
+    var roles = [];
+    var boxes = form.querySelectorAll('input[name="roles"]:checked');
+    for (var i = 0; i < boxes.length; i += 1) roles.push(boxes[i].value);
+    var payload = {
+      name: val('name'),
+      email: val('email'),
+      company: val('company'),
+      role: val('role'),
+      work: val('work'),
+      roles: roles,
+      timeline: val('timeline'),
+      budget: val('budget'),
+      notes: val('notes'),
+      consent: true,
+      website: val('website'),
+    };
+    btn.disabled = true;
+    btn.textContent = 'Sending…';
+    form.setAttribute('aria-busy', 'true');
     fetch('/api/contact', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -107,19 +105,18 @@
       if (!res.ok) throw new Error('send failed');
       return res.json();
     }).then(function () {
+      form.setAttribute('aria-busy', 'false');
+      btn.disabled = false;
+      btn.textContent = 'Send request';
       form.hidden = true;
-      if (success) {
-        success.hidden = false;
-        success.setAttribute('tabindex', '-1');
-        success.focus();
-      }
+      form.reset();
+      confirmEl.hidden = false;
+      confirmEl.focus();
     }).catch(function () {
-      if (submit) {
-        submit.disabled = false;
-        submit.removeAttribute('aria-busy');
-        submit.textContent = submitLabel;
-      }
-      showBanner(SEND_ERROR);
+      form.setAttribute('aria-busy', 'false');
+      btn.disabled = false;
+      btn.textContent = 'Send request';
+      err.hidden = false;
     });
   });
 })();

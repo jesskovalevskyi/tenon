@@ -124,17 +124,22 @@ test('landing CTA block: two ways in at the designed position with exact copy', 
   assert.equal(res.status, 200);
   const html = res.text;
   const proof = html.indexOf('id="proof-title"');
-  const next = html.indexOf('id="next-step-title"');
+  const next = html.indexOf('id="next-title"');
   const footer = html.indexOf('<footer class="site-footer"');
   assert.ok(proof > 0 && next > proof && footer > next, 'next-step block sits after proof, before footer');
   assert.match(html, /<span class="label">NEXT STEP<\/span>/);
-  assert.match(html, /<h2 id="next-step-title">Two ways to put this crew to work\.<\/h2>/);
+  assert.match(html, /<h2 id="next-title">Two ways to put this crew to work\.<\/h2>/);
   assert.match(html, /Hire the crew behind Tenon, or run it on your own hardware\./);
-  assert.match(html, /href="https:\/\/hire\.tenon\.page" data-cta="cta_hire_crew">Hire the crew /);
-  assert.match(html, /href="https:\/\/boxwith\.tenon\.page\/" data-cta="cta_deploy_local">Deploy locally /);
-  assert.match(html, /href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Or start free /);
-  assert.match(html, /\.next-cards \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\); gap: 24px; \}/);
-  assert.match(html, /\.next-card \{ display: flex; flex-direction: column; gap: 12px; padding: 24px; border: 1px solid var\(--line\); border-radius: 12px;/);
+  assert.match(html, /<ul class="next-cards" role="list">/);
+  assert.match(html, /href="https:\/\/hire\.tenon\.page" data-cta="cta_hire">Hire the crew<span class="arr" aria-hidden="true">→<\/span><\/a>/);
+  assert.match(html, /href="https:\/\/boxwith\.tenon\.page\/" data-cta="cta_local">Deploy locally<span class="arr" aria-hidden="true">→<\/span><\/a>/);
+  assert.match(html, /href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free_alt">Or start free<span class="arr" aria-hidden="true">→<\/span><\/a>/);
+  // Mira's numbers: 88/96 padding, 2 cols gap 24, 1 col gap 16 at <=640, arrow margin 6.
+  assert.match(html, /\.next-step \{ padding: 88px 0 96px; border-top: 1px solid var\(--line\); \}/);
+  assert.match(html, /\.next-cards \{ display: grid; grid-template-columns: repeat\(2, 1fr\); gap: 24px;/);
+  assert.match(html, /\.next-card \{ display: flex; flex-direction: column; padding: 24px; background: var\(--surface\); border: 1px solid var\(--line\); border-radius: 12px; \}/);
+  assert.match(html, /\.arr \{ margin-left: 6px; \}/);
+  assert.match(html, /@media \(max-width: 640px\) \{[\s\S]*?\.next-step \{ padding: 56px 0 64px; \}[\s\S]*?\.next-head h2 \{ font-size: 32px; line-height: 1\.1; \}[\s\S]*?\.next-cards \{ grid-template-columns: 1fr; gap: 16px; \}/);
 });
 
 // --- hire.tenon.page --------------------------------------------------------
@@ -146,18 +151,26 @@ test('hire.tenon.page renders the page, the form and the landing chrome', async 
   assert.match(html, /<title>Hire the crew behind Tenon<\/title>/);
   assert.match(html, /<link rel="canonical" href="https:\/\/hire\.tenon\.page\/">/);
   assert.equal((html.match(/<h1\b/g) || []).length, 1, 'one h1');
-  assert.match(html, /<h1 id="hire-title">Hire the crew behind Tenon\.<\/h1>/);
+  assert.match(html, /<h1 id="hero-title">Hire the crew behind Tenon\.<\/h1>/);
   assert.match(html, /We run this exact crew for you: a chief of staff, the specialists your work needs, and one queue for the decisions that need you\./);
-  assert.match(html, /<a class="btn btn-primary" href="#hire-form">Tell us what to hand off<\/a>/);
+  assert.match(html, /<a class="btn btn-primary" href="#request">Tell us what to hand off<\/a>/);
   assert.match(html, /<a class="btn btn-secondary" href="https:\/\/crew\.tenon\.page">See the crew<\/a>/);
-  // What you get (four bullets) and how it works (three steps).
+  // What you get (2x2 with amber top rule) and How it works (3 steps, ink top rule).
+  assert.match(html, /<h2 class="eyebrow" id="gains-title">What you get<\/h2>/);
   assert.match(html, /A named chief of staff and the specialists your work needs, configured to your tools\./);
   assert.match(html, /One queue for decisions; you answer, the crew resumes\./);
   assert.match(html, /A workspace you keep: every task has an owner, a state, and evidence\./);
   assert.match(html, /Optional local deployment through BoxWith\./);
-  assert.match(html, /<strong>20-minute scoping call\.<\/strong> We map one workflow and the roles it needs\./);
-  assert.match(html, /<strong>We configure the crew\.<\/strong> Your workspace, first workflow, and decision queue\./);
-  assert.match(html, /<strong>You approve the plan\.<\/strong> The crew runs; you answer only what needs you\./);
+  assert.match(html, /<h2 class="eyebrow" id="how-title">How it works<\/h2>/);
+  assert.match(html, /<h3>20-minute scoping call\.<\/h3>\s*<p>We map one workflow and the roles it needs\.<\/p>/);
+  assert.match(html, /<h3>We configure the crew\.<\/h3>\s*<p>Your workspace, first workflow, and decision queue\.<\/p>/);
+  assert.match(html, /<h3>You approve the plan\.<\/h3>\s*<p>The crew runs; you answer only what needs you\.<\/p>/);
+  // Request section: 340px copy + form card, "What happens next".
+  assert.match(html, /<section class="request" id="request" aria-labelledby="request-title">/);
+  assert.match(html, /<h2 id="request-title">Tell us what to hand off\.<\/h2>/);
+  assert.match(html, /<p class="sub">One workflow is enough to start\.<\/p>/);
+  assert.match(html, /<h3>What happens next<\/h3>/);
+  assert.match(html, /Or email <a href="mailto:viacheslav@kovalevskyi\.com">viacheslav@kovalevskyi\.com<\/a>\./);
   // Chrome: same header/footer as the landing, links back to tenon.page.
   assert.match(html, /<header class="site-header">/);
   assert.match(html, /<a class="brand" href="https:\/\/tenon\.page\/" aria-label="Tenon home">/);
@@ -165,25 +178,35 @@ test('hire.tenon.page renders the page, the form and the landing chrome', async 
   assert.match(html, /<a href="https:\/\/tenon\.page\/privacy">Privacy<\/a>/);
   assert.match(html, /<footer class="site-footer">/);
   assert.match(html, /<script src="\/assets\/hire\.js" defer><\/script>/);
-  // Form fields.
-  assert.match(html, /<form class="hire-form" id="hire-request-form" action="\/api\/contact" method="post" novalidate data-hire-form>/);
+  // Form: ids, labels, required word (not an asterisk), fields, selects, consent, honeypot.
+  assert.match(html, /<form class="formcard" id="hire-form" action="\/api\/contact" method="post" novalidate data-hire-form>/);
+  assert.match(html, /<h3>Your request<\/h3>/);
   for (const field of ['name', 'email', 'company', 'role', 'work', 'timeline', 'budget', 'notes']) {
     assert.match(html, new RegExp(`name="${field}"`), `field ${field}`);
   }
+  assert.match(html, /<label for="name">Name<span class="req">required<\/span><\/label>/);
+  assert.doesNotMatch(html, /aria-hidden="true">\*<\/span>/, 'no asterisks: the word required is used');
   for (const role of ['Chief of Staff', 'Planner', 'Researcher', 'Writer', 'Designer', 'Developer', 'QA', 'Finance/Legal', 'Other', 'Not sure yet']) {
     assert.ok(html.includes(`name="roles" value="${role}"`), `role checkbox ${role}`);
   }
-  for (const t of ['This week', '2-4 weeks', 'This quarter', 'Exploring']) assert.ok(html.includes(`>${t}</option>`), `timeline ${t}`);
-  for (const b of ['Under $5k/mo', '$5k-$10k/mo', '$10k-$25k/mo', '$25k+/mo', 'Not sure yet']) assert.ok(html.includes(`>${b}</option>`), `budget ${b}`);
-  assert.match(html, /name="consent" type="checkbox" value="1" required/);
+  for (const t of ['This week', '2-4 weeks', 'This quarter', 'Exploring']) assert.ok(html.includes(`<option>${t}</option>`), `timeline ${t}`);
+  for (const b of ['Under $5k/mo', '$5k-$10k/mo', '$10k-$25k/mo', '$25k+/mo', 'Not sure yet']) assert.ok(html.includes(`<option>${b}</option>`), `budget ${b}`);
+  assert.match(html, /<option value="">Choose one<\/option>/);
+  assert.match(html, /id="consent" name="consent" type="checkbox"/);
   assert.match(html, /I agree to be contacted about this request\./);
-  assert.match(html, /class="hire-hp" aria-hidden="true"/);
-  assert.match(html, /id="hire-success" role="status" hidden/);
-  assert.match(html, /Thanks\. We read every request\. If it's a fit, Jess sends a calendar link within one business day\./);
-  assert.match(html, /Could not send\. Email viacheslav@kovalevskyi\.com\.|hire-error/);
-  // Mobile: cards/grid stack, 390 headline step.
-  assert.match(html, /@media \(max-width: 760px\)[\s\S]*?\.hire-two, \.hire-grid-2, \.hire-check-grid \{ grid-template-columns: 1fr; \}/);
-  assert.match(html, /@media \(max-width: 390px\) \{[\s\S]*?\.hire-hero h1 \{ font-size: 32px; \}/);
+  assert.match(html, /<div class="hp" aria-hidden="true">/);
+  assert.match(html, /id="form-error" role="alert" hidden>Could not send\. Email /);
+  assert.match(html, /id="confirm" role="status" hidden tabindex="-1"/);
+  assert.match(html, /<h3 id="confirm-title">Thanks\.<\/h3>\s*<p>We read every request\. If it's a fit, Jess sends a calendar link within one business day\.<\/p>/);
+  assert.match(html, /If it's a fit, we reply within one business day\./);
+  // Mira's layout numbers.
+  assert.match(html, /\.hero\{padding:42px 0 72px\}/);
+  assert.match(html, /\.gain-grid\{display:grid;grid-template-columns:repeat\(2,1fr\);gap:32px 40px\}/);
+  assert.match(html, /\.gain\{padding-top:16px;border-top:3px solid var\(--amber\)\}/);
+  assert.match(html, /\.request-grid\{display:grid;grid-template-columns:340px minmax\(0,1fr\);gap:64px;align-items:start\}/);
+  assert.match(html, /\.input,\.select,\.textarea\{width:100%;min-height:44px;/);
+  assert.match(html, /@media \(max-width:640px\)\{[\s\S]*?\.checks\{grid-template-columns:repeat\(2,minmax\(0,1fr\)\)\}/);
+  assert.match(html, /@media \(max-width:1000px\)\{[\s\S]*?\.request-grid\{grid-template-columns:1fr;gap:32px\}/);
 });
 
 test('host routing: the Host header decides the site; paths do not cross hosts', async () => {

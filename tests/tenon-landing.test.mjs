@@ -138,7 +138,7 @@ test('landing page has v3 metadata, OG/Twitter, canonical, security headers, and
     'class="engines"',
     'id="import"',
     'id="proof-title"',
-    'id="next-step-title"',
+    'id="next-title"',
     '<footer class="site-footer"',
   ];
   let last = -1;
@@ -431,15 +431,16 @@ test('next-step block replaces the closing: two ways in, exact copy, and footer 
   const res = await req('GET', '/');
   const html = res.text;
   assert.match(html, /<span class="label">NEXT STEP<\/span>/);
-  assert.match(html, /<h2 id="next-step-title">Two ways to put this crew to work\.<\/h2>/);
-  assert.match(html, /<p class="next-step-sub">Hire the crew behind Tenon, or run it on your own hardware\.<\/p>/);
+  assert.match(html, /<h2 id="next-title">Two ways to put this crew to work\.<\/h2>/);
+  assert.match(html, /<p class="sub">Hire the crew behind Tenon, or run it on your own hardware\.<\/p>/);
+  assert.match(html, /<ul class="next-cards" role="list">/);
   assert.match(html, /<h3>Hire the crew<\/h3>/);
   assert.match(html, /We run this exact crew for you\. You bring the work; we bring the chief of staff, the specialists, and the queue\./);
-  assert.match(html, /<a class="btn btn-primary" href="https:\/\/hire\.tenon\.page" data-cta="cta_hire_crew">Hire the crew <span class="arr" aria-hidden="true">→<\/span><\/a>/);
+  assert.match(html, /<a class="btn btn-primary" href="https:\/\/hire\.tenon\.page" data-cta="cta_hire">Hire the crew<span class="arr" aria-hidden="true">→<\/span><\/a>/);
   assert.match(html, /<h3>Deploy it locally<\/h3>/);
   assert.match(html, /Run the crew on your own hardware, with your models and your data\. Local model or bring your own\./);
-  assert.match(html, /<a class="btn btn-secondary" href="https:\/\/boxwith\.tenon\.page\/" data-cta="cta_deploy_local">Deploy locally <span class="arr" aria-hidden="true">→<\/span><\/a>/);
-  assert.match(html, /<a href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Or start free <span class="arr" aria-hidden="true">→<\/span><\/a>/);
+  assert.match(html, /<a class="btn btn-secondary" href="https:\/\/boxwith\.tenon\.page\/" data-cta="cta_local">Deploy locally<span class="arr" aria-hidden="true">→<\/span><\/a>/);
+  assert.match(html, /<p class="next-alt"><a class="text-link" href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free_alt">Or start free<span class="arr" aria-hidden="true">→<\/span><\/a><\/p>/);
   assert.doesNotMatch(html, /id="closing-title"|Your workforce is one import away/);
   // Hero CTAs stay unchanged.
   assert.match(html, /<a class="btn btn-primary" href="https:\/\/tasks\.tenon\.page\/signup" data-cta="cta_start_free">Start free<\/a>/);
