@@ -8,7 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   checkQaVerdict, extractQaVerdict, fetchCheck, parseArgs, parseSmokeRoute,
-  qaReportCoversCommit, validateRoutes,
+  qaReportCoversCommit, runSmoke, smokeChecks, validateRoutes,
 } from '../scripts/release.mjs';
 
 test('parseArgs: prod arguments and boolean flags', () => {
@@ -237,4 +237,213 @@ test('fetchCheck: ui /login follows a 301 redirect when followRedirects is set',
   } finally {
     srv.close();
   }
+});
+
+const FLOWS_HANDOFF_LOCATION = `https://tasks.tenon.page/login?redirect_to=${encodeURIComponent('https://flows.tenon.page/')}`;
+
+async function withServer(handler, fn) {
+  const srv = http.createServer(handler);
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  try {
+    return await fn(`http://127.0.0.1:${srv.address().port}`);
+  } finally {
+    srv.close();
+  }
+}
+
+test('fetchCheck: flows sign-in handoff requires the exact absolute tasks login Location', async () => {
+  let location = FLOWS_HANDOFF_LOCATION;
+  await withServer((req, res) => {
+    res.writeHead(303, { location });
+    res.end();
+  }, async (base) => {
+    const pass = await fetchCheck({
+      url: `${base}/login`, status: 303, locationExact: FLOWS_HANDOFF_LOCATION,
+    });
+    assert.equal(pass.ok, true, pass.detail);
+    assert.match(pass.detail, /location=https:\/\/tasks\.tenon\.page\/login\?redirect_to=/);
+
+    for (const bad of [
+      '/login?redirect_to=%2F',
+      'https://tasks.tenon.page/login',
+      `https://tasks.tenon.page/login?redirect_to=${encodeURIComponent('https://flows.tenon.page/w/acme/flows')}`,
+      `http://tasks.tenon.page/login?redirect_to=${encodeURIComponent('https://flows.tenon.page/')}`,
+      `https://evil.example/login?redirect_to=${encodeURIComponent('https://flows.tenon.page/')}`,
+      `https://tasks.tenon.page/login?redirect_to=${encodeURIComponent('https://evil.example/')}`,
+      `https://tasks.tenon.page/login?redirect_to=${encodeURIComponent('http://flows.tenon.page/')}`,
+    ]) {
+      location = bad;
+      const fail = await fetchCheck({
+        url: `${base}/login`, status: 303, locationExact: FLOWS_HANDOFF_LOCATION,
+      });
+      assert.equal(fail.ok, false, `must fail for ${bad}`);
+    }
+  });
+});
+
+test('fetchCheck: flows sign-in noSetCookie fails when the flows host sets a cookie, passes when absent', async () => {
+  let setCookie = null;
+  await withServer((req, res) => {
+    const headers = { location: FLOWS_HANDOFF_LOCATION };
+    if (setCookie) headers['set-cookie'] = setCookie;
+    res.writeHead(303, headers);
+    res.end();
+  }, async (base) => {
+    const absent = await fetchCheck({
+      url: `${base}/login`, status: 303, noSetCookie: true,
+    });
+    assert.equal(absent.ok, true, absent.detail);
+    assert.match(absent.detail, /no set-cookie/);
+
+    setCookie = '__Host-tenon_oidc=super-secret-value; Path=/; HttpOnly; Secure';
+    const present = await fetchCheck({
+      url: `${base}/login`, status: 303, noSetCookie: true,
+    });
+    assert.equal(present.ok, false);
+    assert.match(present.detail, /set-cookie present \(__Host-tenon_oidc\)/);
+    assert.doesNotMatch(present.detail, /super-secret-value/, 'cookie value must not be printed');
+  });
+});
+
+test('fetchCheck: flows / 303s to /login?redirect_to=%2F and tasks /login is 200', async () => {
+  await withServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(303, { location: '/login?redirect_to=%2F' });
+      res.end();
+      return;
+    }
+    if (req.url === '/tasks-login') {
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end('login');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  }, async (base) => {
+    const root = await fetchCheck({
+      url: `${base}/`, status: 303, locationExact: '/login?redirect_to=%2F',
+    });
+    assert.equal(root.ok, true, root.detail);
+
+    const wrongRoot = await fetchCheck({
+      url: `${base}/`, status: 303, locationExact: '/login?redirect_to=%2Fw%2Facme',
+    });
+    assert.equal(wrongRoot.ok, false);
+
+    const tasksLogin = await fetchCheck({ url: `${base}/tasks-login`, status: 200 });
+    assert.equal(tasksLogin.ok, true, tasksLogin.detail);
+
+    const tasksLoginWrongStatus = await fetchCheck({ url: `${base}/tasks-login`, status: 302 });
+    assert.equal(tasksLoginWrongStatus.ok, false);
+  });
+});
+
+test('smokeChecks: prod includes flows sign-in handoff checks; staging has no flows/tasks checks', () => {
+  const prodEnv = {
+    apiBase: 'https://api.tenon.page',
+    uiBase: 'https://tenon.page',
+    flowsBase: 'https://flows.tenon.page',
+    tasksBase: 'https://tasks.tenon.page',
+  };
+  const prod = smokeChecks(prodEnv, []);
+  const byName = Object.fromEntries(prod.map((c) => [c.name, c]));
+  assert.deepEqual(byName['flows sign-in handoff'], {
+    name: 'flows sign-in handoff',
+    url: 'https://flows.tenon.page/login',
+    status: 303,
+    locationExact: FLOWS_HANDOFF_LOCATION,
+  });
+  assert.deepEqual(byName['flows sign-in no cookie on flows host'], {
+    name: 'flows sign-in no cookie on flows host',
+    url: 'https://flows.tenon.page/login',
+    status: 303,
+    noSetCookie: true,
+  });
+  assert.deepEqual(byName['flows / redirects to login'], {
+    name: 'flows / redirects to login',
+    url: 'https://flows.tenon.page/',
+    status: 303,
+    locationExact: '/login?redirect_to=%2F',
+  });
+  assert.deepEqual(byName['tasks /login'], {
+    name: 'tasks /login',
+    url: 'https://tasks.tenon.page/login',
+    status: 200,
+  });
+
+  const staging = smokeChecks({
+    apiBase: 'https://tenon-api-dev.example',
+    uiBase: 'https://tenon-ui-dev.example',
+  }, []);
+  assert.equal(staging.some((c) => c.name.startsWith('flows ')), false);
+  assert.equal(staging.some((c) => c.name === 'tasks /login'), false);
+  // Existing checks remain.
+  assert.ok(staging.some((c) => c.name === 'ui /login'));
+  assert.ok(staging.some((c) => c.name === 'api /health'));
+});
+
+test('runSmoke: a flows cookie-scope regression fails the whole smoke', async () => {
+  let setCookie = null;
+  let handoffLocation = '';
+  await withServer((req, res) => {
+    if (req.url === '/login') {
+      const headers = { location: handoffLocation };
+      if (setCookie) headers['set-cookie'] = setCookie;
+      res.writeHead(303, headers);
+      res.end();
+      return;
+    }
+    if (req.url === '/') {
+      res.writeHead(303, { location: '/login?redirect_to=%2F' });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  }, async (flowsBase) => {
+    await withServer((req, res) => {
+      if (req.url === '/login') {
+        res.writeHead(200, { 'content-type': 'text/html' });
+        res.end('tasks login');
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    }, async (tasksBase) => {
+      // Minimal UI/API server for the rest of the prod smoke list.
+      await withServer((req, res) => {
+        if (req.url === '/health') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end('{"ok":true}');
+          return;
+        }
+        if (req.url === '/api/queue') {
+          res.writeHead(401);
+          res.end();
+          return;
+        }
+        if (['/', '/login', '/agents.md'].includes(req.url)) {
+          res.writeHead(200, { 'content-type': 'text/html' });
+          res.end('ok');
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      }, async (uiBase) => {
+        const env = { apiBase: uiBase, uiBase, flowsBase, tasksBase };
+        handoffLocation = `${tasksBase}/login?redirect_to=${encodeURIComponent(`${flowsBase}/`)}`;
+        const passSmoke = [];
+        assert.equal(await runSmoke(env, [], passSmoke), true);
+        assert.ok(passSmoke.some((c) => c.name === 'flows sign-in handoff' && c.ok));
+        assert.ok(passSmoke.some((c) => c.name === 'flows sign-in no cookie on flows host' && c.ok));
+
+        setCookie = '__Secure-tenon_session=leak; Path=/; HttpOnly; Secure';
+        const failSmoke = [];
+        assert.equal(await runSmoke(env, [], failSmoke), false);
+        const cookieCheck = failSmoke.find((c) => c.name === 'flows sign-in no cookie on flows host');
+        assert.equal(cookieCheck.ok, false);
+        assert.match(cookieCheck.detail, /set-cookie present/);
+      });
+    });
+  });
 });
