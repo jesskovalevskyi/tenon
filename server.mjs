@@ -10681,7 +10681,13 @@ async function authorizeHostedApiRequest(req, res, method, { countWrite } = {}) 
       throw new HttpError(403, 'workspace_mismatch', undefined, 'workspace_mismatch');
     }
   }
-  const workspace = await store.resolveWorkspace(key.workspace_id);
+  // Unified keys check archived/purge state from a fresh workspace read: the
+  // resolveWorkspace metadata cache can be up to 30s stale when Spaces archives
+  // a workspace on another service, and an archived workspace must 403
+  // immediately. Legacy keys keep the cached path unchanged.
+  const workspace = key.key_source === 'unified'
+    ? await store.resolveWorkspace(key.workspace_id, { fresh: true })
+    : await store.resolveWorkspace(key.workspace_id);
   if (!workspace) throw unauthorizedError();
   setRequestWorkspace(res, workspace);
   // SEC-02: a workspace being purged rejects key-authenticated traffic so a
