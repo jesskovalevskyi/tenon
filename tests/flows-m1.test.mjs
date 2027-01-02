@@ -558,7 +558,7 @@ test('empty create: POST accepts steps:[] with runner, PATCH rejects an empty de
   assert.equal(created.status, 201, created.text);
   assert.equal(created.json.flow.version, 1);
   assert.equal(created.json.flow.step_count, 0);
-  assert.deepEqual(created.json.flow.definition, { steps: [], edges: [] });
+  assert.deepEqual(created.json.flow.definition, { steps: [], edges: [], start_step_id: null });
   assert.equal(created.json.flow.versions.length, 1);
   assert.equal(created.json.flow.versions[0].version, 1);
 

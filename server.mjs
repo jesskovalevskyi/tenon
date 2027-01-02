@@ -113,7 +113,9 @@ import {
   handleDeleteFlowSchedule,
   handlePutFlowExecution,
   handleCreateFlowRequest,
+  handleImportFlow,
 } from './lib/flows.mjs';
+import { publicFlowPayload } from './lib/flows-core.mjs';
 import {
   isStandingGoal,
   standingFields,
@@ -128,6 +130,7 @@ import {
 } from './lib/standing-goals-ui.mjs';
 import {
   FLOWS_CSS,
+  PUBLIC_FLOWS_CSS,
   FLOWS_UI_JS,
   FLOWS_RUN_JS,
   renderFlowsListBody,
@@ -135,6 +138,7 @@ import {
   renderFlowEditorBody,
   renderFlowRunsBody,
   renderRunDetailBody,
+  renderPublicFlowBody,
   validateFlow,
   validateScheduleInput,
   requestStateText,
@@ -8454,6 +8458,97 @@ ${CONSENT_BANNER_HTML}
 </html>`;
 }
 
+function flowsPublicShell(title, bodyHtml) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+${FAVICON_LINKS}
+<title>${esc(title)} — Tenon</title>
+<style>${PUBLIC_FLOWS_CSS}</style>
+${ANALYTICS_HEAD_HTML}
+</head>
+<body>
+${ANALYTICS_BODY_HTML}
+<main class="flows-main wide">
+  ${bodyHtml}
+</main>
+${CONSENT_BANNER_HTML}
+<script src="/assets/tenon-ui.js" defer></script>
+</body>
+</html>`;
+}
+
+async function publicFlowSource(id) {
+  if (!id) return null;
+  if (typeof store.getPublicFlowById !== 'function') return null;
+  const source = await store.getPublicFlowById(id);
+  if (!source || !source.flow || !source.flow.is_public || source.flow.archived_at) return null;
+  return source;
+}
+
+async function handlePublicFlowApi(req, res, id, method) {
+  if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  const source = await publicFlowSource(id);
+  if (!source) {
+    sendJson(res, 404, { error: 'Flow not found', code: 'not_found' });
+    return;
+  }
+  const ws = store.forWorkspace(source.flow.workspace_id);
+  const stepMetadata = typeof ws.getFlowStepMetadata === 'function'
+    ? await ws.getFlowStepMetadata(source.flow.id)
+    : {};
+  const payload = publicFlowPayload({
+    flow: source.flow,
+    workspaceName: source.workspace?.name ?? null,
+    stepMetadata,
+  });
+  // Public read payload exactly as spec §3 lists it (no { flow } mirror key).
+  // No CORS wildcard header is set.
+  const body = JSON.stringify(payload, null, 2);
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'public, max-age=60',
+    'content-length': Buffer.byteLength(body),
+  };
+  res.writeHead(200, headers);
+  res.end(method === 'HEAD' ? undefined : body);
+}
+
+async function handlePublicFlowPage(req, res, id, method) {
+  if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  const source = await publicFlowSource(id);
+  if (!source) {
+    const html = renderMessagePage('Not found', 'That public flow does not exist.', {});
+    if (method === 'HEAD') {
+      res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' });
+      res.end();
+    } else {
+      sendHtml(res, 404, html);
+    }
+    return;
+  }
+  const ws = store.forWorkspace(source.flow.workspace_id);
+  const stepMetadata = typeof ws.getFlowStepMetadata === 'function'
+    ? await ws.getFlowStepMetadata(source.flow.id)
+    : {};
+  const payload = publicFlowPayload({
+    flow: source.flow,
+    workspaceName: source.workspace?.name ?? null,
+    stepMetadata,
+  });
+  const body = renderPublicFlowBody({ flow: payload });
+  const html = flowsPublicShell(payload.name || 'Flow', body);
+  const headers = {
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'public, max-age=60',
+    'content-length': Buffer.byteLength(html),
+  };
+  res.writeHead(200, headers);
+  res.end(method === 'HEAD' ? undefined : html);
+}
+
 const flowsListCache = new Map();
 
 function flowsCacheKey(ws) {
@@ -11014,6 +11109,45 @@ async function handleHostedApi(req, res, url, seg, method) {
   });
 }
 
+// Flows showcase spec §3: only workspace owners/admins may toggle is_public or
+// import. Session callers carry memberRole; key callers resolve key.created_by to a
+// user + membership. Legacy/test keys with no resolvable user stay full-access.
+async function resolveFlowCallerContext({ workspace, key, ctx, actorOverride }) {
+  let callerRole = null;
+  let importer = null;
+  if (ctx && typeof ctx.memberRole === 'string' && ctx.memberRole) {
+    callerRole = roleLower(ctx.memberRole);
+    importer = ctx.actor || ctx.viewerId || actorOverride || null;
+    return { callerRole, importer };
+  }
+  if (key) {
+    const createdBy = typeof key.created_by === 'string' ? key.created_by.trim() : '';
+    if (createdBy) {
+      let user = null;
+      try {
+        user = createdBy.includes('@')
+          ? await store.getUserByEmail(createdBy)
+          : await store.getUser(createdBy);
+      } catch { /* unresolved */ }
+      if (user) {
+        importer = user.email || user.id;
+        if (workspace) {
+          const member = await store.getMembership(workspace.id, user.id);
+          if (member && member.role) callerRole = roleLower(member.role);
+          else if (workspace.owner_user_id && workspace.owner_user_id === user.id) callerRole = 'owner';
+          else callerRole = 'member';
+        }
+      } else {
+        importer = createdBy;
+      }
+    }
+    if (!importer) importer = actorOverride || 'api';
+    if (!callerRole) callerRole = 'owner';
+    return { callerRole, importer };
+  }
+  return { callerRole: 'owner', importer: actorOverride || 'api' };
+}
+
 async function handleHostedMcp(req, res, method) {
   const { key, workspace, ws, actorOverride } = await authorizeHostedApiRequest(req, res, method, { countWrite: false });
   await handleMcp(req, res, method, { ws, workspace, actorOverride, key });
@@ -11483,6 +11617,21 @@ async function handleHosted(req, res, url, seg, method) {
     res.end();
     return;
   }
+  // Public Flows read-only API/page (Flows showcase spec §3): unauthenticated,
+  // GET/HEAD only, 404 when not public or archived.
+  if (seg[0] === 'api' && seg[1] === 'public') {
+    if (seg.length === 4 && seg[2] === 'flows') {
+      await handlePublicFlowApi(req, res, seg[3], method);
+      return;
+    }
+    // No other public API surface exists (in particular no public execute endpoint).
+    throw new HttpError(404, 'Not found');
+  }
+  if (seg[0] === 'public' && seg.length === 3 && seg[1] === 'flows') {
+    await handlePublicFlowPage(req, res, seg[2], method);
+    return;
+  }
+
   // Public crew preview/import lives in Spaces. Redirect before any session or
   // workspace membership check so the spec CTA works for signed-out visitors.
   const publicCrewTarget = tasksPublicCrewRedirect(req.headers.host, url);
@@ -12953,6 +13102,7 @@ const API_ROUTE_SCOPES = [
   // Flows
   { methods: ['GET', 'HEAD'], path: ['flows'], scope: 'flows:read' },
   { methods: ['POST'], path: ['flows'], scope: 'flows:write' },
+  { methods: ['POST'], path: ['flows', 'import'], scope: 'flows:write' },
   { methods: ['GET', 'HEAD'], path: ['flows', ':id'], scope: 'flows:read' },
   { methods: ['PATCH', 'DELETE'], path: ['flows', ':id'], scope: 'flows:write' },
   { methods: ['GET', 'HEAD'], path: ['flows', ':id', 'executions'], scope: 'flows:read' },
@@ -13079,9 +13229,20 @@ async function dispatchApi(req, res, url, seg, method, {
     }
     const scope = ['GET', 'HEAD', 'OPTIONS'].includes(method) ? 'flows:read' : 'flows:write';
     requireFlowsScope(key, scope);
+    const caller = await resolveFlowCallerContext({ workspace, key, ctx, actorOverride });
+    const idempotencyKey = typeof req.headers['idempotency-key'] === 'string'
+      ? req.headers['idempotency-key'].trim()
+      : '';
     const flowCtx = {
       workspaceSlug: workspace?.slug || null,
       baseUrl: PUBLIC_URL || SITE_URL,
+      workspace,
+      key,
+      store,
+      callerRole: caller.callerRole,
+      importer: caller.importer,
+      actor: actorOverride || caller.importer,
+      idempotencyKey,
     };
 
     if (seg.length === 2) {
@@ -13097,6 +13258,13 @@ async function dispatchApi(req, res, url, seg, method, {
       }
       throw new HttpError(405, 'Method not allowed');
     }
+    if (seg.length === 3 && seg[2] === 'import') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      const body = await readApiBody(req, actorOverride);
+      const result = await handleImportFlow(ws, body, flowCtx);
+      sendJson(res, result.status, result.payload);
+      return;
+    }
     if (seg.length === 3) {
       const id = seg[2];
       if (method === 'GET') {
@@ -13105,7 +13273,7 @@ async function dispatchApi(req, res, url, seg, method, {
       }
       if (method === 'PATCH') {
         const body = await readApiBody(req, actorOverride);
-        sendJson(res, 200, await handlePatchFlow(ws, id, body));
+        sendJson(res, 200, await handlePatchFlow(ws, id, body, flowCtx));
         return;
       }
       if (method === 'DELETE') {
@@ -13827,6 +13995,17 @@ const server = http.createServer(async (req, res) => {
     }
     if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'changelog') {
       await handleChangelogApi(req, res, url, method, seg[2]);
+      return;
+    }
+
+    // Public Flows read-only API/page (Flows showcase spec §3), before workspace
+    // resolution and surface checks: no auth, GET/HEAD only.
+    if (seg[0] === 'api' && seg.length === 4 && seg[1] === 'public' && seg[2] === 'flows') {
+      await handlePublicFlowApi(req, res, seg[3], method);
+      return;
+    }
+    if (seg[0] === 'public' && seg.length === 3 && seg[1] === 'flows') {
+      await handlePublicFlowPage(req, res, seg[2], method);
       return;
     }
 
