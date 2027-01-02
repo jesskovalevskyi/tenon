@@ -336,3 +336,31 @@ test('public page JS and CSS carry the import dialog and responsive rules', asyn
   assert.match(PUBLIC_FLOWS_CSS, /\.flows-public-cta \.flows-btn \{ min-width: 170px; \}/);
   assert.match(PUBLIC_FLOWS_CSS, /\.flows-modal-card \{ width: 100%; max-width: 480px;/);
 });
+
+// U2 S4: /public/flows/:id/import is POST-only. Other methods must be 405 with
+// Allow: POST before any same-origin/session/body/CSRF work, in both routers.
+test('import: non-POST methods get 405 Allow: POST and import nothing', async () => {
+  const url = '/public/flows/flw_pub1/import';
+  const countBefore = (await acme.listFlows()).length;
+  const payload = { workspace_id: 'ws_acme', goal_id: 'goal_acme', _csrf: 'csrf-alice' };
+  for (const method of ['PUT', 'PATCH', 'DELETE']) {
+    const res = await req(method, url, {
+      cookie: aliceCookie,
+      json: payload,
+      headers: { origin: base, 'idempotency-key': `k-method-${method}` },
+    });
+    assert.equal(res.status, 405, `${method}: ${res.status} ${res.text}`);
+    assert.equal(res.headers.get('allow'), 'POST', `${method} Allow`);
+    assert.equal(res.json && res.json.code, 'method_not_allowed', `${method} body: ${res.text}`);
+  }
+  const get = await req('GET', url, { cookie: aliceCookie });
+  assert.equal(get.status, 405, get.text);
+  assert.equal(get.headers.get('allow'), 'POST');
+  // Method check comes before auth: an anonymous PUT is 405, not 401.
+  const anonPut = await req('PUT', url, { json: payload, headers: { origin: base } });
+  assert.equal(anonPut.status, 405, anonPut.text);
+  assert.equal((await acme.listFlows()).length, countBefore, 'no flow was imported');
+  // POST is unchanged (no session -> 401).
+  const post = await req('POST', url, { json: payload, headers: { origin: base, 'idempotency-key': 'k-method-post' } });
+  assert.equal(post.status, 401, post.text);
+});

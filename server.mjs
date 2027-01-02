@@ -8623,6 +8623,13 @@ async function handlePublicFlowPage(req, res, id, method) {
 // POST /public/flows/:id/import — session + CSRF + Idempotency-Key. The public page's
 // Import dialog posts here (the browser cannot call the bearer-only /api/flows/import).
 async function handlePublicFlowImport(req, res, id) {
+  // Only POST: reject other methods before any same-origin/session/body/CSRF work
+  // (both the hosted and auth-off routers dispatch this path without a method check).
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    sendJson(res, 405, { error: 'method_not_allowed', code: 'method_not_allowed' });
+    return;
+  }
   checkSameOrigin(req);
   const auth = await loadSessionAuth(req);
   if (!auth) {
