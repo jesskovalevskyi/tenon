@@ -7,6 +7,7 @@ import {
   setRequestErrorCode,
   setRequestWorkspace,
   defaultErrorCode,
+  sanitizeProbeLabel,
 } from '../lib/request-log.mjs';
 
 function mockRes() {
@@ -90,6 +91,65 @@ test('4xx emits one WARNING line with the required fields and no PII', () => {
   } finally {
     cap.restore();
   }
+});
+
+test('probe header adds the probe field to a failed request line', () => {
+  const cap = captureConsole();
+  try {
+    const req = {
+      url: '/api/goals',
+      method: 'POST',
+      headers: { 'x-tenon-probe': 'smoke-add-task' },
+    };
+    const res = mockRes();
+    startRequestLog(req, res, { requestId: 'req_probe' });
+    res.statusCode = 400;
+    res.emit('finish');
+
+    assert.equal(cap.logs.length, 1);
+    const line = JSON.parse(cap.logs[0]);
+    assert.equal(line.event, 'request_failed');
+    assert.equal(line.probe, 'smoke-add-task');
+  } finally {
+    cap.restore();
+  }
+});
+
+test('probe field is omitted when the header is absent or invalid', () => {
+  const cap = captureConsole();
+  try {
+    for (const headers of [
+      {},
+      { 'x-tenon-probe': 'token=supersecret' },
+      { 'x-tenon-probe': '<script>alert(1)</script>' },
+      { 'x-tenon-probe': 'a'.repeat(100) },
+    ]) {
+      const req = { url: '/api/goals', method: 'POST', headers };
+      const res = mockRes();
+      startRequestLog(req, res, { requestId: 'req_no_probe' });
+      res.statusCode = 400;
+      res.emit('finish');
+      const line = JSON.parse(cap.logs.at(-1));
+      assert.equal('probe' in line, false);
+      assert.ok(!JSON.stringify(line).includes('supersecret'));
+      assert.ok(!JSON.stringify(line).includes('script'));
+    }
+  } finally {
+    cap.restore();
+  }
+});
+
+test('sanitizeProbeLabel keeps a short safe token and drops anything else', () => {
+  assert.equal(sanitizeProbeLabel('smoke-add-task'), 'smoke-add-task');
+  assert.equal(sanitizeProbeLabel(' release-abc1234 '), 'release-abc1234');
+  assert.equal(sanitizeProbeLabel('smoke-add-task\nAuthorization: Bearer secret'), 'smoke-add-task');
+  assert.equal(sanitizeProbeLabel('smoke-add-task token=secret'), 'smoke-add-task');
+  assert.equal(sanitizeProbeLabel('token=supersecret'), '');
+  assert.equal(sanitizeProbeLabel('<script>'), '');
+  assert.equal(sanitizeProbeLabel('a'.repeat(65)), '');
+  assert.equal(sanitizeProbeLabel(''), '');
+  assert.equal(sanitizeProbeLabel(undefined), '');
+  assert.equal(sanitizeProbeLabel(['smoke-add-task', 'other']), 'smoke-add-task');
 });
 
 test('5xx emits one ERROR line via console.error', () => {

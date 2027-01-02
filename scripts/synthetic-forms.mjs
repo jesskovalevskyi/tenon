@@ -44,6 +44,17 @@ import { pathToFileURL } from 'node:url';
 const DEFAULT_BASE = 'https://tasks.tenon.page';
 const DEFAULT_SPACES = 'https://spaces.tenon.page';
 
+// Every synthetic request identifies itself so the error digest can filter
+// probe rows explicitly instead of guessing from UA, IP or workspace.
+const PROBE_HEADER = 'x-tenon-probe';
+const PROBE_LABELS = {
+  preflight: 'smoke-preflight',
+  addTask: 'smoke-add-task',
+  answerActionItem: 'smoke-answer-action-item',
+  publicCrewImport: 'smoke-public-crew-import',
+  cleanup: 'smoke-cleanup',
+};
+
 const VALUE_FLAGS = new Set([
   'base', 'workspace', 'goal', 'profile', 'chrome', 'spaces', 'apiUrl', 'apiKey',
 ]);
@@ -361,12 +372,13 @@ function sleep(ms) {
 // --- HTTP transport --------------------------------------------------------
 
 export class HttpSession {
-  constructor({ base, cookie, spacesCookie, csrf, spacesUrl, log }) {
+  constructor({ base, cookie, spacesCookie, csrf, spacesUrl, log, probe = 'smoke' }) {
     this.base = base.replace(/\/+$/, '');
     this.baseUrl = new URL(this.base);
     this.spacesUrl = (spacesUrl || DEFAULT_SPACES).replace(/\/+$/, '');
     this.csrf = csrf || '';
     this.log = log || (() => {});
+    this.probe = probe || 'smoke';
     this.jarByOrigin = new Map();
     this.responses = [];
     if (cookie) {
@@ -383,6 +395,10 @@ export class HttpSession {
     const jar = this.jarByOrigin.get(origin) || {};
     Object.assign(jar, cookies);
     this.jarByOrigin.set(origin, jar);
+  }
+
+  setProbe(label) {
+    if (label) this.probe = label;
   }
 
   cookieHeaderFor(url) {
@@ -426,6 +442,7 @@ export class HttpSession {
 
   async fetchManual(method, url, { headers = {}, body, record = true } = {}) {
     const h = { ...headers };
+    if (this.probe && !h[PROBE_HEADER]) h[PROBE_HEADER] = this.probe;
     const cookie = this.cookieHeaderFor(url);
     if (cookie) h.cookie = cookie;
     const res = await fetch(url, { method, headers: h, body, redirect: 'manual' });
@@ -640,7 +657,7 @@ function findChrome() {
 }
 
 export class BrowserSession {
-  constructor({ base, workspace, cookie, spacesCookie, csrf, profile, chromePath, log }) {
+  constructor({ base, workspace, cookie, spacesCookie, csrf, profile, chromePath, log, probe = 'smoke' }) {
     this.base = base.replace(/\/+$/, '');
     this.baseUrl = new URL(this.base);
     this.workspace = workspace;
@@ -650,6 +667,7 @@ export class BrowserSession {
     this.profile = profile || '';
     this.chromePath = chromePath;
     this.log = log || (() => {});
+    this.probe = probe || 'smoke';
     this.requests = new Map();
     this.responses = [];
     this.extraHeaders = new Map();
@@ -711,6 +729,7 @@ export class BrowserSession {
     await this.send('Page.enable');
     await this.send('Network.enable');
     await this.send('Runtime.enable');
+    await this.applyProbe();
     if (this.cookie) {
       const c = parseCookieEnv(this.cookie, '__Host-tenon_session');
       if (c) {
@@ -741,6 +760,18 @@ export class BrowserSession {
         }).catch(() => {});
       }
     }
+  }
+
+  async applyProbe() {
+    if (!this.ws) return;
+    await this.send('Network.setExtraHTTPHeaders', {
+      headers: { 'X-Tenon-Probe': this.probe },
+    });
+  }
+
+  async setProbe(label) {
+    if (label) this.probe = label;
+    await this.applyProbe();
   }
 
   async connect(wsUrl) {
@@ -1113,6 +1144,7 @@ async function cleanupTasks({ taskIds, apiUrl, apiKey, log }) {
         headers: {
           authorization: `Bearer ${apiKey}`,
           'content-type': 'application/json',
+          [PROBE_HEADER]: PROBE_LABELS.cleanup,
         },
         body: JSON.stringify({
           state: 'dropped',
@@ -1137,6 +1169,7 @@ export async function runSynthetic({
   session, workspace, goal, dryRun = false, keep = false,
   apiUrl = '', apiKey = '', log = () => {},
 }) {
+  await session.setProbe?.(PROBE_LABELS.preflight);
   const pre = await session.preflight({ workspace, goal });
   if (dryRun) {
     log(`DRY RUN base=${session.base} workspace=${workspace} goal=${pre.goalId}`);
@@ -1156,6 +1189,7 @@ export async function runSynthetic({
 
   // (a) text-only add task
   try {
+    await session.setProbe?.(PROBE_LABELS.addTask);
     const title = `synthetic add-task ${stamp}`;
     const result = await session.addTaskTextOnly({ workspace, goalId: pre.goalId, title });
     const immediateTaskId = Number(result.exchange && result.exchange.status) === 303
@@ -1184,6 +1218,7 @@ export async function runSynthetic({
 
   // (b) smoke action item + answer
   try {
+    await session.setProbe?.(PROBE_LABELS.answerActionItem);
     const title = `synthetic action-item ${stamp}`;
     const headline = `Synthetic answer smoke ${stamp}`;
     const question = 'Synthetic smoke question — safe to answer.';
@@ -1236,6 +1271,7 @@ export async function runSynthetic({
 
   // (c) one-click public-crew import
   try {
+    await session.setProbe?.(PROBE_LABELS.publicCrewImport);
     const name = `Synthetic crew ${stamp}`;
     const result = await session.importPublicCrew({ name });
     spacesOrigin = result.spacesOrigin || '';
@@ -1269,6 +1305,7 @@ export async function runSynthetic({
   if (!keep) {
     if (importedSlug && spacesOrigin) {
       try {
+        await session.setProbe?.(PROBE_LABELS.cleanup);
         const archived = await session.archiveWorkspace({ slug: importedSlug, spacesOrigin });
         assertExchangeStatus(archived.exchange, 303, 'cleanup archive workspace');
         assertChain(archived.chain, 'cleanup archive workspace');

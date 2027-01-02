@@ -109,6 +109,30 @@ test('4xx form POST emits one WARNING line with required fields and no PII', asy
   }
 });
 
+test('probe header is carried into the request_failed log line', async () => {
+  const cap = captureConsole();
+  try {
+    const body = new URLSearchParams({ title: '', outcome: '' }).toString();
+    const res = await fetch(`${base}/goals/new`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/x-www-form-urlencoded',
+        'x-tenon-probe': 'smoke-add-task',
+      },
+      body,
+      redirect: 'manual',
+    });
+    assert.equal(res.status, 400, await res.text());
+
+    await waitFor(() => cap.lines.length >= 1);
+    assert.equal(cap.lines.length, 1);
+    assert.equal(cap.lines[0].event, 'request_failed');
+    assert.equal(cap.lines[0].probe, 'smoke-add-task');
+  } finally {
+    cap.restore();
+  }
+});
+
 test('2xx request emits no line', async () => {
   const cap = captureConsole();
   try {
