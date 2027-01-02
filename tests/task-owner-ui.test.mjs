@@ -212,6 +212,46 @@ test('owner picker updates a task owner and action item shows For and reassign c
   assert.equal(back.status, 303, back.text);
 });
 
+test('assignee and owner pickers disable submit when the field already equals the current person', async () => {
+  const decisions = await req('GET', '/w/ui/decisions', { cookie: aliceCookie });
+  assert.equal(decisions.status, 200, decisions.text);
+
+  // act_bob is assigned to Bob: prefilled field, Assign disabled, Unassign available.
+  const assignedForm = /action-items\/act_bob\/assign[\s\S]*?<\/form>/.exec(decisions.text);
+  assert.ok(assignedForm, 'expected the act_bob assign form');
+  assert.match(assignedForm[0], /name="assignee_email"[^>]*value="bob@example\.com"/);
+  assert.match(assignedForm[0], /<button type="submit"[^>]*data-picker-submit[^>]*data-picker-current="bob@example\.com"[^>]*disabled>Assign<\/button>/);
+  assert.match(assignedForm[0], /<button type="submit" name="clear" value="1" class="btn small">Unassign<\/button>/);
+
+  // act_open_unassigned has no current assignee: Assign stays enabled.
+  const unassignedForm = /action-items\/act_open_unassigned\/assign[\s\S]*?<\/form>/.exec(decisions.text);
+  assert.ok(unassignedForm, 'expected the act_open_unassigned assign form');
+  assert.match(unassignedForm[0], /name="assignee_email"[^>]*value=""/);
+  assert.match(unassignedForm[0], /<button type="submit"[^>]*data-picker-submit[^>]*data-picker-current=""[^>]*>Assign<\/button>/);
+  assert.doesNotMatch(unassignedForm[0], /data-picker-submit[^>]*disabled/);
+
+  // Task owner picker: tsk_picker is owned by Bob (set above), tsk_unowned has no owner.
+  const home = await req('GET', '/w/ui/', { cookie: aliceCookie });
+  assert.equal(home.status, 200, home.text);
+  const ownedForm = /tasks\/tsk_picker\/owner[\s\S]*?<\/form>/.exec(home.text);
+  assert.ok(ownedForm, 'expected the tsk_picker owner form');
+  assert.match(ownedForm[0], /name="owner_email"[^>]*value="bob@example\.com"/);
+  assert.match(ownedForm[0], /<button type="submit"[^>]*data-picker-submit[^>]*data-picker-current="bob@example\.com"[^>]*disabled>Set owner<\/button>/);
+  assert.match(ownedForm[0], /<button type="submit" name="clear" value="1" class="btn small">Unassign<\/button>/);
+
+  const unownedForm = /tasks\/tsk_unowned\/owner[\s\S]*?<\/form>/.exec(home.text);
+  assert.ok(unownedForm, 'expected the tsk_unowned owner form');
+  assert.match(unownedForm[0], /name="owner_email"[^>]*value=""/);
+  assert.doesNotMatch(unownedForm[0], /data-picker-submit[^>]*disabled/);
+
+  // Progressive enhancement script re-enables and relabels on a changed value.
+  const asset = await req('GET', '/assets/tenon-ui.js', { cookie: aliceCookie });
+  assert.equal(asset.status, 200, asset.text);
+  assert.match(asset.text, /data-picker-submit/);
+  assert.match(asset.text, /data-picker-label-changed/);
+  assert.match(asset.text, /Reassign/);
+});
+
 test('Only mine is a list filter in the page body; the header nav has no toggle', async () => {
   for (const pathname of ['/w/ui/', '/w/ui/work-log', '/w/ui/next-work', '/w/ui/decisions', '/w/ui/goals/goal_ui']) {
     const res = await req('GET', pathname, { cookie: aliceCookie });

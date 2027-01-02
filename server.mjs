@@ -970,12 +970,13 @@ function ownerPickerHtml({ task, members = [], ctx, returnPath = '' }) {
     return '';
   }
   const value = owner ? (owner.email || (owner.member === false ? '' : owner.user_id || '')) : '';
+  const ownerDisabled = value ? ' disabled' : '';
   return `<form method="post" action="${base}/ui/tasks/${encodeURIComponent(task.id)}/owner" class="owner-form inline-form">
     ${hiddenCsrf(ctx)}
     <input type="hidden" name="return_to" value="${esc(returnPath)}">
     <label class="sr-only" for="owner-${esc(task.id)}">Owner for ${esc(task.title || task.id)}</label>
     <input class="owner-input" id="owner-${esc(task.id)}" type="search" name="owner_email" list="ui-members-list" placeholder="Member email or id" value="${esc(value)}">
-    <button type="submit" class="btn small">Set owner</button>
+    <button type="submit" class="btn small" data-picker-submit data-picker-current="${esc(value)}"${ownerDisabled}>Set owner</button>
     <button type="submit" name="clear" value="1" class="btn small">Unassign</button>
   </form>`;
 }
@@ -985,12 +986,13 @@ function assigneePickerHtml({ item, members = [], ctx, returnPath = '' }) {
   const base = ctx.base || '';
   const assignee = item.assignee_user || null;
   const value = assignee ? (assignee.email || (assignee.member === false ? '' : assignee.user_id || '')) : '';
+  const assignDisabled = value ? ' disabled' : '';
   return `<form method="post" action="${base}/ui/action-items/${encodeURIComponent(item.id)}/assign" class="assignee-form inline-form">
     ${hiddenCsrf(ctx)}
     <input type="hidden" name="return_to" value="${esc(returnPath)}">
     <label class="sr-only" for="assignee-${esc(item.id)}">Assignee for ${esc(item.headline || item.id)}</label>
     <input class="owner-input" id="assignee-${esc(item.id)}" type="search" name="assignee_email" list="ui-members-list" placeholder="Member email or id" value="${esc(value)}">
-    <button type="submit" class="btn small">Assign</button>
+    <button type="submit" class="btn small" data-picker-submit data-picker-current="${esc(value)}" data-picker-label="Assign" data-picker-label-changed="Reassign"${assignDisabled}>Assign</button>
     <button type="submit" name="clear" value="1" class="btn small">Unassign</button>
   </form>`;
 }
@@ -2991,6 +2993,34 @@ const TENON_UI_JS = `(function () {
   }, true);
 
   // Only mine: URL ?mine=1 plus localStorage per workspace.
+  // Assignee/owner pickers: the submit button starts disabled when the field
+  // already holds the current assignee/owner; enable it only once the value
+  // differs. Assignee pickers also relabel to "Reassign" on a real change.
+  var pickerForms = document.querySelectorAll('form.assignee-form, form.owner-form');
+  function syncPickerForm(form) {
+    var input = form.querySelector('input.owner-input');
+    var btn = form.querySelector('[data-picker-submit]');
+    if (!input || !btn) return;
+    var current = (btn.getAttribute('data-picker-current') || '').trim();
+    var next = (input.value || '').trim();
+    var same = !next || next.toLowerCase() === current.toLowerCase();
+    btn.disabled = same;
+    var label = btn.getAttribute('data-picker-label') || '';
+    if (label) {
+      var changed = btn.getAttribute('data-picker-label-changed') || label;
+      btn.textContent = (current && !same) ? changed : label;
+    }
+  }
+  for (var pf = 0; pf < pickerForms.length; pf++) {
+    (function (form) {
+      var input = form.querySelector('input.owner-input');
+      if (!input) return;
+      syncPickerForm(form);
+      input.addEventListener('input', function () { syncPickerForm(form); });
+      input.addEventListener('change', function () { syncPickerForm(form); });
+    })(pickerForms[pf]);
+  }
+
   var mineToggle = document.querySelector('[data-mine-toggle]');
   if (mineToggle) {
     var mineWs = mineToggle.getAttribute('data-mine-workspace') || 'default';
