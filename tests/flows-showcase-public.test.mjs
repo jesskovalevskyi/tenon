@@ -201,6 +201,10 @@ test('public page 404 and empty states, non-GET 405, API cache and no CORS wildc
 test('signed-in public page: Open Tenon, Import button, dialog with workspaces, goals and CSRF', async () => {
   const res = await req('GET', '/public/flows/flw_pub1', { cookie: aliceCookie });
   assert.equal(res.status, 200, res.text);
+  // The signed-in variant carries the CSRF token and private workspace/goal names:
+  // it must not be publicly cacheable like the anonymous page.
+  assert.match(res.headers.get('cache-control') || '', /private/);
+  assert.match(res.headers.get('cache-control') || '', /no-store/);
   const html = res.text;
   assert.match(html, /<a class="flows-btn" href="\/">Open Tenon<\/a>/);
   assert.match(html, /<button type="button" class="flows-btn primary" data-open-import>Import flow<\/button>/);

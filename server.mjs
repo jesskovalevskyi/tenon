@@ -8610,7 +8610,10 @@ async function handlePublicFlowPage(req, res, id, method) {
   const html = flowsPublicShell(payload.name || 'Flow', body, { signedIn });
   const headers = {
     'content-type': 'text/html; charset=utf-8',
-    'cache-control': 'public, max-age=60',
+    // The anonymous page is public and cacheable (spec §3). The signed-in variant
+    // embeds the session CSRF token and the visitor's workspace/goal names, so it
+    // must never sit in a shared cache.
+    'cache-control': signedIn ? 'private, no-store' : 'public, max-age=60',
     'content-length': Buffer.byteLength(html),
   };
   res.writeHead(200, headers);
