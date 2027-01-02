@@ -139,6 +139,7 @@ import {
   renderFlowRunsBody,
   renderRunDetailBody,
   renderPublicFlowBody,
+  renderImportDialogHtml,
   validateFlow,
   validateScheduleInput,
   requestStateText,
@@ -8458,7 +8459,27 @@ ${CONSENT_BANNER_HTML}
 </html>`;
 }
 
-function flowsPublicShell(title, bodyHtml) {
+function publicFlowsHeaderHtml(signedIn) {
+  return `<header class="site-header">
+  <a class="site-brand" href="/" aria-label="Tenon home"><img src="/logo.svg" alt="" width="240" height="64"></a>
+  <nav class="site-tabs" aria-label="Primary">
+    <a href="/">Home</a>
+    <a href="/agents.md">Agent docs</a>
+    <a href="/skill.md">Skill</a>
+  </nav>
+  <div class="header-actions">${signedIn ? '<a class="flows-btn" href="/">Open Tenon</a>' : '<a class="flows-btn" href="/login">Sign in</a>'}</div>
+</header>`;
+}
+
+function flowsPublicFooterHtml() {
+  return `<footer class="flows-public-footer">
+  <a href="/privacy">Privacy</a>
+  <a href="/terms">Terms</a>
+  <a href="/support">Support</a>
+</footer>`;
+}
+
+function flowsPublicShell(title, bodyHtml, { signedIn = false } = {}) {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -8466,18 +8487,45 @@ function flowsPublicShell(title, bodyHtml) {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ${FAVICON_LINKS}
 <title>${esc(title)} — Tenon</title>
+<meta name="robots" content="index,follow">
 <style>${PUBLIC_FLOWS_CSS}</style>
 ${ANALYTICS_HEAD_HTML}
 </head>
 <body>
 ${ANALYTICS_BODY_HTML}
-<main class="flows-main wide">
+${publicFlowsHeaderHtml(signedIn)}
+<main class="flows-main">
   ${bodyHtml}
 </main>
+${flowsPublicFooterHtml()}
 ${CONSENT_BANNER_HTML}
 <script src="/assets/tenon-ui.js" defer></script>
+<script src="/assets/flows-public.js" defer></script>
 </body>
 </html>`;
+}
+
+// Import dialog data for a signed-in visitor: workspaces they own/administer + goals.
+async function publicImportWorkspaces(auth) {
+  let memberships = [];
+  try { memberships = await store.listUserWorkspaces(auth.user.id); } catch { memberships = []; }
+  const allowed = (memberships || []).filter((m) => ['owner', 'admin'].includes(String(m.role || '').toLowerCase()));
+  const out = [];
+  for (const m of allowed) {
+    let goals = [];
+    try {
+      const w = store.forWorkspace(m.workspace.id);
+      goals = (await w.listGoals()).filter((g) => !g.locked && g.kind !== 'mode' && !g.is_misc);
+    } catch { goals = []; }
+    out.push({
+      id: m.workspace.id,
+      name: m.workspace.name,
+      slug: m.workspace.slug,
+      goalsUrl: `/w/${encodeURIComponent(m.workspace.slug || m.workspace.id)}/`,
+      goals: goals.map((g) => ({ id: g.id, title: g.title })),
+    });
+  }
+  return out;
 }
 
 async function publicFlowSource(id) {
@@ -8518,15 +8566,24 @@ async function handlePublicFlowApi(req, res, id, method) {
 
 async function handlePublicFlowPage(req, res, id, method) {
   if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+  let auth = null;
+  try { auth = await loadSessionAuth(req); } catch { auth = null; }
+  const signedIn = Boolean(auth);
   const source = await publicFlowSource(id);
   if (!source) {
-    const html = renderMessagePage('Not found', 'That public flow does not exist.', {});
-    if (method === 'HEAD') {
-      res.writeHead(404, { 'content-type': 'text/html; charset=utf-8' });
-      res.end();
-    } else {
-      sendHtml(res, 404, html);
-    }
+    // 404 per design §3: no workspace or flow details leaked.
+    const body = `<div class="flows-public"><header class="flows-public-head"><div class="flows-public-headmain">
+      <h1>This flow isn't public.</h1>
+      <p class="flows-public-desc">It may have been made private or removed.</p>
+      <p class="flows-public-meta"><a href="/">Open Tenon</a></p>
+    </div></header></div>`;
+    const html = flowsPublicShell("This flow isn't public", body, { signedIn });
+    res.writeHead(404, {
+      'content-type': 'text/html; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': Buffer.byteLength(html),
+    });
+    res.end(method === 'HEAD' ? undefined : html);
     return;
   }
   const ws = store.forWorkspace(source.flow.workspace_id);
@@ -8538,8 +8595,19 @@ async function handlePublicFlowPage(req, res, id, method) {
     workspaceName: source.workspace?.name ?? null,
     stepMetadata,
   });
-  const body = renderPublicFlowBody({ flow: payload });
-  const html = flowsPublicShell(payload.name || 'Flow', body);
+  const loginUrl = `/login?redirect_to=${encodeURIComponent(`/public/flows/${encodeURIComponent(id)}?import=1`)}`;
+  let body = renderPublicFlowBody({ flow: payload, signedIn, loginUrl });
+  if (signedIn) {
+    const workspaces = await publicImportWorkspaces(auth);
+    body += renderImportDialogHtml({
+      name: payload.name || 'flow',
+      publicFlowId: payload.id || id,
+      csrf: auth.session?.csrf_token || '',
+      importUrl: `/public/flows/${encodeURIComponent(id)}/import`,
+      workspaces,
+    });
+  }
+  const html = flowsPublicShell(payload.name || 'Flow', body, { signedIn });
   const headers = {
     'content-type': 'text/html; charset=utf-8',
     'cache-control': 'public, max-age=60',
@@ -8548,6 +8616,168 @@ async function handlePublicFlowPage(req, res, id, method) {
   res.writeHead(200, headers);
   res.end(method === 'HEAD' ? undefined : html);
 }
+
+// POST /public/flows/:id/import — session + CSRF + Idempotency-Key. The public page's
+// Import dialog posts here (the browser cannot call the bearer-only /api/flows/import).
+async function handlePublicFlowImport(req, res, id) {
+  checkSameOrigin(req);
+  const auth = await loadSessionAuth(req);
+  if (!auth) {
+    sendJson(res, 401, { error: 'Sign in required', code: 'unauthenticated' });
+    return;
+  }
+  let body;
+  try {
+    body = await readBody(req);
+    if (typeof body === 'string') body = JSON.parse(body);
+  } catch (err) {
+    sendJson(res, 400, { error: 'Invalid JSON body', code: 'invalid_json' });
+    return;
+  }
+  const csrfHeader = req.headers['x-csrf-token'] || req.headers['x-csrf'];
+  const provided = (typeof csrfHeader === 'string' && csrfHeader) || (body && body._csrf) || '';
+  if (!csrfMatches(auth.session.csrf_token, provided)) {
+    sendJson(res, 403, { error: 'Invalid CSRF token', code: 'csrf' });
+    return;
+  }
+  const idempotencyKey = String(req.headers['idempotency-key'] || '').trim();
+  if (!idempotencyKey) {
+    sendJson(res, 400, { error: 'Idempotency-Key header is required', code: 'idempotency_key_required' });
+    return;
+  }
+  const requested = body && typeof body === 'object' ? String(body.workspace_id || '') : '';
+  let memberships = [];
+  try { memberships = await store.listUserWorkspaces(auth.user.id); } catch { memberships = []; }
+  const target = (memberships || []).find((m) => m.workspace.id === requested || m.workspace.slug === requested);
+  if (!target) {
+    sendJson(res, 404, { error: 'Workspace not found', code: 'not_found' });
+    return;
+  }
+  const role = String(target.role || '').toLowerCase();
+  if (!['owner', 'admin'].includes(role)) {
+    sendJson(res, 403, { error: 'Only workspace owners or admins can import flows', code: 'forbidden' });
+    return;
+  }
+  const ws = store.forWorkspace(target.workspace.id);
+  try {
+    const result = await handleImportFlow(ws, {
+      public_flow_id: id,
+      workspace_id: target.workspace.id,
+      goal_id: body ? body.goal_id : undefined,
+    }, {
+      workspace: target.workspace,
+      callerRole: role,
+      importer: auth.user.email || auth.user.id,
+      store,
+      idempotencyKey,
+    });
+    const flowId = result?.payload?.flow?.id;
+    const flowUrl = AUTH_ON
+      ? `/w/${encodeURIComponent(target.workspace.slug || target.workspace.id)}/flows/${encodeURIComponent(flowId)}?flash=imported`
+      : `/flows/${encodeURIComponent(flowId)}?flash=imported`;
+    sendJson(res, result?.status || 201, { ok: true, flow_id: flowId, flow_url: flowUrl });
+  } catch (err) {
+    if (err instanceof HttpError) {
+      sendJson(res, err.status, { error: err.message, code: err.code || 'error' });
+      return;
+    }
+    throw err;
+  }
+}
+
+// Public page script: Import dialog open/close, workspace -> goals, POST + redirect.
+const PUBLIC_FLOWS_JS = `(function () {
+  'use strict';
+  var dialog = document.querySelector('[data-import-dialog]');
+  var openBtn = document.querySelector('[data-open-import]');
+  if (!dialog) return;
+  var wsSel = dialog.querySelector('[data-import-workspace]');
+  var goalSel = dialog.querySelector('[data-import-goal]');
+  var goalHelp = dialog.querySelector('[data-import-goal-help]');
+  var openGoals = dialog.querySelector('[data-import-open-goals]');
+  var errEl = dialog.querySelector('[data-import-error]');
+  var confirmBtn = dialog.querySelector('[data-import-confirm]');
+  var cancelBtn = dialog.querySelector('[data-import-cancel]');
+  var idemKey = null;
+  function makeKey() {
+    if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+    return 'imp-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12);
+  }
+  function fillGoals() {
+    if (!wsSel || !goalSel) return;
+    var opt = wsSel.options[wsSel.selectedIndex];
+    var goals = [];
+    try { goals = JSON.parse(opt ? opt.getAttribute('data-goals') || '[]' : '[]'); } catch (e) { goals = []; }
+    var html = '<option value="">Choose a goal…</option>';
+    for (var i = 0; i < goals.length; i++) {
+      html += '<option value="' + String(goals[i].id).replace(/"/g, '&quot;') + '">' + String(goals[i].title || '').replace(/</g, '&lt;') + '</option>';
+    }
+    goalSel.innerHTML = html;
+    goalSel.value = '';
+    goalSel.hidden = goals.length === 0;
+    if (goalHelp) goalHelp.textContent = goals.length ? 'The imported flow is saved under this goal.' : 'Create a goal first to import this flow.';
+    if (openGoals) {
+      openGoals.hidden = goals.length > 0;
+      if (opt && opt.getAttribute('data-goals-url')) openGoals.setAttribute('href', opt.getAttribute('data-goals-url'));
+    }
+    if (confirmBtn) confirmBtn.disabled = true;
+  }
+  function openDialog() {
+    if (!errEl) { /* noop */ }
+    if (errEl) errEl.hidden = true;
+    idemKey = makeKey();
+    dialog.hidden = false;
+    fillGoals();
+    if (confirmBtn) { confirmBtn.disabled = true; confirmBtn.textContent = 'Import flow'; }
+    if (wsSel) { try { wsSel.focus(); } catch (e) {} }
+  }
+  function closeDialog() {
+    dialog.hidden = true;
+    if (openBtn) { try { openBtn.focus(); } catch (e) {} }
+  }
+  if (openBtn) openBtn.addEventListener('click', openDialog);
+  if (cancelBtn) cancelBtn.addEventListener('click', closeDialog);
+  if (wsSel) wsSel.addEventListener('change', fillGoals);
+  if (goalSel) goalSel.addEventListener('change', function () {
+    if (confirmBtn) confirmBtn.disabled = !goalSel.value;
+  });
+  dialog.addEventListener('click', function (ev) { if (ev.target === dialog) closeDialog(); });
+  document.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Escape' && !dialog.hidden) closeDialog();
+  });
+  if (confirmBtn) confirmBtn.addEventListener('click', function () {
+    if (!goalSel || !goalSel.value || !wsSel) return;
+    if (errEl) errEl.hidden = true;
+    confirmBtn.disabled = true;
+    confirmBtn.textContent = 'Importing…';
+    var payload = {
+      _csrf: dialog.getAttribute('data-csrf') || '',
+      workspace_id: wsSel.value,
+      goal_id: goalSel.value,
+    };
+    fetch(dialog.getAttribute('data-import-url'), {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-csrf-token': dialog.getAttribute('data-csrf') || '',
+        'Idempotency-Key': idemKey,
+      },
+      credentials: 'same-origin',
+      body: JSON.stringify(payload),
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) { return { ok: res.ok, data: data }; });
+    }).then(function (result) {
+      if (!result.ok || !result.data.flow_url) throw new Error('import failed');
+      window.location.href = result.data.flow_url;
+    }).catch(function () {
+      if (errEl) errEl.hidden = false;
+      confirmBtn.disabled = false;
+      confirmBtn.textContent = 'Import flow';
+    });
+  });
+  if (window.location && /(?:\\?|&)import=1(?:&|$)/.test(window.location.search || '') && openBtn) openDialog();
+})();
+`;
 
 const flowsListCache = new Map();
 
@@ -8647,6 +8877,7 @@ async function renderFlowEditorPage(ws, id, url, ctx = {}, opts = {}) {
     scheduleFlash,
     canPublish,
     publicUrl: `${SITE_URL}/public/flows/${encodeURIComponent(id)}`,
+    imported: url.searchParams.get('flash') === 'imported',
   });
   return flowsShell(flow.name || 'Flow', body, ctx, { wide: true });
 }
@@ -11664,8 +11895,22 @@ async function handleHosted(req, res, url, seg, method) {
     // No other public API surface exists (in particular no public execute endpoint).
     throw new HttpError(404, 'Not found');
   }
+  if (seg[0] === 'assets' && seg.length === 2 && seg[1] === 'flows-public.js') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    res.writeHead(200, {
+      'content-type': 'application/javascript; charset=utf-8',
+      'cache-control': 'public, max-age=300',
+      'content-length': Buffer.byteLength(PUBLIC_FLOWS_JS),
+    });
+    res.end(method === 'HEAD' ? undefined : PUBLIC_FLOWS_JS);
+    return;
+  }
   if (seg[0] === 'public' && seg.length === 3 && seg[1] === 'flows') {
     await handlePublicFlowPage(req, res, seg[2], method);
+    return;
+  }
+  if (seg[0] === 'public' && seg.length === 4 && seg[1] === 'flows' && seg[3] === 'import') {
+    await handlePublicFlowImport(req, res, seg[2]);
     return;
   }
 
@@ -14041,8 +14286,22 @@ const server = http.createServer(async (req, res) => {
       await handlePublicFlowApi(req, res, seg[3], method);
       return;
     }
+    if (seg[0] === 'assets' && seg.length === 2 && seg[1] === 'flows-public.js') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      res.writeHead(200, {
+        'content-type': 'application/javascript; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': Buffer.byteLength(PUBLIC_FLOWS_JS),
+      });
+      res.end(method === 'HEAD' ? undefined : PUBLIC_FLOWS_JS);
+      return;
+    }
     if (seg[0] === 'public' && seg.length === 3 && seg[1] === 'flows') {
       await handlePublicFlowPage(req, res, seg[2], method);
+      return;
+    }
+    if (seg[0] === 'public' && seg.length === 4 && seg[1] === 'flows' && seg[3] === 'import') {
+      await handlePublicFlowImport(req, res, seg[2]);
       return;
     }
 
