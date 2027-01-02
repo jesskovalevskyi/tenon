@@ -142,6 +142,7 @@ import {
   flowsAgentsFor,
   flowsFormErrors,
 } from './lib/flows-ui-server.mjs';
+import { PRODUCT_MENU, productMenuLinksHtml } from './lib/products.mjs';
 import {
   SERVICE_VERSION,
   STATES,
@@ -1139,13 +1140,14 @@ function priorityOptionsHtml(selected) {
 function priorityFormHtml({ kind, id, priority, returnPath, ctx = {}, label = 'Priority' }) {
   const base = ctx.base || '';
   const path = kind === 'goal' ? 'goals' : 'tasks';
+  const current = priorityOf(priority);
   return `<form method="post" action="${base}/ui/${path}/${encodeURIComponent(id)}/priority" class="priority-form inline-form">
     <input type="hidden" name="return" value="${esc(returnPath)}">
     ${hiddenCsrf(ctx)}
     <label class="priority-control"><span class="sr-only">${esc(label)}</span>
-      <select name="priority">${priorityOptionsHtml(priority)}</select>
+      <select name="priority" class="priority-select priority-${current}" data-saved="${current}">${priorityOptionsHtml(priority)}</select>
     </label>
-    <button type="submit" class="btn small">Save</button>
+    <button type="submit" class="btn small priority-save" disabled>Save</button>
   </form>`;
 }
 
@@ -1480,10 +1482,13 @@ const PAGE_CSS = `
   .badge-group { display: inline-flex; align-items: center; gap: 6px; margin-left: auto; flex-shrink: 0; }
   .priority-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
   .priority-label { font-size: .78rem; font-weight: 700; color: #374151; }
-  .priority-form { display: inline-flex; align-items: center; gap: 4px; margin: 0; }
+  .priority-form { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 6px; margin: 0; }
   .priority-control { display: inline-flex; align-items: center; margin: 0; }
-  .priority-form select { width: auto; max-width: 100%; padding: 4px 6px; font-size: .8rem; }
-  .priority-form .btn { min-height: 32px; }
+  .priority-form select, .priority-form .btn { box-sizing: border-box; width: 104px; max-width: 100%; height: 32px; min-height: 32px; padding: 4px 8px; font-size: .8rem; line-height: 1.2; border-radius: 8px; }
+  .priority-form select.priority-high { background: #fee2e2; color: #991b1b; border-color: #991b1b; }
+  .priority-form select.priority-medium { background: #fef3c7; color: #92400e; border-color: #92400e; }
+  .priority-form select.priority-low { background: #e0f2fe; color: #075985; border-color: #075985; }
+  .priority-form select option { background: #fff; color: #1f2937; }
   .goal-card .priority-form { position: relative; z-index: 1; }
   .chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 999px; font-size: .74rem; font-weight: 600; background: #f1f5f9; color: #334155; }
   .owner-chip.owner-unassigned { background: #fef3c7; color: #92400e; }
@@ -1636,7 +1641,7 @@ const PAGE_CSS = `
   .consent-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   @media (max-width: 520px) {
     .settings-reports-cta { width: 100%; justify-content: center; }
-    .priority-form select, .priority-form .btn { min-height: 44px; }
+    .priority-form select, .priority-form .btn { height: 44px; min-height: 44px; padding: 6px 8px; }
     body { padding: 10px; }
     .row { flex-direction: column; gap: 4px; }
     .site-brand img { width: 140px; }
@@ -2302,17 +2307,10 @@ async function handlePullForwardToggleForm(res, { ws, workspace, ctx, action, fo
 
 function productSwitcherHtml(hosted = false, current = 'tasks') {
   if (!hosted) return '';
-  const link = (id, href, label) => (
-    `<a href="${esc(href)}"${id === current ? ' aria-current="page"' : ''}>${esc(label)}</a>`
-  );
   return `<details class="product-menu">
     <summary class="product-toggle">Products</summary>
     <div class="product-panel">
-      ${link('tasks', `https://${TASKS_HOST}`, 'Tasks')}
-      ${link('crew', CREW_URL, 'Crew')}
-      ${link('spaces', SPACES_URL, 'Spaces')}
-      ${link('context', CONTEXT4_URL, 'Context')}
-      ${link('flows', FLOWS_URL, 'Flows')}
+      ${productMenuLinksHtml({ current, hrefs: { tasks: `https://${TASKS_HOST}`, spaces: SPACES_URL, flows: FLOWS_URL } })}
     </div>
   </details>`;
 }
@@ -2802,6 +2800,31 @@ const TENON_UI_JS = `(function () {
       if (typeof focusTarget.focus === 'function') focusTarget.focus();
     }
   });
+
+  // Priority selector: Save stays disabled until the select differs from the
+  // saved priority; reverting or submitting disables it again. The colour
+  // class follows the selected level.
+  var priorityForms = document.querySelectorAll('form.priority-form');
+  for (var pf = 0; pf < priorityForms.length; pf++) {
+    (function (form) {
+      var select = form.querySelector('select[name="priority"]');
+      var save = form.querySelector('button[type="submit"]');
+      if (!select || !save) return;
+      var saved = select.getAttribute('data-saved') || select.value;
+      function syncPriority() {
+        save.disabled = select.value === saved;
+        if (select.classList) {
+          select.classList.remove('priority-high', 'priority-medium', 'priority-low');
+          select.classList.add('priority-' + select.value);
+        }
+      }
+      select.addEventListener('change', syncPriority);
+      form.addEventListener('submit', function () {
+        save.disabled = true;
+      });
+      syncPriority();
+    })(priorityForms[pf]);
+  }
 
   // Attachment upload: client-side checks, previews, alt text, remove.
   var uploads = document.querySelectorAll('[data-att-upload]');
@@ -5865,6 +5888,17 @@ function hostOnly(hostHeader) {
 
 function canonicalHostRedirect(hostHeader) {
   return CANONICAL_HOST_REDIRECTS.get(hostOnly(hostHeader)) || null;
+}
+
+// Public Products menu JSON is read-only and unauthenticated. Allow Context4's
+// production origin and local dev servers to read it cross-origin; other
+// origins still get the JSON without CORS headers (same-origin callers work).
+function productsMenuCorsOrigin(originHeader) {
+  const origin = String(originHeader || '').trim();
+  if (!origin) return null;
+  if (origin === CONTEXT4_URL) return origin;
+  if (/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(origin)) return origin;
+  return null;
 }
 
 // Public crew preview + import live in Spaces. The spec/landing CTA is
@@ -13536,6 +13570,36 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, headers);
         res.end(body);
       }
+      return;
+    }
+
+    // Public Products menu JSON: no auth, available on every surface/mode.
+    // Context4 fetches this cross-origin so lib/products.mjs stays the single
+    // source for all five product menus.
+    if (seg.length === 1 && seg[0] === 'products-menu.json') {
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) throw new HttpError(405, 'Method not allowed');
+      const corsOrigin = productsMenuCorsOrigin(req.headers.origin);
+      const baseHeaders = { vary: 'Origin' };
+      if (corsOrigin) baseHeaders['access-control-allow-origin'] = corsOrigin;
+      if (method === 'OPTIONS') {
+        res.writeHead(204, {
+          ...baseHeaders,
+          'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+          'access-control-allow-headers': 'accept, content-type',
+          'access-control-max-age': '86400',
+          'content-length': 0,
+        });
+        res.end();
+        return;
+      }
+      const body = JSON.stringify(PRODUCT_MENU);
+      res.writeHead(200, {
+        ...baseHeaders,
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': Buffer.byteLength(body),
+      });
+      res.end(method === 'HEAD' ? undefined : body);
       return;
     }
 

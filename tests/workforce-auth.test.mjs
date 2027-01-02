@@ -87,10 +87,12 @@ test('unauthenticated sign-in page includes the product switcher', async () => {
   assert.equal(page.status, 200);
   assert.match(page.text, /Sign in to Tenon Workforce/);
   assert.match(page.text, /<details class="products-menu">/);
-  assert.match(page.text, /href="https:\/\/tasks\.tenon\.page">Tasks</);
-  assert.match(page.text, /href="https:\/\/context4\.tenon\.page"/);
-  assert.match(page.text, /href="https:\/\/crew\.tenon\.page" aria-current="page">Crew /);
-  assert.match(page.text, /class="products-current">Current</);
+  assert.match(page.text, /href="https:\/\/tasks\.tenon\.page">Tasks<\/a>/);
+  assert.match(page.text, /href="https:\/\/flows\.tenon\.page">Flows<\/a>/);
+  assert.match(page.text, /href="https:\/\/crew\.tenon\.page" aria-current="page">Crew<\/a>/);
+  assert.match(page.text, /href="https:\/\/spaces\.tenon\.page">Spaces<\/a>/);
+  assert.match(page.text, /href="https:\/\/context4\.tenon\.page">Context<\/a>/);
+  assert.doesNotMatch(page.text, />Current</);
   assert.match(page.text, /\.products-toggle \{[^}]*min-height: 44px/);
   assert.match(page.text, /\.products-list \{ position: absolute; right: 0; top: calc\(100% \+ 6px\);[^}]*min-width: 12rem; max-width: calc\(100vw - 32px\)/);
   assert.match(page.text, /@media \(max-width: 767px\) \{\s*\.products-list \{ position: fixed; left: 16px; right: auto; top: auto; margin-top: 6px; min-width: 0; width: min\(12rem, calc\(100vw - 32px\)\); max-width: calc\(100vw - 32px\); \}/);

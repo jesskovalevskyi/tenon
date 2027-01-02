@@ -53,9 +53,15 @@ test('shell: header, product switcher and host-only assets', () => {
   assert.match(html, /<details class="product-menu">/);
   assert.match(html, /<summary class="product-toggle">Products<\/summary>/);
   assert.match(html, /href="https:\/\/tasks\.tenon\.page">Tasks<\/a>/);
-  assert.match(html, /href="https:\/\/context4\.tenon\.page">Context4<\/a>/);
-  assert.match(html, /href="https:\/\/crew\.tenon\.page">Tenon Crew<\/a>/);
+  assert.match(html, /href="https:\/\/flows\.tenon\.page">Flows<\/a>/);
+  assert.match(html, /href="https:\/\/crew\.tenon\.page">Crew<\/a>/);
   assert.match(html, /href="https:\/\/spaces\.tenon\.page" aria-current="page">Spaces<\/a>/);
+  assert.match(html, /href="https:\/\/context4\.tenon\.page">Context<\/a>/);
+  const panel = /<div class="product-panel">([\s\S]*?)<\/div>/.exec(html);
+  assert.ok(panel, 'product panel present');
+  const labels = [...panel[1].matchAll(/>([^<]+)<\/a>/g)].map((m) => m[1].trim());
+  assert.deepEqual(labels, ['Tasks', 'Flows', 'Crew', 'Spaces', 'Context']);
+  assert.doesNotMatch(panel[1], /Current/);
   assert.match(html, /<nav class="site-tabs" aria-label="Primary">/);
   assert.match(html, /<a href="\/" aria-current="page">Workspaces<\/a>/);
   assert.match(html, /kit@example\.com/);

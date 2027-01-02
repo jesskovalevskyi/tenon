@@ -3,6 +3,7 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { execFileSync } from 'node:child_process';
+import vm from 'node:vm';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -212,7 +213,7 @@ test('badges and change controls render on goal cards, task rows, task detail, a
   const highCard = cardSlice(goalsPage.text, 'goal_ui_high_early');
   assert.match(highCard, /class="badge priority-badge priority-high" data-priority="high">High</);
   assert.match(highCard, /action="\/w\/prio\/ui\/goals\/goal_ui_high_early\/priority"/);
-  assert.match(highCard, /<select name="priority"><option value="high" selected>High<\/option>/);
+  assert.match(highCard, /<select name="priority" class="priority-select priority-high" data-saved="high"><option value="high" selected>High<\/option>/);
 
   const allTasksCard = goalsPage.text.slice(goalsPage.text.indexOf('id="task-tsk_ui_low"'));
   assert.match(allTasksCard.slice(0, 900), /class="badge priority-badge priority-low" data-priority="low">Low</);
@@ -231,6 +232,144 @@ test('badges and change controls render on goal cards, task rows, task detail, a
   assert.equal(detailPage.status, 200, detailPage.text);
   assert.match(detailPage.text, /<div class="sub">Goal goal_ui_high_early · <span class="badge state-active">active<\/span> · <span class="badge priority-badge priority-high" data-priority="high">High<\/span><\/div>/);
   assert.match(detailPage.text, /action="\/w\/prio\/ui\/goals\/goal_ui_high_early\/priority"/);
+});
+
+test('goal card priority select is colour-coded and Save starts disabled on every card', async () => {
+  const page = await req('GET', '/w/prio/', { cookie: aliceCookie });
+  assert.equal(page.status, 200, page.text);
+
+  for (const [id, level] of [
+    ['goal_ui_high_early', 'high'],
+    ['goal_ui_med', 'medium'],
+    ['goal_ui_low', 'low'],
+  ]) {
+    const card = cardSlice(page.text, id);
+    assert.match(card, new RegExp(`<select name="priority" class="priority-select priority-${level}" data-saved="${level}">`), `${id}: colour-coded select`);
+    assert.match(card, /<option value="high"(?: selected)?>High<\/option><option value="medium"(?: selected)?>Medium<\/option><option value="low"(?: selected)?>Low<\/option>/);
+    assert.match(card, /<button type="submit" class="btn small priority-save" disabled>Save<\/button>/, `${id}: Save starts disabled`);
+    assert.match(card, /<form method="post" action="\/w\/prio\/ui\/goals\/[^"]+\/priority" class="priority-form inline-form">/, `${id}: existing PATCH form unchanged`);
+  }
+
+  const selectCount = (page.text.match(/<select name="priority" class="priority-select/g) || []).length;
+  const disabledSaveCount = (page.text.match(/<button type="submit" class="btn small priority-save" disabled>Save<\/button>/g) || []).length;
+  assert.ok(selectCount >= 5, 'all goal cards render a priority select');
+  assert.equal(disabledSaveCount, selectCount, 'every goal card Save starts disabled');
+});
+
+test('priority select and Save share height, padding and width at desktop and 390px', async () => {
+  const page = await req('GET', '/w/prio/', { cookie: aliceCookie });
+  assert.equal(page.status, 200, page.text);
+  const css = [...page.text.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1]).join('\n');
+
+  assert.match(
+    css,
+    /\.priority-form select, \.priority-form \.btn \{ box-sizing: border-box; width: 104px; max-width: 100%; height: 32px; min-height: 32px; padding: 4px 8px; font-size: \.8rem; line-height: 1\.2; border-radius: 8px; \}/,
+    'desktop: select and Save share one sizing rule',
+  );
+  assert.match(
+    css,
+    /@media \(max-width: 520px\) \{[\s\S]*?\.priority-form select, \.priority-form \.btn \{ height: 44px; min-height: 44px; padding: 6px 8px; \}/,
+    'mobile: select and Save share one 44px sizing rule',
+  );
+  assert.match(css, /\.priority-form \{ display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 6px; margin: 0; \}/, 'one control row');
+});
+
+function luminance(hex) {
+  const rgb = hex.replace('#', '').match(/../g).map((part) => {
+    const c = parseInt(part, 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+}
+
+function contrast(a, b) {
+  const l1 = luminance(a);
+  const l2 = luminance(b);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test('priority select colours meet WCAG AA text contrast for high, medium and low', async () => {
+  const page = await req('GET', '/w/prio/', { cookie: aliceCookie });
+  assert.equal(page.status, 200, page.text);
+  const css = [...page.text.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/g)].map((m) => m[1]).join('\n');
+  for (const level of ['high', 'medium', 'low']) {
+    const rule = new RegExp(`\\.priority-form select\\.priority-${level} \\{ background: (#[0-9a-f]{6}); color: (#[0-9a-f]{6}); border-color: (#[0-9a-f]{6}); \\}`).exec(css);
+    assert.ok(rule, `${level}: colour rule present`);
+    assert.ok(contrast(rule[1], rule[2]) >= 4.5, `${level}: text contrast >= 4.5`);
+  }
+});
+
+test('served tenon-ui.js enables Save only when the priority differs and disables on revert/submit', async () => {
+  const res = await req('GET', '/assets/tenon-ui.js');
+  assert.equal(res.status, 200);
+  assert.doesNotThrow(() => new vm.Script(res.text), 'served tenon-ui.js must parse');
+  assert.match(res.text, /form\.priority-form/);
+  assert.match(res.text, /data-saved/);
+
+  function makeForm(saved) {
+    const classes = new Set(['priority-select', `priority-${saved}`]);
+    const select = {
+      value: saved,
+      listeners: {},
+      getAttribute(name) { return name === 'data-saved' ? saved : null; },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+      classList: {
+        remove(...names) { for (const name of names) classes.delete(name); },
+        add(name) { classes.add(name); },
+        contains(name) { return classes.has(name); },
+      },
+    };
+    const save = {
+      disabled: true,
+      listeners: {},
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    };
+    const form = {
+      listeners: {},
+      querySelector(sel) {
+        if (sel === 'select[name="priority"]') return select;
+        if (sel === 'button[type="submit"]') return save;
+        return null;
+      },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    };
+    return { form, select, save, classes };
+  }
+
+  const medium = makeForm('medium');
+  const low = makeForm('low');
+  const document = {
+    querySelectorAll(sel) {
+      if (sel === 'form.priority-form') return [medium.form, low.form];
+      return [];
+    },
+    querySelector() { return null; },
+    getElementById() { return null; },
+    addEventListener() {},
+  };
+  vm.runInNewContext(res.text, { document, setTimeout, navigator: {}, URL, DataTransfer: undefined });
+
+  assert.equal(medium.save.disabled, true, 'starts disabled');
+  assert.equal(medium.select.value, 'medium');
+  assert.equal(medium.classes.has('priority-medium'), true);
+
+  medium.select.value = 'high';
+  for (const fn of medium.select.listeners.change || []) fn({});
+  assert.equal(medium.save.disabled, false, 'enabled when value differs');
+  assert.equal(medium.classes.has('priority-high'), true);
+  assert.equal(medium.classes.has('priority-medium'), false);
+
+  medium.select.value = 'medium';
+  for (const fn of medium.select.listeners.change || []) fn({});
+  assert.equal(medium.save.disabled, true, 'reverting disables Save');
+  assert.equal(medium.classes.has('priority-medium'), true);
+
+  medium.select.value = 'low';
+  for (const fn of medium.select.listeners.change || []) fn({});
+  assert.equal(medium.save.disabled, false);
+  for (const fn of medium.form.listeners.submit || []) fn({});
+  assert.equal(medium.save.disabled, true, 'submitting disables Save');
+  assert.equal(low.save.disabled, true, 'other cards stay disabled');
 });
 
 test('priority forms update goals and tasks, redirect back, and validate the enum', async () => {

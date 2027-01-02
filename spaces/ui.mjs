@@ -25,16 +25,16 @@
 
 import crypto from 'node:crypto';
 import { esc, WORKSPACE_NAME_MAX, WORKSPACE_SLUG_MAX, WORKSPACE_SLUG_RE } from '../lib/core.mjs';
+import { PRODUCT_MENU, productMenuLinksHtml } from '../lib/products.mjs';
 import { canGrantRole, isAdminRole, isOwnerRole } from '../lib/spaces-core.mjs';
 
 export const TENON_LOGIN_URL = 'https://tenon.page/login';
 
-export const PRODUCT_LINKS = [
-  { label: 'Tasks', href: 'https://tasks.tenon.page' },
-  { label: 'Context4', href: 'https://context4.tenon.page' },
-  { label: 'Tenon Crew', href: 'https://crew.tenon.page' },
-  { label: 'Spaces', href: 'https://spaces.tenon.page', current: true },
-];
+export const PRODUCT_LINKS = PRODUCT_MENU.map((item) => ({
+  label: item.label,
+  href: item.href,
+  current: item.id === 'spaces',
+}));
 
 // M0.1 shows placeholders for the services the registry will report in M0.4.
 export const SERVICE_PLACEHOLDERS = ['tasks', 'workforce', 'context4'];
@@ -865,13 +865,10 @@ function localHref(path, ctx = {}) {
 }
 
 function productSwitcherHtml() {
-  const links = PRODUCT_LINKS.map((item) => (
-    `<a href="${esc(item.href)}"${item.current ? ' aria-current="page"' : ''}>${esc(item.label)}</a>`
-  )).join('\n      ');
   return `<details class="product-menu">
     <summary class="product-toggle">Products</summary>
     <div class="product-panel">
-      ${links}
+      ${productMenuLinksHtml({ current: 'spaces' })}
     </div>
   </details>`;
 }
