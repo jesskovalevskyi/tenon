@@ -215,6 +215,27 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
   assert.equal(scan1.status, 200, scan1.text);
   assert.equal(scan1.json.run.moved.length, 15);
   assert.ok(scan1.json.run.deferred_cap.length >= 25);
+  // The stored brief line follows the latest run and stays short.
+  const capStatus = await api('GET', '/api/workspace/pull-forward');
+  assert.equal(capStatus.status, 200, capStatus.text);
+  const capLine = capStatus.json.brief_line;
+  assert.ok(capLine.length <= 160, `brief line length ${capLine.length}`);
+  assert.match(capLine, /^Pull forward: started 15 tasks early — .+, \+13 more\.$/);
+  const storedAfterScan = store.db.prepare(
+    "SELECT pull_forward_brief_line FROM workspaces WHERE id = 'ws_default'"
+  ).get();
+  assert.equal(storedAfterScan.pull_forward_brief_line, capLine);
+  // A stale stored value is recomputed and overwritten on the next status read.
+  store.db.prepare(
+    "UPDATE workspaces SET pull_forward_brief_line = 'stale long line' WHERE id = 'ws_default'"
+  ).run();
+  const refreshed = await api('GET', '/api/workspace/pull-forward');
+  assert.equal(refreshed.status, 200, refreshed.text);
+  assert.equal(refreshed.json.brief_line, capLine);
+  const storedAfterRead = store.db.prepare(
+    "SELECT pull_forward_brief_line FROM workspaces WHERE id = 'ws_default'"
+  ).get();
+  assert.equal(storedAfterRead.pull_forward_brief_line, capLine);
   const scan2 = await api('POST', '/api/pull-forward/scan', { run_id: 'run-cap-2', now: capNow });
   assert.equal(scan2.status, 200, scan2.text);
   assert.equal(scan2.json.run.moved.length, 15, 'daily cap reaches 30 total moves');
