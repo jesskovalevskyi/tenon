@@ -217,6 +217,55 @@ test('qaReportCoversCommit: accepts the tested branch tip merged by a merge comm
   }
 });
 
+test('fetchCheck: sends X-Tenon-Probe when the check carries a probe label', async () => {
+  let seen = '';
+  await withServer((req, res) => {
+    seen = req.headers['x-tenon-probe'] || '';
+    res.writeHead(200);
+    res.end('ok');
+  }, async (base) => {
+    const result = await fetchCheck({ url: `${base}/health`, status: 200, probe: 'release-abc1234' });
+    assert.equal(result.ok, true, result.detail);
+    assert.equal(seen, 'release-abc1234');
+  });
+});
+
+test('smokeChecks and runSmoke attach the release probe label to every check', async () => {
+  const env = {
+    apiBase: 'https://api.tenon.page',
+    uiBase: 'https://tenon.page',
+  };
+  const plain = smokeChecks(env, []);
+  assert.ok(plain.every((c) => !('probe' in c)));
+  const tagged = smokeChecks(env, [], { probe: 'release-abc1234' });
+  assert.ok(tagged.length > 0);
+  assert.ok(tagged.every((c) => c.probe === 'release-abc1234'));
+
+  const seen = [];
+  await withServer((req, res) => {
+    seen.push(req.headers['x-tenon-probe'] || '');
+    if (req.url === '/health') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{"ok":true}');
+    } else if (req.url === '/api/queue') {
+      res.writeHead(401);
+      res.end();
+    } else if (['/', '/login', '/agents.md'].includes(req.url)) {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('ok');
+    } else {
+      res.writeHead(404);
+      res.end();
+    }
+  }, async (base) => {
+    const smoke = [];
+    const ok = await runSmoke({ apiBase: base, uiBase: base }, [], smoke, '', { probe: 'release-abc1234' });
+    assert.equal(ok, true, JSON.stringify(smoke));
+    assert.ok(seen.length > 0);
+    assert.ok(seen.every((h) => h === 'release-abc1234'), `probes=${seen.join(',')}`);
+  });
+});
+
 test('fetchCheck: ui /login follows a 301 redirect when followRedirects is set', async () => {
   const srv = http.createServer((req, res) => {
     if (req.url === '/login') {

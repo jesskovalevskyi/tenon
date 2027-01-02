@@ -302,6 +302,7 @@ function startMock({ failAddTask = false, failFinalGoal = false, failImportFinal
     items: [],
     answered: null,
     postedBodies: [],
+    probes: [],
     imported: false,
     apiCalls: [],
     failAddTask,
@@ -315,6 +316,11 @@ function startMock({ failAddTask = false, failFinalGoal = false, failImportFinal
     const body = Buffer.concat(chunks);
     const text = body.toString('utf8');
     const pathname = url.pathname;
+    state.probes.push({
+      method: req.method,
+      path: pathname,
+      probe: req.headers['x-tenon-probe'] || '',
+    });
 
     if (req.method === 'GET' && pathname === '/w/main') {
       const flash = url.searchParams.get('flash') === 'crew_imported'
@@ -443,6 +449,33 @@ test('runSynthetic passes end-to-end over HTTP and sends the empty attachments f
     assert.equal(hasEmptyFilePart(addTask.text, 'attachments'), true);
     assert.equal(state.answered.answer.startsWith('Synthetic answer'), true);
     assert.equal(state.imported, true);
+
+    const probeFor = (method, path) => state.probes
+      .filter((p) => p.method === method && p.path === path)
+      .map((p) => p.probe);
+    assert.ok(state.probes.every((p) => p.probe), 'every synthetic request carries a probe label');
+    assert.ok(probeFor('GET', '/w/main').includes('smoke-preflight'));
+    assert.ok(probeFor('POST', '/w/main/goals/goal_1/tasks').includes('smoke-add-task'));
+    assert.ok(probeFor('POST', '/w/main/goals/goal_1/tasks').includes('smoke-answer-action-item'));
+    assert.ok(probeFor('POST', '/w/main/ui/action-items/act_1/answer').includes('smoke-answer-action-item'));
+    assert.ok(probeFor('POST', '/w/public/import').includes('smoke-public-crew-import'));
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+    await once(server, 'close');
+  }
+});
+
+test('HttpSession does not duplicate the probe header when the caller passes X-Tenon-Probe', async () => {
+  const { server, state } = startMock();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const session = new HttpSession({ base, cookie: '__Host-tenon_session=dummy', csrf: '', probe: 'smoke-preflight' });
+  try {
+    await session.fetchManual('GET', `${base}/w/main`, { headers: { 'X-Tenon-Probe': 'smoke-add-task' } });
+    assert.equal(state.probes.length, 1);
+    assert.equal(state.probes[0].probe, 'smoke-add-task');
   } finally {
     server.closeAllConnections?.();
     server.close();
@@ -535,6 +568,9 @@ test('cleanup still runs when a later assertion fails after a 303', async () => 
     assert.ok(result.taskIds.includes('tsk_1'), `taskIds=${result.taskIds.join(',')}`);
     assert.ok(state.apiCalls.includes('tsk_1'), `apiCalls=${state.apiCalls.join(',')}`);
     assert.ok(logs.some((l) => l.includes('cleanup: dropped task tsk_1')));
+    const cleanupProbe = state.probes.find((p) => p.path === '/api/tasks/tsk_1/transition');
+    assert.ok(cleanupProbe, 'cleanup API call recorded');
+    assert.equal(cleanupProbe.probe, 'smoke-cleanup');
   } finally {
     server.closeAllConnections?.();
     server.close();

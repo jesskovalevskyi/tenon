@@ -381,9 +381,11 @@ async function waitForRevision(service, beforeRevision, timeoutMs = 300000) {
 }
 
 export async function fetchCheck(check) {
+  const headers = { 'user-agent': 'tenon-release-smoke' };
+  if (check.probe) headers['x-tenon-probe'] = check.probe;
   const res = await fetch(check.url, {
     redirect: check.followRedirects ? 'follow' : 'manual',
-    headers: { 'user-agent': 'tenon-release-smoke' },
+    headers,
     signal: AbortSignal.timeout(15000),
   });
   const body = await res.text();
@@ -428,7 +430,7 @@ function rollbackCommand(env, image) {
   return `${flag(env.uiService)}, then ${flag(env.apiService)}`;
 }
 
-export function smokeChecks(env, routes) {
+export function smokeChecks(env, routes, { probe = '' } = {}) {
   const flowsChecks = env.flowsBase && env.tasksBase
     ? [
       {
@@ -456,7 +458,7 @@ export function smokeChecks(env, routes) {
       },
     ]
     : [];
-  return [
+  const checks = [
     { name: 'api /health', url: `${env.apiBase}/health`, status: 200, json: (b) => b?.ok === true },
     { name: 'anon /api/queue', url: `${env.apiBase}/api/queue`, status: 401 },
     { name: 'ui /', url: `${env.uiBase}/`, status: 200 },
@@ -467,11 +469,12 @@ export function smokeChecks(env, routes) {
       name: `extra ${r.path}`, url: `${env.uiBase}${r.path}`, status: r.status,
     })),
   ];
+  return probe ? checks.map((c) => ({ ...c, probe })) : checks;
 }
 
-export async function runSmoke(env, routes, smoke, prefix = '') {
+export async function runSmoke(env, routes, smoke, prefix = '', { probe = '' } = {}) {
   let ok = true;
-  for (const check of smokeChecks(env, routes)) {
+  for (const check of smokeChecks(env, routes, { probe })) {
     let result;
     try {
       result = await fetchCheck(check);
@@ -953,8 +956,9 @@ async function main() {
   }
 
   // --- smoke ---
+  const releaseProbe = `release-${shortSha}`;
   if (!failed) {
-    if (!await runSmoke(env, routes, smoke)) failed = true;
+    if (!await runSmoke(env, routes, smoke, '', { probe: releaseProbe })) failed = true;
   }
 
   // --- post-deploy form synthetic (after smoke, before the ERROR-log check) ---
@@ -1037,7 +1041,7 @@ async function main() {
       }
       if (rollbackOk) {
         console.log('re-running smoke checks against rolled-back revisions');
-        if (!await runSmoke(env, routes, smoke, 'rollback: ')) {
+        if (!await runSmoke(env, routes, smoke, 'rollback: ', { probe: `${releaseProbe}-rollback` })) {
           rollbackOk = false;
           rollbackError = 'rolled-back smoke checks failed';
           console.error('rollback verification failed: smoke checks failed');
