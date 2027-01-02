@@ -926,3 +926,77 @@ test('/public/flows/:id forwards to the tasks host and relays 200/404/405, plus 
     await new Promise((resolve) => fake.close(resolve));
   }
 });
+
+// The Import dialog on the public page posts to /public/flows/:id/import on
+// tenon.page. Landing forwards it to the tasks host with the session cookie,
+// CSRF and Idempotency-Key headers and the same body (and passes the cookie on
+// the page GET so the signed-in variant, with the dialog, renders).
+test('/public/flows/:id/import forwards POST (cookie, CSRF, Idempotency-Key, body, origin) and GET is 405', async () => {
+  const seen = [];
+  const fake = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+      if (req.method === 'POST' && req.url === '/public/flows/flw_pub/import') {
+        res.writeHead(201, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, flow_id: 'flw_copy1', flow_url: '/w/jess/flows/flw_copy1?flash=imported' }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/public/flows/flw_pub') {
+        const signedIn = typeof req.headers.cookie === 'string' && req.headers.cookie.includes('__Secure-tenon_session=');
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' });
+        res.end(signedIn ? '<html><body><div data-import-dialog data-import-url="/public/flows/flw_pub/import"></div></body></html>' : '<html><body>signed out</body></html>');
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('not found');
+    });
+  });
+  fake.listen(0, '127.0.0.1');
+  await once(fake, 'listening');
+  const tasksUrl = `http://127.0.0.1:${fake.address().port}`;
+  const started = createLandingServer({ ...TEST_ENV, TASKS_URL: tasksUrl });
+  started.server.listen(0, '127.0.0.1');
+  await once(started.server, 'listening');
+  const b = `http://127.0.0.1:${started.server.address().port}`;
+  try {
+    const page = await fetch(`${b}/public/flows/flw_pub`, { headers: { cookie: '__Secure-tenon_session=abc' } });
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /data-import-dialog/);
+    const pageReq = seen.find((r) => r.method === 'GET' && r.url === '/public/flows/flw_pub');
+    assert.equal(pageReq.headers.cookie, '__Secure-tenon_session=abc');
+
+    const payload = JSON.stringify({ workspace_id: 'ws_jess', goal_id: 'goal_1' });
+    const imp = await fetch(`${b}/public/flows/flw_pub/import`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: '__Secure-tenon_session=abc',
+        'x-csrf-token': 'csrf_123',
+        'idempotency-key': 'idem_456',
+        origin: b,
+      },
+      body: payload,
+    });
+    assert.equal(imp.status, 201);
+    assert.deepEqual(await imp.json(), { ok: true, flow_id: 'flw_copy1', flow_url: '/w/jess/flows/flw_copy1?flash=imported' });
+    const fwd = seen.find((r) => r.method === 'POST' && r.url === '/public/flows/flw_pub/import');
+    assert.equal(fwd.headers.cookie, '__Secure-tenon_session=abc');
+    assert.equal(fwd.headers['x-csrf-token'], 'csrf_123');
+    assert.equal(fwd.headers['idempotency-key'], 'idem_456');
+    assert.equal(fwd.headers['content-type'], 'application/json');
+    assert.equal(fwd.headers.origin, tasksUrl);
+    assert.equal(fwd.body, payload);
+
+    const getImport = await fetch(`${b}/public/flows/flw_pub/import`);
+    assert.equal(getImport.status, 405);
+    assert.equal(getImport.headers.get('allow'), 'POST');
+  } finally {
+    started.server.closeAllConnections?.();
+    await new Promise((resolve) => started.server.close(resolve));
+    fake.closeAllConnections?.();
+    await new Promise((resolve) => fake.close(resolve));
+  }
+});
