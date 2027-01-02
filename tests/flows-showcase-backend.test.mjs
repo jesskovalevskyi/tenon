@@ -593,7 +593,7 @@ test('public read API/page: payload fields, cache, no CORS wildcard, 405, archiv
   assert.ok(page.text.includes('Public flow'));
   assert.ok(page.text.includes('Public showcase'));
   assert.ok(page.text.includes('A public flow description'));
-  assert.ok(page.text.includes('Version 1'));
+  assert.match(page.text, /<span class="flows-public-version">v1<\/span>/);
   assert.ok(page.text.includes('Published by Showcase Workspace'));
   assert.ok(page.text.includes('researcher'));
   assert.ok(page.text.includes('Public prompt text'));

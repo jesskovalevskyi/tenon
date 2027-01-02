@@ -329,6 +329,10 @@ test('CSS and JS carry the showcase editor contract', () => {
   assert.match(FLOWS_CSS, /\.flows-user-badge \{ display: inline-flex; align-items: center; height: 22px;/);
   assert.match(FLOWS_CSS, /\.flows-user-note \{ display: block; color: #0F766E; font-size: \.76rem; margin-top: 6px; \}/);
   assert.match(FLOWS_CSS, /\.flows-visibility-btn\.is-public \{ background: #FFFBEB; border-color: #F5A524; \}/);
+  // Mobile read-only list: start ring + pill visible, User teal.
+  assert.match(FLOWS_CSS, /\.flows-mobile-step\.is-start \{ border-color: #F5A524; box-shadow: 0 0 0 2px #F5A524; \}/);
+  assert.match(FLOWS_CSS, /\.flows-mobile-step\.is-start \.flows-start-pill \{ position: static;/);
+  assert.match(FLOWS_CSS, /\.flows-mobile-step\.is-user \{ border: 2px solid #0D9488; background: #F0FDFA; \}/);
   // JS: set as start + confirm copy + new canConnect rules + visibility handlers.
   assert.doesNotThrow(() => new vm.Script(FLOWS_UI_JS));
   assert.match(FLOWS_UI_JS, /function requestSetStart\(id, trigger\)/);
