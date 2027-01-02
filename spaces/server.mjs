@@ -37,6 +37,7 @@ import {
 } from '../lib/auth.mjs';
 import { createOidcProvider, newPkce, newOidcState, newOidcNonce } from '../lib/oidc.mjs';
 import { HttpError, nowIso, newId } from '../lib/core.mjs';
+import { createActivityEmitter } from '../lib/activity-ingest.mjs';
 import {
   startRequestLog,
   setRequestErrorCode,
@@ -149,6 +150,20 @@ const TRUST_PROXY = STORE_KIND === 'firestore';
 const ANALYTICS = buildAnalytics(process.env, { privacyUrl: 'https://tenon.page/privacy' });
 const INVITE_EMAIL_ENABLED = isInviteEmailEnabled();
 const inviteEmailer = createInviteEmailer();
+// Active-user activity events (slice 2): best-effort opaque writes posted to
+// Tenon's ingest endpoint. Reuses the shared metrics service token when a
+// Spaces-specific token is not set.
+const ACTIVITY_INGEST_URL = process.env.SPACES_ACTIVITY_INGEST_URL
+  || `${TENON_URL}/api/service/activity-events`;
+const ACTIVITY_SERVICE_TOKEN = process.env.SPACES_ACTIVITY_SERVICE_TOKEN
+  || process.env.TENON_METRICS_SERVICE_TOKEN
+  || '';
+const emitSpacesActivity = createActivityEmitter({
+  url: ACTIVITY_INGEST_URL,
+  token: ACTIVITY_SERVICE_TOKEN,
+  product: 'spaces',
+  action: 'spaces_write',
+});
 
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_TOUCH_MS = 60 * 60 * 1000;
@@ -1708,6 +1723,21 @@ async function handleApi(req, res, url, seg, method) {
     res.setHeader('www-authenticate', 'Bearer');
     throw new HttpError(401, 'Unauthorized', undefined, 'unauthorized');
   }
+  await handleApiAuthed(req, res, url, seg, method, auth);
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)
+      && res.statusCode < 400
+      && !res.activitySuppressed) {
+    let workspaceId = res.activityWorkspaceId || null;
+    if (!workspaceId && seg[1] === 'workspaces' && typeof seg[2] === 'string'
+        && seg[2].startsWith('ws_')) {
+      workspaceId = seg[2];
+    }
+    // Best-effort, fire-and-forget: a failed emit never fails the write.
+    void emitSpacesActivity(auth.user.id, workspaceId);
+  }
+}
+
+async function handleApiAuthed(req, res, url, seg, method, auth) {
   const reqLimit = await store.hitRateLimit({
     key: `api:user:${auth.user.id}`,
     windowMs: 60_000,
@@ -1789,6 +1819,7 @@ async function handleApi(req, res, url, seg, method) {
     const imported = await importPublicCrew({
       auth, targetRef, name, idempotencyKey, meta,
     });
+    res.activityWorkspaceId = imported.workspace.id;
     const status = imported.result.replayed ? 200 : 201;
     sendJson(res, status, {
       ...imported.result,
@@ -1892,6 +1923,7 @@ async function handleApi(req, res, url, seg, method) {
       idempotencyKey,
       requestId: meta.requestId,
     });
+    if (result.dry_run) res.activitySuppressed = true;
     sendJson(res, result.dry_run ? 200 : (result.replayed ? 200 : 201), {
       ...result,
       workspace: workspaceOut(workspace, memberB.role),
@@ -1994,6 +2026,7 @@ async function handleApi(req, res, url, seg, method) {
       edges: counts.reporting_edges ?? counts.edges ?? 0,
     });
     if (dryRun) {
+      res.activitySuppressed = true;
       sendJson(res, 200, {
         dry_run: true,
         mode: 'move',
@@ -2413,6 +2446,7 @@ async function handleApi(req, res, url, seg, method) {
         ip: meta.ip,
         requestId: meta.requestId,
       });
+      res.activityWorkspaceId = created.workspace.id;
       sendJson(res, 201, { workspace: created.workspace });
       return;
     }
@@ -2548,6 +2582,7 @@ async function handleNew(req, res, url, auth) {
     }
     throw err;
   }
+  res.activityWorkspaceId = created.workspace.id;
   sendRedirect(res, `/w/${encodeURIComponent(created.workspace.slug)}/settings?flash=created`, 303);
 }
 
@@ -2859,6 +2894,7 @@ async function handlePublicImport(req, res, url, seg, auth) {
       idempotencyKey,
       meta,
     });
+    res.activityWorkspaceId = imported.workspace.id;
     // Land the user in the task queue, as the spec says, not the Spaces
     // overview. The queue renders the `crew_imported` flash confirmation.
     sendRedirect(
@@ -3451,6 +3487,7 @@ async function handleCrewTransferPage(req, res, url, seg, auth) {
       requestId: meta.requestId,
     });
     if (dryRun) {
+      res.activitySuppressed = true;
       sendHtml(res, 200, renderPage({ preview: result, values }));
       return;
     }
@@ -4222,7 +4259,9 @@ const server = http.createServer(async (req, res) => {
     }
 
     const auth = await loadSessionAuth(req);
+    const uiWrite = method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE';
 
+    await (async () => {
     if (seg.length === 0) {
       await handleHome(req, res, url, auth);
       return;
@@ -4274,6 +4313,18 @@ const server = http.createServer(async (req, res) => {
     }
 
     throw new HttpError(404, 'Not found');
+    })();
+
+    if (uiWrite && auth && res.statusCode < 400 && !res.activitySuppressed) {
+      let workspaceId = res.activityWorkspaceId || null;
+      if (!workspaceId && seg[0] === 'w' && seg[1] && seg[1] !== 'public') {
+        try {
+          const ws = await store.resolveWorkspace(seg[1]);
+          if (ws) workspaceId = ws.id;
+        } catch { /* best effort */ }
+      }
+      void emitSpacesActivity(auth.user.id, workspaceId);
+    }
   } catch (err) {
     if (err instanceof HttpError) {
       setRequestErrorCode(res, err.code || defaultErrorCode(err.status));

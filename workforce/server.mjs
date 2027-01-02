@@ -38,6 +38,7 @@ import {
 } from '../lib/auth.mjs';
 import { createOidcProvider, newPkce, newOidcState, newOidcNonce } from '../lib/oidc.mjs';
 import { HttpError, nowIso, newId, esc, fmtTime, sha256Hex } from '../lib/core.mjs';
+import { createActivityEmitter } from '../lib/activity-ingest.mjs';
 import {
   startRequestLog,
   setRequestErrorCode,
@@ -198,6 +199,20 @@ const SERVICE_TOKEN_KEY = process.env.WORKFORCE_SERVICE_TOKEN_KEY || null;
 // tenon.page SSO key and from SPACES_SSO_KEY.
 const SPACES_SERVICE_KEY = process.env.WORKFORCE_SPACES_SERVICE_KEY || null;
 const SPACES_URL = String(process.env.WORKFORCE_SPACES_URL || 'https://spaces.tenon.page').replace(/\/+$/, '');
+// Active-user activity events (slice 2): best-effort opaque writes posted to
+// Tenon's ingest endpoint. Reuses the shared metrics service token when a
+// Workforce-specific token is not set.
+const ACTIVITY_INGEST_URL = process.env.WORKFORCE_ACTIVITY_INGEST_URL
+  || 'https://tenon.page/api/service/activity-events';
+const ACTIVITY_SERVICE_TOKEN = process.env.WORKFORCE_ACTIVITY_SERVICE_TOKEN
+  || process.env.TENON_METRICS_SERVICE_TOKEN
+  || '';
+const emitWorkforceActivity = createActivityEmitter({
+  url: ACTIVITY_INGEST_URL,
+  token: ACTIVITY_SERVICE_TOKEN,
+  product: 'workforce',
+  action: 'workforce_write',
+});
 // Keys M0 cutover: when Spaces is the single key minter, legacy JSON mint and
 // rotate routes are closed (410). Mirrors tenon's TENON_SPACES_MEMBERS flag.
 const SPACES_CUTOVER_MODE = String(
@@ -4572,6 +4587,10 @@ async function handleHostedApi(req, res, url, seg, method) {
     member: member ? { ...member, csrf_token: auth.session.csrf_token } : null,
     hosted: true,
   });
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) {
+    // Best-effort, fire-and-forget: a failed emit never fails the write.
+    void emitWorkforceActivity(auth.user.id, workspace.id);
+  }
 }
 
 async function handleHostedUi(req, res, url, seg, method, auth) {
@@ -4609,6 +4628,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     actor: auth.user.email || auth.user.id,
   };
   const wf = store.forWorkspace(workspace.id);
+  res.activityWorkspaceId = workspace.id;
 
   if (seg.length === 2) {
     if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
@@ -5278,6 +5298,9 @@ async function handleHosted(req, res, url, seg, method) {
   }
   if (seg[0] === 'w' && seg.length >= 2) {
     await handleHostedUi(req, res, url, seg, method, auth);
+    if (auth && method === 'POST' && res.statusCode < 400 && !res.activitySuppressed) {
+      void emitWorkforceActivity(auth.user.id, res.activityWorkspaceId || null);
+    }
     return;
   }
   throw new HttpError(404, 'Not found');
