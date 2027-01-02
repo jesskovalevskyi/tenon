@@ -763,3 +763,54 @@ test('hard rules: unauthenticated writes 401; another workspace key 404; no publ
   const publicRun = await api('POST', `/api/public/flows/${flowId}/requests`, { kind: 'run' });
   assert.equal(publicRun.status, 404, publicRun.text);
 });
+
+test('Cipher F1/F2: unresolved key creators and MCP flow tools fail closed for is_public/import', async () => {
+  // Owner flow to publish/import.
+  const created = await api('POST', '/api/flows', {
+    name: uniq('Permissions flow'), goal_id: goalId, runner_agent: 'jess',
+    steps: [{ id: 'stp_a', name: 'A', agent_handle: 'jess', prompt: 'hi', timeout_hours: 1 }],
+    edges: [],
+  }, ownerKey);
+  assert.equal(created.status, 201, created.text);
+  const flowId = created.json.flow.id;
+
+  // F2: a key whose created_by does not resolve to a user (deleted account) and a legacy
+  // key with created_by null have no role: both are denied is_public and import.
+  const ghostKey = await makeKey('ws_show', 'deleted-user@example.com', null, 'ghost');
+  const legacyKey = await makeKey('ws_show', null, null, 'legacy-null');
+  for (const [label, key] of [['unresolved creator', ghostKey], ['created_by null', legacyKey]]) {
+    const pub = await api('PATCH', `/api/flows/${flowId}`, { is_public: true }, key);
+    assert.equal(pub.status, 403, `${label} is_public: ${pub.status} ${pub.text}`);
+    assert.equal(pub.json.code, 'forbidden');
+    const imp = await api('POST', '/api/flows/import', {
+      public_flow_id: flowId, workspace_id: 'ws_show', goal_id: goalId,
+    }, key, { 'idempotency-key': `idem-${label}` });
+    assert.equal(imp.status, 403, `${label} import: ${imp.status} ${imp.text}`);
+  }
+  // The owner key still works, and a legacy key keeps ordinary flow access.
+  const okPub = await api('PATCH', `/api/flows/${flowId}`, { is_public: true }, ownerKey);
+  assert.equal(okPub.status, 200, okPub.text);
+  const legacyRead = await api('GET', `/api/flows/${flowId}`, undefined, legacyKey);
+  assert.equal(legacyRead.status, 200, legacyRead.text);
+
+  // F1: MCP patch_flow goes through the same role check. The editor key resolves to a
+  // 'member' role, so is_public over MCP is 403; the owner key over MCP succeeds.
+  const mcpCall = (key, args) => api('POST', '/mcp', {
+    jsonrpc: '2.0', id: '1', method: 'tools/call',
+    params: { name: 'patch_flow', arguments: args },
+  }, key, { accept: 'application/json, text/event-stream' });
+  // MCP surfaces tool errors as a JSON-RPC result with isError + structuredContent.error.
+  const editorMcp = await mcpCall(editorKey, { id: flowId, is_public: false });
+  assert.equal(editorMcp.status, 200, editorMcp.text);
+  assert.equal(editorMcp.json.result.isError, true, editorMcp.text);
+  assert.equal(editorMcp.json.result.structuredContent.status, 403, editorMcp.text);
+  assert.match(editorMcp.text, /Only workspace owners or admins/);
+  const stillPublic = await api('GET', `/api/flows/${flowId}`, undefined, ownerKey);
+  assert.equal(stillPublic.json.flow.is_public, true, 'editor MCP attempt changed nothing');
+
+  const ownerMcp = await mcpCall(ownerKey, { id: flowId, is_public: false });
+  assert.equal(ownerMcp.status, 200, ownerMcp.text);
+  assert.notEqual(ownerMcp.json.result?.isError, true, ownerMcp.text);
+  const afterOwner = await api('GET', `/api/flows/${flowId}`, undefined, ownerKey);
+  assert.equal(afterOwner.json.flow.is_public, false);
+});

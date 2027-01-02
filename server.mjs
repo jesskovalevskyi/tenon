@@ -9782,7 +9782,10 @@ async function handleFlowsLayoutJson(req, res, ws, id, ctx, { hosted = false, cs
   }
   try {
     const payload = body && typeof body === 'object' ? { layout: body.layout } : {};
-    const result = await handlePatchFlow(ws, id, payload);
+    const result = await handlePatchFlow(ws, id, payload, {
+      callerRole: ctx?.member?.role ?? null,
+      actor: ctx?.user?.email || ctx?.user?.id || null,
+    });
     sendJson(res, 200, { ok: true, layout: result?.flow?.layout || {} });
   } catch (err) {
     if (err instanceof HttpError) {
@@ -11142,9 +11145,13 @@ async function resolveFlowCallerContext({ workspace, key, ctx, actorOverride }) 
       }
     }
     if (!importer) importer = actorOverride || 'api';
-    if (!callerRole) callerRole = 'owner';
+    // Fail closed (Cipher F2): a key whose creator cannot be resolved to a user +
+    // membership (deleted account, legacy key with created_by null) gets no role and is
+    // denied is_public/import. Legacy full-scope keys keep full flow access, not owner.
     return { callerRole, importer };
   }
+  // Self-hosted / auth-off mode has no key and no memberships: the single local
+  // operator is the owner.
   return { callerRole: 'owner', importer: actorOverride || 'api' };
 }
 
@@ -12053,7 +12060,7 @@ async function handleMcpImportPublicCrew({ workspace, key }) {
 }
 
 // Tools map 1:1 onto the REST core handlers; no business logic lives here.
-function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {}) {
+function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null, callerRole = null, importer = null } = {}) {
   const toolCtx = key
     ? { kind: 'key', actor: actorOverride, workspaceOwnerUserId: workspaceOwnerIdFrom(workspace) }
     : { kind: 'self-hosted' };
@@ -12178,12 +12185,20 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
       requireFlowsScope(key, 'flows:write');
       return handleCreateFlow(ws, mcpApiBody(args, actorOverride), {
         actor: actorOverride || 'mcp',
+        callerRole,
+        importer,
+        workspace,
       });
     },
     patch_flow: (args) => {
       requireFlowsScope(key, 'flows:write');
       const { id, ...rest } = args;
-      return handlePatchFlow(ws, id, mcpApiBody(rest, actorOverride));
+      return handlePatchFlow(ws, id, mcpApiBody(rest, actorOverride), {
+        actor: actorOverride || 'mcp',
+        callerRole,
+        importer,
+        workspace,
+      });
     },
     list_events: (args) => handleEvents(ws, mcpQueryUrl({
       task_id: args.task_id,
@@ -12227,11 +12242,16 @@ async function handleMcp(req, res, method, { ws, workspace = null, actorOverride
       }
     }
   }
+  // Cipher F1: MCP flow tools go through the same owner/admin check as the REST
+  // routes, so they need the resolved caller role (fail closed when it cannot be).
+  const caller = await resolveFlowCallerContext({ workspace, key, ctx: key ? { kind: 'key', actor: actorOverride } : null, actorOverride });
   await serveMcpRequest({
     req,
     res,
     parsedBody: body,
-    handlers: mcpToolHandlers(ws, actorOverride, { workspace, key }),
+    handlers: mcpToolHandlers(ws, actorOverride, {
+      workspace, key, callerRole: caller.callerRole, importer: caller.importer,
+    }),
     serverInfo: { name: 'tenon', version: SERVICE_VERSION },
     tools,
   });
