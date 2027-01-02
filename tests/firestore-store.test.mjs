@@ -441,16 +441,21 @@ test('query shapes execute and match firestore.indexes.json', async () => {
     'activity_events:COLLECTION:ts ASCENDING,day ASCENDING',
   ];
   assert.equal(indexes.indexes.length, 23);
-  assert.equal(indexes.fieldOverrides.length, 4);
-  assert.equal(indexes.fieldOverrides[0].collectionGroup, 'members');
-  assert.equal(indexes.fieldOverrides[0].fieldPath, 'user_id');
+  assert.equal(indexes.fieldOverrides.length, 5);
+  // Public flows read: collectionGroup('flows').where('is_public', '==', true).
+  assert.equal(indexes.fieldOverrides[0].collectionGroup, 'flows');
+  assert.equal(indexes.fieldOverrides[0].fieldPath, 'is_public');
   assert.equal(indexes.fieldOverrides[0].indexes[0].queryScope, 'COLLECTION_GROUP');
-  assert.equal(indexes.fieldOverrides[1].collectionGroup, 'workforce_rate_limits');
-  assert.equal(indexes.fieldOverrides[1].ttl, true);
-  assert.equal(indexes.fieldOverrides[2].collectionGroup, 'spaces_rate_limits');
+  assert.equal(indexes.fieldOverrides[0].indexes[0].order, 'ASCENDING');
+  assert.equal(indexes.fieldOverrides[1].collectionGroup, 'members');
+  assert.equal(indexes.fieldOverrides[1].fieldPath, 'user_id');
+  assert.equal(indexes.fieldOverrides[1].indexes[0].queryScope, 'COLLECTION_GROUP');
+  assert.equal(indexes.fieldOverrides[2].collectionGroup, 'workforce_rate_limits');
   assert.equal(indexes.fieldOverrides[2].ttl, true);
-  assert.equal(indexes.fieldOverrides[3].collectionGroup, 'workspace_keys');
-  assert.equal(indexes.fieldOverrides[3].fieldPath, 'prefix');
+  assert.equal(indexes.fieldOverrides[3].collectionGroup, 'spaces_rate_limits');
+  assert.equal(indexes.fieldOverrides[3].ttl, true);
+  assert.equal(indexes.fieldOverrides[4].collectionGroup, 'workspace_keys');
+  assert.equal(indexes.fieldOverrides[4].fieldPath, 'prefix');
   for (const e of expected) assert.ok(have.has(e), `missing index: ${e}`);
   const firebase = JSON.parse(fs.readFileSync(path.join(ROOT, 'firebase.json'), 'utf8'));
   assert.equal(firebase.firestore.indexes, 'firestore.indexes.json');

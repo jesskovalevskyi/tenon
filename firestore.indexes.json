@@ -83,6 +83,16 @@
   ],
   "fieldOverrides": [
     {
+      "collectionGroup": "flows",
+      "fieldPath": "is_public",
+      "indexes": [
+        {
+          "order": "ASCENDING",
+          "queryScope": "COLLECTION_GROUP"
+        }
+      ]
+    },
+    {
       "collectionGroup": "members",
       "fieldPath": "user_id",
       "indexes": [
