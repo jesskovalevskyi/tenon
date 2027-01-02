@@ -77,6 +77,28 @@ test('Pull forward mode endpoints work with a hosted API key and workspace isola
   const locked = await api('PATCH', `/api/goals/${modeGoalId}`, { title: 'Tamper' }, key.key);
   assert.equal(locked.status, 409);
   assert.equal(locked.json.code, 'mode_goal_locked');
+  const cardPatch = await api('PATCH', `/api/goals/${modeGoalId}`, {
+    status_note: 'Hosted card note',
+    next_steps: 'Hosted next step',
+  }, key.key);
+  assert.equal(cardPatch.status, 200, cardPatch.text);
+  const goalsAfter = await api('GET', '/api/goals', undefined, key.key);
+  assert.equal(goalsAfter.status, 200, goalsAfter.text);
+  const modeCard = goalsAfter.json.goals.find((g) => g.id === modeGoalId);
+  assert.equal(modeCard.status_note, 'Hosted card note');
+  assert.equal(modeCard.next_steps, 'Hosted next step');
+  for (const structural of [
+    { title: 'Tamper' },
+    { outcome: 'Tamper' },
+    { state: 'paused' },
+    { target_date: '2027-02-01' },
+    { kind: 'mode' },
+    { locked: false },
+  ]) {
+    const refused = await api('PATCH', `/api/goals/${modeGoalId}`, structural, key.key);
+    assert.equal(refused.status, 409, JSON.stringify(structural));
+    assert.equal(refused.json.code, 'mode_goal_locked');
+  }
 
   const scanNow = new Date(Date.now() + 60_000).toISOString();
   const scan = await api('POST', '/api/pull-forward/scan', {

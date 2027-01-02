@@ -126,6 +126,31 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
   let r = await api('PATCH', `/api/goals/${modeGoalId}`, { title: 'Tamper' });
   assert.equal(r.status, 409);
   assert.equal(r.json.code, 'mode_goal_locked');
+  // Card fields are writable on the active mode goal; structural fields stay locked.
+  const cardPatch = await api('PATCH', `/api/goals/${modeGoalId}`, {
+    status_note: 'Caps: 15/night + 30/day; high-priority bypass live.',
+    next_steps: 'Watch nightly scans and adjust caps from Settings.',
+  });
+  assert.equal(cardPatch.status, 200, cardPatch.text);
+  assert.equal(cardPatch.json.goal.status_note, 'Caps: 15/night + 30/day; high-priority bypass live.');
+  assert.equal(cardPatch.json.goal.next_steps, 'Watch nightly scans and adjust caps from Settings.');
+  const goalsAfterCard = await api('GET', '/api/goals');
+  assert.equal(goalsAfterCard.status, 200);
+  const modeCard = goalsAfterCard.json.goals.find((g) => g.id === modeGoalId);
+  assert.equal(modeCard.status_note, 'Caps: 15/night + 30/day; high-priority bypass live.');
+  assert.equal(modeCard.next_steps, 'Watch nightly scans and adjust caps from Settings.');
+  for (const structural of [
+    { title: 'Tamper' },
+    { outcome: 'Tamper' },
+    { state: 'paused' },
+    { target_date: '2027-02-01' },
+    { kind: 'mode' },
+    { locked: false },
+  ]) {
+    r = await api('PATCH', `/api/goals/${modeGoalId}`, structural);
+    assert.equal(r.status, 409, JSON.stringify(structural));
+    assert.equal(r.json.code, 'mode_goal_locked');
+  }
   r = await api('POST', `/api/goals/${modeGoalId}/transition`, { state: 'paused' });
   assert.equal(r.status, 409);
   assert.equal(r.json.code, 'mode_goal_locked');
