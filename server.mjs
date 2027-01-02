@@ -142,7 +142,7 @@ import {
   flowsAgentsFor,
   flowsFormErrors,
 } from './lib/flows-ui-server.mjs';
-import { productMenuLinksHtml } from './lib/products.mjs';
+import { PRODUCT_MENU, productMenuLinksHtml } from './lib/products.mjs';
 import {
   SERVICE_VERSION,
   STATES,
@@ -5888,6 +5888,17 @@ function hostOnly(hostHeader) {
 
 function canonicalHostRedirect(hostHeader) {
   return CANONICAL_HOST_REDIRECTS.get(hostOnly(hostHeader)) || null;
+}
+
+// Public Products menu JSON is read-only and unauthenticated. Allow Context4's
+// production origin and local dev servers to read it cross-origin; other
+// origins still get the JSON without CORS headers (same-origin callers work).
+function productsMenuCorsOrigin(originHeader) {
+  const origin = String(originHeader || '').trim();
+  if (!origin) return null;
+  if (origin === CONTEXT4_URL) return origin;
+  if (/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/.test(origin)) return origin;
+  return null;
 }
 
 // Public crew preview + import live in Spaces. The spec/landing CTA is
@@ -13559,6 +13570,36 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, headers);
         res.end(body);
       }
+      return;
+    }
+
+    // Public Products menu JSON: no auth, available on every surface/mode.
+    // Context4 fetches this cross-origin so lib/products.mjs stays the single
+    // source for all five product menus.
+    if (seg.length === 1 && seg[0] === 'products-menu.json') {
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(method)) throw new HttpError(405, 'Method not allowed');
+      const corsOrigin = productsMenuCorsOrigin(req.headers.origin);
+      const baseHeaders = { vary: 'Origin' };
+      if (corsOrigin) baseHeaders['access-control-allow-origin'] = corsOrigin;
+      if (method === 'OPTIONS') {
+        res.writeHead(204, {
+          ...baseHeaders,
+          'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+          'access-control-allow-headers': 'accept, content-type',
+          'access-control-max-age': '86400',
+          'content-length': 0,
+        });
+        res.end();
+        return;
+      }
+      const body = JSON.stringify(PRODUCT_MENU);
+      res.writeHead(200, {
+        ...baseHeaders,
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'public, max-age=300',
+        'content-length': Buffer.byteLength(body),
+      });
+      res.end(method === 'HEAD' ? undefined : body);
       return;
     }
 
