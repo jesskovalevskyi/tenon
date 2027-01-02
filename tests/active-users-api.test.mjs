@@ -90,6 +90,20 @@ async function http(method, pathname, {
   };
 }
 
+async function postForm(pathname, { cookie = null, csrf = null, fields = {}, headers = {} } = {}) {
+  const h = { ...headers, 'content-type': 'application/x-www-form-urlencoded' };
+  if (cookie) h.cookie = cookie;
+  const body = new URLSearchParams({ _csrf: csrf ?? '', ...fields }).toString();
+  const res = await fetch(base + pathname, { method: 'POST', headers: h, body, redirect: 'manual' });
+  const text = await res.text();
+  return {
+    status: res.status,
+    headers: res.headers,
+    text,
+    location: res.headers.get('location'),
+  };
+}
+
 function cookiePairFrom(res) {
   const raw = res.setCookies.find((c) => c.startsWith(`${SESSION_COOKIE}=`));
   return raw ? raw.split(';')[0] : null;
@@ -305,6 +319,152 @@ test('emitters: failed or unauthorized writes do not emit; emitter failure does 
     r = await http('POST', '/api/tasks', { key: keyOther.key, json: { title: 'Still works' } });
     assert.equal(r.status, 201, r.text);
     assert.equal(storedEvents().length, 0);
+  } finally {
+    store.recordActivityEvent = original;
+    console.error = originalError;
+  }
+});
+
+test('emitters: hosted UI form writes emit one event each with the session user id', async () => {
+  resetEvents();
+  const formHeaders = { origin: base };
+  const actions = () => storedEvents().map((row) => row.action);
+  const expectAllAlice = () => {
+    for (const row of storedEvents()) {
+      assert.equal(row.user_id, alice.id);
+      assert.equal(row.workspace_id, 'ws_main');
+      assert.equal(row.product, 'tenon');
+      assert.deepEqual(Object.keys(row).sort(), [...ACTIVITY_EVENT_FIELDS].sort());
+    }
+  };
+
+  // Goal create form.
+  let r = await postForm('/w/main/goals/new', {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: { title: 'Hosted form goal', outcome: 'Hosted outcome' },
+  });
+  assert.equal(r.status, 303, r.text);
+  assert.match(r.location, /^\/w\/main\/goals\/goal_[^?]+\?flash=goal_created$/);
+  const goalId = decodeURIComponent(/\/goals\/([^?]+)/.exec(r.location)[1]);
+  assert.deepEqual(actions(), ['goal_create']);
+
+  // Task create from goal form.
+  r = await postForm(`/w/main/goals/${goalId}/tasks`, {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: { title: 'Hosted form task' },
+  });
+  assert.equal(r.status, 303, r.text);
+  assert.match(r.location, /flash=task_created/);
+  const taskId = decodeURIComponent(/[?&]task=([^&]+)/.exec(r.location)[1]);
+  assert.deepEqual(actions(), ['goal_create', 'task_create']);
+
+  // Create an action item through the API, then answer it through the hosted form.
+  r = await http('POST', `/w/main/api/tasks/${taskId}/action-items`, {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf,
+    json: { headline: 'Hosted answer', question: 'Proceed?', kind: 'action' },
+  });
+  assert.equal(r.status, 201, r.text);
+  const itemId = r.json.action_item.id;
+  r = await postForm(`/w/main/ui/action-items/${itemId}/answer`, {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: { answer: 'done' },
+  });
+  assert.equal(r.status, 303, r.text);
+  assert.deepEqual(actions(), ['goal_create', 'task_create', 'action_item_answer']);
+
+  // Goal state form.
+  r = await postForm(`/w/main/ui/goals/${goalId}/state`, {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: { state: 'paused' },
+  });
+  assert.equal(r.status, 303, r.text);
+  assert.match(r.location, /flash=goal_paused/);
+  assert.deepEqual(actions(), ['goal_create', 'task_create', 'action_item_answer', 'goal_update']);
+
+  // Goal edit form.
+  r = await postForm(`/w/main/ui/goals/${goalId}/edit`, {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: { title: 'Hosted form goal edited', outcome: 'Hosted outcome edited' },
+  });
+  assert.equal(r.status, 303, r.text);
+  assert.match(r.location, /flash=goal_updated/);
+
+  // Goal context form.
+  r = await postForm(`/w/main/goals/${goalId}`, {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: { context_ref: 'login/context-id' },
+  });
+  assert.equal(r.status, 303, r.text);
+  assert.match(r.location, /flash=context_saved/);
+
+  // Goal priority form.
+  r = await postForm(`/w/main/ui/goals/${goalId}/priority`, {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: { priority: 'high' },
+  });
+  assert.equal(r.status, 303, r.text);
+  assert.match(r.location, /flash=priority_updated/);
+
+  // Task priority form.
+  r = await postForm(`/w/main/ui/tasks/${taskId}/priority`, {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: { priority: 'high' },
+  });
+  assert.equal(r.status, 303, r.text);
+  assert.match(r.location, /flash=priority_updated/);
+
+  // Task bump form.
+  r = await postForm(`/w/main/ui/tasks/${taskId}/bump`, {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: {},
+  });
+  assert.equal(r.status, 303, r.text);
+  assert.match(r.location, /flash=bumped/);
+
+  assert.deepEqual(actions(), [
+    'goal_create',
+    'task_create',
+    'action_item_answer',
+    'goal_update', // state
+    'goal_update', // edit
+    'goal_update', // context
+    'goal_update', // goal priority
+    'task_update', // task priority
+    'task_update', // bump
+  ]);
+  expectAllAlice();
+
+  // Failed form validation and missing/invalid CSRF emit nothing.
+  const before = storedEvents().length;
+  r = await postForm('/w/main/goals/new', {
+    cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+    fields: { title: '', outcome: 'No title' },
+  });
+  assert.equal(r.status, 400, r.text);
+  r = await postForm('/w/main/goals/new', {
+    cookie: aliceSession.cookie, csrf: 'wrong-csrf', headers: formHeaders,
+    fields: { title: 'Bad csrf', outcome: 'Outcome' },
+  });
+  assert.equal(r.status, 403, r.text);
+  r = await postForm('/w/main/goals/new', {
+    headers: formHeaders, fields: { title: 'Anon', outcome: 'Outcome' },
+  });
+  assert.ok(r.status === 401 || r.status === 403 || r.status === 303, `unexpected anon status ${r.status}`);
+  assert.equal(storedEvents().length, before, 'failed/anon form writes must not emit');
+
+  // Emitter failure does not fail the hosted form mutation.
+  const original = store.recordActivityEvent;
+  const originalError = console.error;
+  console.error = () => {};
+  store.recordActivityEvent = async () => { throw new Error('activity store down'); };
+  try {
+    r = await postForm('/w/main/goals/new', {
+      cookie: aliceSession.cookie, csrf: aliceSession.csrf, headers: formHeaders,
+      fields: { title: 'Emitter down goal', outcome: 'Still created' },
+    });
+    assert.equal(r.status, 303, r.text);
+    assert.match(r.location, /flash=goal_created/);
+    assert.equal(storedEvents().length, before);
   } finally {
     store.recordActivityEvent = original;
     console.error = originalError;

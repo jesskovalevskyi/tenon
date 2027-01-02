@@ -5584,7 +5584,7 @@ async function handleNewGoalForm(res, ws, ctx, url, form, { actor = 'owner' } = 
     return;
   }
   try {
-    const result = await handleCreateGoal(ws, { ...values, actor });
+    const result = await handleCreateGoal(ws, { ...values, actor }, ctx.sessionCtx);
     sendRedirect(res, `${base}/goals/${encodeURIComponent(result.goal.id)}?flash=goal_created`, 303);
   } catch (err) {
     if (err instanceof HttpError && err.status === 400) {
@@ -9141,6 +9141,7 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
       actor,
       now,
     });
+    await emitTenonActivity(ws, sessionCtx, 'task_create');
     if (blocked) {
       await handleCreateActionItem(
         ws,
@@ -9161,12 +9162,13 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
   }
 }
 
-async function handleBumpForm(res, form, taskId, ws, { base = '', actor = 'owner' } = {}) {
+async function handleBumpForm(res, form, taskId, ws, { base = '', actor = 'owner', sessionCtx = null } = {}) {
   const goal = typeof form.goal === 'string' && /^[A-Za-z0-9_-]+$/.test(form.goal)
     ? form.goal
     : null;
   try {
     const task = await ws.bumpTask(taskId, { actor, now: nowIso() });
+    await emitTenonActivity(ws, sessionCtx, 'task_update');
     const q = new URLSearchParams({ flash: 'bumped', task: task.id });
     if (goal) q.set('goal', goal);
     sendRedirect(res, `${base}/next-work?${q.toString()}`);
@@ -9194,7 +9196,7 @@ async function handleHostedActionForm(req, res, form, action, id, ws, ctx, auth)
         note: form.note ?? null,
         answered_by: actor,
         actor,
-      });
+      }, ctx.sessionCtx);
       const flash = result.action_item.kind === 'action'
         ? 'done'
         : result.action_item.answer_option
@@ -9239,7 +9241,7 @@ async function handleGoalContextForm(res, form, row, ws, ctx, url, { actor = 'ow
   const raw = String(form.context_ref ?? '');
   const nextValue = intent === 'clear' ? null : raw;
   try {
-    const result = await handlePatchGoal(ws, row.id, { context_ref: nextValue, actor });
+    const result = await handlePatchGoal(ws, row.id, { context_ref: nextValue, actor }, ctx.sessionCtx);
     const flash = result.goal.context_ref ? 'context_saved' : 'context_removed';
     uiRedirect(res, `${base}/goals/${encodeURIComponent(row.id)}`, flash);
   } catch (err) {
@@ -9273,7 +9275,7 @@ async function handleGoalStateForm(res, form, row, ws, ctx, { actor = 'owner', b
     return;
   }
   try {
-    await handlePatchGoal(ws, row.id, { state, actor });
+    await handlePatchGoal(ws, row.id, { state, actor }, ctx.sessionCtx);
   } catch (err) {
     if (err instanceof HttpError && (err.status === 400 || err.status === 404)) {
       setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
@@ -9296,7 +9298,7 @@ async function handleGoalEditForm(res, form, row, ws, ctx, url, { actor = 'owner
     return;
   }
   try {
-    await handlePatchGoal(ws, row.id, { ...values, actor });
+    await handlePatchGoal(ws, row.id, { ...values, actor }, ctx.sessionCtx);
   } catch (err) {
     if (err instanceof HttpError && err.status === 400) {
       setRequestErrorCode(res, err.code || 'form_invalid');
@@ -9325,8 +9327,8 @@ async function handlePriorityForm(res, form, kind, id, ws, ctx, { actor = 'owner
     return;
   }
   try {
-    if (kind === 'goal') await handlePatchGoal(ws, id, { priority: raw, actor });
-    else await handlePatchTask(ws, id, { priority: raw, actor });
+    if (kind === 'goal') await handlePatchGoal(ws, id, { priority: raw, actor }, ctx.sessionCtx);
+    else await handlePatchTask(ws, id, { priority: raw, actor }, ctx.sessionCtx);
   } catch (err) {
     if (err instanceof HttpError && (err.status === 400 || err.status === 404)) {
       setRequestErrorCode(res, err.code || defaultErrorCode(err.status));
@@ -9657,6 +9659,9 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     sendRedirect(res, `${base}/flows`, 303);
     return;
   }
+  ctx.sessionCtx = AUTH_ON
+    ? { kind: 'session', viewerId: auth.user.id, memberRole: member.role, actor: auth.user.id }
+    : null;
   ctx.mine = AUTH_ON ? parseMineParam(url) : false;
   if (AUTH_ON) {
     const sp = new URLSearchParams(url.search);
@@ -10108,6 +10113,7 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     await handleBumpForm(res, form, seg[4], ws, {
       base,
       actor: auth.user.email || auth.user.id,
+      sessionCtx: ctx.sessionCtx,
     });
     return;
   }
