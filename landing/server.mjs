@@ -713,8 +713,9 @@ async function handleRequest(req, res, config, analytics, headers, changelogLoad
     }
   }
 
-  // The public flow page shell loads /assets/tenon-ui.js from the tasks host.
-  if (pathname === '/assets/tenon-ui.js') {
+  // The public flow page shell loads /assets/tenon-ui.js and
+  // /assets/flows-public.js (the import dialog script) from the tasks host.
+  if (pathname === '/assets/tenon-ui.js' || pathname === '/assets/flows-public.js') {
     await forwardTaskAsset(req, res, url, config, method);
     return;
   }
@@ -936,6 +937,8 @@ async function relayTasksResponse(res, upstream, method) {
     'content-type': upstream.headers.get('content-type') || 'text/html; charset=utf-8',
     'cache-control': upstream.headers.get('cache-control') || 'no-store',
   };
+  const location = upstream.headers.get('location');
+  if (location) headers.location = location;
   if (body) headers['content-length'] = String(body.length);
   res.writeHead(upstream.status, headers);
   res.end(body || undefined);

@@ -880,6 +880,11 @@ test('/public/flows/:id forwards to the tasks host and relays 200/404/405, plus 
       res.end('(function(){/* tenon ui */})();');
       return;
     }
+    if (req.url === '/assets/flows-public.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'public, max-age=300' });
+      res.end('(function(){/* flows public dialog */})();');
+      return;
+    }
     res.writeHead(404, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
     res.end('<!doctype html><h1>Not found</h1>');
   });
@@ -913,6 +918,11 @@ test('/public/flows/:id forwards to the tasks host and relays 200/404/405, plus 
     assert.equal(asset.status, 200);
     assert.match(asset.headers.get('content-type') || '', /javascript/);
     assert.equal(asset.headers.get('cache-control'), 'public, max-age=300');
+
+    const dialogScript = await fetch(`${b}/assets/flows-public.js`);
+    assert.equal(dialogScript.status, 200);
+    assert.match(dialogScript.headers.get('content-type') || '', /javascript/);
+    assert.match(await dialogScript.text(), /flows public dialog/);
 
     // Existing landing routes are unaffected by the forward.
     const home = await fetch(`${b}/`);
