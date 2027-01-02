@@ -326,6 +326,9 @@ const PUBLIC_ASSETS = Object.assign(Object.create(null), {
 });
 const FEEDBACK_URL = 'https://github.com/tenoncrew/tenon/issues';
 const REPO_URL = 'https://github.com/tenoncrew/tenon';
+// Slava 2026-12-31: a task always needs an owner; a task owned by an agent is never
+// "Unassigned". When no owner is given, the creating agent (or this default) owns it.
+const DEFAULT_OWNER_AGENT = (process.env.TENON_DEFAULT_AGENT || 'jess').trim() || 'jess';
 const TENON_URL = 'https://tenon.page';
 const CONTEXT4_URL = 'https://context4.tenon.page';
 const CREW_URL = 'https://crew.tenon.page';
@@ -730,7 +733,29 @@ async function filterTasksOnYou(ws, rows, viewerId) {
   return out;
 }
 
+// A task owned by an agent (owner_agent) is never unowned. System tasks (pull-forward
+// scan etc.) are owned by the default agent even if the stored row predates that rule.
+function effectiveOwnerAgent(task) {
+  const agent = task && task.owner_agent ? String(task.owner_agent).trim() : '';
+  if (agent) return agent;
+  return task && (task.system_key || task.locked) ? DEFAULT_OWNER_AGENT : null;
+}
+
+// The creating agent owns a task created without an owner. Hosted API keys and plain
+// 'api' callers fall back to the default agent; a self-hosted created_by name is used.
+const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+function defaultOwnerAgentFor(createdBy) {
+  const cb = String(createdBy || '').trim();
+  if (cb && cb !== 'api' && !cb.includes('@')
+      && !cb.startsWith('key:') && !cb.startsWith('user:') && !cb.startsWith('system:')
+      && AGENT_NAME_RE.test(cb)) {
+    return cb;
+  }
+  return DEFAULT_OWNER_AGENT;
+}
+
 function taskIsUnowned(row, dir) {
+  if (effectiveOwnerAgent(row)) return false;
   const owner = row.owner_user_id ?? null;
   return owner === null || !dir.has(owner);
 }
@@ -742,6 +767,8 @@ function filterTasksUnowned(rows, dir) {
 }
 
 function itemIsUnassigned(item, dir) {
+  // The queue row carries the task's owner_agent; an agent-owned task is not unassigned.
+  if (item && item.owner_agent && String(item.owner_agent).trim()) return false;
   const assignee = item.assignee_user_id ?? null;
   return assignee === null || !dir.has(assignee);
 }
@@ -871,9 +898,10 @@ function livenessHtml(task, hb) {
 }
 
 function taskMetaLineHtml(task, inlineItem, hb) {
-  const parts = AUTH_ON
-    ? [ownerChipHtml(task.owner_user), agentChipHtml(task.owner_agent)]
-    : [agentChipHtml(task.owner_agent)];
+  const metaAgent = effectiveOwnerAgent(task);
+  const parts = AUTH_ON && task.owner_user
+    ? [ownerChipHtml(task.owner_user, metaAgent), agentChipHtml(metaAgent)]
+    : [agentChipHtml(metaAgent)];
   if (task.state === 'scheduled') {
     if (task.next_check_at) {
       const diff = Date.parse(task.next_check_at) - Date.now();
@@ -908,9 +936,13 @@ function personLabel(user) {
   return user.name || user.email || user.user_id || '';
 }
 
-function ownerChipHtml(user) {
+function ownerChipHtml(user, agent = null) {
   if (!AUTH_ON) return '';
-  if (!user) return '<span class="chip owner-chip owner-unassigned">Unassigned</span>';
+  if (!user) {
+    const agentName = agent ? String(agent).trim() : '';
+    if (agentName) return `<span class="chip owner-chip">Owner: ${esc(agentName)} (agent)</span>`;
+    return '<span class="chip owner-chip owner-unassigned">Unassigned</span>';
+  }
   if (user.member === false) {
     const label = user.email || user.name || user.user_id || 'former member';
     return `<span class="chip owner-chip owner-former">Former member${user.email ? ` (${esc(user.email)})` : ` (${esc(label)})`}</span>`;
@@ -931,8 +963,18 @@ function agentChipHtml(agent) {
 }
 
 function ownerAgentChipsHtml(task) {
-  if (!AUTH_ON) return agentChipHtml(task.owner_agent);
-  return `${ownerChipHtml(task.owner_user)}${needsOwnerFlagHtml(task)} · ${agentChipHtml(task.owner_agent)}`;
+  const agent = effectiveOwnerAgent(task);
+  if (!AUTH_ON) return agentChipHtml(agent);
+  if (task.owner_user) {
+    const parts = [ownerChipHtml(task.owner_user, agent)];
+    const flag = needsOwnerFlagHtml(task);
+    if (flag) parts.push(flag);
+    parts.push(agentChipHtml(agent));
+    return parts.join(' · ');
+  }
+  // Agent-owned: the Agent chip is the owner. Never render "Unassigned" here.
+  if (agent) return agentChipHtml(agent);
+  return `${ownerChipHtml(null, null)} · ${agentChipHtml(null)}`;
 }
 
 function membersDatalistHtml(members = []) {
@@ -998,9 +1040,11 @@ function assigneePickerHtml({ item, members = [], ctx, returnPath = '' }) {
 function assigneeLineHtml(item, task = null) {
   if (!AUTH_ON) return '';
   const assignee = item && item.assignee_user ? item.assignee_user : null;
+  const lineAgent = item && item.owner_agent ? String(item.owner_agent).trim() : '';
   let forLine;
   if (!assignee) {
-    forLine = '<span class="chip owner-chip owner-unassigned">For: Unassigned</span>';
+    if (lineAgent) forLine = `<span class="chip owner-chip">For: ${esc(lineAgent)} (agent)</span>`;
+    else forLine = '<span class="chip owner-chip owner-unassigned">For: Unassigned</span>';
   } else if (assignee.member === false) {
     forLine = `<span class="chip owner-chip owner-former">Former assignee: ${esc(assignee.email || assignee.name || assignee.user_id || '')}</span>`;
   } else {
@@ -3028,9 +3072,12 @@ const TENON_UI_JS = `(function () {
 function queueItemHtml(item, returnPath, ctx = {}, goal = null, members = []) {
   const base = ctx.base || '';
   const assignee = item.assignee_user || null;
+  const itemAgent = item.owner_agent ? String(item.owner_agent).trim() : '';
   let forLine = '';
   if (!assignee) {
-    forLine = AUTH_ON ? '<span class="chip owner-chip owner-unassigned">For: Unassigned</span>' : '';
+    if (!AUTH_ON) forLine = '';
+    else if (itemAgent) forLine = `<span class="chip owner-chip">For: ${esc(itemAgent)} (agent)</span>`;
+    else forLine = '<span class="chip owner-chip owner-unassigned">For: Unassigned</span>';
   } else if (assignee.member === false) {
     forLine = `<span class="chip owner-chip owner-former">Former assignee: ${esc(assignee.email || assignee.name || assignee.user_id || '')}</span>`;
   } else {
@@ -3043,7 +3090,8 @@ function queueItemHtml(item, returnPath, ctx = {}, goal = null, members = []) {
   if (AUTH_ON && owner && assignee && (owner.user_id || null) !== (assignee.user_id || null)) {
     bothLine = `<div class="meta">Task owner: ${esc(personLabel(owner))} · Decision for: ${esc(personLabel(assignee))}</div>`;
   } else if (AUTH_ON && owner && !assignee) {
-    bothLine = `<div class="meta">Task owner: ${esc(personLabel(owner))} · Decision for: Unassigned</div>`;
+    const decisionFor = itemAgent ? `${esc(itemAgent)} (agent)` : 'Unassigned';
+    bothLine = `<div class="meta">Task owner: ${esc(personLabel(owner))} · Decision for: ${decisionFor}</div>`;
   }
   const rec = item.recommendation ? `<div class="rec">Recommendation: ${esc(item.recommendation)}</div>` : '';
   const overdueBadge = item.overdue ? '<span class="badge overdue-badge">Overdue</span> ' : '';
@@ -5395,7 +5443,7 @@ async function renderGoalPage(ws, goalRow, url, ctx = {}, opts = {}) {
             <td class="task-title${child ? ' child' : ''}" data-label="Task">${esc(t.title)}</td>
             <td data-label="State">${stateBadge(t.state)}</td>
             <td data-label="Priority">${priorityBadge(t.priority)} ${priorityFormHtml({ kind: 'task', id: t.id, priority: t.priority, returnPath, ctx, label: `Priority for ${t.title}` })}</td>
-            ${AUTH_ON ? `<td data-label="Owner">${ownerChipHtml(t.owner_user)}${needsOwnerFlagHtml(t)}</td>` : ''}
+            ${AUTH_ON ? `<td data-label="Owner">${ownerChipHtml(t.owner_user, effectiveOwnerAgent(t))}${needsOwnerFlagHtml(t)}</td>` : ''}
             <td data-label="Agent">${agentChipHtml(t.owner_agent)}</td>
             <td data-label="Needs by">${esc(fmtTime(t.needs_by))}</td>
             <td data-label="Next check">${esc(fmtTime(t.next_check_at))}</td>
@@ -6462,6 +6510,9 @@ async function handleCreateTask(ws, body, ctx = {}) {
   const priority = optionalPriority(body) ?? DEFAULT_PRIORITY;
   const resolver = makeUserResolver(ws);
   const owner = await resolveOwnerWrite(ws, body, ctx, resolver, { create: true });
+  // A task always needs an owner: no human owner and no owner_agent -> the creating agent.
+  const ownerAgentInput = optionalString(body, 'owner_agent');
+  const ownerAgent = ownerAgentInput || ((owner.value ?? null) === null ? defaultOwnerAgentFor(createdBy) : null);
   const row = await ws.createTask({
     id,
     fields: {
@@ -6474,7 +6525,7 @@ async function handleCreateTask(ws, body, ctx = {}) {
       parent_id: parentId ?? null,
       goal_id_provided: body.goal_id !== undefined,
       project_provided: body.project !== undefined,
-      owner_agent: optionalString(body, 'owner_agent'),
+      owner_agent: ownerAgent,
       owner_user_id: owner.value ?? null,
       owner_actor: isSessionCtx(ctx) ? ctx.viewerId : undefined,
       priority,
@@ -6582,6 +6633,16 @@ async function handlePatchTask(ws, id, body, ctx = {}) {
       const reason = optionalString(body, 'reason', 1000);
       const dir = await resolver.dir();
       const nextOwner = owner.value ?? null;
+      // A task owned by an agent cannot have its owner cleared (Slava 2026-12-31).
+      const clearingAgentToo = body.owner_agent !== undefined && !optionalString(body, 'owner_agent');
+      if (nextOwner === null && row.owner_agent && String(row.owner_agent).trim() && !clearingAgentToo) {
+        throw new HttpError(
+          409,
+          `Task is owned by agent ${row.owner_agent}; cannot clear the owner`,
+          { owner_agent: row.owner_agent },
+          'owner_agent_owned'
+        );
+      }
       const guard = (currentRow, oldOwner) => {
         if (!isSessionCtx(ctx) || isPrivilegedSession(ctx)) return;
         const oldIsCurrent = oldOwner !== null && dir.has(oldOwner);
@@ -6606,6 +6667,18 @@ async function handlePatchTask(ws, id, body, ctx = {}) {
   }
   if (changed.length > 0) {
     updated = await ws.patchTask(id, { set, changedCols: changed, actor, now });
+  }
+  // Never leave a task ownerless: if this patch would clear both owners, the default
+  // agent (jess) picks it up.
+  if ((ownerProvided || body.owner_agent !== undefined)
+      && (updated.owner_user_id ?? null) === null
+      && !(updated.owner_agent && String(updated.owner_agent).trim())) {
+    updated = await ws.patchTask(id, {
+      set: { owner_agent: DEFAULT_OWNER_AGENT },
+      changedCols: ['owner_agent'],
+      actor,
+      now,
+    });
   }
   await emitTenonActivity(ws, ctx, 'task_update');
   return { task: await taskOutWithSubtasks(ws, updated, resolver) };
@@ -9205,7 +9278,8 @@ async function createTaskFromGoalFormWithFiles(ws, goalRow, form, auth, { files 
         parent_id: parentId,
         goal_id_provided: true,
         project_provided: false,
-        owner_agent: ownerAgent,
+        // No owner on the form -> the default agent (jess) owns it; a task is never ownerless.
+        owner_agent: ownerAgent || ((owner.value ?? null) === null ? DEFAULT_OWNER_AGENT : null),
         owner_user_id: owner.value ?? null,
         owner_actor: auth.user.id,
         priority,
