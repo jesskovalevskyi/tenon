@@ -162,8 +162,9 @@ test('task list and goal detail show Owner and Agent chips, unassigned and forme
   assert.match(home.text, /data-mine-toggle/);
   assert.match(home.text, /Owner: Alice/);
   assert.match(home.text, /Owner: Bob/);
-  assert.match(home.text, /Owner: unassigned|Unassigned/);
   assert.match(home.text, /Former member \(.*\)/);
+  // An agent-owned task is never 'Unassigned' (Slava 2026-12-31).
+  assert.match(home.text, /Agent: writer/);
   assert.match(home.text, /Agent: writer/);
   assert.match(home.text, /Agent: developer/);
   assert.doesNotMatch(home.text, /owner: writer/);
@@ -173,7 +174,7 @@ test('task list and goal detail show Owner and Agent chips, unassigned and forme
   const goal = await req('GET', '/w/ui/goals/goal_ui', { cookie: aliceCookie });
   assert.equal(goal.status, 200, goal.text);
   assert.match(goal.text, /Human owners: Alice, Bob/);
-  assert.match(goal.text, /unowned task/);
+  assert.doesNotMatch(goal.text, /unowned task/, 'agent-owned tasks are not counted unowned');
   assert.match(goal.text, /Owner: Alice/);
   assert.match(goal.text, /Agent: writer/);
   assert.match(goal.text, /name="owner_email"/);
@@ -284,8 +285,8 @@ test('Only mine filters task list, goal detail, next work and Decisions', async 
   assert.equal(aliceDecisionsMine.status, 200, aliceDecisionsMine.text);
   assert.match(aliceDecisionsMine.text, /Nothing is on you right now\./);
   assert.match(aliceDecisionsMine.text, /Show all work/);
-  assert.match(aliceDecisionsMine.text, /unassigned items/);
-  assert.match(aliceDecisionsMine.text, /href="\/w\/ui\/decisions\?assignee_user_id=unassigned"/);
+  // The only unassigned item sits on an agent-owned task, so it is not counted (Slava 2026-12-31).
+  assert.doesNotMatch(aliceDecisionsMine.text, /unassigned items/);
   assert.doesNotMatch(aliceDecisionsMine.text, /decisions\?mine=1&assignee_user_id=unassigned/);
 });
 

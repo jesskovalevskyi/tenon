@@ -245,7 +245,7 @@ test('derived next_steps formats by state, puts blocked first, and never writes'
   assert.equal(drift.json.goal.next_steps_source, 'derived');
   assert.equal(
     drift.json.goal.next_steps_effective,
-    'No start task: start not scheduled (owner unassigned)'
+    'No start task: start not scheduled (owner jess)'
   );
 
   // Derivation truncates at 240 chars.
@@ -329,7 +329,7 @@ test('home goal card: stretched link, Next line, and 24h freshness suffix', asyn
   const homeDerived = await (await fetch(`${base}/`)).text();
   assert.match(
     homeDerived,
-    /<strong>Next:<\/strong> Derived task: starts 2026-12-22 00:00 UTC \(owner unassigned\)<\/p>/
+    /<strong>Next:<\/strong> Derived task: starts 2026-12-22 00:00 UTC \(owner jess\)<\/p>/
   );
 });
 

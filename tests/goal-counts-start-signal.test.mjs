@@ -480,7 +480,8 @@ test('per-task lines and derived next_steps use starts/blocked/condition, never 
   assert.match(page, /Agent: agent-a(?:<\/span>)? · (?:<span class="overdue">)?start overdue 2h/);
   assert.match(page, /Agent: agent-a(?:<\/span>)? · (?:<span class="overdue">)?start not scheduled/);
   assert.match(page, /Agent: agent-a(?:<\/span>)? · waiting on: CI green · check /);
-  assert.match(page, /<span class="chip agent-chip agent-unassigned">Agent: unassigned<\/span>/);
+  // A task created without an owner gets the creating agent (jess) as owner (Slava 2026-12-31).
+  assert.match(page, /<span class="chip agent-chip">Agent: jess<\/span>/);
   assert.match(page, / · due /);
   assert.ok(futureTask.id && overdueTask.id && waitingTask.id && driftTask.id);
 

@@ -225,6 +225,8 @@ test('Pull forward mode: switch, locked objects, report-only and auto scan, caps
 
   // Idle pickup: own/unowned only, atomic claim, veto, candidate cap.
   const unowned = await makeTask({ title: 'Idle unowned', goal_id: goal.id, next_check_at: '2027-01-04T00:00:00.000Z', owner_agent: null });
+  // API-created tasks always get an owner; an unowned row is a legacy shape.
+  store.db.prepare('UPDATE tasks SET owner_agent = NULL WHERE id = ?').run(unowned.id);
   const other = await makeTask({ title: 'Other agent', goal_id: goal.id, next_check_at: '2027-01-05T00:00:00.000Z', owner_agent: 'other-agent' });
   const pickNow = '2027-01-03T12:00:00.000Z';
   const pickup = await api('POST', '/api/pull-forward/pickup', { agent: 'dev-agent', run_id: 'checkin-1', now: pickNow });

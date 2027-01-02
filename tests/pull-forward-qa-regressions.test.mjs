@@ -46,7 +46,14 @@ async function makeTask(extra = {}) {
     title: 'QA task', next_check_at: '2030-01-01T00:00:00.000Z', owner_agent: null, ...extra,
   });
   assert.equal(res.status, 201, res.text);
-  return res.json.task;
+  const task = res.json.task;
+  // The API now gives an ownerless task to the creating agent (Slava 2026-12-31);
+  // an unowned row is a legacy shape, seeded directly.
+  if ((extra.owner_agent ?? null) === null) {
+    store.db.prepare('UPDATE tasks SET owner_agent = NULL WHERE id = ?').run(task.id);
+    task.owner_agent = null;
+  }
+  return task;
 }
 
 async function makeIneligible(taskId) {

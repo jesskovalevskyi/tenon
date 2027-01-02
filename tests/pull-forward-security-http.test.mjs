@@ -100,6 +100,8 @@ test('Test hooks are disabled on the production HTTP surface', async () => {
       title: `HTTP idle ${i}`, next_check_at: future(6 + i), owner_agent: null,
     });
     assert.equal(r.status, 201, r.text);
+    // API-created tasks always get an owner; idle pickup still serves legacy unowned rows.
+    store.db.prepare('UPDATE tasks SET owner_agent = NULL WHERE id = ?').run(r.json.task.id);
     idleTasks.push(r.json.task);
   }
   let claimed = 0;
