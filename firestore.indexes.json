@@ -76,6 +76,10 @@
 
     { "collectionGroup": "members", "queryScope": "COLLECTION_GROUP", "fields": [
       { "fieldPath": "role", "order": "ASCENDING" } ] }
+    ,
+    { "collectionGroup": "activity_events", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "ts", "order": "ASCENDING" },
+      { "fieldPath": "day", "order": "ASCENDING" } ] }
   ],
   "fieldOverrides": [
     {

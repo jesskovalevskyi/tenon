@@ -37,6 +37,10 @@ import {
   resolveAttachmentStorage,
 } from './lib/attachments.mjs';
 import {
+  clampActiveUserDays,
+  validateActivityBatch,
+} from './lib/activity-events.mjs';
+import {
   SESSION_COOKIE,
   SHARED_SESSION_COOKIE,
   SHARED_COOKIE_DOMAIN,
@@ -659,6 +663,54 @@ function parseMineParam(url) {
 
 function viewerIdOf(ctx) {
   return isSessionCtx(ctx) ? ctx.viewerId : null;
+}
+
+function workspaceOwnerIdFrom(workspace) {
+  if (!workspace) return null;
+  if (typeof workspace.owner_user_id === 'string' && workspace.owner_user_id) {
+    return workspace.owner_user_id;
+  }
+  if (Array.isArray(workspace.owner_user_ids) && workspace.owner_user_ids[0]) {
+    return workspace.owner_user_ids[0];
+  }
+  if (typeof workspace.owner_user_ids === 'string' && workspace.owner_user_ids.trim()) {
+    try {
+      const parsed = JSON.parse(workspace.owner_user_ids);
+      if (Array.isArray(parsed) && parsed[0]) return parsed[0];
+    } catch { /* ignore */ }
+  }
+  return null;
+}
+
+function activityActorFromCtx(ctx) {
+  if (!ctx) return null;
+  if (isSessionCtx(ctx)) return ctx.viewerId;
+  const kind = ctxKind(ctx);
+  if (kind === 'key' || kind === 'mcp') {
+    return typeof ctx.workspaceOwnerUserId === 'string' && ctx.workspaceOwnerUserId
+      ? ctx.workspaceOwnerUserId
+      : null;
+  }
+  return null;
+}
+
+// Best-effort Tenon activity emitter: never fails the mutation that triggered it.
+async function emitTenonActivity(ws, ctx, action) {
+  try {
+    const userId = activityActorFromCtx(ctx);
+    if (!userId) return;
+    const ts = nowIso();
+    await store.recordActivityEvent({
+      user_id: userId,
+      workspace_id: ws.workspaceId || null,
+      product: 'tenon',
+      action,
+      ts,
+      day: ts.slice(0, 10),
+    });
+  } catch (err) {
+    console.error('[activity] emit failed:', err && err.message ? err.message : String(err));
+  }
 }
 
 async function filterTasksOnYou(ws, rows, viewerId) {
@@ -6002,7 +6054,7 @@ const CHECK_READ_ONLY_FIELDS = [
   'broken_task_id', 'broken_action_item_id',
 ];
 
-async function handleCreateGoal(ws, body) {
+async function handleCreateGoal(ws, body, ctx = {}) {
   const title = requiredString(body, 'title', 300);
   const outcome = requiredString(body, 'outcome', 4000);
   const statusNote = optionalString(body, 'status_note', 4000);
@@ -6063,6 +6115,7 @@ async function handleCreateGoal(ws, body) {
     ...metricBinding,
     priority, actor, now,
   });
+  await emitTenonActivity(ws, ctx, 'goal_create');
   return { goal: await goalWithRollup(ws, row) };
 }
 
@@ -6117,7 +6170,7 @@ async function handleGetGoal(ws, id, url = null, ctx = {}, workspace = null) {
   };
 }
 
-async function handlePatchGoal(ws, id, body) {
+async function handlePatchGoal(ws, id, body, ctx = {}) {
   if (Object.prototype.hasOwnProperty.call(body, 'workspace_id')) {
     throw new HttpError(400, 'workspace_id cannot be changed');
   }
@@ -6200,6 +6253,7 @@ async function handlePatchGoal(ws, id, body) {
     ? { from: row.state, to: set.state }
     : null;
   const updated = await ws.patchGoal(id, { set, stateChange, actor, now });
+  await emitTenonActivity(ws, ctx, 'goal_update');
   return { goal: await goalWithRollup(ws, updated) };
 }
 
@@ -6356,6 +6410,7 @@ async function handleCreateTask(ws, body, ctx = {}) {
     actor: createdBy,
     now,
   });
+  await emitTenonActivity(ws, ctx, 'task_create');
   return { task: await resolver.decorateTask(taskOut(row)) };
 }
 
@@ -6473,6 +6528,7 @@ async function handlePatchTask(ws, id, body, ctx = {}) {
   if (changed.length > 0) {
     updated = await ws.patchTask(id, { set, changedCols: changed, actor, now });
   }
+  await emitTenonActivity(ws, ctx, 'task_update');
   return { task: await taskOutWithSubtasks(ws, updated, resolver) };
 }
 
@@ -6519,6 +6575,7 @@ async function handleTransition(ws, id, body, ctx = {}) {
   const updated = await ws.transitionTask(id, {
     target, nextCheckAt, actor, reason, evidence, now,
   });
+  await emitTenonActivity(ws, ctx, 'task_transition');
   return { task: await taskOutWithSubtasks(ws, updated) };
 }
 
@@ -6991,6 +7048,7 @@ async function handleAnswerActionItem(ws, id, body, ctx = {}) {
   const result = await ws.answerActionItem(id, {
     answerText, answerOption, note, answeredBy, now, kind,
   });
+  await emitTenonActivity(ws, ctx, 'action_item_answer');
   const resolver = makeUserResolver(ws);
   return {
     action_item: await resolver.decorateItem(actionItemOut(result.action_item)),
@@ -11615,7 +11673,7 @@ async function handleMcpImportPublicCrew({ workspace, key }) {
 // Tools map 1:1 onto the REST core handlers; no business logic lives here.
 function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {}) {
   const toolCtx = key
-    ? { kind: 'key', actor: actorOverride }
+    ? { kind: 'key', actor: actorOverride, workspaceOwnerUserId: workspaceOwnerIdFrom(workspace) }
     : { kind: 'self-hosted' };
   const mineQuery = (value) => (
     value === true ? '1' : value === false ? '0' : undefined
@@ -11623,10 +11681,10 @@ function mcpToolHandlers(ws, actorOverride, { workspace = null, key = null } = {
   return {
     list_goals: (args) => handleListGoals(ws, mcpQueryUrl({ system: args.system }), toolCtx),
     get_goal: (args) => handleGetGoal(ws, args.id, null, toolCtx, workspace),
-    create_goal: (args) => handleCreateGoal(ws, mcpApiBody(args, actorOverride)),
+    create_goal: (args) => handleCreateGoal(ws, mcpApiBody(args, actorOverride), toolCtx),
     patch_goal: (args) => {
       const { id, ...rest } = args;
-      return handlePatchGoal(ws, id, mcpApiBody(rest, actorOverride));
+      return handlePatchGoal(ws, id, mcpApiBody(rest, actorOverride), toolCtx);
     },
     check_goal: (args) => {
       const { id, ...rest } = args;
@@ -11806,7 +11864,7 @@ function assertMainWorkspace(workspace) {
   if (slug === 'main' || workspace?.id === 'main' || workspace?.id === 'ws_default') return;
   throw new HttpError(
     403,
-    'External workspace metric is only available in the main workspace',
+    'Metric is only available in the main workspace',
     undefined,
     'forbidden',
   );
@@ -11817,7 +11875,15 @@ async function handleGetExternalWorkspacesMetric(ws, workspace) {
   return store.getExternalWorkspacesMetric({ now: nowIso() });
 }
 
-async function authorizeMetricsRefresh(req) {
+async function handleGetActiveUsersMetric(workspace, url) {
+  assertMainWorkspace(workspace);
+  const days = clampActiveUserDays(url ? url.searchParams.get('days') : null);
+  return store.getActiveUsersMetric({ days, now: nowIso() });
+}
+
+async function authorizeServiceToken(req, {
+  unconfigured = 'Service auth is not configured',
+} = {}) {
   const token = parseBearerToken(req);
   if (!token) throw unauthorizedError();
   const staticToken = process.env.TENON_METRICS_SERVICE_TOKEN || '';
@@ -11825,13 +11891,13 @@ async function authorizeMetricsRefresh(req) {
   const audience = process.env.TENON_METRICS_AUDIENCE || process.env.TENON_PUBLIC_URL || '';
   if (!audience) {
     if (staticToken) throw new HttpError(401, 'Unauthorized service token', undefined, 'service_auth_failed');
-    throw new HttpError(503, 'Metrics refresh service auth is not configured', undefined, 'service_auth_unconfigured');
+    throw new HttpError(503, unconfigured, undefined, 'service_auth_unconfigured');
   }
   let mod;
   try {
     mod = await import('google-auth-library');
   } catch {
-    throw new HttpError(503, 'Metrics refresh service auth is not configured', undefined, 'service_auth_unconfigured');
+    throw new HttpError(503, unconfigured, undefined, 'service_auth_unconfigured');
   }
   const client = new mod.OAuth2Client();
   let ticket;
@@ -11848,11 +11914,80 @@ async function authorizeMetricsRefresh(req) {
   }
 }
 
+async function authorizeMetricsRefresh(req) {
+  await authorizeServiceToken(req, {
+    unconfigured: 'Metrics refresh service auth is not configured',
+  });
+}
+
 async function handleMetricsRefresh(req, res, method) {
   if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
   await authorizeMetricsRefresh(req);
   const metric = await store.refreshExternalWorkspacesMetric({ now: nowIso() });
   sendJson(res, 200, metric);
+}
+
+// --- Service -> Tenon activity event ingest --------------------------------
+//
+// Other Tenon services (Workforce, Spaces, Context4) post opaque activity events
+// with the same service-token auth as the external-workspaces refresh endpoint.
+// Accepts one event object, { event }, { events: [...] } or a JSON array.
+
+function readActivityJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > 1_000_000) {
+        reject(new HttpError(413, 'Request body too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) return reject(new HttpError(400, 'Invalid JSON body'));
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new HttpError(400, 'Invalid JSON body'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+function activityEventsFromBody(parsed) {
+  if (Array.isArray(parsed)) return parsed;
+  if (!parsed || typeof parsed !== 'object') {
+    throw new HttpError(400, 'Activity event body must be a JSON object or array', { field: 'body' }, 'invalid_activity_event');
+  }
+  const keys = Object.keys(parsed);
+  if (keys.length === 1 && keys[0] === 'events') {
+    if (!Array.isArray(parsed.events)) {
+      throw new HttpError(400, 'events must be an array', { field: 'events' }, 'invalid_activity_event');
+    }
+    return parsed.events;
+  }
+  if (keys.length === 1 && keys[0] === 'event') {
+    return [parsed.event];
+  }
+  return [parsed];
+}
+
+async function handleActivityEventsIngest(req, res, method) {
+  if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+  await authorizeServiceToken(req, {
+    unconfigured: 'Activity ingest service auth is not configured',
+  });
+  requireJsonContentType(req);
+  const parsed = await readActivityJsonBody(req);
+  const rawEvents = activityEventsFromBody(parsed);
+  const validated = validateActivityBatch(rawEvents);
+  const result = await store.recordActivityEvents(validated);
+  sendJson(res, 200, { accepted: result.accepted });
 }
 
 
@@ -12609,6 +12744,8 @@ const API_ROUTE_SCOPES = [
   { methods: ['POST'], path: ['goals', ':id', 'check-error'], scope: 'tasks:write' },
   // External workspace metric
   { methods: ['GET', 'HEAD'], path: ['metrics', 'external-workspaces'], scope: 'tasks:read' },
+  // Active-user metric
+  { methods: ['GET', 'HEAD'], path: ['metrics', 'active-users'], scope: 'tasks:read' },
   // Work-log reports
   { methods: ['GET', 'HEAD'], path: ['report-schedules'], scope: 'reports:read' },
   { methods: ['PUT', 'PATCH'], path: ['report-schedules'], scope: 'reports:write' },
@@ -12678,6 +12815,9 @@ function requiredScopeForApiRoute(seg, method) {
 async function dispatchApi(req, res, url, seg, method, {
   ws, workspace, actorOverride = null, key = null, ctx = { kind: 'self-hosted' },
 }) {
+  if (ctx && ctx.kind === 'key' && workspace) {
+    ctx = { ...ctx, workspaceOwnerUserId: workspaceOwnerIdFrom(workspace) };
+  }
   if (key) {
     const requiredScope = requiredScopeForApiRoute(seg, method);
     if (!requiredScope) {
@@ -12835,7 +12975,7 @@ async function dispatchApi(req, res, url, seg, method, {
       }
       if (method === 'POST') {
         const body = await readApiBody(req, actorOverride);
-        sendJson(res, 201, await handleCreateGoal(ws, body));
+        sendJson(res, 201, await handleCreateGoal(ws, body, ctx));
         return;
       }
       throw new HttpError(405, 'Method not allowed');
@@ -12848,7 +12988,7 @@ async function dispatchApi(req, res, url, seg, method, {
       }
       if (method === 'PATCH') {
         const body = await readApiBody(req, actorOverride);
-        sendJson(res, 200, await handlePatchGoal(ws, id, body));
+        sendJson(res, 200, await handlePatchGoal(ws, id, body, ctx));
         return;
       }
       throw new HttpError(405, 'Method not allowed');
@@ -12857,7 +12997,7 @@ async function dispatchApi(req, res, url, seg, method, {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
       const body = await readApiBody(req, actorOverride);
       const state = body.state ?? body.to;
-      sendJson(res, 200, await handlePatchGoal(ws, seg[2], { ...body, state }));
+      sendJson(res, 200, await handlePatchGoal(ws, seg[2], { ...body, state }, ctx));
       return;
     }
     if (seg.length === 4 && seg[3] === 'check') {
@@ -12877,6 +13017,12 @@ async function dispatchApi(req, res, url, seg, method, {
   if (seg.length === 3 && seg[1] === 'metrics' && seg[2] === 'external-workspaces') {
     if (method !== 'GET') throw new HttpError(405, 'Method not allowed');
     sendJson(res, 200, await handleGetExternalWorkspacesMetric(ws, workspace));
+    return;
+  }
+
+  if (seg.length === 3 && seg[1] === 'metrics' && seg[2] === 'active-users') {
+    if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+    sendJson(res, 200, await handleGetActiveUsersMetric(workspace, url));
     return;
   }
 
@@ -13381,6 +13527,11 @@ const server = http.createServer(async (req, res) => {
 
     // Spaces -> tenon service endpoints. Service-token only (sp2); they work on
     // every surface (tenon-ui, tenon-api, local) and never accept a session cookie.
+    if (seg.length === 3 && seg[0] === 'api' && seg[1] === 'service'
+        && seg[2] === 'activity-events') {
+      await handleActivityEventsIngest(req, res, method);
+      return;
+    }
     if (seg.length === 5 && seg[0] === 'api' && seg[1] === 'service'
         && seg[2] === 'metrics' && seg[3] === 'external-workspaces' && seg[4] === 'refresh') {
       await handleMetricsRefresh(req, res, method);

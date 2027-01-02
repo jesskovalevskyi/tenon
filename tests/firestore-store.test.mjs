@@ -438,8 +438,9 @@ test('query shapes execute and match firestore.indexes.json', async () => {
     'audit_events:COLLECTION:workspace_id ASCENDING,created_at DESCENDING',
     'invites:COLLECTION_GROUP:email ASCENDING,status ASCENDING',
     'members:COLLECTION_GROUP:role ASCENDING',
+    'activity_events:COLLECTION:ts ASCENDING,day ASCENDING',
   ];
-  assert.equal(indexes.indexes.length, 22);
+  assert.equal(indexes.indexes.length, 23);
   assert.equal(indexes.fieldOverrides.length, 4);
   assert.equal(indexes.fieldOverrides[0].collectionGroup, 'members');
   assert.equal(indexes.fieldOverrides[0].fieldPath, 'user_id');
