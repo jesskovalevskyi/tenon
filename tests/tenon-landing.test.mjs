@@ -863,3 +863,177 @@ test('analytics is optional and the CTA events are wired when GA is configured',
     await new Promise((resolve) => gaServer.close(resolve));
   }
 });
+
+// Public flow page (Flows showcase spec §3): https://tenon.page/public/flows/{id}
+// is rendered by the tasks-host handler; landing forwards GET/HEAD there and
+// relays status, HTML and the cache header. POST is 405 at the edge.
+test('/public/flows/:id forwards to the tasks host and relays 200/404/405, plus the shell asset', async () => {
+  const fake = http.createServer((req, res) => {
+    if (req.url === '/public/flows/flw_pub') {
+      const body = '<!doctype html><html><head><title>Public flow — Tenon</title></head><body><h1>Public flow</h1><a data-import-cta>Import flow</a></body></html>';
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' });
+      res.end(body);
+      return;
+    }
+    if (req.url === '/assets/tenon-ui.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'public, max-age=300' });
+      res.end('(function(){/* tenon ui */})();');
+      return;
+    }
+    if (req.url === '/assets/flows-public.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'public, max-age=300' });
+      res.end('(function(){/* flows public dialog */})();');
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end('<!doctype html><h1>Not found</h1>');
+  });
+  fake.listen(0, '127.0.0.1');
+  await once(fake, 'listening');
+  const started = createLandingServer({ ...TEST_ENV, TASKS_URL: `http://127.0.0.1:${fake.address().port}` });
+  started.server.listen(0, '127.0.0.1');
+  await once(started.server, 'listening');
+  const b = `http://127.0.0.1:${started.server.address().port}`;
+  try {
+    const ok = await fetch(`${b}/public/flows/flw_pub`);
+    assert.equal(ok.status, 200);
+    assert.match(ok.headers.get('content-type') || '', /text\/html/);
+    assert.equal(ok.headers.get('cache-control'), 'public, max-age=60');
+    const html = await ok.text();
+    assert.match(html, /Public flow/);
+    assert.doesNotMatch(html, /data-save|data-run|>Save<|Ask agent to run/);
+
+    const head = await fetch(`${b}/public/flows/flw_pub`, { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), '');
+
+    const missing = await fetch(`${b}/public/flows/flw_private`);
+    assert.equal(missing.status, 404);
+
+    const post = await fetch(`${b}/public/flows/flw_pub`, { method: 'POST' });
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get('allow'), 'GET, HEAD');
+
+    const asset = await fetch(`${b}/assets/tenon-ui.js`);
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get('content-type') || '', /javascript/);
+    assert.equal(asset.headers.get('cache-control'), 'public, max-age=300');
+
+    const dialogScript = await fetch(`${b}/assets/flows-public.js`);
+    assert.equal(dialogScript.status, 200);
+    assert.match(dialogScript.headers.get('content-type') || '', /javascript/);
+    assert.match(await dialogScript.text(), /flows public dialog/);
+
+    // Existing landing routes are unaffected by the forward.
+    const home = await fetch(`${b}/`);
+    assert.equal(home.status, 200);
+    const deeper = await fetch(`${b}/public/flows/flw_pub/extra`);
+    assert.equal(deeper.status, 404);
+  } finally {
+    started.server.closeAllConnections?.();
+    await new Promise((resolve) => started.server.close(resolve));
+    fake.closeAllConnections?.();
+    await new Promise((resolve) => fake.close(resolve));
+  }
+});
+
+// The Import dialog on the public page posts to /public/flows/:id/import on
+// tenon.page. Landing forwards it to the tasks host with the session cookie,
+// CSRF and Idempotency-Key headers and the same body (and passes the cookie on
+// the page GET so the signed-in variant, with the dialog, renders).
+test('/public/flows/:id/import forwards POST (cookie, CSRF, Idempotency-Key, body, origin) and GET is 405', async () => {
+  const seen = [];
+  const fake = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = Buffer.concat(chunks).toString('utf8');
+      seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+      if (req.method === 'POST' && req.url === '/public/flows/flw_pub/import') {
+        res.writeHead(201, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ ok: true, flow_id: 'flw_copy1', flow_url: '/w/jess/flows/flw_copy1?flash=imported' }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/public/flows/flw_pub') {
+        const signedIn = typeof req.headers.cookie === 'string' && req.headers.cookie.includes('__Secure-tenon_session=');
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' });
+        res.end(signedIn ? '<html><body><div data-import-dialog data-import-url="/public/flows/flw_pub/import"></div></body></html>' : '<html><body>signed out</body></html>');
+        return;
+      }
+      res.writeHead(404, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end('not found');
+    });
+  });
+  fake.listen(0, '127.0.0.1');
+  await once(fake, 'listening');
+  const tasksUrl = `http://127.0.0.1:${fake.address().port}`;
+  const started = createLandingServer({ ...TEST_ENV, TASKS_URL: tasksUrl });
+  started.server.listen(0, '127.0.0.1');
+  await once(started.server, 'listening');
+  const b = `http://127.0.0.1:${started.server.address().port}`;
+  try {
+    const page = await fetch(`${b}/public/flows/flw_pub`, { headers: { cookie: '__Secure-tenon_session=abc' } });
+    assert.equal(page.status, 200);
+    assert.match(await page.text(), /data-import-dialog/);
+    const pageReq = seen.find((r) => r.method === 'GET' && r.url === '/public/flows/flw_pub');
+    assert.equal(pageReq.headers.cookie, '__Secure-tenon_session=abc');
+
+    const payload = JSON.stringify({ workspace_id: 'ws_jess', goal_id: 'goal_1' });
+    const imp = await fetch(`${b}/public/flows/flw_pub/import`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: '__Secure-tenon_session=abc',
+        'x-csrf-token': 'csrf_123',
+        'idempotency-key': 'idem_456',
+        origin: b,
+      },
+      body: payload,
+    });
+    assert.equal(imp.status, 201);
+    assert.deepEqual(await imp.json(), { ok: true, flow_id: 'flw_copy1', flow_url: '/w/jess/flows/flw_copy1?flash=imported' });
+    const fwd = seen.find((r) => r.method === 'POST' && r.url === '/public/flows/flw_pub/import');
+    assert.equal(fwd.headers.cookie, '__Secure-tenon_session=abc');
+    assert.equal(fwd.headers['x-csrf-token'], 'csrf_123');
+    assert.equal(fwd.headers['idempotency-key'], 'idem_456');
+    assert.equal(fwd.headers['content-type'], 'application/json');
+    assert.equal(fwd.headers.origin, tasksUrl);
+    assert.equal(fwd.body, payload);
+
+    const getImport = await fetch(`${b}/public/flows/flw_pub/import`);
+    assert.equal(getImport.status, 405);
+    assert.equal(getImport.headers.get('allow'), 'POST');
+
+    // Cross-origin (or origin-less) POSTs are refused before the Origin rewrite.
+    const before = seen.length;
+    const crossSite = await fetch(`${b}/public/flows/flw_pub/import`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: '__Secure-tenon_session=abc',
+        'x-csrf-token': 'csrf_123',
+        'idempotency-key': 'idem_789',
+        origin: 'https://evil.example',
+      },
+      body: payload,
+    });
+    assert.equal(crossSite.status, 403);
+    const noOrigin = await fetch(`${b}/public/flows/flw_pub/import`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: '__Secure-tenon_session=abc',
+        'x-csrf-token': 'csrf_123',
+        'idempotency-key': 'idem_790',
+      },
+      body: payload,
+    });
+    assert.equal(noOrigin.status, 403);
+    assert.equal(seen.length, before, 'no upstream request for cross-origin or origin-less POST');
+  } finally {
+    started.server.closeAllConnections?.();
+    await new Promise((resolve) => started.server.close(resolve));
+    fake.closeAllConnections?.();
+    await new Promise((resolve) => fake.close(resolve));
+  }
+});

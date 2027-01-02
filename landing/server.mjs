@@ -693,6 +693,33 @@ async function handleRequest(req, res, config, analytics, headers, changelogLoad
     return;
   }
 
+  // Public flow page (Flows showcase spec §3): https://tenon.page/public/flows/{id}
+  // is rendered by the tasks-host handler. Forward GET/HEAD there so the public
+  // URL stays on tenon.page with the same status, HTML and cache header; other
+  // methods are 405 (no public write). Only the exact one-segment id path is
+  // forwarded; anything else under /public/ falls through to the 404 below.
+  if (pathname.startsWith('/public/flows/')) {
+    const rest = pathname.slice('/public/flows/'.length);
+    const parts = rest.split('/');
+    if (parts.length === 1 && parts[0]) {
+      await forwardPublicFlow(req, res, url, config, method);
+      return;
+    }
+    // The public page's Import dialog posts to /public/flows/:id/import
+    // (session + CSRF + Idempotency-Key); forward it to the tasks host too.
+    if (parts.length === 2 && parts[0] && parts[1] === 'import') {
+      await forwardPublicFlowImport(req, res, url, config, method);
+      return;
+    }
+  }
+
+  // The public flow page shell loads /assets/tenon-ui.js and
+  // /assets/flows-public.js (the import dialog script) from the tasks host.
+  if (pathname === '/assets/tenon-ui.js' || pathname === '/assets/flows-public.js') {
+    await forwardTaskAsset(req, res, url, config, method);
+    return;
+  }
+
   if (pathname === '/assets/consent.js') {
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, { error: 'method_not_allowed' });
@@ -885,6 +912,139 @@ async function forwardLead(config, source, fields, secret) {
     body: JSON.stringify({ source, ...fields }),
   });
   if (!resp.ok) throw new Error(`leads sink ${resp.status}`);
+}
+
+// Forward a GET/HEAD request to the same path on the tasks host and relay the
+// status, content-type, cache-control and body. Used for the public flow page
+// (Flows showcase spec §3) and the shell asset it loads (/assets/tenon-ui.js).
+// Non-GET/HEAD is rejected here (405) — the public page is read-only.
+async function forwardToTasks(req, url, config, accept) {
+  const headers = { accept };
+  // Pass the session cookie through so the tasks host renders the signed-in
+  // variant of the public page (the shared __Secure-tenon_session cookie is
+  // sent to tenon.page as well, Domain=.tenon.page).
+  if (typeof req.headers.cookie === 'string' && req.headers.cookie) headers.cookie = req.headers.cookie;
+  return fetch(`${config.tasksUrl}${url.pathname}${url.search}`, {
+    method: 'GET',
+    headers,
+    redirect: 'manual',
+  });
+}
+
+async function relayTasksResponse(res, upstream, method) {
+  const body = method === 'HEAD' ? null : Buffer.from(await upstream.arrayBuffer());
+  const headers = {
+    'content-type': upstream.headers.get('content-type') || 'text/html; charset=utf-8',
+    'cache-control': upstream.headers.get('cache-control') || 'no-store',
+  };
+  const location = upstream.headers.get('location');
+  if (location) headers.location = location;
+  if (body) headers['content-length'] = String(body.length);
+  res.writeHead(upstream.status, headers);
+  res.end(body || undefined);
+}
+
+async function forwardPublicFlow(req, res, url, config, method) {
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    sendJson(res, 405, { error: 'method_not_allowed' });
+    return;
+  }
+  let upstream;
+  try {
+    upstream = await forwardToTasks(req, url, config, 'text/html');
+  } catch (err) {
+    console.error('[tenon-landing] public flow forward failed:', err && err.message ? err.message : String(err));
+    sendJson(res, 502, { error: 'bad_gateway' });
+    return;
+  }
+  await relayTasksResponse(res, upstream, method);
+}
+
+async function forwardTaskAsset(req, res, url, config, method) {
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    sendJson(res, 405, { error: 'method_not_allowed' });
+    return;
+  }
+  let upstream;
+  try {
+    upstream = await forwardToTasks(req, url, config, 'application/javascript');
+  } catch (err) {
+    console.error('[tenon-landing] asset forward failed:', err && err.message ? err.message : String(err));
+    sendJson(res, 502, { error: 'bad_gateway' });
+    return;
+  }
+  await relayTasksResponse(res, upstream, method);
+}
+
+// POST /public/flows/:id/import — the public page's Import dialog posts here on
+// tenon.page. Forward it to the tasks host with the session cookie, the CSRF
+// and Idempotency-Key headers and the same JSON body; the tasks host validates
+// all of them. Origin is rewritten to the tasks origin because the browser
+// sent tenon.page (the tasks host's same-origin check compares Origin to Host).
+async function forwardPublicFlowImport(req, res, url, config, method) {
+  if (method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    sendJson(res, 405, { error: 'method_not_allowed' });
+    return;
+  }
+  // Same-origin guard before the Origin rewrite below: a browser sends Origin on
+  // POST, and only a request that came from this landing host may be forwarded.
+  // Without this, a cross-site form post carrying the visitor's cookie would be
+  // forwarded with Origin rewritten to the tasks origin, neutralising the tasks
+  // host's same-origin check (the CSRF token would still be required).
+  let originHost = '';
+  try {
+    originHost = req.headers.origin ? new URL(String(req.headers.origin)).host : '';
+  } catch {
+    originHost = '';
+  }
+  if (!originHost || originHost !== String(req.headers.host || '')) {
+    sendJson(res, 403, { error: 'forbidden' });
+    return;
+  }
+  let raw;
+  try {
+    raw = await readBodyLimited(req, 64 * 1024);
+  } catch (err) {
+    if (err && err.status === 413) {
+      sendJson(res, 413, { error: 'payload_too_large' });
+      return;
+    }
+    sendJson(res, 400, { error: 'bad_request' });
+    return;
+  }
+  let tasksOrigin;
+  try {
+    tasksOrigin = new URL(config.tasksUrl).origin;
+  } catch {
+    sendJson(res, 502, { error: 'bad_gateway' });
+    return;
+  }
+  const headers = {
+    'content-type': String(req.headers['content-type'] || 'application/json'),
+    accept: 'application/json',
+    origin: tasksOrigin,
+  };
+  for (const name of ['cookie', 'x-csrf-token', 'x-csrf', 'idempotency-key']) {
+    const value = req.headers[name];
+    if (typeof value === 'string' && value) headers[name] = value;
+  }
+  let upstream;
+  try {
+    upstream = await fetch(`${config.tasksUrl}${url.pathname}${url.search}`, {
+      method: 'POST',
+      headers,
+      body: raw,
+      redirect: 'manual',
+    });
+  } catch (err) {
+    console.error('[tenon-landing] public import forward failed:', err && err.message ? err.message : String(err));
+    sendJson(res, 502, { error: 'bad_gateway' });
+    return;
+  }
+  await relayTasksResponse(res, upstream, method);
 }
 
 async function handleHireHost(req, res, url, config, analytics, headers, method) {
