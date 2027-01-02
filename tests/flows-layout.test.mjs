@@ -166,12 +166,14 @@ test('layout: unknown ids dropped on write; removed step pruned on read; >16 KB 
   // Oversized layout: a flow with 700 real steps, layout for all of them (> 16 KB).
   const manySteps = [];
   const big = {};
+  const manyEdges = [];
   for (let i = 0; i < 700; i += 1) {
     manySteps.push({ id: `stp_${i}`, name: `S${i}`, agent_handle: 'researcher', prompt: 'P', timeout_hours: 1 });
     big[`stp_${i}`] = { x: 1000 + i, y: 1000 + i };
+    if (i > 0) manyEdges.push({ from_step_id: `stp_${i - 1}`, to_step_id: `stp_${i}` });
   }
   const wide = await api('POST', '/api/flows', {
-    name: `Layout wide ${seq}`, goal_id: goalId, runner_agent: 'jess', steps: manySteps, edges: [],
+    name: `Layout wide ${seq}`, goal_id: goalId, runner_agent: 'jess', steps: manySteps, edges: manyEdges,
   }, key);
   assert.equal(wide.status, 201, wide.text);
   const tooBig = await api('PATCH', `/api/flows/${wide.json.flow.id}`, { layout: big }, key);
