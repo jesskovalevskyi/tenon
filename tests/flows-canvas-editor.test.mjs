@@ -77,7 +77,7 @@ const created = await req('POST', '/flows/new', {
 assert.equal(created.status, 303, created.text);
 const flowId = created.location.split('/').pop();
 
-// Four steps, fan-in into Brief (two inputs), then Brief -> Send.
+// Four steps, one root (Research), fan-in into Brief (two inputs), then Brief -> Send.
 const def = {
   steps: [
     { id: 'stp_research', name: 'Research', agent_handle: 'researcher', prompt: 'Find news', timeout_hours: 24 },
@@ -86,6 +86,7 @@ const def = {
     { id: 'stp_send', name: 'Send', agent_handle: 'jess', prompt: 'Send it', timeout_hours: 24 },
   ],
   edges: [
+    { from_step_id: 'stp_research', to_step_id: 'stp_digest' },
     { from_step_id: 'stp_research', to_step_id: 'stp_brief' },
     { from_step_id: 'stp_digest', to_step_id: 'stp_brief' },
     { from_step_id: 'stp_brief', to_step_id: 'stp_send' },
@@ -102,16 +103,22 @@ test('cards are divs with real port buttons, no button inside a button, counts o
   assert.equal(page.status, 200, page.text);
   assert.doesNotMatch(page.text, /<button[^>]*class="flows-step-card/, 'card is not a button');
   assert.doesNotMatch(page.text, /role="button"/, 'no button role on the card');
-  assert.match(page.text, /<div class="flows-step-card[^"]*" data-step-id="stp_research"[^>]*tabindex="0" aria-label="Step: Research">/);
-  assert.match(page.text, /<div class="flows-step-card[^"]*" data-step-id="stp_brief"[^>]*tabindex="0" aria-label="Step: Brief">/);
+  // Research is the start: aria-label ends (start), START pill, entry marker, no in port.
+  assert.match(page.text, /<div class="flows-step-card is-start"[^>]*data-step-id="stp_research"[^>]*data-start="1"[^>]*aria-label="Step: Research \(start\)">/);
+  assert.match(page.text, /<span class="flows-start-pill">START<\/span><span class="flows-start-entry" aria-hidden="true"><\/span>/);
+  assert.match(page.text, /<div class="flows-step-card has-start-set"[^>]*data-step-id="stp_brief"[^>]*aria-label="Step: Brief">/);
   // Ports are buttons, aria-hidden and out of the tab order (keyboard path is the inspector).
-  for (const [port, step] of [['in', 'stp_research'], ['out', 'stp_research'], ['in', 'stp_brief'], ['out', 'stp_brief']]) {
+  for (const [port, step] of [['out', 'stp_research'], ['in', 'stp_digest'], ['out', 'stp_digest'], ['in', 'stp_brief'], ['out', 'stp_brief']]) {
     assert.match(page.text, new RegExp(`<button type="button" class="flows-port flows-port-${port}" data-port="${port}" data-step-id="${step}" aria-hidden="true" tabindex="-1">`));
   }
-  // Brief has two inputs -> in count badge visible with 2; Research has one out -> hidden.
+  assert.doesNotMatch(page.text, /class="flows-port flows-port-in" data-port="in" data-step-id="stp_research"/, 'start card has no in port');
+  // Brief has two inputs -> in count badge visible with 2; Research has two outs -> 2; Digest out hidden 1.
   assert.match(page.text, /data-count-in>2</);
+  assert.match(page.text, /data-count-out>2</);
   assert.match(page.text, /data-count-out hidden>1</);
-  assert.match(page.text, /data-count-out hidden>1</);
+  // Non-start agent cards carry the Set as start flag; the start card does not.
+  assert.match(page.text, /<button type="button" class="flows-start-set" data-set-start="stp_brief" aria-label="Set Brief as start" title="Set as start">/);
+  assert.doesNotMatch(page.text, /data-set-start="stp_research"/);
   // No Connect bar, no Input from select.
   assert.doesNotMatch(page.text, /data-connect-bar|data-step-input-from|Connect steps|Remove connection/);
   assert.match(page.text, /data-tidy-up/);
@@ -148,10 +155,10 @@ test('saved layout positions are rendered on load; steps without an entry fall b
   assert.equal(page.status, 200, page.text);
   assert.match(page.text, /data-step-id="stp_research"[^>]*style="left:400px;top:208px"/);
   assert.match(page.text, /data-step-id="stp_brief"[^>]*style="left:1008px;top:96px"/);
-  // Digest has no layout entry: depth layout (col 0, second row -> x=24, y=214).
-  assert.match(page.text, /data-step-id="stp_digest"[^>]*style="left:24px;top:214px"/);
-  // Send has no layout entry: depth 2 -> x=624, y=64.
-  assert.match(page.text, /data-step-id="stp_send"[^>]*style="left:624px;top:64px"/);
+  // Digest has no layout entry: depth layout (col 1, row 0 -> x=324, y=64).
+  assert.match(page.text, /data-step-id="stp_digest"[^>]*style="left:324px;top:64px"/);
+  // Send has no layout entry: depth 3 -> x=924, y=64.
+  assert.match(page.text, /data-step-id="stp_send"[^>]*style="left:924px;top:64px"/);
   // The state JSON carries the layout and the PATCH URL for the client.
   assert.match(page.text, /&quot;layoutUrl&quot;:&quot;\/flows\/flw_[^&]+\/layout&quot;/);
   assert.match(page.text, /&quot;layout&quot;:\{&quot;stp_research&quot;:\{&quot;x&quot;:400,&quot;y&quot;:208\}/);
@@ -286,7 +293,8 @@ test('POST /flows/:id/layout saves layout only: no version bump, 400 layout_inva
   // The page renders the saved layout; the replaced-away entry falls back to depth.
   const page = await req('GET', `/flows/${flowId}`);
   assert.match(page.text, /data-step-id="stp_research"[^>]*style="left:112px;top:96px"/);
-  assert.match(page.text, /data-step-id="stp_brief"[^>]*style="left:324px;top:64px"/);
+  // Brief depth is 2 (research -> digest -> brief) -> x = 24 + 2*300 = 624.
+  assert.match(page.text, /data-step-id="stp_brief"[^>]*style="left:624px;top:64px"/);
 });
 
 test('editor JS markup state: layout url and depth fallback positions are emitted', async () => {

@@ -196,6 +196,24 @@ test('editor renders palette fallback, empty canvas, step panel and save gating'
   assert.match(page.text, /Add at least one step\./);
 });
 
+test('editor Save and Delete flow are the same height (44px base button, not small)', async () => {
+  const page = await req('GET', `/flows/${flowId}`);
+  assert.equal(page.status, 200, page.text);
+  const save = page.text.match(/<button[^>]*data-save-flow[^>]*>/);
+  const del = page.text.match(/<button[^>]*data-delete-flow[^>]*>/);
+  assert.ok(save && del, 'both buttons render');
+  const classes = (tag) => (tag[0].match(/class="([^"]*)"/) || ['', ''])[1].split(/\s+/).filter(Boolean);
+  const saveClasses = classes(save);
+  const delClasses = classes(del);
+  assert.ok(saveClasses.includes('flows-btn') && delClasses.includes('flows-btn'), 'both are flows-btn');
+  assert.ok(!saveClasses.includes('small'), 'Save is not small');
+  assert.ok(!delClasses.includes('small'), 'Delete flow is not small');
+  // The base button is 44px; `small` is the 32px variant that made Delete flow shorter.
+  assert.match(page.text, /\.flows-btn \{ display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px;/);
+  assert.match(page.text, /\.flows-btn\.small \{ min-height: 32px;/);
+  assert.doesNotMatch(page.text, /class="flows-btn danger small"/);
+});
+
 test('save accepts a valid DAG and rejects invalid graphs with reasons', async () => {
   const bad = await req('POST', `/flows/${flowId}/save`, {
     headers: { origin: base },
@@ -380,11 +398,12 @@ test('editor exposes connection controls: ports on cards, Connections in the ins
   assert.doesNotMatch(page.text, /data-connect-bar|data-remove-edge|data-step-input-from|Connect steps/);
   // The card is a div with tabindex + aria-label, never a button wrapping buttons.
   assert.doesNotMatch(page.text, /<button[^>]*class="flows-step-card/);
-  assert.match(page.text, /<div class="flows-step-card[^"]*" data-step-id="stp_research"[^>]*tabindex="0" aria-label="Step: Research">/);
-  assert.match(page.text, /<div class="flows-step-card[^"]*" data-step-id="stp_brief"[^>]*tabindex="0" aria-label="Step: Brief">/);
+  // Research is the start (no in port); Brief is not.
+  assert.match(page.text, /<div class="flows-step-card is-start"[^>]*data-step-id="stp_research"[^>]*aria-label="Step: Research \(start\)">/);
+  assert.match(page.text, /<div class="flows-step-card has-start-set"[^>]*data-step-id="stp_brief"[^>]*aria-label="Step: Brief">/);
   // Real port buttons, out of the tab order, aria-hidden (the inspector is the keyboard path).
-  assert.match(page.text, /<button type="button" class="flows-port flows-port-in" data-port="in" data-step-id="stp_research" aria-hidden="true" tabindex="-1">/);
   assert.match(page.text, /<button type="button" class="flows-port flows-port-out" data-port="out" data-step-id="stp_research" aria-hidden="true" tabindex="-1">/);
+  assert.match(page.text, /<button type="button" class="flows-port flows-port-in" data-port="in" data-step-id="stp_brief" aria-hidden="true" tabindex="-1">/);
   // One edge on each side: count badges exist but are hidden.
   assert.match(page.text, /data-count-in hidden>1</);
   assert.match(page.text, /data-count-out hidden>1</);
