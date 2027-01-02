@@ -366,3 +366,32 @@ test('palette User row is disabled when the flow has no agent steps yet', async 
   assert.match(page.text, /class="flows-palette-row flows-palette-user" draggable="false" data-add-user-step[^>]*disabled title="Add an agent step first"/);
   assert.match(page.text, /<span class="flows-palette-meta">Add an agent step first<\/span>/);
 });
+
+// FLOWS-SHOWCASE-UI-01: the Private/Public toggle rendered in .flows-editor-header
+// sits OUTSIDE <div class="flows-editor" data-flows-editor>, so the UI script must
+// look it up on document; root.querySelector('[data-visibility-toggle]') returned
+// null and the click listener never attached (the toggle did nothing in a browser).
+test('visibility toggle: the header button is outside [data-flows-editor] and is bound document-level', async () => {
+  const created = await req('POST', '/flows/new', {
+    headers: { origin: base },
+    form: { name: 'Toggle flow', goal_id: 'goal_alpha', runner_agent: 'jess' },
+  });
+  assert.equal(created.status, 303, created.text);
+  const id = created.location.split('/').pop();
+  const page = await req('GET', `/flows/${id}`);
+  assert.equal(page.status, 200, page.text);
+  const html = page.text;
+  const toggleAt = html.indexOf('data-visibility-toggle');
+  const editorAt = html.indexOf('<div class="flows-editor" data-flows-editor');
+  assert.ok(toggleAt > 0, 'toggle button is rendered');
+  assert.ok(editorAt > 0, 'editor root is rendered');
+  assert.ok(toggleAt < editorAt, 'toggle is a sibling before the editor root, not inside it');
+
+  // The selector must therefore be document-level, and the click handler must post
+  // is_public to the flow's visibility URL.
+  assert.match(FLOWS_UI_JS, /var visibilityBtn = document\.querySelector\('\[data-visibility-toggle\]'\)/);
+  assert.doesNotMatch(FLOWS_UI_JS, /root\.querySelector\('\[data-visibility-toggle\]'\)/);
+  assert.match(FLOWS_UI_JS, /fetch\(state\.visibilityUrl, \{/);
+  assert.match(FLOWS_UI_JS, /JSON\.stringify\(\{ _csrf: csrf, is_public: value \}\)/);
+  assert.match(FLOWS_UI_JS, /visibilityBtn\.addEventListener\('click', function \(\) \{/);
+});
