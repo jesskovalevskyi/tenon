@@ -398,11 +398,12 @@ test('editor exposes connection controls: ports on cards, Connections in the ins
   assert.doesNotMatch(page.text, /data-connect-bar|data-remove-edge|data-step-input-from|Connect steps/);
   // The card is a div with tabindex + aria-label, never a button wrapping buttons.
   assert.doesNotMatch(page.text, /<button[^>]*class="flows-step-card/);
-  assert.match(page.text, /<div class="flows-step-card[^"]*" data-step-id="stp_research"[^>]*tabindex="0" aria-label="Step: Research">/);
-  assert.match(page.text, /<div class="flows-step-card[^"]*" data-step-id="stp_brief"[^>]*tabindex="0" aria-label="Step: Brief">/);
+  // Research is the start (no in port); Brief is not.
+  assert.match(page.text, /<div class="flows-step-card is-start"[^>]*data-step-id="stp_research"[^>]*aria-label="Step: Research \(start\)">/);
+  assert.match(page.text, /<div class="flows-step-card has-start-set"[^>]*data-step-id="stp_brief"[^>]*aria-label="Step: Brief">/);
   // Real port buttons, out of the tab order, aria-hidden (the inspector is the keyboard path).
-  assert.match(page.text, /<button type="button" class="flows-port flows-port-in" data-port="in" data-step-id="stp_research" aria-hidden="true" tabindex="-1">/);
   assert.match(page.text, /<button type="button" class="flows-port flows-port-out" data-port="out" data-step-id="stp_research" aria-hidden="true" tabindex="-1">/);
+  assert.match(page.text, /<button type="button" class="flows-port flows-port-in" data-port="in" data-step-id="stp_brief" aria-hidden="true" tabindex="-1">/);
   // One edge on each side: count badges exist but are hidden.
   assert.match(page.text, /data-count-in hidden>1</);
   assert.match(page.text, /data-count-out hidden>1</);

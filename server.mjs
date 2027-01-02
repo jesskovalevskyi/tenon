@@ -8631,6 +8631,8 @@ async function renderFlowEditorPage(ws, id, url, ctx = {}, opts = {}) {
   const paletteLoading = url.searchParams.get('palette') === 'loading' || url.searchParams.get('state') === 'loading';
   const scheduleFlash = opts.scheduleFlash
     || (url.searchParams.get('flash') === 'schedule_saved' ? 'Schedule request saved.' : '');
+  const role = ctx.hosted ? String(ctx.member?.role || '').toLowerCase() : 'owner';
+  const canPublish = role === 'owner' || role === 'admin';
   const body = renderFlowEditorBody({
     ctx,
     flow,
@@ -8643,6 +8645,8 @@ async function renderFlowEditorPage(ws, id, url, ctx = {}, opts = {}) {
     scheduleValues: opts.scheduleValues || null,
     scheduleErrors: opts.scheduleErrors || {},
     scheduleFlash,
+    canPublish,
+    publicUrl: `${SITE_URL}/public/flows/${encodeURIComponent(id)}`,
   });
   return flowsShell(flow.name || 'Flow', body, ctx, { wide: true });
 }
@@ -9793,6 +9797,34 @@ async function handleFlowsLayoutJson(req, res, ws, id, ctx, { hosted = false, cs
   }
 }
 
+// POST /flows/:id/visibility — hosted UI public toggle (session + CSRF).
+// Calls handlePatchFlow({ is_public }) with the caller's workspace role so only
+// owner/admin can publish (showcase spec §3); returns { ok, is_public } or { error, code }.
+async function handleFlowsVisibilityJson(req, res, ws, id, ctx, { hosted = false, csrf = '', callerRole = 'owner' } = {}) {
+  checkSameOrigin(req);
+  let body;
+  try {
+    body = await readBody(req);
+    if (typeof body === 'string') body = JSON.parse(body);
+  } catch (err) {
+    sendJson(res, 400, { error: 'Invalid JSON body', code: 'invalid_json' });
+    return;
+  }
+  if (hosted && !csrfMatches(csrf, body?._csrf)) {
+    throw new HttpError(403, 'Invalid CSRF token', undefined, 'csrf');
+  }
+  try {
+    const result = await handlePatchFlow(ws, id, { is_public: body ? body.is_public : undefined }, { callerRole });
+    sendJson(res, 200, { ok: true, is_public: Boolean(result?.flow?.is_public) });
+  } catch (err) {
+    if (err instanceof HttpError) {
+      sendJson(res, err.status, { error: err.message, code: err.code || 'error' });
+      return;
+    }
+    throw err;
+  }
+}
+
 async function handleFlowsDeleteForm(req, res, url, ws, id, ctx, { hosted = false, csrf = '' } = {}) {
   checkSameOrigin(req);
   const form = await readFormBody(req);
@@ -10274,6 +10306,11 @@ async function handleHostedUi(req, res, url, seg, method, auth) {
     if (seg.length === 5 && seg[4] === 'layout') {
       if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
       await handleFlowsLayoutJson(req, res, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token });
+      return;
+    }
+    if (seg.length === 5 && seg[4] === 'visibility') {
+      if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+      await handleFlowsVisibilityJson(req, res, ws, flowId, ctx, { hosted: true, csrf: auth.session.csrf_token, callerRole: String(member?.role || '').toLowerCase() || 'member' });
       return;
     }
     if (seg.length === 5 && seg[4] === 'delete') {
@@ -14198,6 +14235,11 @@ const server = http.createServer(async (req, res) => {
       if (seg.length === 3 && seg[2] === 'layout') {
         if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
         await handleFlowsLayoutJson(req, res, ws, flowId, ctx);
+        return;
+      }
+      if (seg.length === 3 && seg[2] === 'visibility') {
+        if (method !== 'POST') throw new HttpError(405, 'Method not allowed');
+        await handleFlowsVisibilityJson(req, res, ws, flowId, ctx);
         return;
       }
       if (seg.length === 3 && seg[2] === 'delete') {
