@@ -110,9 +110,12 @@ test('tasks pages drop the Flows tab and Products menu lists Tasks/Crew/Spaces/C
   const menuStart = page.text.indexOf('<div class="product-panel">');
   const menu = page.text.slice(menuStart, page.text.indexOf('</div>', menuStart));
   const labels = [...menu.matchAll(/>([^<]+)<\/a>/g)].map((m) => m[1].trim());
-  assert.deepEqual(labels, ['Tasks', 'Crew', 'Spaces', 'Context', 'Flows']);
+  assert.deepEqual(labels, ['Tasks', 'Flows', 'Crew', 'Spaces', 'Context']);
   assert.match(menu, /href="https:\/\/tasks\.tenon\.page" aria-current="page">Tasks</);
   assert.match(menu, /href="https:\/\/flows\.tenon\.page">Flows</);
+  assert.match(menu, /href="https:\/\/crew\.tenon\.page">Crew</);
+  assert.match(menu, /href="https:\/\/spaces\.tenon\.page">Spaces</);
+  assert.match(menu, /href="https:\/\/context4\.tenon\.page">Context</);
 });
 
 test('tasks-host deep link redirects to flows.tenon.page with slug preserved', async () => {

@@ -153,10 +153,14 @@ test('seeded org renders in the UI (chart, team roster, employee page, forms)', 
   const header = (org.text.match(/<header class="site-header">[\s\S]*?<\/header>/) || [''])[0];
   assert.match(header, /<details class="products-menu">/);
   assert.match(header, /<summary class="products-toggle">/);
-  assert.match(header, /href="https:\/\/tasks\.tenon\.page">Tasks</);
-  assert.match(header, /href="https:\/\/context4\.tenon\.page"/);
-  assert.match(header, /href="https:\/\/crew\.tenon\.page" aria-current="page">Crew /);
-  assert.match(header, /class="products-current">Current</);
+  assert.match(header, /href="https:\/\/tasks\.tenon\.page">Tasks<\/a>/);
+  assert.match(header, /href="https:\/\/flows\.tenon\.page">Flows<\/a>/);
+  assert.match(header, /href="https:\/\/crew\.tenon\.page" aria-current="page">Crew<\/a>/);
+  assert.match(header, /href="https:\/\/spaces\.tenon\.page">Spaces<\/a>/);
+  assert.match(header, /href="https:\/\/context4\.tenon\.page">Context<\/a>/);
+  assert.doesNotMatch(header, />Current</);
+  const menuLabels = [...header.matchAll(/<li><a [^>]*>([^<]+)<\/a><\/li>/g)].map((m) => m[1].trim());
+  assert.deepEqual(menuLabels, ['Tasks', 'Flows', 'Crew', 'Spaces', 'Context']);
   assert.match(org.text, /\.products-toggle \{[^}]*min-height: 44px/);
   assert.match(org.text, /\.products-menu a \{[^}]*min-height: 44px/);
   assert.match(org.text, /\.products-toggle:focus-visible \{ outline: 2px solid/);

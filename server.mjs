@@ -142,6 +142,7 @@ import {
   flowsAgentsFor,
   flowsFormErrors,
 } from './lib/flows-ui-server.mjs';
+import { productMenuLinksHtml } from './lib/products.mjs';
 import {
   SERVICE_VERSION,
   STATES,
@@ -2306,17 +2307,10 @@ async function handlePullForwardToggleForm(res, { ws, workspace, ctx, action, fo
 
 function productSwitcherHtml(hosted = false, current = 'tasks') {
   if (!hosted) return '';
-  const link = (id, href, label) => (
-    `<a href="${esc(href)}"${id === current ? ' aria-current="page"' : ''}>${esc(label)}</a>`
-  );
   return `<details class="product-menu">
     <summary class="product-toggle">Products</summary>
     <div class="product-panel">
-      ${link('tasks', `https://${TASKS_HOST}`, 'Tasks')}
-      ${link('crew', CREW_URL, 'Crew')}
-      ${link('spaces', SPACES_URL, 'Spaces')}
-      ${link('context', CONTEXT4_URL, 'Context')}
-      ${link('flows', FLOWS_URL, 'Flows')}
+      ${productMenuLinksHtml({ current, hrefs: { tasks: `https://${TASKS_HOST}`, spaces: SPACES_URL, flows: FLOWS_URL } })}
     </div>
   </details>`;
 }

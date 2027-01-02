@@ -38,6 +38,7 @@ import {
 } from '../lib/auth.mjs';
 import { createOidcProvider, newPkce, newOidcState, newOidcNonce } from '../lib/oidc.mjs';
 import { HttpError, nowIso, newId, esc, fmtTime, sha256Hex } from '../lib/core.mjs';
+import { productMenuAnchors } from '../lib/products.mjs';
 import { createActivityEmitter } from '../lib/activity-ingest.mjs';
 import {
   startRequestLog,
@@ -2307,7 +2308,6 @@ a { color: #1d4ed8; }
 .products-menu a:hover { background: #f4f5f7; color: #0F172A; }
 .products-menu a:focus-visible { outline: 2px solid #0F172A; outline-offset: 2px; }
 .products-menu a[aria-current="page"] { background: #FEF3C7; color: #0F172A; }
-.products-current { font-size: .64rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #6b7280; }
 .site-user { margin-left: auto; display: flex; align-items: center; gap: 8px; color: #6b7280; font-size: .8rem; }
 .site-user form { margin: 0; }
 .link-button { border: 0; background: none; color: #1d4ed8; font: inherit; cursor: pointer; padding: 0; text-decoration: underline; }
@@ -2488,12 +2488,13 @@ function brandHtml(base) {
 }
 
 function productsMenuHtml() {
+  const links = productMenuAnchors({ current: 'crew' })
+    .map((anchor) => `<li>${anchor}</li>`)
+    .join('\n      ');
   return `<details class="products-menu">
     <summary class="products-toggle">Products <span class="products-caret" aria-hidden="true">▾</span></summary>
     <ul class="products-list" role="list">
-      <li><a href="https://tasks.tenon.page">Tasks</a></li>
-      <li><a href="https://context4.tenon.page">Context4</a></li>
-      <li><a href="https://crew.tenon.page" aria-current="page">Crew <span class="products-current">Current</span></a></li>
+      ${links}
     </ul>
   </details>
   <script src="/assets/workforce-menu.js" defer></script>`;
