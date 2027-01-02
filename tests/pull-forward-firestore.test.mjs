@@ -96,6 +96,16 @@ async function runScenario(ws) {
     async () => ws.patchGoal(modeGoalId, { set: { title: 'x' }, actor: 'api', now: t0 }),
     (err) => err.status === 409 && err.code === 'mode_goal_locked'
   );
+  // Card fields patch through on the active mode goal; structural fields stay refused.
+  const cardPatched = await ws.patchGoal(modeGoalId, {
+    set: { status_note: 'Card note', next_steps: 'Card next' }, actor: 'api', now: t0,
+  });
+  assert.equal(cardPatched.status_note, 'Card note');
+  assert.equal(cardPatched.next_steps, 'Card next');
+  await assert.rejects(
+    async () => ws.patchGoal(modeGoalId, { set: { outcome: 'x' }, actor: 'api', now: t0 }),
+    (err) => err.status === 409 && err.code === 'mode_goal_locked'
+  );
   await assert.rejects(
     async () => ws.createTask({
       id: 't_bad', fields: taskFields({ title: 'Bad', goal_id: modeGoalId, next_check_at: '2027-02-01T00:00:00.000Z' }),

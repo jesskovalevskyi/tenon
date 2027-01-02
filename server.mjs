@@ -97,6 +97,8 @@ import {
   pullForwardRunOut,
   briefLineForRun,
   activeAgentsFrom,
+  PULL_FORWARD_GOAL_CARD_FIELDS,
+  isModeGoalCardEditable,
 } from './lib/pull-forward.mjs';
 import {
   handleListFlows,
@@ -6368,7 +6370,15 @@ async function handlePatchGoal(ws, id, body, ctx = {}) {
   const row = await ws.getGoalRow(id);
   if (!row) throw new HttpError(404, 'Goal not found');
   if (row.locked || row.kind === 'mode') {
-    throw new HttpError(409, 'Pull forward mode goal is locked', undefined, 'mode_goal_locked');
+    const keys = Object.keys(body).filter((k) => body[k] !== undefined);
+    // actor/answered_by/created_by are request metadata injected by the API wrapper.
+    const metaKeys = new Set(['actor', 'answered_by', 'created_by']);
+    const onlyCardFields = keys.length > 0 && keys.every(
+      (k) => metaKeys.has(k) || PULL_FORWARD_GOAL_CARD_FIELDS.includes(k)
+    ) && keys.some((k) => PULL_FORWARD_GOAL_CARD_FIELDS.includes(k));
+    if (!isModeGoalCardEditable(row) || !onlyCardFields) {
+      throw new HttpError(409, 'Pull forward mode goal is locked', undefined, 'mode_goal_locked');
+    }
   }
   const kind = row.kind || 'dated';
   if (body.kind !== undefined) {
