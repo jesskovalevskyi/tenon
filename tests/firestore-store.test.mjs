@@ -11,6 +11,7 @@ import {
   setFirestoreClientFactory,
 } from '../lib/store-firestore.mjs';
 import { sha256Hex, STATES, GOAL_STATES } from '../lib/core.mjs';
+import { handleImportFlow } from '../lib/flows.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -712,4 +713,75 @@ test('store construction forwards the named database (or default) to the Firesto
     { projectId: 'tenon-project', databaseId: 'tenon-dev' },
     { projectId: 'tenon-project', databaseId: '(default)' },
   ]);
+});
+
+test('getPublicFlowById: Firestore store resolves the workspace accessor and returns only public flows', async () => {
+  const { store } = await setup();
+  const now = new Date().toISOString();
+  await store.createWorkspace({ id: 'ws_pub', name: 'Public Workspace', slug: 'pubws', createdBy: 'test', now });
+  const ws = store.forWorkspace('ws_pub');
+  const definition = {
+    steps: [{ id: 'stp_a', name: 'A', agent_handle: 'jess', prompt: 'hi', timeout_hours: 1 }],
+    edges: [],
+  };
+  await ws.createFlow({
+    id: 'flw_public', name: 'Public flow', goal_id: null, runner_agent: 'jess',
+    definition, is_public: true, published_at: now, now,
+  });
+  await ws.createFlow({
+    id: 'flw_private', name: 'Private flow', goal_id: null, runner_agent: 'jess',
+    definition, now,
+  });
+
+  // Regression: this path used a bare forWorkspace(wid) that only exists in the SQLite
+  // store, so prod Firestore threw ReferenceError on every public flow read.
+  const found = await store.getPublicFlowById('flw_public');
+  assert.ok(found, 'public flow is found');
+  assert.equal(found.flow.id, 'flw_public');
+  assert.equal(found.flow.is_public, true);
+  assert.equal(found.workspace.id, 'ws_pub');
+  assert.equal(found.workspace.slug, 'pubws');
+
+  assert.equal(await store.getPublicFlowById('flw_private'), null, 'private flow is not exposed');
+  assert.equal(await store.getPublicFlowById('flw_missing'), null);
+});
+
+test('handleImportFlow: imports a public flow through the Firestore store (public read + copy)', async () => {
+  const { store } = await setup();
+  const now = new Date().toISOString();
+  await store.createWorkspace({ id: 'ws_src', name: 'Source', slug: 'src', createdBy: 'test', now });
+  await store.createWorkspace({ id: 'ws_dst', name: 'Target', slug: 'dst', createdBy: 'test', now });
+  const src = store.forWorkspace('ws_src');
+  const dst = store.forWorkspace('ws_dst');
+  const definition = {
+    steps: [
+      { id: 'stp_a', name: 'A', agent_handle: 'jess', prompt: 'hi', timeout_hours: 1 },
+      { id: 'stp_u', kind: 'user', name: 'Send to user' },
+    ],
+    edges: [{ from_step_id: 'stp_a', to_step_id: 'stp_u' }],
+    start_step_id: 'stp_a',
+  };
+  await src.createFlow({
+    id: 'flw_pub_src', name: 'Public source', goal_id: null, runner_agent: 'jess',
+    definition, metadata: { team: 'x' }, is_public: true, published_at: now, now,
+  });
+  await dst.createGoal({
+    id: 'goal_dst', title: 'G', outcome: 'O', status_note: null, next_steps: null,
+    state: 'active', owner_agent: null, target_date: null, actor: 'api', now,
+  });
+  const result = await handleImportFlow(dst, {
+    public_flow_id: 'flw_pub_src', workspace_id: 'ws_dst', goal_id: 'goal_dst',
+  }, {
+    workspace: { id: 'ws_dst', name: 'Target', slug: 'dst' },
+    callerRole: 'owner', importer: 'owner@example.com', store, idempotencyKey: 'idem-fs-1',
+  });
+  assert.equal(result.status, 201);
+  const copy = result.payload.flow;
+  assert.equal(copy.name, 'Public source');
+  assert.equal(copy.is_public, false);
+  assert.equal(copy.goal_id, 'goal_dst');
+  assert.equal(copy.version, 1);
+  assert.deepEqual(copy.metadata, { team: 'x' });
+  assert.deepEqual(copy.definition.steps.map((x) => x.id), ['stp_a', 'stp_u']);
+  assert.equal(copy.definition.start_step_id, 'stp_a');
 });
