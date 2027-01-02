@@ -382,6 +382,16 @@ test('user node validation: no agent fields, terminal, at least one input', asyn
   }, ownerKey);
   assert.equal(noInput.status, 422, noInput.text);
   assert.ok(noInput.json.details.errors.includes('step_no_input'));
+
+  // A lone User node would default to the start; it has no input and cannot be start.
+  const onlyUser = await api('POST', '/api/flows', {
+    name: uniq('Only user'), goal_id: goalId, runner_agent: 'jess',
+    steps: [{ id: 'stp_u', kind: 'user', name: 'Deliver' }],
+    edges: [],
+  }, ownerKey);
+  assert.equal(onlyUser.status, 422, onlyUser.text);
+  assert.ok(onlyUser.json.details.errors.includes('start_step_is_user'));
+  assert.ok(onlyUser.json.details.errors.includes('step_no_input'));
 });
 
 // --- User node runner -------------------------------------------------------
