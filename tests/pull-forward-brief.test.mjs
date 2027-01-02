@@ -49,3 +49,55 @@ test('briefLineForRun caps two long titles without losing the old format', () =>
   assert.match(line, /^Pull forward: started 2 tasks early \(/);
   assert.ok(line.endsWith(').'));
 });
+
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+test('briefLineForRun never splits a surrogate pair at the 160-char boundary', () => {
+  const prefix = 'Pull forward: started 1 task early (';
+  const suffix = ').';
+  const budget = PULL_FORWARD_BRIEF_MAX - prefix.length - suffix.length;
+  // Place an emoji so the naive cut (budget - 1) falls between its two surrogates.
+  const title = `${'a'.repeat(budget - 2)}😀${'b'.repeat(20)}`;
+  const line = briefLineForRun({ moved: [{ task_id: 'tsk_1', title }] });
+  assert.ok(line.length <= PULL_FORWARD_BRIEF_MAX, `length ${line.length}: ${line}`);
+  assert.equal(LONE_SURROGATE.test(line), false, 'no lone surrogate in the line');
+  assert.ok(line.startsWith(prefix));
+  assert.ok(line.endsWith(`…${suffix}`), line);
+  assert.ok(line.includes('a'.repeat(budget - 2)));
+});
+
+test('briefLineForRun truncates emoji titles in the two-example form without breaking pairs', () => {
+  const line = briefLineForRun({
+    moved: [
+      { task_id: 'tsk_1', title: '😀'.repeat(60) },
+      { task_id: 'tsk_2', title: '🚀'.repeat(60) },
+    ],
+  });
+  assert.ok(line.length <= PULL_FORWARD_BRIEF_MAX, `length ${line.length}: ${line}`);
+  assert.equal(LONE_SURROGATE.test(line), false, 'no lone surrogate in the line');
+  assert.match(line, /^Pull forward: started 2 tasks early \(/);
+  assert.ok(line.endsWith(').'));
+});
+
+test('briefLineForRun ignores moved rows with neither title nor task_id', () => {
+  assert.equal(briefLineForRun({ moved: [{}] }), null);
+  assert.equal(briefLineForRun({ moved: [{}, {}, {}] }), null);
+  assert.equal(briefLineForRun({ moved: [{ title: '', task_id: '' }] }), null);
+
+  assert.equal(
+    briefLineForRun({ moved: [{ title: 'Real task' }, {}, { task_id: '' }] }),
+    'Pull forward: started 1 task early (Real task).',
+  );
+  assert.equal(
+    briefLineForRun({
+      moved: [
+        { task_id: 'tsk_1', title: 'A' },
+        {},
+        { task_id: 'tsk_2', title: 'B' },
+        { title: '' },
+        { task_id: 'tsk_3' },
+      ],
+    }),
+    'Pull forward: started 3 tasks early — A, B, +1 more.',
+  );
+});
