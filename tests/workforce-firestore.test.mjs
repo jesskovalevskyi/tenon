@@ -18,6 +18,40 @@ async function setup() {
   return { fake, store };
 }
 
+test('Firestore ensureDefaultWorkspace resolves live slugs/default when workspaces/wf_default is missing', async () => {
+  const fake = new FakeFirestore();
+  const store = await createFirestoreWorkforceStore({ client: fake });
+  await store.init();
+  const now = new Date().toISOString();
+  // Production state: wf_default deleted, slugs/default -> live ws_default.
+  fake.__set('workspaces/ws_default', {
+    name: 'Default', slug: 'default', created_by: 'system', created_at: now,
+  });
+  fake.__set('slugs/default', { workspace_id: 'ws_default', created_at: now });
+
+  const resolved = await store.ensureDefaultWorkspace();
+  assert.equal(resolved.id, 'ws_default');
+  assert.equal(resolved.slug, 'default');
+  assert.equal(fake.__get('workspaces/wf_default'), undefined, 'must not create a duplicate wf_default');
+  assert.equal(fake.__get('slugs/default').workspace_id, 'ws_default');
+
+  // Idempotent on subsequent startups.
+  assert.equal((await store.ensureDefaultWorkspace()).id, 'ws_default');
+});
+
+test('Firestore ensureDefaultWorkspace repairs an orphan default slug without throwing', async () => {
+  const fake = new FakeFirestore();
+  const store = await createFirestoreWorkforceStore({ client: fake });
+  await store.init();
+  fake.__set('slugs/default', { workspace_id: 'ws_gone', created_at: new Date().toISOString() });
+
+  const resolved = await store.ensureDefaultWorkspace();
+  assert.equal(resolved.id, 'wf_default');
+  assert.equal(resolved.slug, 'default');
+  assert.equal(fake.__get('slugs/default').workspace_id, 'wf_default');
+  assert.equal(fake.__get('workspaces/ws_gone'), undefined);
+});
+
 test('Firestore adapter seeds and reads the 6-agent org at the documented paths', async () => {
   const { fake, store } = await setup();
   const wf = store.forWorkspace('wf_default');
