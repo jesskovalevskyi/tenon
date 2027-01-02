@@ -989,6 +989,21 @@ async function forwardPublicFlowImport(req, res, url, config, method) {
     sendJson(res, 405, { error: 'method_not_allowed' });
     return;
   }
+  // Same-origin guard before the Origin rewrite below: a browser sends Origin on
+  // POST, and only a request that came from this landing host may be forwarded.
+  // Without this, a cross-site form post carrying the visitor's cookie would be
+  // forwarded with Origin rewritten to the tasks origin, neutralising the tasks
+  // host's same-origin check (the CSRF token would still be required).
+  let originHost = '';
+  try {
+    originHost = req.headers.origin ? new URL(String(req.headers.origin)).host : '';
+  } catch {
+    originHost = '';
+  }
+  if (!originHost || originHost !== String(req.headers.host || '')) {
+    sendJson(res, 403, { error: 'forbidden' });
+    return;
+  }
   let raw;
   try {
     raw = await readBodyLimited(req, 64 * 1024);

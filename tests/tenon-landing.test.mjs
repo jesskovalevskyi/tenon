@@ -1003,6 +1003,33 @@ test('/public/flows/:id/import forwards POST (cookie, CSRF, Idempotency-Key, bod
     const getImport = await fetch(`${b}/public/flows/flw_pub/import`);
     assert.equal(getImport.status, 405);
     assert.equal(getImport.headers.get('allow'), 'POST');
+
+    // Cross-origin (or origin-less) POSTs are refused before the Origin rewrite.
+    const before = seen.length;
+    const crossSite = await fetch(`${b}/public/flows/flw_pub/import`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: '__Secure-tenon_session=abc',
+        'x-csrf-token': 'csrf_123',
+        'idempotency-key': 'idem_789',
+        origin: 'https://evil.example',
+      },
+      body: payload,
+    });
+    assert.equal(crossSite.status, 403);
+    const noOrigin = await fetch(`${b}/public/flows/flw_pub/import`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        cookie: '__Secure-tenon_session=abc',
+        'x-csrf-token': 'csrf_123',
+        'idempotency-key': 'idem_790',
+      },
+      body: payload,
+    });
+    assert.equal(noOrigin.status, 403);
+    assert.equal(seen.length, before, 'no upstream request for cross-origin or origin-less POST');
   } finally {
     started.server.closeAllConnections?.();
     await new Promise((resolve) => started.server.close(resolve));
