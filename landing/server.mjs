@@ -693,6 +693,25 @@ async function handleRequest(req, res, config, analytics, headers, changelogLoad
     return;
   }
 
+  // Public flow page (Flows showcase spec §3): https://tenon.page/public/flows/{id}
+  // is rendered by the tasks-host handler. Forward GET/HEAD there so the public
+  // URL stays on tenon.page with the same status, HTML and cache header; other
+  // methods are 405 (no public write). Only the exact one-segment id path is
+  // forwarded; anything else under /public/ falls through to the 404 below.
+  if (pathname.startsWith('/public/flows/')) {
+    const flowId = pathname.slice('/public/flows/'.length);
+    if (flowId && !flowId.includes('/')) {
+      await forwardPublicFlow(req, res, url, config, method);
+      return;
+    }
+  }
+
+  // The public flow page shell loads /assets/tenon-ui.js from the tasks host.
+  if (pathname === '/assets/tenon-ui.js') {
+    await forwardTaskAsset(req, res, url, config, method);
+    return;
+  }
+
   if (pathname === '/assets/consent.js') {
     if (method !== 'GET' && method !== 'HEAD') {
       sendJson(res, 405, { error: 'method_not_allowed' });
@@ -885,6 +904,63 @@ async function forwardLead(config, source, fields, secret) {
     body: JSON.stringify({ source, ...fields }),
   });
   if (!resp.ok) throw new Error(`leads sink ${resp.status}`);
+}
+
+// Forward a GET/HEAD request to the same path on the tasks host and relay the
+// status, content-type, cache-control and body. Used for the public flow page
+// (Flows showcase spec §3) and the shell asset it loads (/assets/tenon-ui.js).
+// Non-GET/HEAD is rejected here (405) — the public page is read-only.
+async function forwardToTasks(url, config, method, accept) {
+  return fetch(`${config.tasksUrl}${url.pathname}${url.search}`, {
+    method: 'GET',
+    headers: { accept },
+    redirect: 'manual',
+  });
+}
+
+async function relayTasksResponse(res, upstream, method) {
+  const body = method === 'HEAD' ? null : Buffer.from(await upstream.arrayBuffer());
+  const headers = {
+    'content-type': upstream.headers.get('content-type') || 'text/html; charset=utf-8',
+    'cache-control': upstream.headers.get('cache-control') || 'no-store',
+  };
+  if (body) headers['content-length'] = String(body.length);
+  res.writeHead(upstream.status, headers);
+  res.end(body || undefined);
+}
+
+async function forwardPublicFlow(req, res, url, config, method) {
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    sendJson(res, 405, { error: 'method_not_allowed' });
+    return;
+  }
+  let upstream;
+  try {
+    upstream = await forwardToTasks(url, config, method, 'text/html');
+  } catch (err) {
+    console.error('[tenon-landing] public flow forward failed:', err && err.message ? err.message : String(err));
+    sendJson(res, 502, { error: 'bad_gateway' });
+    return;
+  }
+  await relayTasksResponse(res, upstream, method);
+}
+
+async function forwardTaskAsset(req, res, url, config, method) {
+  if (method !== 'GET' && method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    sendJson(res, 405, { error: 'method_not_allowed' });
+    return;
+  }
+  let upstream;
+  try {
+    upstream = await forwardToTasks(url, config, method, 'application/javascript');
+  } catch (err) {
+    console.error('[tenon-landing] asset forward failed:', err && err.message ? err.message : String(err));
+    sendJson(res, 502, { error: 'bad_gateway' });
+    return;
+  }
+  await relayTasksResponse(res, upstream, method);
 }
 
 async function handleHireHost(req, res, url, config, analytics, headers, method) {

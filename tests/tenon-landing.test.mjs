@@ -863,3 +863,66 @@ test('analytics is optional and the CTA events are wired when GA is configured',
     await new Promise((resolve) => gaServer.close(resolve));
   }
 });
+
+// Public flow page (Flows showcase spec §3): https://tenon.page/public/flows/{id}
+// is rendered by the tasks-host handler; landing forwards GET/HEAD there and
+// relays status, HTML and the cache header. POST is 405 at the edge.
+test('/public/flows/:id forwards to the tasks host and relays 200/404/405, plus the shell asset', async () => {
+  const fake = http.createServer((req, res) => {
+    if (req.url === '/public/flows/flw_pub') {
+      const body = '<!doctype html><html><head><title>Public flow — Tenon</title></head><body><h1>Public flow</h1><a data-import-cta>Import flow</a></body></html>';
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=60' });
+      res.end(body);
+      return;
+    }
+    if (req.url === '/assets/tenon-ui.js') {
+      res.writeHead(200, { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'public, max-age=300' });
+      res.end('(function(){/* tenon ui */})();');
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end('<!doctype html><h1>Not found</h1>');
+  });
+  fake.listen(0, '127.0.0.1');
+  await once(fake, 'listening');
+  const started = createLandingServer({ ...TEST_ENV, TASKS_URL: `http://127.0.0.1:${fake.address().port}` });
+  started.server.listen(0, '127.0.0.1');
+  await once(started.server, 'listening');
+  const b = `http://127.0.0.1:${started.server.address().port}`;
+  try {
+    const ok = await fetch(`${b}/public/flows/flw_pub`);
+    assert.equal(ok.status, 200);
+    assert.match(ok.headers.get('content-type') || '', /text\/html/);
+    assert.equal(ok.headers.get('cache-control'), 'public, max-age=60');
+    const html = await ok.text();
+    assert.match(html, /Public flow/);
+    assert.doesNotMatch(html, /data-save|data-run|>Save<|Ask agent to run/);
+
+    const head = await fetch(`${b}/public/flows/flw_pub`, { method: 'HEAD' });
+    assert.equal(head.status, 200);
+    assert.equal(await head.text(), '');
+
+    const missing = await fetch(`${b}/public/flows/flw_private`);
+    assert.equal(missing.status, 404);
+
+    const post = await fetch(`${b}/public/flows/flw_pub`, { method: 'POST' });
+    assert.equal(post.status, 405);
+    assert.equal(post.headers.get('allow'), 'GET, HEAD');
+
+    const asset = await fetch(`${b}/assets/tenon-ui.js`);
+    assert.equal(asset.status, 200);
+    assert.match(asset.headers.get('content-type') || '', /javascript/);
+    assert.equal(asset.headers.get('cache-control'), 'public, max-age=300');
+
+    // Existing landing routes are unaffected by the forward.
+    const home = await fetch(`${b}/`);
+    assert.equal(home.status, 200);
+    const deeper = await fetch(`${b}/public/flows/flw_pub/extra`);
+    assert.equal(deeper.status, 404);
+  } finally {
+    started.server.closeAllConnections?.();
+    await new Promise((resolve) => started.server.close(resolve));
+    fake.closeAllConnections?.();
+    await new Promise((resolve) => fake.close(resolve));
+  }
+});
