@@ -236,6 +236,9 @@ function fanInBody(extra = {}) {
       { id: 'stp_after', name: 'After', agent_handle: 'jess', prompt: 'After' },
     ],
     edges: [
+      { from_step_id: 'stp_a', to_step_id: 'stp_b' },
+      { from_step_id: 'stp_a', to_step_id: 'stp_c' },
+      { from_step_id: 'stp_a', to_step_id: 'stp_d' },
       { from_step_id: 'stp_a', to_step_id: 'stp_brief' },
       { from_step_id: 'stp_b', to_step_id: 'stp_brief' },
       { from_step_id: 'stp_c', to_step_id: 'stp_brief' },
@@ -246,11 +249,25 @@ function fanInBody(extra = {}) {
   };
 }
 
-test('fan-in validation: multi-input and multiple roots accepted; duplicate/self/cycle/unknown rejected', async () => {
+test('fan-in validation: single start + multi-input accepted; multi-root, duplicate/self/cycle/unknown rejected', async () => {
   const ok = await api('POST', '/api/flows', fanInBody(), fullKey);
   assert.equal(ok.status, 201, ok.text);
-  assert.equal(ok.json.flow.definition.edges.length, 5);
-  // multiple roots: a,b,c,d all have zero incoming; one-input chain still valid
+  assert.equal(ok.json.flow.definition.edges.length, 8);
+  assert.equal(ok.json.flow.definition.start_step_id, 'stp_a');
+  // Flows showcase spec §1: exactly one start; another root without input is rejected.
+  const multiRoot = await api('POST', '/api/flows', {
+    name: uniq('Multi root'), goal_id: goalId, runner_agent: 'jess',
+    steps: [
+      { id: 'stp_a', name: 'A', agent_handle: 'researcher', prompt: 'A' },
+      { id: 'stp_b', name: 'B', agent_handle: 'jess', prompt: 'B' },
+    ],
+    edges: [],
+  }, fullKey);
+  assert.equal(multiRoot.status, 422, multiRoot.text);
+  assert.equal(multiRoot.json.code, 'invalid_definition');
+  assert.ok(multiRoot.json.details.errors.includes('step_no_input'));
+  assert.ok(multiRoot.json.details.errors.includes('step_unreachable'));
+  // one-input chain is still valid
   const chain = await api('POST', '/api/flows', {
     name: uniq('Chain'), goal_id: goalId, runner_agent: 'jess',
     steps: [
@@ -366,10 +383,14 @@ test('metadata limits: 16 KB flow, 4 KB step, 64 KB total -> 413; non-object -> 
       metadata: { blob: 'x'.repeat(3900) },
     });
   }
+  const chain17 = [];
+  for (let i = 1; i < 17; i += 1) {
+    chain17.push({ from_step_id: `stp_${i - 1}`, to_step_id: `stp_${i}` });
+  }
   const bigTotal = await api('POST', '/api/flows', metaBody({
     metadata: {},
     steps: steps17,
-    edges: [],
+    edges: chain17,
   }), fullKey);
   assert.equal(bigTotal.status, 413, bigTotal.text);
   assert.equal(bigTotal.json.code, 'metadata_too_large');
@@ -428,8 +449,12 @@ test('metadata limits: 16 KB flow, 4 KB step, 64 KB total -> 413; non-object -> 
       metadata: { blob: 'x'.repeat(3900) },
     });
   }
+  const chain13 = [];
+  for (let i = 1; i < 13; i += 1) {
+    chain13.push({ from_step_id: `stp_${i - 1}`, to_step_id: `stp_${i}` });
+  }
   const many = await api('POST', '/api/flows', metaBody({
-    metadata: {}, steps: steps13, edges: [],
+    metadata: {}, steps: steps13, edges: chain13,
   }), fullKey);
   assert.equal(many.status, 201, many.text);
   const patchTotal = await api('PATCH', `/api/flows/${many.json.flow.id}`, {
@@ -446,7 +471,10 @@ test('PATCH metadata: replace/omit/null, version rules, step metadata preservati
       { id: 'stp_b', name: 'B', agent_handle: 'jess', prompt: 'B', metadata: { s: 2 } },
       { id: 'stp_rm', name: 'Rm', agent_handle: 'jess', prompt: 'Rm', metadata: { keep: true } },
     ],
-    edges: [{ from_step_id: 'stp_a', to_step_id: 'stp_b' }],
+    edges: [
+      { from_step_id: 'stp_a', to_step_id: 'stp_b' },
+      { from_step_id: 'stp_b', to_step_id: 'stp_rm' },
+    ],
     metadata: { a: 1, nested: { b: 2 } },
   }), fullKey);
   assert.equal(created.status, 201, created.text);
@@ -492,6 +520,10 @@ test('PATCH metadata: replace/omit/null, version rules, step metadata preservati
       { id: 'stp_b', name: 'B', agent_handle: 'jess', prompt: 'B', metadata: null },
       { id: 'stp_new', name: 'New', agent_handle: 'jess', prompt: 'New' },
     ],
+    edges: [
+      { from_step_id: 'stp_a', to_step_id: 'stp_b' },
+      { from_step_id: 'stp_b', to_step_id: 'stp_new' },
+    ],
   }, fullKey);
   assert.equal(changed.status, 200, changed.text);
   assert.equal(changed.json.flow.version, flow.version + 3, 'step metadata change bumps version');
@@ -509,7 +541,7 @@ test('PATCH metadata: replace/omit/null, version rules, step metadata preservati
       { id: 'stp_a', name: 'A', agent_handle: 'researcher', prompt: 'A' },
       { id: 'stp_rm', name: 'Rm', agent_handle: 'jess', prompt: 'Rm' },
     ],
-    edges: [],
+    edges: [{ from_step_id: 'stp_a', to_step_id: 'stp_rm' }],
   }, fullKey);
   assert.equal(readd.status, 200, readd.text);
   const readdSteps = new Map(readd.json.flow.definition.steps.map((s) => [s.id, s]));

@@ -217,7 +217,7 @@ function pauseAutomation(scheduleRow) {
   }
 }
 
-function topoSort(definition) {
+function topoSort(definition, { startStepId = null, legacyAllRoots = false } = {}) {
   const steps = Array.isArray(definition?.steps) ? definition.steps : [];
   const edges = Array.isArray(definition?.edges) ? definition.edges : [];
   const byId = new Map(steps.map((s) => [s.id, s]));
@@ -236,7 +236,17 @@ function topoSort(definition) {
     list.sort((a, b) => stepOrder.get(a) - stepOrder.get(b));
   }
   const indeg = new Map(steps.map((s) => [s.id, incoming.get(s.id).length]));
-  const queue = steps.filter((s) => indeg.get(s.id) === 0).map((s) => s.id);
+  let queue;
+  if (legacyAllRoots || !startStepId) {
+    // Legacy flow without a stored start_step_id: today's all-roots start.
+    queue = steps.filter((s) => indeg.get(s.id) === 0).map((s) => s.id);
+  } else {
+    if (!byId.has(startStepId)) {
+      console.error(`flows-runner: start_step_id "${startStepId}" is not a step`);
+      process.exit(2);
+    }
+    queue = [startStepId];
+  }
   const order = [];
   while (queue.length) {
     const id = queue.shift();
@@ -319,7 +329,49 @@ function stepSnapshot(step, state, extra = {}) {
     output_chars: full === null ? 0 : full.length,
     error: extra.error ?? null,
     task_id: extra.task_id ?? null,
+    delivered_at: extra.delivered_at ?? null,
+    delivery_ref: extra.delivery_ref ?? null,
   };
+}
+
+// User node delivery: the runner delivers the concatenated input text through its own
+// channel (openclaw message send). Channel/target come from --deliver-channel/--deliver-target
+// or FLOWS_DELIVER_CHANNEL/FLOWS_DELIVER_TARGET when the host needs them explicitly.
+function deliverToUser(text) {
+  const channel = typeof args['deliver-channel'] === 'string'
+    ? args['deliver-channel']
+    : (process.env.FLOWS_DELIVER_CHANNEL || '');
+  const target = typeof args['deliver-target'] === 'string'
+    ? args['deliver-target']
+    : (process.env.FLOWS_DELIVER_TARGET || '');
+  const cliArgs = ['message', 'send', '--message', text, '--json'];
+  if (channel) cliArgs.push('--channel', channel);
+  if (target) cliArgs.push('--target', target);
+  const res = spawnSync('openclaw', cliArgs, {
+    encoding: 'utf8',
+    maxBuffer: 50 * 1024 * 1024,
+  });
+  if (res.error) {
+    return { ok: false, error: `delivery failed: ${String(res.error.message || res.error)}` };
+  }
+  if (res.status !== 0) {
+    const stderr = String(res.stderr || '').trim();
+    const stdout = String(res.stdout || '').trim();
+    return {
+      ok: false,
+      error: `delivery failed: openclaw message send exited ${res.status}${stderr ? `: ${stderr}` : (stdout ? `: ${stdout}` : '')}`,
+    };
+  }
+  let deliveryRef = null;
+  try {
+    const parsed = JSON.parse(String(res.stdout || '').trim());
+    deliveryRef = parsed.id || parsed.message_id || parsed.messageId
+      || parsed.result?.id || parsed.result?.message_id || null;
+  } catch {
+    const textOut = String(res.stdout || '').trim();
+    deliveryRef = textOut || null;
+  }
+  return { ok: true, delivery_ref: deliveryRef === null ? null : String(deliveryRef) };
 }
 
 let lastReportedMs = 0;
@@ -440,7 +492,11 @@ async function main() {
   }
 
   const definition = flow.definition || { steps: [], edges: [] };
-  const { steps, incoming, byId } = topoSort(definition);
+  const legacyAllRoots = flow.start_defaulted === true || !definition.start_step_id;
+  const { steps, incoming, byId } = topoSort(definition, {
+    startStepId: definition.start_step_id || null,
+    legacyAllRoots,
+  });
   if (!steps.length) fail('flow has no steps');
 
   // No concurrent runs of the same flow: report skipped if one is already running.
@@ -477,7 +533,10 @@ async function main() {
   const activeSchedule = activeScheduleFor(flow, handle);
   const scheduleId = trigger === 'schedule' && activeSchedule ? activeSchedule.id : null;
 
-  const stepState = new Map(steps.map((s) => [s.id, { state: 'pending', started_at: null, finished_at: null, output: null, error: null }]));
+  const stepState = new Map(steps.map((s) => [s.id, {
+    state: 'pending', started_at: null, finished_at: null, output: null, error: null,
+    delivered_at: null, delivery_ref: null,
+  }]));
 
   function snapshot(state, extra = {}) {
     return {
@@ -509,6 +568,36 @@ async function main() {
       const finished = new Date().toISOString();
       stepState.set(step.id, {
         state: 'skipped', started_at: null, finished_at: finished, output: null, error: 'input_failed',
+      });
+      await putReport(flow, executionId, snapshot('running'));
+      continue;
+    }
+    if (step.kind === 'user') {
+      const stepStarted = new Date().toISOString();
+      const text = inputIds.map((sourceId) => outputs.get(sourceId) ?? '').join('\n\n');
+      stepState.set(step.id, {
+        state: 'running', started_at: stepStarted, finished_at: null, output: null, error: null,
+        delivered_at: null, delivery_ref: null,
+      });
+      await putReport(flow, executionId, snapshot('running'));
+      const delivery = deliverToUser(text);
+      const finished = new Date().toISOString();
+      if (!delivery.ok) {
+        stepState.set(step.id, {
+          state: 'failed', started_at: stepStarted, finished_at: finished, output: null,
+          error: delivery.error, delivered_at: null, delivery_ref: null,
+        });
+        if (failureError === null) {
+          failureError = delivery.error;
+          failureStepId = step.id;
+        }
+        await putReport(flow, executionId, snapshot('running'));
+        continue;
+      }
+      outputs.set(step.id, text);
+      stepState.set(step.id, {
+        state: 'done', started_at: stepStarted, finished_at: finished, output: text,
+        error: null, delivered_at: finished, delivery_ref: delivery.delivery_ref ?? null,
       });
       await putReport(flow, executionId, snapshot('running'));
       continue;
