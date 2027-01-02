@@ -893,6 +893,7 @@ test('JSON API writes require JSON content-type and same-origin when headers are
     body: JSON.stringify({ title: 'no content type' }),
   });
   assert.equal(noCt.status, 415);
+  assert.equal((await noCt.json()).code, 'unsupported_media_type');
 
   const formCt = await fetch(`${base}/api/tasks`, {
     method: 'POST',
@@ -900,6 +901,23 @@ test('JSON API writes require JSON content-type and same-origin when headers are
     body: 'title=form',
   });
   assert.equal(formCt.status, 415);
+  assert.equal((await formCt.json()).code, 'unsupported_media_type');
+
+  const badJson = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{not-json',
+  });
+  assert.equal(badJson.status, 400);
+  assert.equal((await badJson.json()).code, 'invalid_json');
+
+  const arrayBody = await fetch(`${base}/api/tasks`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '[]',
+  });
+  assert.equal(arrayBody.status, 400);
+  assert.equal((await arrayBody.json()).code, 'invalid_json');
 
   const crossOrigin = await api(
     'POST',

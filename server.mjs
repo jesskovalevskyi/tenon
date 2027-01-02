@@ -5982,11 +5982,11 @@ function readBody(req) {
       try {
         const parsed = JSON.parse(raw);
         if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          return reject(new HttpError(400, 'JSON body must be an object'));
+          return reject(new HttpError(400, 'JSON body must be an object', undefined, 'invalid_json'));
         }
         resolve(parsed);
       } catch {
-        reject(new HttpError(400, 'Invalid JSON body'));
+        reject(new HttpError(400, 'Invalid JSON body', undefined, 'invalid_json'));
       }
     });
     req.on('error', reject);
@@ -6083,7 +6083,7 @@ function readMultipartForm(req, { maxBytes = ATTACHMENT_BODY_LIMIT } = {}) {
       try {
         const contentType = String(req.headers['content-type'] || '');
         if (!/^multipart\/form-data/i.test(contentType)) {
-          throw new HttpError(400, 'Expected multipart/form-data');
+          throw new HttpError(400, 'Expected multipart/form-data', undefined, 'invalid_multipart');
         }
         const request = new Request('http://localhost/', {
           method: 'POST',
@@ -6117,7 +6117,7 @@ function readMultipartForm(req, { maxBytes = ATTACHMENT_BODY_LIMIT } = {}) {
         resolve({ fields, files, altTexts });
       } catch (err) {
         if (err instanceof HttpError) reject(err);
-        else reject(new HttpError(400, 'Invalid multipart body'));
+        else reject(new HttpError(400, 'Invalid multipart body', undefined, 'invalid_multipart'));
       }
     });
     req.on('error', (err) => fail(err));
@@ -6157,7 +6157,7 @@ function requireJsonContentType(req) {
   const raw = req.headers['content-type'];
   const type = typeof raw === 'string' ? raw.split(';')[0].trim().toLowerCase() : '';
   if (type !== 'application/json') {
-    throw new HttpError(415, 'content-type must be application/json');
+    throw new HttpError(415, 'content-type must be application/json', undefined, 'unsupported_media_type');
   }
 }
 
@@ -14240,7 +14240,12 @@ const server = http.createServer(async (req, res) => {
       }
       const payload = { error: err.message };
       if (err.details !== undefined) payload.details = err.details;
-      if (err.code !== undefined) payload.code = err.code;
+      // Every generic 400/415 API error carries a stable code, even when the
+      // throw site did not set one; route-specific codes are preserved.
+      const code = err.code !== undefined
+        ? err.code
+        : ([400, 415].includes(err.status) ? defaultErrorCode(err.status) : undefined);
+      if (code !== undefined) payload.code = code;
       sendJson(res, err.status, payload);
     } else {
       setRequestErrorCode(res, 'internal_error');
