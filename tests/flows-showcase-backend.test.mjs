@@ -459,3 +459,297 @@ test('user node run: failed delivery fails the run and marks the user step faile
   assert.equal(user.delivered_at, null);
 });
 
+// --- Public mode ------------------------------------------------------------
+
+test('is_public: owner/admin only, no version bump, list/detail/sync include it, unpublish immediate', async () => {
+  const flow = await createFlow();
+  assert.equal(flow.is_public, false);
+  const list0 = await api('GET', '/api/flows', undefined, ownerKey);
+  assert.equal(list0.json.flows.find((f) => f.id === flow.id).is_public, false);
+
+  // Editor can edit the flow but cannot change visibility.
+  const editorEdit = await api('PATCH', `/api/flows/${flow.id}`, { description: 'Edited by editor' }, editorKey);
+  assert.equal(editorEdit.status, 200, editorEdit.text);
+  const editorPublish = await api('PATCH', `/api/flows/${flow.id}`, { is_public: true }, editorKey);
+  assert.equal(editorPublish.status, 403, editorPublish.text);
+
+  const versionBefore = editorEdit.json.flow.version;
+  const updatedBefore = editorEdit.json.flow.updated_at;
+  await new Promise((r) => setTimeout(r, 5));
+  const published = await api('PATCH', `/api/flows/${flow.id}`, { is_public: true }, ownerKey);
+  assert.equal(published.status, 200, published.text);
+  assert.equal(published.json.flow.is_public, true);
+  assert.equal(published.json.flow.version, versionBefore, 'toggling public does not bump version');
+  assert.notEqual(published.json.flow.updated_at, updatedBefore, 'toggling public bumps updated_at');
+  assert.ok(published.json.flow.published_at);
+
+  const detail = await api('GET', `/api/flows/${flow.id}`, undefined, ownerKey);
+  assert.equal(detail.json.flow.is_public, true);
+  const list = await api('GET', '/api/flows', undefined, ownerKey);
+  assert.equal(list.json.flows.find((f) => f.id === flow.id).is_public, true);
+  const sync = await api('GET', '/api/flows?updated_since=2020-01-01T00:00:00Z', undefined, ownerKey);
+  assert.equal(sync.json.flows.find((f) => f.id === flow.id).is_public, true);
+
+  // Admin can toggle as well.
+  const adminToggle = await api('PATCH', `/api/flows/${flow.id}`, { is_public: false }, adminKey);
+  assert.equal(adminToggle.status, 200, adminToggle.text);
+  assert.equal(adminToggle.json.flow.is_public, false);
+
+  // Public read 404s while unpublished.
+  const pubOff = await api('GET', `/api/public/flows/${flow.id}`);
+  assert.equal(pubOff.status, 404, pubOff.text);
+
+  const republished = await api('PATCH', `/api/flows/${flow.id}`, { is_public: true }, ownerKey);
+  assert.equal(republished.status, 200, republished.text);
+  const pubOn = await api('GET', `/api/public/flows/${flow.id}`);
+  assert.equal(pubOn.status, 200, pubOn.text);
+
+  // Owner unpublish is immediate.
+  const unpublished = await api('PATCH', `/api/flows/${flow.id}`, { is_public: false }, ownerKey);
+  assert.equal(unpublished.status, 200, unpublished.text);
+  const pubGone = await api('GET', `/api/public/flows/${flow.id}`);
+  assert.equal(pubGone.status, 404, pubGone.text);
+});
+
+test('public read API/page: payload fields, cache, no CORS wildcard, 405, archived 404, page content', async () => {
+  const flow = await createFlow({
+    name: 'Public showcase',
+    description: 'A public flow description',
+    metadata: { showcase_secret_key: 'metadata-value' },
+    steps: [
+      {
+        id: 'stp_research', name: 'Research', agent_handle: 'researcher', prompt: 'Public prompt text',
+        timeout_hours: 1, metadata: { step_secret: 'step-metadata-value' },
+      },
+      { id: 'stp_u', kind: 'user', name: 'Send to user' },
+    ],
+    edges: [{ from_step_id: 'stp_research', to_step_id: 'stp_u' }],
+  });
+  const layoutRes = await api('PATCH', `/api/flows/${flow.id}`, {
+    layout: { stp_research: { x: 40, y: 60 }, stp_u: { x: 360, y: 60 } },
+  }, ownerKey);
+  assert.equal(layoutRes.status, 200, layoutRes.text);
+  const pub = await api('PATCH', `/api/flows/${flow.id}`, { is_public: true }, ownerKey);
+  assert.equal(pub.status, 200, pub.text);
+
+  const res = await api('GET', `/api/public/flows/${flow.id}`);
+  assert.equal(res.status, 200, res.text);
+  assert.match(res.headers.get('cache-control') || '', /public, max-age=60/);
+  assert.equal(res.headers.get('access-control-allow-origin'), null, 'no CORS wildcard');
+  const payload = res.json;
+  assert.equal(payload.id, flow.id);
+  assert.equal(payload.name, 'Public showcase');
+  assert.equal(payload.description, 'A public flow description');
+  assert.equal(payload.version, 1);
+  assert.equal(payload.author.workspace_name, 'Showcase Workspace');
+  assert.ok(payload.published_at);
+  assert.equal(payload.definition.start_step_id, 'stp_research');
+  assert.equal(payload.definition.steps[0].kind, 'agent');
+  assert.equal(payload.definition.steps[0].agent_handle, 'researcher');
+  assert.equal(payload.definition.steps[0].prompt, 'Public prompt text');
+  assert.deepEqual(payload.definition.steps[0].metadata, { step_secret: 'step-metadata-value' });
+  assert.equal(payload.definition.steps[1].kind, 'user');
+  assert.equal(payload.definition.steps[1].agent_handle, undefined);
+  assert.equal(payload.definition.steps[1].prompt, undefined);
+  assert.deepEqual(payload.metadata, { showcase_secret_key: 'metadata-value' });
+  assert.deepEqual(payload.layout, { stp_research: { x: 40, y: 60 }, stp_u: { x: 360, y: 60 } });
+
+  const raw = res.text;
+  for (const forbidden of [
+    'workspace_id', 'goal_id', 'goal_title', 'runner_agent', 'created_by', 'archived_at',
+    'desired_schedule', 'schedules', 'executions', 'members',
+  ]) {
+    assert.equal(raw.includes(forbidden), false, `public payload must not contain ${forbidden}`);
+  }
+  assert.equal(raw.includes('ws_show'), false, 'public payload must not contain the workspace id');
+  assert.equal(raw.includes('"slug"'), false, 'public payload must not contain the workspace slug');
+
+  // HEAD and method rules.
+  const head = await api('HEAD', `/api/public/flows/${flow.id}`);
+  assert.equal(head.status, 200, head.text);
+  assert.equal(head.text, '');
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+    const m = await api(method, `/api/public/flows/${flow.id}`, method === 'DELETE' ? undefined : {});
+    assert.equal(m.status, 405, `${method}: ${m.text}`);
+  }
+  // No public execute endpoint.
+  const exec = await api('POST', `/api/public/flows/${flow.id}/executions`, { state: 'running' });
+  assert.equal(exec.status, 404, exec.text);
+
+  // Public page HTML.
+  const page = await api('GET', `/public/flows/${flow.id}`);
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.headers.get('cache-control') || '', /public, max-age=60/);
+  assert.ok(page.text.includes('Public flow'));
+  assert.ok(page.text.includes('Public showcase'));
+  assert.ok(page.text.includes('A public flow description'));
+  assert.ok(page.text.includes('Version 1'));
+  assert.ok(page.text.includes('Published by Showcase Workspace'));
+  assert.ok(page.text.includes('researcher'));
+  assert.ok(page.text.includes('Public prompt text'));
+  assert.ok(page.text.includes('Import flow'));
+  assert.ok(page.text.includes('START'));
+  assert.ok(page.text.includes('Delivers to user'));
+  assert.equal(page.text.includes('metadata-value'), false, 'raw metadata is not rendered');
+  assert.equal(page.text.includes('step-metadata-value'), false, 'raw step metadata is not rendered');
+  for (const forbidden of ['Save', 'Delete flow', 'Ask agent to run', 'schedule', 'Runs']) {
+    assert.equal(page.text.includes(forbidden), false, `public page must not show ${forbidden}`);
+  }
+  const pageHead = await api('HEAD', `/public/flows/${flow.id}`);
+  assert.equal(pageHead.status, 200, pageHead.text);
+
+  // Archived flow 404s even while is_public.
+  const del = await api('DELETE', `/api/flows/${flow.id}`, undefined, ownerKey);
+  assert.equal(del.status, 200, del.text);
+  const archivedApi = await api('GET', `/api/public/flows/${flow.id}`);
+  assert.equal(archivedApi.status, 404, archivedApi.text);
+  const archivedPage = await api('GET', `/public/flows/${flow.id}`);
+  assert.equal(archivedPage.status, 404, archivedPage.text);
+});
+
+// --- Import -----------------------------------------------------------------
+
+test('import: requires Idempotency-Key, copies definition+metadata only, sets runner_agent first agent step, replays same flow', async () => {
+  const source = await createFlow({
+    name: 'Importable flow',
+    description: 'Copy me',
+    metadata: { flow_meta: 'copied' },
+    steps: [
+      {
+        id: 'stp_first', name: 'First agent', agent_handle: 'researcher', prompt: 'Research',
+        timeout_hours: 2, metadata: { step_meta: 'copied-step' },
+      },
+      { id: 'stp_user', kind: 'user', name: 'Deliver' },
+    ],
+    edges: [{ from_step_id: 'stp_first', to_step_id: 'stp_user' }],
+  });
+  // Source has layout, a schedule, an execution, and runner_agent jess (first agent step is researcher).
+  await api('PATCH', `/api/flows/${source.id}`, { layout: { stp_first: { x: 10, y: 20 } } }, ownerKey);
+  const sched = await api('POST', `/api/flows/${source.id}/schedules`, {
+    agent_handle: 'jess', agent_schedule_id: 'auto_import_src', cadence_text: 'Daily 09:00 UTC', timezone: 'UTC',
+  }, ownerKey);
+  assert.ok(sched.status === 201 || sched.status === 200, sched.text);
+  const execRes = await api('PUT', `/api/flows/${source.id}/executions/exec_import_src`, {
+    agent_handle: 'jess', trigger: 'manual', flow_version: 1, state: 'done',
+    started_at: new Date().toISOString(), finished_at: new Date().toISOString(),
+    reported_at: new Date().toISOString(), steps: [{ step_id: 'stp_first', state: 'done', output: 'x' }],
+  }, ownerKey);
+  assert.equal(execRes.status, 200, execRes.text);
+  const pub = await api('PATCH', `/api/flows/${source.id}`, { is_public: true }, ownerKey);
+  assert.equal(pub.status, 200, pub.text);
+  const sourceBefore = await api('GET', `/api/flows/${source.id}`, undefined, ownerKey);
+
+  // Missing Idempotency-Key -> 400.
+  const noKey = await api('POST', '/api/flows/import', {
+    public_flow_id: source.id, workspace_id: 'ws_show_import', goal_id: importGoalId,
+  }, importKey);
+  assert.equal(noKey.status, 400, noKey.text);
+  assert.equal(noKey.json.code, 'idempotency_key_required');
+
+  // Editor in the target workspace cannot import.
+  const editorImport = await api('POST', '/api/flows/import', {
+    public_flow_id: source.id, workspace_id: 'ws_show_import', goal_id: importGoalId,
+  }, importEditorKey, { 'Idempotency-Key': 'imp-editor' });
+  assert.equal(editorImport.status, 403, editorImport.text);
+
+  // Non-public id -> 404.
+  const privateFlow = await createFlow();
+  const privImport = await api('POST', '/api/flows/import', {
+    public_flow_id: privateFlow.id, workspace_id: 'ws_show_import', goal_id: importGoalId,
+  }, importKey, { 'Idempotency-Key': 'imp-private' });
+  assert.equal(privImport.status, 404, privImport.text);
+
+  const imported = await api('POST', '/api/flows/import', {
+    public_flow_id: source.id, workspace_id: 'ws_show_import', goal_id: importGoalId,
+  }, importKey, { 'Idempotency-Key': 'imp-1' });
+  assert.equal(imported.status, 201, imported.text);
+  const flow = imported.json.flow;
+  assert.notEqual(flow.id, source.id);
+  assert.equal(flow.workspace_id, 'ws_show_import');
+  assert.equal(flow.version, 1);
+  assert.equal(flow.is_public, false);
+  assert.equal(flow.desired_schedule, null);
+  assert.equal(flow.goal_id, importGoalId);
+  assert.equal(flow.created_by, importerOwner.email);
+  assert.equal(flow.runner_agent, 'researcher', 'runner_agent is the first agent step handle, not source runner_agent');
+  assert.equal(flow.name, 'Importable flow');
+  assert.equal(flow.description, 'Copy me');
+  assert.deepEqual(flow.metadata, { flow_meta: 'copied' });
+  assert.equal(flow.definition.start_step_id, 'stp_first');
+  assert.equal(flow.definition.steps.length, 2);
+  assert.equal(flow.definition.steps[0].kind, 'agent');
+  assert.equal(flow.definition.steps[0].agent_handle, 'researcher');
+  assert.equal(flow.definition.steps[0].prompt, 'Research');
+  assert.equal(flow.definition.steps[0].timeout_hours, 2);
+  assert.deepEqual(flow.definition.steps[0].metadata, { step_meta: 'copied-step' });
+  assert.equal(flow.definition.steps[1].kind, 'user');
+  assert.deepEqual(flow.layout, {}, 'layout is not copied');
+  assert.deepEqual(flow.schedules, [], 'schedules are not copied');
+  assert.equal(flow.last_execution, null, 'executions are not copied');
+  assert.equal(flow.versions.length, 1);
+  assert.equal(flow.versions[0].version, 1);
+
+  // Replay returns the same flow and does not create another.
+  const replay = await api('POST', '/api/flows/import', {
+    public_flow_id: source.id, workspace_id: 'ws_show_import', goal_id: importGoalId,
+  }, importKey, { 'Idempotency-Key': 'imp-1' });
+  assert.equal(replay.status, 200, replay.text);
+  assert.equal(replay.json.flow.id, flow.id);
+  const importList = await api('GET', '/api/flows', undefined, importKey);
+  assert.equal(importList.json.flows.filter((f) => f.name === 'Importable flow').length, 1);
+
+  // Import never writes to the source workspace.
+  const sourceAfter = await api('GET', `/api/flows/${source.id}`, undefined, ownerKey);
+  assert.equal(sourceAfter.json.flow.updated_at, sourceBefore.json.flow.updated_at);
+  assert.equal(sourceAfter.json.flow.schedules.length, sourceBefore.json.flow.schedules.length);
+  assert.equal(sourceAfter.json.flow.version, sourceBefore.json.flow.version);
+
+  // Non-owner import into another workspace is not allowed (404, no leak).
+  const crossImport = await api('POST', '/api/flows/import', {
+    public_flow_id: source.id, workspace_id: 'ws_show_import', goal_id: importGoalId,
+  }, otherKey, { 'Idempotency-Key': 'imp-cross' });
+  assert.equal(crossImport.status, 404, crossImport.text);
+});
+
+// --- Hard rules -------------------------------------------------------------
+
+test('hard rules: unauthenticated writes 401; another workspace key 404; no public execute', async () => {
+  const flow = await createFlow();
+  await api('PATCH', `/api/flows/${flow.id}`, { is_public: true }, ownerKey);
+  const flowId = flow.id;
+
+  const unauth = [
+    ['POST', '/api/flows', simpleFlowBody()],
+    ['PATCH', `/api/flows/${flowId}`, { name: 'x' }],
+    ['DELETE', `/api/flows/${flowId}`, undefined],
+    ['POST', `/api/flows/${flowId}/requests`, { kind: 'run' }],
+    ['POST', `/api/flows/${flowId}/schedules`, { agent_handle: 'jess', agent_schedule_id: 'a' }],
+    ['PUT', `/api/flows/${flowId}/executions/e1`, { agent_handle: 'jess' }],
+    ['POST', '/api/flows/import', { public_flow_id: flowId, workspace_id: 'ws_show', goal_id: goalId }],
+  ];
+  for (const [method, pathname, body] of unauth) {
+    const res = await api(method, pathname, body);
+    assert.equal(res.status, 401, `${method} ${pathname}: ${res.status} ${res.text}`);
+  }
+
+  const other = [
+    ['GET', `/api/flows/${flowId}`, undefined],
+    ['PATCH', `/api/flows/${flowId}`, { name: 'hijack' }],
+    ['DELETE', `/api/flows/${flowId}`, undefined],
+    ['POST', `/api/flows/${flowId}/requests`, { kind: 'run' }],
+    ['POST', `/api/flows/${flowId}/schedules`, { agent_handle: 'jess', agent_schedule_id: 'a' }],
+    ['PUT', `/api/flows/${flowId}/executions/e1`, { agent_handle: 'jess' }],
+  ];
+  for (const [method, pathname, body] of other) {
+    const res = await api(method, pathname, body, otherKey);
+    assert.equal(res.status, 404, `${method} ${pathname}: ${res.status} ${res.text}`);
+  }
+
+  // Public read grants no write and no run: visitor GET works, visitor mutations do not.
+  const pub = await api('GET', `/api/public/flows/${flowId}`);
+  assert.equal(pub.status, 200, pub.text);
+  const publicPatch = await api('PATCH', `/api/public/flows/${flowId}`, { name: 'nope' });
+  assert.equal(publicPatch.status, 405, publicPatch.text);
+  const publicRun = await api('POST', `/api/public/flows/${flowId}/requests`, { kind: 'run' });
+  assert.equal(publicRun.status, 404, publicRun.text);
+});

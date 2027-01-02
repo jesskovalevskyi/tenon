@@ -558,7 +558,7 @@ test('PATCH metadata: replace/omit/null, version rules, step metadata preservati
 // --- Sync -------------------------------------------------------------------
 
 const SYNC_DETAIL_KEYS = [
-  'archived_at', 'definition', 'desired_schedule', 'goal_id', 'id', 'metadata', 'name',
+  'archived_at', 'definition', 'desired_schedule', 'goal_id', 'id', 'is_public', 'metadata', 'name',
   'runner_agent', 'schedules', 'updated_at', 'version',
 ];
 
