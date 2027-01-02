@@ -1304,6 +1304,19 @@ const PAGE_CSS = `
   .goal-card { position: relative; cursor: pointer; }
   .goal-card:hover, .goal-card:focus-within { border-color: #93c5fd; box-shadow: 0 2px 8px rgba(37,99,235,.12); background: #f8fafc; }
   .goal-title { font-weight: 700; font-size: 1.05rem; color: inherit; text-decoration: none; }
+  .goal-kpi-list { margin: 8px 0 2px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .goal-kpi-row { min-width: 0; }
+  .goal-kpi-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 10px; min-width: 0; font-size: .84rem; color: #1f2937; }
+  .goal-kpi-name { font-weight: 600; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+  .goal-kpi-value { color: #374151; min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  .goal-kpi-bar { display: block; width: 100%; height: 5px; margin: 4px 0 0; border: 0; border-radius: 999px; background: #e5e7eb; overflow: hidden; appearance: none; -webkit-appearance: none; }
+  .goal-kpi-bar::-webkit-progress-bar { background: #e5e7eb; border-radius: 999px; }
+  .goal-kpi-bar::-webkit-progress-value { background: #2563eb; border-radius: 999px; }
+  .goal-kpi-bar::-moz-progress-bar { background: #2563eb; border-radius: 999px; }
+  .goal-kpi-meta { margin-top: 2px; font-size: .74rem; color: #6b7280; }
+  .goal-kpi-more { align-self: flex-start; font-size: .8rem; font-weight: 600; color: #1d4ed8; text-decoration: none; }
+  .goal-kpi-more:hover, .goal-kpi-more:focus-visible { text-decoration: underline; }
+  .goal-kpi-more:focus-visible { outline: 2px solid #F5A524; outline-offset: 2px; }
   .settings-reports-card { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 12px; color: inherit; text-decoration: none; }
   .settings-reports-card:hover, .settings-reports-card:focus-visible { border-color: #93c5fd; box-shadow: 0 2px 8px rgba(37,99,235,.12); background: #f8fafc; }
   .settings-reports-card:focus-visible { outline: 2px solid #1d4ed8; outline-offset: 2px; }
@@ -3188,6 +3201,56 @@ function externalWorkspacesGoalLineHtml(state) {
   return `<div class="external-goal-line" data-external-metric-state="loading">External workspaces: <strong aria-busy="true">Loading…</strong></div>`;
 }
 
+function fmtGoalKpiNumber(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  return fmtResultNumber(value);
+}
+
+function goalKpiProgressPct(kpi) {
+  const current = kpi.current === null || kpi.current === undefined ? NaN : Number(kpi.current);
+  if (!Number.isFinite(current)) return 0;
+  const target = kpi.target === null || kpi.target === undefined ? NaN : Number(kpi.target);
+  const baseline = kpi.baseline === null || kpi.baseline === undefined ? null : Number(kpi.baseline);
+  let pct = 0;
+  if (Number.isFinite(target) && baseline !== null && Number.isFinite(baseline) && target !== baseline) {
+    pct = ((current - baseline) / (target - baseline)) * 100;
+  } else if (Number.isFinite(target) && kpi.direction === 'decrease') {
+    pct = current <= 0 || current <= target ? 100 : (target / current) * 100;
+  } else if (Number.isFinite(target) && target !== 0) {
+    pct = (current / target) * 100;
+  }
+  return Math.max(0, Math.min(100, Math.round(pct)));
+}
+
+function goalCardKpiRowHtml(kpi) {
+  const current = fmtGoalKpiNumber(kpi.current);
+  const hasTarget = kpi.target !== null && kpi.target !== undefined;
+  const target = fmtGoalKpiNumber(kpi.target);
+  const unit = kpi.unit ? ` ${esc(kpi.unit)}` : '';
+  const value = hasTarget ? `${esc(current)} / ${esc(target)}${unit}` : `${esc(current)}${unit}`;
+  const pct = goalKpiProgressPct(kpi);
+  const name = kpi.name ? String(kpi.name) : 'KPI';
+  const asOf = kpi.current_as_of ? String(kpi.current_as_of).slice(0, 10) : '';
+  return `<div class="goal-kpi-row">
+      <div class="goal-kpi-head"><span class="goal-kpi-name">${esc(name)}</span><span class="goal-kpi-value">${value}</span></div>
+      <progress class="goal-kpi-bar" value="${pct}" max="100" aria-label="${esc(name)} progress: ${pct}%"></progress>
+      ${asOf ? `<div class="goal-kpi-meta">as of ${esc(asOf)}</div>` : ''}
+    </div>`;
+}
+
+function goalCardKpisHtml(goalId, kpis, base) {
+  if (!Array.isArray(kpis) || kpis.length === 0) return '';
+  const shown = kpis.slice(0, 3);
+  const more = kpis.length - shown.length;
+  const moreHtml = more > 0
+    ? `<a class="goal-kpi-more" href="${base}/goals/${encodeURIComponent(goalId)}#goal-kpis">+${more} more</a>`
+    : '';
+  return `<div class="goal-kpi-list" data-goal-kpis>
+    ${shown.map(goalCardKpiRowHtml).join('\n    ')}
+    ${moreHtml}
+  </div>`;
+}
+
 async function renderPage(ws, url, ctx = {}) {
   const base = ctx.base || '';
   const resolver = makeUserResolver(ws);
@@ -3212,6 +3275,21 @@ async function renderPage(ws, url, ctx = {}) {
     closedGoals.push({ ...(await goalWithRollup(ws, row)), ...standingFields(row) });
   }
   closedGoals.sort(compareGoalOrder);
+  const kpisByGoal = new Map();
+  if (typeof ws.listGoalKpis === 'function') {
+    try {
+      const rows = await ws.listGoalKpis(null);
+      if (Array.isArray(rows)) {
+        for (const kpi of rows) {
+          if (!kpi || !kpi.goal_id) continue;
+          const list = kpisByGoal.get(kpi.goal_id);
+          if (list) list.push(kpi); else kpisByGoal.set(kpi.goal_id, [kpi]);
+        }
+      }
+    } catch {
+      // KPIs are additive; a read failure leaves cards unchanged.
+    }
+  }
   const allTasks = (await ws.listAllTasksOrdered()).slice().sort(compareTaskOrder);
   let tasks = allTasks.filter((task) => !isSystemTask(task));
   const pageMine = parseMineParam(url);
@@ -3240,7 +3318,7 @@ async function renderPage(ws, url, ctx = {}) {
     ? externalWorkspacesCardHtml(await externalWorkspacesMetricState())
     : '';
 
-  const renderGoalCard = (g) => {
+  const renderGoalCard = (g, { showKpis = false } = {}) => {
     const standing = isStandingGoal(g);
     const blockedItems = g.blocked.length
       ? `<ul class="goal-blocked">${g.blocked.map((item) => {
@@ -3271,11 +3349,12 @@ async function renderPage(ws, url, ctx = {}) {
           ${g.status_note ? `<p class="status-note">${linkify(g.status_note)}</p>` : ''}
           ${nextStepsHtml(g)}
           ${standing ? '' : `<div class="progress">${progressLine(g.counts)}</div>`}
+          ${showKpis ? goalCardKpisHtml(g.id, kpisByGoal.get(g.id), base) : ''}
           ${blockedItems}
         </div>`;
   };
   const goalsHtml = goals.length
-    ? goals.map(renderGoalCard).join('')
+    ? goals.map((g) => renderGoalCard(g, { showKpis: true })).join('')
     : `<div class="empty">No goals yet. Your agent creates them, or <a href="${base}/goals/new">create a new goal</a>.</div>`;
   const closedGoalsHtml = closedGoals.length
     ? `<details class="goal-closed"><summary>Done & dropped (${closedGoals.length})</summary>
