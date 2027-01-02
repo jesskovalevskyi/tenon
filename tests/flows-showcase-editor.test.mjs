@@ -214,7 +214,7 @@ test('save stores start_step_id and the User step; GET renders start/User cards 
   assert.ok(html.indexOf('flows-palette-group">Special') < html.indexOf('data-agent-handle="researcher"'), 'User row above agent groups');
   // Showcase dialogs: set-as-start confirm, publish confirm, public link.
   assert.match(html, /data-set-start-dialog role="dialog" aria-modal="true" aria-labelledby="flows-set-start-title"/);
-  assert.match(html, /data-publish-dialog[^>]*>[\s\S]*?Anyone with the link can read this flow — steps, agents, prompts, and connections — and import a copy\. They can't run it or change it\.[\s\S]*?data-publish-error hidden>Couldn't publish this flow\. Try again\.<\/div>[\s\S]*?data-publish-confirm>Publish flow<\/button>/);
+  assert.match(html, /data-publish-dialog[^>]*>[\s\S]*?Anyone with the link can read this flow — steps, connections, prompts, agent handles, and metadata — and import a copy\. They can't run it or change it\.[\s\S]*?data-publish-error hidden>Couldn't publish this flow\. Try again\.<\/div>[\s\S]*?data-publish-confirm>Publish flow<\/button>/);
   assert.match(html, /data-public-dialog[^>]*>[\s\S]*?data-copy-public-link>Copy link<\/button>[\s\S]*?data-open-public-page>Open public page<\/a>[\s\S]*?data-unpublish-error hidden>Couldn't make the flow private\. Try again\.<\/div>[\s\S]*?data-make-private>Make private<\/button>[\s\S]*?data-public-close>Close<\/button>/);
   // Inspector: Start step row + user helper + outputs helper.
   assert.match(html, /<div class="flows-start-row" data-start-row>[\s\S]*?<span class="flows-start-row-label">Start step<\/span>[\s\S]*?<button type="button" class="flows-btn small" data-set-start-inspector>Set as start<\/button>/);
