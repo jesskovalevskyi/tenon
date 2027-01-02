@@ -296,15 +296,33 @@
         <div class="status-panel">
           <div class="label">Benchmark status</div>
           <div class="big">Measured at your pilot.</div>
-          <p>We publish a number only after we run it on a named Box, model and date. Until then, this page says so — no invented indices, no dash rows.</p>
+          <p>We publish a number only after we run it on a named Box and GPU, model, quantization and runtime, on a dated run with raw results linked. Until then, every cell says so — no invented indices, no dash rows.</p>
           <span class="micro">Download the method — available at launch.</span>
         </div>
         <div class="method">
-          <div class="method-row"><div class="label">Named hardware</div><p>Box, model, quantization and date on every row.</p></div>
-          <div class="method-row"><div class="label">Reproducible</div><p>The script and config ship with the result.</p></div>
+          <div class="method-row"><div class="label">Named hardware</div><p>Box and GPU, model, quantization, runtime and date on every row.</p></div>
+          <div class="method-row"><div class="label">Reproducible</div><p>Raw results, the script and the config ship with the result.</p></div>
           <div class="method-row"><div class="label">Workload</div><p>tok/s per user, concurrent users, time to first token, tasks/hour.</p></div>
           <div class="method-row"><div class="label">Cost</div><p>Amortized $/1M tokens over three years.</p></div>
         </div>
+      </div>
+      <div class="table-wrap stack table-spaced">
+        <table>
+          <thead><tr><th scope="col">Hardware / model / quantization / runtime / date</th><th scope="col">tok/s per user</th><th scope="col">Concurrent users</th><th scope="col">Time to first token</th><th scope="col">Tasks/hour</th><th scope="col">Coding suite</th><th scope="col">Amortized $/1M tokens (3 yr)</th><th scope="col">Raw results</th></tr></thead>
+          <tbody>
+            <tr>
+              <td data-label="Hardware / model / quantization / runtime / date">Measured at your pilot.</td>
+              <td data-label="tok/s per user">Measured at your pilot.</td>
+              <td data-label="Concurrent users">Measured at your pilot.</td>
+              <td data-label="Time to first token">Measured at your pilot.</td>
+              <td data-label="Tasks/hour">Measured at your pilot.</td>
+              <td data-label="Coding suite">Measured at your pilot.</td>
+              <td data-label="Amortized $/1M tokens (3 yr)">Measured at your pilot.</td>
+              <td data-label="Raw results">Measured at your pilot.</td>
+            </tr>
+          </tbody>
+        </table>
+        <p class="micro">A measured row names the Box and GPU, model, quantization, runtime and date, and links its raw results file. Other hardware — including any 4× Asus Ascent cluster on MikroTik + Synology NAS — is a separate labeled row only after it is actually measured; it is never shown as Box 2.</p>
       </div>
     </div>
   </section>
