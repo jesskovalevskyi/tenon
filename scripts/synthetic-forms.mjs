@@ -442,7 +442,8 @@ export class HttpSession {
 
   async fetchManual(method, url, { headers = {}, body, record = true } = {}) {
     const h = { ...headers };
-    if (this.probe && !h[PROBE_HEADER]) h[PROBE_HEADER] = this.probe;
+    const hasProbe = Object.keys(h).some((k) => k.toLowerCase() === PROBE_HEADER);
+    if (this.probe && !hasProbe) h[PROBE_HEADER] = this.probe;
     const cookie = this.cookieHeaderFor(url);
     if (cookie) h.cookie = cookie;
     const res = await fetch(url, { method, headers: h, body, redirect: 'manual' });

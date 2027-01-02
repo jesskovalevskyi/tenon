@@ -466,6 +466,23 @@ test('runSynthetic passes end-to-end over HTTP and sends the empty attachments f
   }
 });
 
+test('HttpSession does not duplicate the probe header when the caller passes X-Tenon-Probe', async () => {
+  const { server, state } = startMock();
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const session = new HttpSession({ base, cookie: '__Host-tenon_session=dummy', csrf: '', probe: 'smoke-preflight' });
+  try {
+    await session.fetchManual('GET', `${base}/w/main`, { headers: { 'X-Tenon-Probe': 'smoke-add-task' } });
+    assert.equal(state.probes.length, 1);
+    assert.equal(state.probes[0].probe, 'smoke-add-task');
+  } finally {
+    server.closeAllConnections?.();
+    server.close();
+    await once(server, 'close');
+  }
+});
+
 test('runSynthetic fails on a 4xx and reports method/path/status/request-id', async () => {
   const { server } = startMock({ failAddTask: true });
   server.listen(0, '127.0.0.1');

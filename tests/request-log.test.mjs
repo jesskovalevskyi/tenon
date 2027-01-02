@@ -123,6 +123,9 @@ test('probe field is omitted when the header is absent or invalid', () => {
       { 'x-tenon-probe': 'token=supersecret' },
       { 'x-tenon-probe': '<script>alert(1)</script>' },
       { 'x-tenon-probe': 'a'.repeat(100) },
+      { 'x-tenon-probe': 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8' },
+      { 'x-tenon-probe': 'sk_live_' + '0123456789abcdefghijklmnop' },
+      { 'x-tenon-probe': 'unknown-label' },
     ]) {
       const req = { url: '/api/goals', method: 'POST', headers };
       const res = mockRes();
@@ -139,14 +142,34 @@ test('probe field is omitted when the header is absent or invalid', () => {
   }
 });
 
-test('sanitizeProbeLabel keeps a short safe token and drops anything else', () => {
-  assert.equal(sanitizeProbeLabel('smoke-add-task'), 'smoke-add-task');
+test('sanitizeProbeLabel accepts only known smoke/release labels and rejects everything else', () => {
+  // Known probe labels used by release.mjs and synthetic-forms.mjs.
+  for (const label of [
+    'smoke-preflight',
+    'smoke-add-task',
+    'smoke-answer-action-item',
+    'smoke-public-crew-import',
+    'smoke-cleanup',
+    'release-abc1234',
+    'release-abc1234-rollback',
+    `release-${'a1b2c3d'.repeat(5)}`,
+  ]) {
+    assert.equal(sanitizeProbeLabel(label), label, label);
+  }
   assert.equal(sanitizeProbeLabel(' release-abc1234 '), 'release-abc1234');
   assert.equal(sanitizeProbeLabel('smoke-add-task\nAuthorization: Bearer secret'), 'smoke-add-task');
   assert.equal(sanitizeProbeLabel('smoke-add-task token=secret'), 'smoke-add-task');
+
+  // Token-shaped secrets and unknown labels are rejected (not logged).
+  assert.equal(sanitizeProbeLabel('ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'), '');
+  assert.equal(sanitizeProbeLabel('sk_live_' + '0123456789abcdefghijklmnop'), '');
+  assert.equal(sanitizeProbeLabel('a'.repeat(64)), '');
   assert.equal(sanitizeProbeLabel('token=supersecret'), '');
   assert.equal(sanitizeProbeLabel('<script>'), '');
-  assert.equal(sanitizeProbeLabel('a'.repeat(65)), '');
+  assert.equal(sanitizeProbeLabel('unknown-label'), '');
+  assert.equal(sanitizeProbeLabel('smoke'), '');
+  assert.equal(sanitizeProbeLabel('release-'), '');
+  assert.equal(sanitizeProbeLabel('smoke-' + 'a'.repeat(57)), '');
   assert.equal(sanitizeProbeLabel(''), '');
   assert.equal(sanitizeProbeLabel(undefined), '');
   assert.equal(sanitizeProbeLabel(['smoke-add-task', 'other']), 'smoke-add-task');
