@@ -8504,9 +8504,9 @@ async function handlePublicFlowApi(req, res, id, method) {
     workspaceName: source.workspace?.name ?? null,
     stepMetadata,
   });
-  // Public read payload; `flow` mirrors the payload for clients that follow the
-  // workspace API's { flow } envelope. No CORS wildcard header is set.
-  const body = JSON.stringify({ ...payload, flow: payload }, null, 2);
+  // Public read payload exactly as spec §3 lists it (no { flow } mirror key).
+  // No CORS wildcard header is set.
+  const body = JSON.stringify(payload, null, 2);
   const headers = {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'public, max-age=60',
